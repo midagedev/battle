@@ -68,7 +68,7 @@ read from what Claude Code and Codex record on this Mac, without a model; other 
 
 ## Side by side
 
-**⌘\** changes between the list and tiles, up to six terminals. The others stand in a row above, those that wait first.
+<kbd>⌘&#92;</kbd> changes between the list and tiles, up to six terminals. The others stand in a row above, those that wait first.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/tiles-dark.png">
@@ -135,14 +135,14 @@ Worktrees need `git` (`xcode-select --install`).
 
 ## The first five minutes
 
-1. Open battle and press **⌘N**. Type a name for the task and press Return. The two lines below say in which folder, with which
-   program and with what permissions it starts; **Change…** or **↓** opens all of it.
+1. Open battle and press <kbd>⌘N</kbd>. Type a name for the task and press Return. The two lines below say in which folder, with which
+   program and with what permissions it starts; **Change…** or <kbd>↓</kbd> opens all of it.
 2. Do it again for another task. Under *Change…* the session can get a branch and a worktree of its own.
 3. Look at something else. When an agent asks, its row turns yellow, and the Dock shows how many wait.
-4. **⌘J** goes to the next one that waits. Answer it in its terminal. When none waits, it takes you back to where you were.
-5. **⌃`** pulls down a shell in the same folder. The same key puts it away.
-6. **⌘K** finds a session by its name, its folder or what it asks. Hold **⌘** to see the other keys.
-7. Quit with **⌘Q** and open battle again. All of it is still there.
+4. <kbd>⌘J</kbd> goes to the next one that waits. Answer it in its terminal. When none waits, it takes you back to where you were.
+5. <kbd>⌃&#96;</kbd> pulls down a shell in the same folder. The same key puts it away.
+6. <kbd>⌘K</kbd> finds a session by its name, its folder or what it asks. Hold <kbd>⌘</kbd> to see the other keys.
+7. Quit with <kbd>⌘Q</kbd> and open battle again. All of it is still there.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/new-dark.png">
@@ -151,7 +151,7 @@ Worktrees need `git` (`xcode-select --install`).
 
 Sessions and projects stay in their order until you drag them into another one.
 
-A click on a link in a terminal opens it. **⇧⌘T** has the sessions that ended. **⇧⌘L** opens the *lead*, a session of `claude`
+A click on a link in a terminal opens it. <kbd>⇧⌘T</kbd> has the sessions that ended. <kbd>⇧⌘L</kbd> opens the *lead*, a session of `claude`
 that hands work to the others and keeps the threads; you don't need it to begin with.
 
 Settings are a text file that you, the app and an agent can change: `battle config`, `battle theme`. It reads the themes of
