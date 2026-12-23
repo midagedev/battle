@@ -1,0 +1,371 @@
+//! What VoiceOver would find in battle, asked of battle itself with the calls that VoiceOver makes: from each window down, what every element is, is called and says.
+//! `tools/drive.sh voice [OUT]` writes that down as OUT/voice-*.txt, in English and Korean, and fails if something that can be pressed has no name or
+//! can't be found at all. The person's VoiceOver isn't turned on and no permission is asked for, so nobody hears any of it.
+//!
+//! The home folder is made up, no real agent runs, and nothing asks the real Tailscale.
+#![dialect(Rust)]
+use battle::back::{Back, Said};
+use battle::drive::{self, CMD, Driver};
+use battle::mac::objc::*;
+use battle::options::{self, LANGUAGE};
+use battle::{account, aloud, account_window, back_view, daemon, env, find, load_window, phone_window, restore, start, task_window, tidy, tiles};
+use std::fs;
+use std::os::darwin::process::Command;
+use std::process::ExitCode;
+use tarae::client::Client;
+use tarae::json::Value;
+use std::lang::rust::native::sync::Mutex;
+
+/// What was said aloud.
+static TOLD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn main() -> ExitCode { drive::main(body) }
+
+fn var(name: &str) -> String { std::env::var(name).unwrap_or_default() }
+fn put(path: &str, text: &str) {
+    if let Some(at) = path.rfind('/') { fs::create_dir_all(&path[..at]).unwrap(); }
+    fs::write(path, text).unwrap();
+}
+
+/// Says how it is, first as it was started and then with each line that it gets.
+fn session(home: &str, name: &str, folder: &str, state: &str, lines: &str) -> String {
+    let cwd = format!("{home}/{folder}");
+    let script = format!("stty -echo; printf '\\033]7501;%s\\007' '{state}'; printf '{lines}'; while read -r it; do printf '\\033]7501;%s\\007' \"$it\"; done");
+    daemon::run(&["/bin/sh".to_owned(), "-c".to_owned(), script], &cwd, Some(name), &env::for_sessions()).unwrap()
+}
+fn tell(id: &str, state: &str) {
+    let _ = Client::connect().and_then(|mut it| it.call("type", Value::object([("session", id.into()), ("text", format!("{state}\n").into())])));
+}
+
+// ---- What there is, as another program gets it: these are the calls that VoiceOver makes, here of a process to itself, which needs no permission.
+
+unsafe extern "C" {
+    fn AXUIElementCreateApplication(process: i32) -> Id;
+    fn AXUIElementCopyAttributeValue(it: Id, name: Id, out: *mut Id) -> i32;
+    fn AXUIElementCopyActionNames(it: Id, out: *mut Id) -> i32;
+    fn AXUIElementPerformAction(it: Id, name: Id) -> i32;
+    fn AXUIElementCopyParameterizedAttributeValue(it: Id, name: Id, of: Id, out: *mut Id) -> i32;
+    fn AXValueCreate(kind: u32, value: *const Range) -> Id;
+}
+
+/// An attribute of an element, or nil. The pool's.
+fn get(it: Id, name: &str) -> Id {
+    let mut out = NIL;
+    // SAFETY: an element, and a place for what is ours then.
+    unsafe {
+        AXUIElementCopyAttributeValue(it, string(name), &raw mut out);
+        if out.is_null() { NIL } else { send(out, sel("autorelease\0")) }
+    }
+}
+fn is_a(it: Id, name: &str) -> bool {
+    // SAFETY: any object.
+    unsafe { !it.is_null() && get_flag_id(it, sel("isKindOfClass:\0"), class(name)) }
+}
+/// What isn't text or a number is nothing.
+fn text(it: Id, name: &str) -> String {
+    let said = get(it, name);
+    if is_a(said, "NSString\0") || is_a(said, "NSAttributedString\0") { return text_of(said); }
+    // SAFETY: a number.
+    if is_a(said, "NSNumber\0") { return text_of(unsafe { send(said, sel("stringValue\0")) }); }
+    String::new()
+}
+fn is_on(it: Id, name: &str) -> bool { text(it, name) == "1" }
+fn all(it: Id, name: &str) -> Vec<Id> { let mut found = Vec::new(); each(get(it, name), |one| found.push(one)); found }
+fn each(all: Id, mut f: impl FnMut(Id) + Drop) {
+    if all.is_null() { return; }
+    // SAFETY: an array.
+    for at in 0..unsafe { get_int(all, sel("count\0")) } { f(unsafe { send_int(all, sel("objectAtIndex:\0"), at) }); }
+}
+fn actions(it: Id) -> Vec<String> {
+    let (mut out, mut names) = (NIL, Vec::new());
+    // SAFETY: as above.
+    unsafe {
+        AXUIElementCopyActionNames(it, &raw mut out);
+        if out.is_null() { return names; }
+        each(send(out, sel("autorelease\0")), |one| names.push(text_of(one)));
+    }
+    names
+}
+fn app() -> Id {
+    // SAFETY: this process.
+    unsafe { send(AXUIElementCreateApplication(std::process::id() as i32), sel("autorelease\0")) }
+}
+/// The element of a window of ours, or of the sheet on one.
+fn element_of(window: Id) -> Option<Id> {
+    // SAFETY: a window.
+    let (title, is_sheet) = unsafe { (text_of(send(window, sel("title\0"))), get_flag(window, sel("isSheet\0"))) };
+    let windows = all(app(), "AXWindows");
+    if is_sheet { return windows.iter().flat_map(|it| all(*it, "AXChildren")).find(|it| text(*it, "AXRole") == "AXSheet"); }
+    windows.into_iter().find(|it| text(*it, "AXTitle") == title)
+}
+
+/// Every element in one, itself too.
+fn below(it: Id, found: &mut Vec<Id>) { found.push(it); for one in all(it, "AXChildren") { below(one, found); } }
+fn find_in(window: Id, role: &str, start: &str) -> Option<Id> {
+    let mut found = Vec::new();
+    below(element_of(window)?, &mut found);
+    found.into_iter().find(|it| text(*it, "AXRole") == role && name(*it).starts_with(start))
+}
+fn press(it: Id) -> bool {
+    // SAFETY: an element.
+    unsafe { AXUIElementPerformAction(it, string("AXPress")) == 0 }
+}
+/// What an element says of a part of its text.
+fn of_part(it: Id, what: &str, location: usize, length: usize) -> Id {
+    let (part, mut out) = (Range { location, length }, NIL);
+    // SAFETY: 4 is a range, which is copied.
+    unsafe {
+        let part = send(AXValueCreate(4, &raw const part), sel("autorelease\0"));
+        AXUIElementCopyParameterizedAttributeValue(it, string(what), part, &raw mut out);
+        if out.is_null() { NIL } else { send(out, sel("autorelease\0")) }
+    }
+}
+
+/// The words that an element is known by.
+fn name(it: Id) -> String {
+    for what in ["AXDescription", "AXTitle"] { let said = text(it, what); if !said.trim().is_empty() { return said; } }
+    let by = get(it, "AXTitleUIElement");
+    if by.is_null() { String::new() } else { text(by, "AXValue") }
+}
+
+#[derive(Drop)]
+struct Walk { said: String, count: usize, nameless: Vec<String> }
+
+const PRESSED: [&str; 8] = ["AXButton", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXTextField", "AXLink", "AXSlider"];
+
+fn walk(it: Id) -> Walk { let mut all = Walk { said: String::new(), count: 0, nameless: Vec::new() }; all.element(it, 0); all }
+
+impl Walk {
+    fn element(&mut self, it: Id, depth: usize) {
+        if depth > 14 { return; }
+        let (role, subrole, name) = (text(it, "AXRole"), text(it, "AXSubrole"), name(it));
+        let (value, help) = (text(it, "AXValue"), text(it, "AXHelp"));
+        let mut line = format!("{}{role}", "  ".repeat(depth));
+        if !subrole.is_empty() { line.push_str(&format!(" ({subrole})")); }
+        if !name.is_empty() { line.push_str(&format!(" “{}”", name.replace('\n', " ⏎ "))); }
+        if !value.is_empty() && value != name { line.push_str(&format!(" = “{}”", value.replace('\n', " ⏎ "))); }
+        for (what, word) in [("AXSelected", "selected"), ("AXFocused", "has the keys")] { if is_on(it, what) { line.push_str(&format!(" [{word}]")); } }
+        if text(it, "AXEnabled") == "0" { line.push_str(" [off]"); }
+        let actions = actions(it);
+        for one in &actions {
+            // One of our own is "Name:Move Up" and then lines about who does it.
+            if let Some(own) = one.lines().next().and_then(|it| it.strip_prefix("Name:")) { line.push_str(&format!(" [{own}]")); }
+            else if one == "AXPress" { line.push_str(" [press]"); }
+        }
+        if !help.is_empty() { line.push_str(&format!(" ? {}", help.replace('\n', " ⏎ "))); }
+        self.said.push_str(&line);
+        self.said.push('\n');
+        self.count += 1;
+        // What AppKit adds by itself, such as the window's buttons, has a kind of its own and is named by that.
+        // Text without words is as bad.
+        let is_empty_text = role == "AXStaticText" && value.trim().is_empty();
+        if name.trim().is_empty() && subrole.is_empty() && (is_empty_text || PRESSED.contains(&role.as_str())) { self.nameless.push(line.trim().to_owned()); }
+        for one in all(it, "AXChildren") { self.element(one, depth + 1); }
+    }
+}
+
+fn has(it: Id, what: &str) -> bool {
+    // SAFETY: any object.
+    unsafe { get_flag_sel(it, sel("respondsToSelector:\0"), sel(what)) }
+}
+fn flag(it: Id, what: &str) -> bool {
+    // SAFETY: an object that has this question.
+    !it.is_null() && has(it, what) && unsafe { get_flag(it, sel(what)) }
+}
+/// Whether it does here what any view does.
+fn is_plain(view: Id, what: &str) -> bool {
+    // SAFETY: the function that would be called, here and in a view of no kind.
+    unsafe {
+        let plain = send(send(class("NSView\0"), sel("new\0")), sel("autorelease\0"));
+        send_sel(view, sel("methodForSelector:\0"), sel(what)) == send_sel(plain, sel("methodForSelector:\0"), sel(what))
+    }
+}
+
+/// Finds the views of ours that take a click and that no element stands for, and says whether there is one in `view`.
+fn silent(view: Id, above: bool, found: &mut Vec<String>) -> bool {
+    if flag(view, "isHidden\0") { return false; }
+    // SAFETY: a view of ours. A control has a cell, which stands for it, or nil.
+    let (own, cell, inside) = unsafe {
+        let count = get_int(send(view, sel("accessibilityChildren\0")), sel("count\0"));
+        (text_of(send(view, sel("className\0"))), if has(view, "cell\0") { send(view, sel("cell\0")) } else { NIL }, count)
+    };
+    let is_there = flag(view, "isAccessibilityElement\0") || flag(cell, "isAccessibilityElement\0") || !is_plain(view, "accessibilityChildren\0") && inside > 0;
+    let mut below = false;
+    // SAFETY: as above.
+    each(unsafe { send(view, sel("subviews\0")) }, |it| below |= silent(it, above || is_there, found));
+    if own.starts_with("Battle") && !is_plain(view, "mouseDown:\0") && !is_there && !above && !below && !DRAGS.contains(&own.as_str()) { found.push(own); }
+    is_there || below
+}
+
+/// These only drag something: the width of the list, and the line between two tiles, for which there are keys and a setting.
+const DRAGS: [&str; 2] = ["BattleSidebarHandle", "BattleGrip"];
+
+struct Test { driver: Driver, out: String, good: bool }
+
+impl Test {
+    fn check(&mut self, what: &str, is: bool) { println!("{} {what}", if is { "ok    " } else { "WRONG " }); self.good &= is; }
+
+    /// All of a window, written down.
+    fn window(&mut self, name: &str, window: Option<Id>) -> String {
+        let Some(window) = window else { self.check(&format!("{name}: is there"), false); return String::new() };
+        let Some(element) = element_of(window) else { self.check(&format!("{name}: can be found from outside"), false); return String::new() };
+        let walk = walk(element);
+        let mut silent_ones = Vec::new();
+        // SAFETY: a window of ours.
+        silent(unsafe { send(window, sel("contentView\0")) }, false, &mut silent_ones);
+        let path = format!("{}/voice-{}-{name}.txt", self.out, if battle::words::is_korean() { "ko" } else { "en" });
+        put(&path, &walk.said);
+        let is_good = walk.nameless.is_empty() && silent_ones.is_empty() && walk.count > 1;
+        self.check(&format!("{name}: {} elements, all that can be pressed is named", walk.count), is_good);
+        for it in &walk.nameless { println!("         no name: {it}"); }
+        for it in &silent_ones { println!("         takes a click and isn't there: {it}"); }
+        walk.said.clone()
+    }
+
+    fn close(&self, window: Option<Id>) {
+        // SAFETY: a window of ours that is open.
+        if let Some(it) = window { unsafe { send(it, sel("close\0")); } }
+        self.driver.wait(0.2);
+    }
+}
+
+fn body(given: &[String]) -> bool {
+    let test = var("TARAE_HOME");
+    let home = format!("{test}/home");
+    if given.first().is_none_or(|word| word != "inside") {
+        // Again as a child with the made-up home, as a program can't change its own `HOME`.
+        let me = std::env::current_exe().unwrap().to_str().unwrap().to_owned();
+        let out = given.first().cloned().unwrap_or_else(|| ".".to_owned());
+        fs::create_dir_all(out.as_str()).unwrap();
+        put(&format!("{home}/bin/claude"), "#!/bin/sh\nexec cat\n");
+        Command::new("/bin/chmod").args(&["+x", &format!("{home}/bin/claude")]).status().unwrap();
+        for file in [".zprofile", ".bash_profile", ".profile"] { put(&format!("{home}/{file}"), "PATH=\"$HOME/bin:/usr/bin:/bin\"; export PATH\n"); }
+        for (name, branch) in [("shop", "checkout"), ("gadak", "main"), ("notes", "")] {
+            if branch.is_empty() { fs::create_dir_all(format!("{home}/{name}").as_str()).unwrap(); } else { put(&format!("{home}/{name}/.git/HEAD"), &format!("ref: refs/heads/{branch}\n")); }
+        }
+        return Command::new(&me).args(&["inside", &out]).env("HOME", &home).status().is_ok_and(|it| it.success());
+    }
+    if test.is_empty() || var("HOME") != home { eprintln!("not in the made-up home"); return false; }
+    phone_window::pretend("/none/tailscale");
+    LANGUAGE.set("en");
+    let checkout = session(&home, "checkout", "shop", "state=working", "$ make\\r\\nAll 41 tests pass.\\r\\n한글도 읽힙니다\\r\\n> ");
+    let sync = session(&home, "sync", "gadak", "state=working", "Measuring\\r\\n");
+    session(&home, "docs", "gadak", "state=error:msg=QVBJIGVycm9yOiA1MjkgT3ZlcmxvYWRlZA==", "");
+    session(&home, "메모", "notes", "state=idle", "");
+    account::make("work").unwrap();
+    aloud::tell_instead(|words| TOLD.lock().push(words.to_owned()));
+    let driver = Driver::open();
+    driver.wait(1.5);
+    let mut it = Test { driver, out: given[1].clone(), good: true };
+    battle::app::show(&sync);
+    driver.wait(0.3);
+
+    for korean in [false, true] {
+        LANGUAGE.set(if korean { "ko" } else { "en" });
+        driver.wait(0.5);
+        if !korean { asks(&mut it, &checkout); }
+        everything(&mut it, &checkout);
+    }
+    let count = TOLD.lock().len();
+    it.check("and nothing else was", count == 1);
+    it.good
+}
+
+/// One begins to ask while another is on screen.
+fn asks(it: &mut Test, id: &str) {
+    // "Bash: rm -rf out"
+    tell(id, "state=blocked:kind=permission:msg=QmFzaDogcm0gLXJmIG91dA==");
+    it.driver.wait(1.0);
+    let told = TOLD.lock().clone();
+    it.check("that one waits is said, once", told.len() == 1 && told[0] == "checkout, Needs permission");
+    let (window, row) = (it.driver.window, "checkout, Needs permission");
+    it.check("a row says at once how it is and since when", find_in(window, "AXButton", &format!("{row}, just now, “Bash: rm -rf out”")).is_some());
+    tidy::ahead(3 * 60_000);
+    it.check("and says it anew when it is asked again", find_in(window, "AXButton", &format!("{row}, 3 minutes")).is_some());
+    let pressed = find_in(window, "AXButton", row).is_some_and(press);
+    it.driver.wait(0.3);
+    it.check("and can be pressed", pressed && find_in(window, "AXTextArea", "Terminal of checkout").is_some());
+}
+
+fn everything(it: &mut Test, checkout: &str) {
+    let driver = it.driver;
+    it.window("list", Some(driver.window));
+    battle::app::show(checkout);
+    driver.wait(0.3);
+    let now = tidy::now();
+    back_view::show(&Back { said: Some(Said { text: "Fix the checkout".to_owned(), at: now - 42 * 60_000 }), asks: Some("Remove out?".to_owned()), ..Back::default() });
+    driver.wait(0.5);
+    it.window("back", Some(driver.window));
+    if let Some(area) = find_in(driver.window, "AXTextArea", "") {
+        it.check("the terminal gives its text", text(area, "AXValue").contains("All 41 tests pass.\n한글도 읽힙니다\n> "));
+        it.check("and a part of it, and where that is", text_of(of_part(area, "AXStringForRange", 0, 6)) == "$ make" && !of_part(area, "AXBoundsForRange", 0, 6).is_null());
+        it.check("and has the keys", is_on(area, "AXFocused") && text(get(app(), "AXFocusedUIElement"), "AXRole") == "AXTextArea");
+        it.check("and is on the line of the cursor", text(area, "AXInsertionPointLineNumber") == "3");
+    } else { it.check("the terminal is there", false); }
+    back_view::fold();
+    driver.wait(0.3);
+
+    // Not the first, which is the Mac's and has what the person opened lately.
+    let menus: Vec<String> = all(get(app(), "AXMenuBar"), "AXChildren").into_iter().skip(1).map(|it| walk(it).said.clone()).collect();
+    put(&format!("{}/voice-{}-menu.txt", it.out, if battle::words::is_korean() { "ko" } else { "en" }), &menus.concat());
+
+    driver.key("n", 45, CMD);
+    driver.until(3.0, || start::sheet().is_some());
+    driver.wait(0.4);
+    it.window("new", start::sheet());
+    if let Some(window) = start::sheet() { Driver { app: driver.app, window }.key("\u{1b}", 53, 0); }
+    driver.until(3.0, || start::sheet().is_none());
+
+    driver.key("k", 40, CMD);
+    driver.wait(0.4);
+    it.window("find", find::panel());
+    find::close();
+    driver.wait(0.2);
+
+    load_window::open(driver.window, load_window::Topic::Cpu, battle::app::show);
+    driver.wait(1.5);
+    it.window("mac", load_window::window());
+    it.close(load_window::window());
+
+    account_window::open(driver.window);
+    driver.wait(0.6);
+    it.window("accounts", account_window::sheet());
+    if let Some(window) = account_window::sheet() { Driver { app: driver.app, window }.key("\u{1b}", 53, 0); }
+    driver.until(3.0, || account_window::sheet().is_none());
+
+    phone_window::open(driver.window);
+    driver.wait(0.8);
+    it.window("phones", phone_window::window());
+    it.close(phone_window::window());
+
+    task_window::open(driver.window);
+    driver.wait(0.5);
+    it.window("tasks", task_window::window());
+    it.close(task_window::window());
+
+    restore::open();
+    driver.until(3.0, || restore::sheet().is_some());
+    driver.wait(0.3);
+    if restore::sheet().is_some() {
+        it.window("past", restore::sheet());
+        if let Some(window) = restore::sheet() { Driver { app: driver.app, window }.key("\u{1b}", 53, 0); }
+        driver.until(3.0, || restore::sheet().is_none());
+    }
+
+    tiles::calm(true);
+    tiles::toggle(Some(checkout));
+    driver.wait(0.6);
+    it.window("tiles", Some(driver.window));
+    let strips = |what: &str| find_in(driver.window, "AXButton", what);
+    it.check("a tile's strip says what the row in the list would, and which is in use", strips("checkout, ").is_some_and(|it| is_on(it, "AXSelected")));
+    let all = ["checkout, ", "sync, ", "docs, ", "메모, "].iter().all(|name| strips(name).is_some());
+    it.check("and those outside are at the top", all);
+    let pressed = strips("메모, ").is_some_and(press);
+    driver.wait(0.5);
+    it.check("where pressing goes there", pressed && strips("메모, ").is_some_and(|it| is_on(it, "AXSelected")));
+    battle::app::show(checkout);
+    driver.wait(0.5);
+    tiles::toggle(Some(checkout));
+    driver.wait(0.4);
+    let _ = &options::TILES;
+}

@@ -1,10 +1,10 @@
 #!/bin/bash
-# measure.sh            what battle costs: size, memory, time, and what it does while nothing happens. Takes over a minute
+# measure.sh            what battle costs: size, memory, time, and what it does while nothing happens. Takes two minutes
 #                       after the build. Ends with 1 if something is above its limit; docs/SIZE.md says what each one is
 # measure.sh parts      which modules and crates the executable is made of
 # measure.sh others     the size and memory of other terminals that are here and running. It only looks at them
 #   DETAIL=FOLDER       leaves there what footprint, heap and vmmap say about the processes
-#   IDLE=SECONDS        how long to watch while nothing happens (default: 15)
+#   IDLE=SECONDS        how long to watch while nothing happens (default: 60)
 #
 # Always the optimized build. The sessions and settings are its own, and the window takes no focus.
 set -euo pipefail

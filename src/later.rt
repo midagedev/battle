@@ -1,0 +1,184 @@
+//! A question that the person has put off: until the session that they are at has finished its turn, or for half an hour. Until then
+//! it isn't among those that wait, on the phone neither, and its row says when it will be again. `docs/DESIGN.md`, "이따가".
+//!
+//! It is in a file, so it lasts when the app or the daemon starts anew, and `battle phone` goes by it as well. Nothing is sent to
+//! an agent. Whoever reads it takes out what is over ([`sweep`]), and one that the person goes to is taken out by [`forget`].
+
+use crate::list::{self, Session};
+use crate::{settings, talk};
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+
+/// "In a moment" for a person, and long enough for something else to come to its end.
+pub const HALF_AN_HOUR: u64 = 1_800_000;
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub enum Until {
+    /// Milliseconds since 1970.
+    At(u64),
+    /// That session, which works now, no longer does. A number is used again, so its mark is there too.
+    After { id: String, mark: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Later {
+    pub id: String,
+    pub mark: String,
+    /// What it asked for. Another kind is another question.
+    pub kind: String,
+    pub until: Until,
+}
+
+/// What becomes of one that was put off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Now { Stays, Due, Gone }
+
+/// Whether its program itself asks. What it asks by a task isn't put off: another session may wait for that.
+pub fn can(session: &Session) -> bool { !session.exited && session.state == "blocked" && session.mark.is_some() }
+
+/// It has a turn that can come to an end. One that is asked something is still in it.
+pub fn is_busy(session: &Session) -> bool { !list::over(session) && matches!(session.state.as_str(), "working" | "blocked") }
+
+impl Later {
+    /// For a session that [`can`].
+    pub fn new(session: &Session, until: Until) -> Option<Later> {
+        if !can(session) { return None; }
+        Some(Later { id: session.id.clone(), mark: session.mark.clone()?, kind: kind(session), until })
+    }
+
+    fn look(&self, sessions: &[&Session], now: u64) -> Now {
+        let there = |id: &str, mark: &str| sessions.iter().find(|it| it.id == id && it.mark.as_deref() == Some(mark)).copied();
+        if !there(&self.id, &self.mark).is_some_and(|it| can(it) && kind(it) == self.kind) { return Now::Gone; }
+        let is_due = match &self.until {
+            // One further off than was ever asked for is from before the clock was put back.
+            Until::At(at) => now >= *at || *at - now > HALF_AN_HOUR,
+            Until::After { id, mark } => !there(id, mark).is_some_and(|it| is_busy(it)),
+        };
+        if is_due { Now::Due } else { Now::Stays }
+    }
+
+    fn write(&self) -> String {
+        let Later { id, mark, kind, until } = self;
+        match until {
+            Until::At(at) => format!("{id} {mark} {kind} at {at}\n"),
+            Until::After { id: of, mark: its } => format!("{id} {mark} {kind} after {of} {its}\n"),
+        }
+    }
+
+    fn read(line: &str) -> Option<Later> {
+        let words: Vec<&str> = line.split(' ').collect();
+        let (id, mark, kind, until) = match words.as_slice() {
+            [id, mark, kind, "at", at] => (id, mark, kind, Until::At(at.parse().ok()?)),
+            [id, mark, kind, "after", of, its] => (id, mark, kind, Until::After { id: (*of).to_owned(), mark: (*its).to_owned() }),
+            _ => return None,
+        };
+        Some(Later { id: (*id).to_owned(), mark: (*mark).to_owned(), kind: (*kind).to_owned(), until })
+    }
+}
+
+fn kind(session: &Session) -> String { session.blocked_kind.as_deref().filter(|it| !it.is_empty() && !it.contains(char::is_whitespace)).unwrap_or("-").to_owned() }
+
+fn path(name: &str) -> Option<PathBuf> { Some(settings::folder()?.join(name)) }
+
+fn all() -> Vec<Later> {
+    let text = path("later.txt").and_then(|it| fs::read_to_string(it).ok()).unwrap_or_default();
+    text.lines().filter_map(|it| Later::read(it)).collect()
+}
+
+/// Changes it as it is now, one process after the other, and gives what is in it then.
+fn change(f: impl FnOnce(&mut Vec<Later>) + Drop) -> Result<Vec<Later>, String> {
+    let (path, lock) = path("later.txt").zip(path("later.lock")).ok_or("no home folder")?;
+    if let Some(folder) = path.parent() { fs::create_dir_all(folder).map_err(|e| e.to_string())?; }
+    let held: File = OpenOptions::new().write(true).create(true).mode(0o600).open(&lock).map_err(|e| e.to_string())?;
+    held.lock().map_err(|e| e.to_string())?;
+    let before = all();
+    let mut now = before.clone();
+    f(&mut now);
+    if now != before { talk::write_private(path.to_str().ok_or("not a text")?, &now.iter().map(|it| it.write()).collect::<String>())?; }
+    Ok(now)
+}
+
+pub fn put(new: Later) -> Result<(), String> {
+    change(move |all| { all.retain(|it| it.id != new.id); all.push(new); }).map(drop)
+}
+
+/// The person goes there, or wants to be called again.
+pub fn forget(id: &str) -> Result<(), String> {
+    if !all().iter().any(|it| it.id == id) { return Ok(()); }
+    let id = id.to_owned();
+    change(move |all| all.retain(|it| it.id != id)).map(drop)
+}
+
+/// Those that are put off by now. The others are taken out. Without a session, as when the daemon has only begun, all stay.
+pub fn sweep(sessions: &[&Session], now: u64) -> Vec<Later> {
+    let all = all();
+    let stays = |it: &Later| sessions.is_empty() || it.look(sessions, now) == Now::Stays;
+    if all.iter().all(|it| stays(it)) { return all; }
+    let left: Vec<Later> = all.iter().filter(|it| stays(it)).cloned().collect();
+    let over: Vec<Later> = all.into_iter().filter(|it| !left.contains(it)).collect();
+    // One may have been put off anew meanwhile.
+    if let Err(why) = change(move |all| all.retain(|it| !over.contains(it))) { eprintln!("battle: what was put off: {why}"); }
+    left
+}
+
+/// Those of `before` whose time has come, which isn't so for one that was answered or gone to.
+pub fn due(before: &[Later], sessions: &[&Session], now: u64) -> Vec<String> {
+    before.iter().filter(|it| it.look(sessions, now) == Now::Due).map(|it| it.id.clone()).collect()
+}
+
+/// When to look again though nothing has happened.
+pub fn next(all: &[Later]) -> Option<u64> { all.iter().filter_map(|it| match it.until { Until::At(at) => Some(at), Until::After { .. } => None }).min() }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(id: &str, state: &str) -> Session { Session { id: id.to_owned(), state: state.to_owned(), mark: Some(format!("1.{id}")), ..Session::default() } }
+    fn ids(all: &[Later]) -> String { all.iter().map(|it| it.id.as_str()).collect::<Vec<_>>().join(" ") }
+
+    #[test]
+    fn it_is_over_when_its_time_has_come_and_when_it_was_answered() {
+        let (asks, works) = (session("1", "blocked"), session("2", "working"));
+        let half = Later::new(&asks, Until::At(5_000)).unwrap();
+        assert_eq!(half.look(&[&asks, &works], 4_999), Now::Stays);
+        assert_eq!(half.look(&[&asks, &works], 5_000), Now::Due);
+        // The clock was put back.
+        assert_eq!(Later::new(&asks, Until::At(HALF_AN_HOUR * 3)).unwrap().look(&[&asks], 0), Now::Due);
+        let after = Later::new(&asks, Until::After { id: "2".to_owned(), mark: "1.2".to_owned() }).unwrap();
+        assert_eq!(after.look(&[&asks, &works], 0), Now::Stays);
+        assert_eq!(after.look(&[&asks, &session("2", "blocked")], 0), Now::Stays);
+        for state in ["done", "idle", "error", "quiet"] { assert_eq!(after.look(&[&asks, &session("2", state)], 0), Now::Due); }
+        assert_eq!(after.look(&[&asks, &Session { exited: true, ..works.clone() }], 0), Now::Due);
+        assert_eq!(after.look(&[&asks], 0), Now::Due);
+        // Another one with its number.
+        assert_eq!(after.look(&[&asks, &Session { mark: Some("9.9".to_owned()), ..works.clone() }], 0), Now::Due);
+        for other in [session("1", "working"), Session { exited: true, ..asks.clone() }, Session { mark: Some("9.9".to_owned()), ..asks.clone() }, Session { blocked_kind: Some("auth".to_owned()), ..asks.clone() }] {
+            assert_eq!((half.look(&[&other, &works], 9_000), after.look(&[&other], 0)), (Now::Gone, Now::Gone));
+        }
+        assert!(Later::new(&works, Until::At(1)).is_none());
+    }
+
+    #[test]
+    fn it_lasts_in_a_file_until_it_is_over() {
+        let (one, two, works) = (session("1", "blocked"), Session { blocked_kind: Some("permission".to_owned()), ..session("2", "blocked") }, session("3", "working"));
+        put(Later::new(&one, Until::At(5_000)).unwrap()).unwrap();
+        put(Later::new(&two, Until::After { id: "3".to_owned(), mark: "1.3".to_owned() }).unwrap()).unwrap();
+        let there = [&one, &two, &works];
+        assert_eq!(ids(&sweep(&there, 0)), "1 2");
+        assert_eq!(next(&sweep(&there, 0)), Some(5_000));
+        // The daemon has only begun.
+        assert_eq!(ids(&sweep(&[], 9_000)), "1 2");
+        let before = sweep(&there, 0);
+        assert_eq!((ids(&sweep(&there, 5_000)).as_str(), due(&before, &there, 5_000).join(" ").as_str()), ("2", "1"));
+        // For good, whatever the session that it was put off for does next.
+        assert_eq!(ids(&sweep(&[&one, &two, &session("3", "done")], 5_000)), "");
+        assert_eq!(ids(&sweep(&there, 0)), "");
+        put(Later::new(&one, Until::At(5_000)).unwrap()).unwrap();
+        put(Later::new(&one, Until::At(7_000)).unwrap()).unwrap();
+        assert_eq!(next(&sweep(&there, 0)), Some(7_000));
+        forget("1").unwrap();
+        assert_eq!(ids(&sweep(&there, 0)), "");
+        assert!(Later::read("1 1.1 - at x").is_none() && Later::read("").is_none());
+    }
+}

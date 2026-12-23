@@ -12,8 +12,9 @@
 //!
 //! AppKit calls back into this file while a call to it is under way, so `STATE` is never locked across one.
 
-mod chords;
+pub(crate) mod chords;
 pub mod door;
+mod heard;
 pub mod plan;
 mod strip;
 
@@ -29,7 +30,7 @@ use crate::paint::Look;
 use crate::theme::{self, APART, EDGE, Face, From, GRIP, HAIR, LIFTED, NEAR, ROW, Role, SLACK, TITLE as STRIP, TITLE as HEAD};
 use crate::words::tr;
 use crate::hover::{self, About};
-use crate::{glow, hints, instant, look, say, sidebar, view};
+use crate::{focus, glow, hints, instant, look, say, sidebar, view};
 use chords::Order;
 use plan::{Board, Gap, Landing, Node, Side};
 use std::lang::rust::native::sync::{Arc, Mutex};
@@ -54,6 +55,8 @@ pub struct Hooks {
     /// Something else comes on screen: what lies over the terminal goes.
     pub before: fn(),
     pub find: fn(),
+    /// The person has pressed what says that they focus.
+    pub unfocus: fn(),
 }
 
 #[derive(Drop)]
@@ -246,11 +249,13 @@ fn register() {
 
         let (it, mut ok) = view("BattleTileStrip\0");
         ok &= add_draw(it, sel("drawRect:\0"), draw_strip, types::DRAW.as_ptr());
+        ok &= heard::teach_strip(it);
         done(it, ok);
 
         let (it, mut ok) = view("BattleTilesHead\0");
         ok &= add_draw(it, sel("drawRect:\0"), draw_head, types::DRAW.as_ptr());
         for (name, f) in [("mouseDown:\0", head_down as extern "C" fn(Id, Sel, Id)), ("battleClicked:\0", head_clicked), ("mouseDragged:\0", dragged), ("mouseUp:\0", dropped)] { ok &= add_one(it, sel(name), f, types::ONE.as_ptr()); }
+        ok &= heard::teach_head(it);
         done(it, ok);
 
         let (it, mut ok) = view("BattleGrip\0");
@@ -298,6 +303,15 @@ pub fn terminals() -> Vec<Id> { with(|state| state.tiles.iter().filter(|it| it.t
 
 /// Whether somebody sees this session in a tile.
 pub fn shows(id: &str) -> bool { with(|state| state.is_on && state.board.has(id)) }
+
+/// The person has begun or ended to focus: the tiles behind stand still meanwhile.
+pub fn turn() {
+    if !is_on() { return; }
+    listen();
+    stands_still(NIL, sel("battleStill\0"));
+    refresh();
+    sink(false);
+}
 
 /// What stands at the right of the line at the top, and how much at its left is taken by the window's buttons.
 pub fn set_load(words: String) { if with(|state| std::mem::replace(&mut state.load, words.clone()) != words) { redraw_head(); } }
@@ -566,7 +580,7 @@ fn first_tiles(shown: Option<&str>) -> Option<Node> {
     with(|state| {
         let mut ids: Vec<(String, usize)> = state.rows.iter().filter_map(|(need, it)| {
             let much = if Some(it.id.as_str()) == shown { 0 } else {
-                match need { Need::Answer => 1, Need::Look => 2, Need::Working => 3, Need::Resting | Need::Exited => return None }
+                match need { Need::Answer => 1, Need::Look => 2, Need::Working => 3, Need::Later | Need::Resting | Need::Exited => return None }
             };
             Some((it.id.clone(), much))
         }).collect();
@@ -972,6 +986,7 @@ fn sink(moves: bool) {
 
 /// What the person said, or else what the Mac is asked for.
 fn stands() -> bool {
+    if focus::is_on() { return true; }
     if options::now(TILES_MOTION.setting()).written.is_some() { TILES_MOTION.get() == "still" } else { !may_move() }
 }
 
@@ -1006,6 +1021,7 @@ fn listen() {
 
 /// One that has begun to wait shows what it asks, and then stands still again.
 fn wake_calling() {
+    if focus::is_on() { return; }
     let woken = with(|state| {
         let mut woken = Vec::new();
         for it in &mut state.tiles {
@@ -1087,7 +1103,10 @@ fn rows(state: &State) -> Vec<Row> {
         let since = state.since.iter().find(|it| it.0 == session.id).and_then(|it| it.2);
         let row = strip::row(*need, session, since, calls);
         if row.state == theme::State::Call { calls = false; }
-        row
+        if !focus::is_on() { return row; }
+        // Nothing calls, and what the one in use asks is in its terminal.
+        let is_own = state.board.chosen() == Some(row.id.as_str());
+        Row { state: match row.state { theme::State::Call | theme::State::Ask if is_own => theme::State::Ask, own if is_own => own, _ => theme::State::Resting }, ..row }
     }).collect()
 }
 
@@ -1146,10 +1165,11 @@ extern "C" fn draw_head(view: Id, _: Sel, _: Rect) {
     let mut end = w - APART;
     if !load.is_empty() { end -= strip::say(&load, Face::Small, Role::Quiet, From::Right, end, h, w / 2.0) + EDGE; }
     let out: Vec<&Row> = rows.iter().filter(|it| !it.is_over && !inside.contains(&it.id)).collect();
-    let many = out.iter().filter(|it| matches!(it.state, theme::State::Call | theme::State::Ask)).count();
+    let many = asking(&out);
     let mut waiting = Rect::default();
-    if many > 0 {
-        let used = strip::say(&say!(("{many} waiting outside", "밖에서 기다림 {many}")), Face::SmallStrong, Role::AskWords, From::Right, end, h, w / 2.0);
+    if many > 0 || focus::is_on() {
+        let (words, face, role) = with(|state| about_waiting(state, many));
+        let used = strip::say(&words, face, role, From::Right, end, h, w / 2.0);
         waiting = rect(end - used - NEAR, 0.0, used + NEAR * 2.0, h);
         end -= used + EDGE;
     }
@@ -1174,6 +1194,16 @@ extern "C" fn draw_head(view: Id, _: Sel, _: Rect) {
     with(|state| (state.outside, state.waiting) = (places, waiting));
 }
 
+fn asking(rows: &[&Row]) -> usize { rows.iter().filter(|it| matches!(it.state, theme::State::Call | theme::State::Ask)).count() }
+
+/// What stands at the right of that line about those that wait: how many of them have no tile, or while the person focuses all but the
+/// one in use.
+fn about_waiting(state: &State, outside: usize) -> (String, Face, Role) {
+    if !focus::is_on() { return (say!(("{outside} waiting outside", "밖에서 기다림 {outside}")), Face::SmallStrong, Role::AskWords); }
+    let count = state.rows.iter().filter(|it| it.0 == Need::Answer && state.board.chosen() != Some(it.1.id.as_str())).count();
+    (sidebar::focus_words(count)[0].clone(), Face::Small, Role::Quiet)
+}
+
 /// The keys of what is in that line for `glow.rt`: a name by its place, and the words about those that wait.
 const WAITING: usize = usize::MAX;
 
@@ -1183,8 +1213,11 @@ fn paint_head(head: Id, key: usize, is_pressed: bool) {
     let ground = |at: Rect| { theme::fill(Role::Ground, at, 0.0); theme::lift(at, 0.0, Role::Ground, is_pressed); };
     if key == WAITING {
         ground(waiting);
-        let many = rows.iter().filter(|it| !it.is_over && matches!(it.state, theme::State::Call | theme::State::Ask) && !with(|state| state.board.has(&it.id))).count();
-        strip::say(&say!(("{many} waiting outside", "밖에서 기다림 {many}")), Face::SmallStrong, Role::AskWords, From::Left, waiting.origin.x + NEAR, high, waiting.size.w);
+        let (words, face, role) = with(|state| {
+            let out: Vec<&Row> = rows.iter().filter(|it| !it.is_over && !state.board.has(&it.id)).collect();
+            about_waiting(state, asking(&out))
+        });
+        strip::say(&words, face, role, From::Left, waiting.origin.x + NEAR, high, waiting.size.w);
         return;
     }
     let Some((id, area)) = spot else { return };
@@ -1255,6 +1288,7 @@ extern "C" fn pointed(stage: Id, _: Sel, event: Id) {
     let (window, area) = unsafe { (send(stage, sel("window\0")), convert_rect(stage, sel("convertRect:toView:\0"), area, NIL)) };
     let says = |what: &str, keys: &str| About::Says { what: what.to_owned(), keys: keys.to_owned(), more: String::new() };
     match id {
+        None if focus::is_on() => hover::point(event, window, "tiles focus", area, hover::Side::Below, &|| Some(says(tr("End focus", "집중 끝내기"), &hints::focus_key()))),
         None => hover::point(event, window, "tiles waiting", area, hover::Side::Below, &|| Some(says(tr("Go to the one that waits", "기다리는 세션으로 가기"), "⌘J"))),
         Some(id) if id.is_empty() => hover::point(event, window, "tiles rest", area, hover::Side::Below, &|| Some(says(tr("Find a session", "세션 찾기"), "⌘K"))),
         Some(id) => { let key = format!("{CARD}{id}"); hover::point(event, window, &key, area, hover::Side::Below, &|| sidebar::known(&id).map(About::Session)) }
@@ -1346,6 +1380,7 @@ fn name_at(at: Point) -> Option<String> { with(|state| state.outside.iter().find
 
 fn press(at: Point) {
     let (is_waiting, hooks) = with(|state| (is_in(&state.waiting, at), state.hooks));
+    if is_waiting && focus::is_on() { if let Some(hooks) = hooks { (hooks.unfocus)(); } return; }
     if is_waiting {
         // The rows have them in the order in which they began to wait.
         let first = with(|state| rows(state).into_iter().find(|it| it.calls() && it.state != theme::State::Fail && !state.board.has(&it.id)).map(|it| it.id.clone()));

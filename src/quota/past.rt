@@ -1,0 +1,156 @@
+//! How the limits were used up over the last days, as far as it was seen: `quota-past.txt`, for the window about usage.
+//!
+//! A line has numbers only: a hash of the account's folder, which window, when that one resets, when a value was seen, and the value.
+//! One is added when a window has a percent more than at the last line about it, so that an account at work all day adds some
+//! hundred. What is older than eight days goes, at the most once a day.
+
+use super::{Known, SAME, WINDOWS};
+use crate::record;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+
+const FILE: &str = "quota-past.txt";
+const DAY: u64 = 86_400;
+/// In seconds, and a day more until the file is written anew.
+const KEPT: u64 = 8 * DAY;
+
+/// `at` and `resets` are in seconds since 1970, `used` in hundredths of a percent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Row { account: u64, window: usize, resets: u64, at: u64, used: u64 }
+
+fn hash(folder: &str) -> u64 { record::id(folder.as_bytes()) }
+
+fn row(line: &str) -> Option<Row> {
+    let mut it = line.split(' ');
+    let account = u64::from_str_radix(it.next()?, 16).ok()?;
+    let mut next = || it.next()?.parse::<u64>().ok();
+    let (window, resets, at, used) = (next()? as usize, next()?, next()?, next()?);
+    (window < WINDOWS.len() && used <= super::FULL && resets < 100_000_000_000).then_some(Row { account, window, resets, at, used })
+}
+
+fn words(all: &[Row]) -> String {
+    let mut out = String::new();
+    for it in all { out.push_str(&format!("{:x} {} {} {} {}\n", it.account, it.window, it.resets, it.at, it.used)); }
+    out
+}
+
+pub(super) fn read(folder: &Path) -> Vec<Row> {
+    let mut out = Vec::new();
+    for line in fs::read_to_string(folder.join(FILE)).unwrap_or_default().lines() { if let Some(it) = row(line) { out.push(it); } }
+    out
+}
+
+/// What an account has now that it hadn't before, in whole percents. What may be another account's isn't kept.
+pub(super) fn news(before: &[Known], after: &[Known], folder: &str, now: u64) -> Vec<Row> {
+    let of = |all: &[Known], name: &str| all.iter().find(|it| it.folder == folder).and_then(|it| it.windows.iter().find(|it| it.name == name)).map(|it| (it.resets, it.used, it.mixed));
+    let mut out = Vec::new();
+    for (window, (name, _)) in WINDOWS.iter().enumerate() {
+        let Some((resets, used, false)) = of(after, name) else { continue };
+        if of(before, name).is_some_and(|it| it.0 == resets && it.1 / 100 == used / 100) { continue; }
+        out.push(Row { account: hash(folder), window, resets, at: now / 1000, used });
+    }
+    out
+}
+
+/// Whoever calls this holds the lock of the values.
+pub(super) fn add(folder: &Path, rows: &[Row]) {
+    let Some(now) = rows.first().map(|it| it.at) else { return };
+    let path = folder.join(FILE);
+    let is_old = first(&path).is_some_and(|it| it.at.saturating_add(KEPT + DAY) < now);
+    if is_old {
+        let mut all = read(folder);
+        all.retain(|it| it.at.saturating_add(KEPT) >= now);
+        all.extend_from_slice(rows);
+        write(folder, &all);
+    } else if let Ok(mut file) = OpenOptions::new().append(true).create(true).mode(0o600).open(&path) {
+        let _ = file.write_all(words(rows).as_bytes());
+    }
+}
+
+fn first(path: &Path) -> Option<Row> {
+    use std::io::Read;
+    let mut some = [0u8; 100];
+    let size = fs::File::open(path).ok()?.read(&mut some).ok()?;
+    row(std::str::from_utf8(some.get(..size)?).ok()?.lines().next()?)
+}
+
+fn write(folder: &Path, all: &[Row]) {
+    let new = folder.join(format!("{FILE}.{}", std::process::id()));
+    let done = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&new)
+        .and_then(|mut file| file.write_all(words(all).as_bytes())).and_then(|()| fs::rename(&new, folder.join(FILE)));
+    if done.is_err() { let _ = fs::remove_file(&new); }
+}
+
+/// Of an account that may be somebody else's from now on.
+pub(super) fn forget(folder: &Path, account: &str) {
+    let (mut all, own) = (read(folder), hash(account));
+    let count = all.len();
+    all.retain(|it| it.account != own);
+    if all.len() != count { write(folder, &all); }
+}
+
+/// When how much was seen of the account's window that resets then, the oldest first.
+pub(super) fn of(all: &[Row], account: &str, window: &str, resets: u64) -> Vec<(u64, u64)> {
+    let own = hash(account);
+    let mut out = Vec::new();
+    for it in all { if it.account == own && WINDOWS[it.window].0 == window && it.resets.abs_diff(resets) <= SAME { out.push((it.at, it.used)); } }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quota::{CLAUDE, Window, take};
+    use std::os::unix::fs::PermissionsExt;
+
+    const NOW: u64 = 1_800_000_000;
+
+    fn folder(name: &str) -> std::path::PathBuf {
+        let it = std::env::temp_dir().join(format!("battle-past-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&it);
+        fs::create_dir_all(&it).unwrap();
+        it
+    }
+
+    #[test]
+    fn quota_past_has_a_line_for_each_percent_and_no_name() {
+        let place = folder("lines");
+        let mut all: Vec<Known> = Vec::new();
+        for (after, used) in [(0, 100), (1, 150), (2, 210), (3, 190), (4, 400)] {
+            let before = all.clone();
+            take(&mut all, CLAUDE, "/me/work", &[("five_hour", used, NOW + 9000)], (NOW + after) * 1000);
+            add(&place, &news(&before, &all, "/me/work", (NOW + after) * 1000));
+        }
+        // Not for a part of a percent, nor for a lower one, which is old.
+        let rows = read(&place);
+        let got = [("/me/work", 0, NOW + 9030), ("/me/work", 0, NOW + 30_000), ("/me/work", 1, NOW + 9000), ("/me/other", 0, NOW + 9000)].map(|it| of(&rows, it.0, WINDOWS[it.1].0, it.2));
+        assert_eq!(got, [vec![(NOW, 100), (NOW + 2, 210), (NOW + 4, 400)], Vec::new(), Vec::new(), Vec::new()]);
+        let text = fs::read_to_string(place.join(FILE)).unwrap();
+        assert!(text.lines().count() == 3 && !text.contains("me") && !text.contains('/'));
+        assert_eq!(fs::metadata(place.join(FILE)).unwrap().permissions().mode() & 0o777, 0o600);
+        // What may be another account's isn't kept.
+        let window = |mixed| Known { source: CLAUDE.to_owned(), folder: "/me/work".to_owned(), windows: vec![Window { name: "five_hour".to_owned(), used: 900, resets: NOW + 9000, seen: 0, mixed }] };
+        assert!(news(&[], &[window(true)], "/me/work", 0).is_empty() && news(&[], &[window(false)], "/me/work", 0).len() == 1);
+        let _ = fs::remove_dir_all(&place);
+    }
+
+    #[test]
+    fn quota_past_forgets_what_is_old_and_who_is_gone() {
+        let place = folder("old");
+        let row = |account: &str, at: u64| Row { account: hash(account), window: 1, resets: NOW, at, used: 100 };
+        add(&place, &[row("a", NOW)]);
+        add(&place, &[row("a", NOW + 5 * DAY)]);
+        add(&place, &[row("b", NOW + KEPT + DAY)]);
+        assert_eq!(read(&place).len(), 3);
+        add(&place, &[row("b", NOW + KEPT + DAY + 1)]);
+        assert_eq!(read(&place).iter().map(|it| it.at - NOW).collect::<Vec<_>>(), vec![5 * DAY, KEPT + DAY, KEPT + DAY + 1]);
+        forget(&place, "b");
+        assert_eq!(read(&place), vec![row("a", NOW + 5 * DAY)]);
+        // A line that something else left there is passed over.
+        OpenOptions::new().append(true).open(place.join(FILE)).unwrap().write_all(b"zz 1 2\n\n1 9 9 9 9\n").unwrap();
+        assert_eq!(read(&place).len(), 1);
+        let _ = fs::remove_dir_all(&place);
+    }
+}

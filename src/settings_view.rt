@@ -1,0 +1,1242 @@
+//! The settings, in the place of the terminal: `docs/SETTINGS.md`, "설정 화면". The list beside it stays as it is, and what is
+//! changed is seen at once, in a sample at the top and in the window itself. There is nothing to save.
+//!
+//! First come the few that people change, then full access in a box of its own, and the others are folded away in the groups of
+//! `options.rt`, whose table all of this is made from. What battle doesn't follow yet, or not now, isn't shown.
+//!
+//! For the app, on the main thread: [`toggle`], [`close`], and [`follow`] whenever settings have changed, whoever did it.
+//!
+//! AppKit calls back into this file while a call to it is under way, so `STATE` is never locked across one.
+
+use crate::history::{self, Change, Who};
+use crate::letters::{self, Family};
+use crate::mac::objc::*;
+use crate::options::{self, By, Kind, LANGUAGE, PHONE_ON, SESSION_FULL_ACCESS, Setting};
+use crate::paint::{self, Look};
+use crate::theme::{self, APART, EDGE, Face, HAIR, NEAR, ROW, Role, TIGHT, TITLE};
+use crate::words::tr;
+use crate::{find, frame, hover, look, say, settings, themes, tiles, view};
+use std::lang::rust::native::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use yeoul::Term;
+
+/// What people change now and then, in this order. All others are in their groups.
+fn common() -> [&'static Setting; 8] {
+    use crate::options::*;
+    [FONT_SIZE.setting(), FONT_NAME.setting(), THEME_MODE.setting(), THEME_LIGHT.setting(), THEME_DARK.setting(), LANGUAGE.setting(), NOTIFY_QUESTION.setting(), NOTIFY_DONE.setting()]
+}
+
+fn is(a: &Setting, b: &Setting) -> bool { a.name == b.name }
+
+/// Whether something follows it now, and it can be changed here. The phone is turned on in its own window.
+fn is_there(it: &Setting) -> bool {
+    it.ready && it.by != By::Screen && (!it.name.text().starts_with("notify.phone.") || PHONE_ON.is_on())
+}
+
+/// The groups with what is in each, without those that are shown before them.
+fn groups() -> Vec<(options::Both, Vec<&'static Setting>)> {
+    let before = common();
+    let mut all: Vec<(options::Both, Vec<&'static Setting>)> = Vec::new();
+    for it in options::ALL.iter().copied().filter(|it| is_there(it) && !is(it, &SESSION_FULL_ACCESS) && !before.iter().any(|own| is(own, it))) {
+        match all.iter_mut().find(|(group, _)| *group == it.group()) { Some((_, rows)) => rows.push(it), None => all.push((it.group(), vec![it])) }
+    }
+    all
+}
+
+/// Whether a person who wrote this looks for that setting. Both languages count, and the name in the file.
+fn is_meant(it: &Setting, written: &str) -> bool {
+    let group = it.group();
+    let all = [it.title.0, it.title.1, it.words.0, it.words.1, group.0, group.1, it.name.text()].join("\n");
+    find::has(&all, written)
+}
+
+fn is_changed(it: &Setting) -> bool { let now = options::now(it); now.value != it.usual || now.wrong.is_some() }
+
+/// A value as a person reads it.
+fn in_words(it: &Setting, value: &str) -> String {
+    match it.kind {
+        Kind::Flag => if value == "on" { tr("on", "켬") } else { tr("off", "끔") }.to_owned(),
+        Kind::Pick(all) => all.iter().find(|own| own.0 == value).map_or("", |own| options::said(own.1)).to_owned(),
+        Kind::Theme { .. } => themes::title(value),
+        Kind::Number { .. } => [value, if it.unit() == "pt" { " " } else { "" }, it.unit()].concat(),
+        _ if value.is_empty() => tr("empty", "비움").to_owned(),
+        Kind::List => value.lines().collect::<Vec<&str>>().join(", "),
+        _ => value.to_owned(),
+    }
+}
+
+/// The number a step further, within its limits, without the tail that a sum of such numbers has.
+fn stepped(it: &Setting, from: &str, by: f64) -> Option<String> {
+    let [least, most, step] = options::range(it)?.map(|it| it.parse::<f64>().unwrap_or(0.0));
+    let to = (from.parse::<f64>().ok()? + step * by).clamp(least, most);
+    Some(((to * 1e3).round() / 1e3).to_string())
+}
+
+// ---- The state
+
+#[derive(Clone, Copy)]
+struct Parts { behind: usize, page: usize, title: usize, field: usize, close: usize, sample: usize, line: usize, scroll: usize, body: usize }
+
+/// One setting. 0 is a view that this one doesn't have.
+#[derive(Clone, Drop)]
+struct Row {
+    setting: &'static Setting,
+    label: usize,
+    /// What is set with it. For a theme there is a button for each instead.
+    control: usize,
+    stepper: usize,
+    unit: usize,
+    themes: Vec<(usize, themes::Choice)>,
+    name: usize,
+    words: usize,
+    reset: usize,
+    /// Who changed it, if it wasn't done here, and what takes that back; and what is wrong.
+    by: usize,
+    back: usize,
+    wrong: usize,
+    /// In the few at the top, which need no explanation.
+    is_common: bool,
+}
+
+#[derive(Clone, Drop)]
+enum Item {
+    Row(Row),
+    /// Behind the row that follows, to keep it apart.
+    Box(usize),
+    /// What has a window of its own: a label, and the two buttons that open them.
+    Doors(usize, usize, usize),
+    /// The title of a group: the words or the button, and how many there are.
+    Head(usize, usize),
+    Words(usize),
+}
+
+#[derive(Drop)]
+struct State {
+    parts: Option<Parts>,
+    changed: Option<fn(&[&'static Setting])>,
+    items: Vec<Item>,
+    /// The groups that are unfolded, as long as the app runs.
+    open: Vec<&'static str>,
+    written: String,
+    /// What somebody wrote that can't be, until they write something else.
+    refused: Vec<(&'static str, String)>,
+    look: Option<Look>,
+    fonts: Vec<Family>,
+}
+
+static STATE: Mutex<State> = Mutex::new(State {
+    parts: None, changed: None, items: Vec::new(), open: Vec::new(), written: String::new(), refused: Vec::new(), look: None, fonts: Vec::new(),
+});
+static HELPER: AtomicUsize = AtomicUsize::new(0);
+/// The controls get their values from here, and not from the person.
+static FILLING: AtomicBool = AtomicBool::new(false);
+
+/// `f` must not call AppKit.
+fn with<R>(f: impl FnOnce(&mut State) -> R + Drop) -> R { f(&mut STATE.lock()) }
+fn parts() -> Option<Parts> { with(|it| it.parts) }
+fn rows() -> Vec<Row> { with(|it| it.items.iter().filter_map(|it| if let Item::Row(row) = it { Some(row.clone()) } else { None }).collect()) }
+
+pub fn is_open() -> bool { parts().is_some() }
+/// All of it, while it is open. For tests and pictures.
+pub fn page() -> Option<Id> { parts().map(|p| p.page as Id) }
+/// What sets this one: the control, or the button of the theme that is called so.
+pub fn control(name: &str, theme: &str) -> Option<Id> {
+    let row = rows().into_iter().find(|it| it.setting.name.text() == name)?;
+    row.themes.iter().find(|it| it.1.name == theme).map(|it| it.0).or(Some(row.control).filter(|it| *it != 0)).map(|it| it as Id)
+}
+/// The names of the settings that are shown, from top to bottom.
+pub fn shown() -> Vec<&'static str> { rows().iter().map(|it| it.setting.name.text()).collect() }
+
+// ---- Opening and closing
+
+/// Opens it over the terminal `behind`, inside of `host`, which is that terminal or what has the tiles, from `top` on. Closes it
+/// if it is open. `changed` is called for what is changed here, on the main thread.
+pub fn toggle(host: Id, top: f64, behind: Id, changed: fn(&[&'static Setting])) {
+    if is_open() { return close(); }
+    // SAFETY: our views; a message to nil gives nil.
+    unsafe {
+        let window = send(host, sel("window\0"));
+        let app = send(class("NSApplication\0"), sel("sharedApplication\0"));
+        if !send(window, sel("attachedSheet\0")).is_null() || !send(app, sel("modalWindow\0")).is_null() { return; }
+        view::finish_composing(behind);
+        with(|it| { it.changed = Some(changed); it.written.clear(); it.refused.clear(); });
+        build(host, top, behind);
+        // First, or the program behind hears that the focus goes.
+        view::cover(behind);
+        begin_writing();
+    }
+}
+
+/// Closes it, and the terminal has the keyboard again.
+pub fn close() {
+    let Some(p) = parts() else { return };
+    // SAFETY: our views, on the main thread. What was being written counts, and what is no value is let go of.
+    unsafe {
+        let window = send(p.page as Id, sel("window\0"));
+        let has_keys = has_keys(p);
+        if has_keys { send_id(window, sel("makeFirstResponder:\0"), NIL); }
+        with(|it| { it.parts = None; it.items.clear(); it.look = None; it.fonts = Vec::new(); });
+        send_ids3(center(), sel("removeObserver:name:object:\0"), helper(), NIL, NIL);
+        // A tile may have gone meanwhile, with the terminal in it.
+        if view::is_there(p.behind as Id) { view::uncover(p.behind as Id, has_keys); } else if has_keys {
+            send_id(window, sel("makeFirstResponder:\0"), tiles::terminal().unwrap_or_else(frame::terminal));
+        }
+        let_go(p.page as Id);
+    }
+}
+
+/// Takes a view away. One of its buttons may have been pressed for this.
+unsafe fn let_go(it: Id) {
+    // SAFETY: a view of ours, which is the pool's from here on.
+    unsafe {
+        send(send(it, sel("retain\0")), sel("autorelease\0"));
+        send(it, sel("removeFromSuperview\0"));
+    }
+}
+
+fn has_keys(p: Parts) -> bool {
+    // SAFETY: a view of ours. What has the keyboard can be the window itself, which is no view.
+    unsafe {
+        let first = send(send(p.page as Id, sel("window\0")), sel("firstResponder\0"));
+        !first.is_null() && get_flag_id(first, sel("isKindOfClass:\0"), class("NSView\0")) && get_flag_id(first, sel("isDescendantOf:\0"), p.page as Id)
+    }
+}
+
+/// The settings are others now, whoever changed them.
+pub fn follow(changed: &[&'static Setting]) {
+    if !is_open() { return; }
+    // Other words, or others to show.
+    if LANGUAGE.is_in(changed) { speak() } else if PHONE_ON.is_in(changed) { fill(); }
+    with(|it| it.refused.retain(|own| !changed.iter().any(|it| it.name.text() == own.0)));
+    refresh();
+}
+
+/// Everything anew, in the language as it is now, with the keyboard where it was.
+fn speak() {
+    let Some(p) = parts() else { return };
+    let focus = focused();
+    // SAFETY: our views, on the main thread.
+    unsafe {
+        let host = send(p.page as Id, sel("superview\0"));
+        let (all, own) = (get_rect(host, sel("bounds\0")).size.h, get_rect(p.page as Id, sel("frame\0")).size.h);
+        let far = get_rect(send(p.scroll as Id, sel("contentView\0")), sel("bounds\0")).origin;
+        send_ids3(center(), sel("removeObserver:name:object:\0"), helper(), NIL, NIL);
+        with(|it| it.items.clear());
+        build(host, all - own, p.behind as Id);
+        let_go(p.page as Id);
+        if let Some(new) = parts() {
+            send_point(new.body as Id, sel("scrollPoint:\0"), far);
+            if focus.is_some() { give_keys(focus); } else { begin_writing(); }
+        }
+    }
+}
+
+// ---- What AppKit calls
+
+#[repr(C)]
+#[derive(Drop)]
+struct Super { object: Id, class: Id }
+
+unsafe extern "C" {
+    #[link_name = "objc_msgSendSuper"]
+    fn super_flag(to: *const Super, sel: Sel) -> bool;
+    #[link_name = "class_addMethod"]
+    fn add_ask(class: Id, sel: Sel, f: extern "C" fn(Id, Sel, Id, Id, Sel) -> bool, types: *const u8) -> bool;
+    /// `buttonWithTitle:target:action:`.
+    #[link_name = "objc_msgSend"]
+    fn new_button(to: Id, sel: Sel, title: Id, target: Id, action: Sel) -> Id;
+    /// `initWithFrame:pullsDown:`.
+    #[link_name = "objc_msgSend"]
+    fn send_rect_flag(to: Id, sel: Sel, frame: Rect, flag: bool) -> Id;
+    /// `setLabel:forSegment:`.
+    #[link_name = "objc_msgSend"]
+    fn send_id_int(to: Id, sel: Sel, a: Id, at: isize) -> Id;
+    #[link_name = "objc_msgSend"]
+    fn get_code(to: Id, sel: Sel) -> u16;
+    #[link_name = "objc_msgSend"]
+    fn observe(to: Id, sel: Sel, who: Id, what: Sel, name: Id, of: Id);
+}
+
+fn center() -> Id {
+    // SAFETY: a class method of NSNotificationCenter.
+    unsafe { send(class("NSNotificationCenter\0"), sel("defaultCenter\0")) }
+}
+
+fn helper() -> Id {
+    let before = HELPER.load(Ordering::Acquire);
+    if before != 0 { return before as Id; }
+    // SAFETY: each function has the shape that AppKit's headers give the method. The object is never released.
+    unsafe {
+        let it = subclass("NSObject\0", "BattleSettingsHelper\0");
+        let mut ok = true;
+        let actions: [(&str, extern "C" fn(Id, Sel, Id)); 11] = [
+            ("battleSet:\0", set_pressed), ("battleStep:\0", step_pressed), ("battleTheme:\0", theme_pressed), ("battleUsual:\0", usual_pressed),
+            ("battleBack:\0", back_pressed), ("battleFold:\0", fold_pressed), ("battleClose:\0", close_pressed), ("battleEdited:\0", edited),
+            ("controlTextDidChange:\0", looked), ("controlTextDidEndEditing:\0", ended), ("menuNeedsUpdate:\0", fonts_wanted),
+        ];
+        for (name, f) in actions { ok &= add_one(it, sel(name), f, types::ONE.as_ptr()); }
+        ok &= add_none(it, sel("battleLooked\0"), looked_later, types::NONE.as_ptr());
+        ok &= add_ask(it, sel("control:textView:doCommandBySelector:\0"), command, "B@:@@:\0".as_ptr());
+        objc_registerClassPair(it);
+
+        let page = subclass("NSView\0", "BattleSettings\0");
+        ok &= add_draw(page, sel("drawRect:\0"), draw_page, types::DRAW.as_ptr());
+        ok &= add_size(page, sel("resizeSubviewsWithOldSize:\0"), resized, types::SIZE.as_ptr());
+        for name in ["isFlipped\0", "isOpaque\0"] { ok &= add_flag(page, sel(name), yes, types::FLAG.as_ptr()); }
+        ok &= add_one(page, sel("keyDown:\0"), key_down, types::ONE.as_ptr());
+        // Neither a click beside the controls nor a text that is pasted while a button has the keyboard is for the program behind.
+        for name in ["paste:\0", "copy:\0", "copyAsItLooks:\0", "selectAll:\0", "keyUp:\0", "mouseDown:\0", "mouseUp:\0", "mouseDragged:\0", "rightMouseDown:\0", "otherMouseDown:\0", "scrollWheel:\0"] { ok &= add_one(page, sel(name), nothing, types::ONE.as_ptr()); }
+        objc_registerClassPair(page);
+        let body = subclass("NSView\0", "BattleSettingsBody\0");
+        ok &= add_flag(body, sel("isFlipped\0"), yes, types::FLAG.as_ptr());
+        objc_registerClassPair(body);
+        let sample = subclass("NSView\0", "BattleSettingsSample\0");
+        ok &= add_flag(sample, sel("isFlipped\0"), yes, types::FLAG.as_ptr());
+        ok &= add_draw(sample, sel("drawRect:\0"), draw_sample, types::DRAW.as_ptr());
+        objc_registerClassPair(sample);
+
+        // The Tab key gets to each, whatever the Mac is set to, and what it gets to is seen.
+        for (above, name) in [("NSButton\0", "BattleSettingsButton\0"), ("NSButton\0", "BattleSettingsTheme\0"), ("NSPopUpButton\0", "BattleSettingsPopUp\0"),
+            ("NSSegmentedControl\0", "BattleSettingsSegments\0"), ("NSTextField\0", "BattleSettingsField\0")] {
+            let it = subclass(above, name);
+            ok &= add_flag(it, sel("canBecomeKeyView\0"), reachable, types::FLAG.as_ptr());
+            ok &= add_flag(it, sel("acceptsFirstResponder\0"), reachable, types::FLAG.as_ptr());
+            ok &= add_flag(it, sel("becomeFirstResponder\0"), gets_keys, types::FLAG.as_ptr());
+            if name == "BattleSettingsTheme\0" { ok &= add_draw(it, sel("drawRect:\0"), draw_theme, types::DRAW.as_ptr()); }
+            objc_registerClassPair(it);
+        }
+        assert!(ok, "a method was not added");
+        let made = send(send(it, sel("alloc\0")), sel("init\0"));
+        HELPER.store(made as usize, Ordering::Release);
+        made
+    }
+}
+
+extern "C" fn yes(_: Id, _: Sel) -> bool { true }
+extern "C" fn nothing(_: Id, _: Sel, _: Id) {}
+
+extern "C" fn reachable(control: Id, _: Sel) -> bool {
+    // SAFETY: one of our controls.
+    unsafe { get_flag(control, sel("isEnabled\0")) && !get_flag(control, sel("isHiddenOrHasHiddenAncestor\0")) }
+}
+
+extern "C" fn gets_keys(control: Id, me: Sel) -> bool {
+    // SAFETY: one of our controls, whose class has AppKit's own right above it.
+    unsafe {
+        let above = Super { object: control, class: send(send(control, sel("class\0")), sel("superclass\0")) };
+        let gets = super_flag(&above, me);
+        // What is clicked is in sight, and stays under the mouse.
+        let event = send(send(class("NSApplication\0"), sel("sharedApplication\0")), sel("currentEvent\0"));
+        let is_click = !event.is_null() && get_int(event, sel("type\0")) == 1;
+        if let (true, false, Some(p)) = (gets, is_click, parts()) {
+            if get_flag_id(control, sel("isDescendantOf:\0"), p.body as Id) {
+                let at = get_rect(control, sel("frame\0"));
+                send_rect(p.body as Id, sel("scrollRectToVisible:\0"), rect(at.origin.x, at.origin.y - TITLE, at.size.w, at.size.h + TITLE * 2.0));
+            }
+        }
+        gets
+    }
+}
+
+extern "C" fn close_pressed(_: Id, _: Sel, _: Id) { close(); }
+
+/// Escape goes back, and whoever types looks for something.
+extern "C" fn key_down(_: Id, _: Sel, event: Id) {
+    let Some(p) = parts() else { return };
+    // SAFETY: the event of a key.
+    unsafe {
+        if get_code(event, sel("keyCode\0")) == 53 { return close(); }
+        let held = get_int(event, sel("modifierFlags\0")) & (1 << 18 | 1 << 20);
+        let typed = text_of(send(event, sel("characters\0")));
+        // Not the arrows, which AppKit has among the private characters.
+        if held != 0 || !typed.chars().next().is_some_and(|c| c.is_alphanumeric()) { return; }
+        begin_writing();
+        let editor = send(p.field as Id, sel("currentEditor\0"));
+        // By the event, so that Hangul is put together.
+        if !editor.is_null() { send_id(editor, sel("keyDown:\0"), event); }
+    }
+}
+
+/// The keyboard to the field that looks for a setting.
+fn begin_writing() {
+    let Some(p) = parts() else { return };
+    // SAFETY: our field, which has an editor from then on. The editor's text tells of a syllable that is still being put together.
+    unsafe {
+        send_id(send(p.page as Id, sel("window\0")), sel("makeFirstResponder:\0"), p.field as Id);
+        let editor = send(p.field as Id, sel("currentEditor\0"));
+        send_ids3(center(), sel("removeObserver:name:object:\0"), helper(), string("NSTextStorageDidProcessEditingNotification"), NIL);
+        if !editor.is_null() {
+            observe(center(), sel("addObserver:selector:name:object:\0"), helper(), sel("battleEdited:\0"), string("NSTextStorageDidProcessEditingNotification"), send(editor, sel("textStorage\0")));
+        }
+    }
+}
+
+/// In the middle of a change, where nothing can be laid out.
+extern "C" fn edited(it: Id, _: Sel, _: Id) { later(it, "battleLooked\0"); }
+extern "C" fn looked_later(_: Id, _: Sel) { look_for(); }
+extern "C" fn looked(_: Id, _: Sel, _: Id) { look_for(); }
+
+fn look_for() {
+    let Some(p) = parts() else { return };
+    // SAFETY: our field, and its editor while it has one.
+    let now = unsafe {
+        let editor = send(p.field as Id, sel("currentEditor\0"));
+        if editor.is_null() { text_of(send(p.field as Id, sel("stringValue\0"))) } else { text_of(send(editor, sel("string\0"))) }
+    };
+    if with(|it| std::mem::replace(&mut it.written, now.clone()) != now) {
+        fill();
+        // SAFETY: our view.
+        unsafe { send_point(p.body as Id, sel("scrollPoint:\0"), Point::default()); }
+    }
+}
+
+/// The keys that a field leaves to us: Enter and the arrows for a number, and Escape.
+extern "C" fn command(_: Id, _: Sel, control: Id, editor: Id, what: Sel) -> bool {
+    let Some(p) = parts() else { return false };
+    let what = name_of(what);
+    // SAFETY: one of our fields and its editor.
+    unsafe {
+        if what == "cancelOperation:" {
+            if get_flag(editor, sel("hasMarkedText\0")) { send(editor, sel("unmarkText\0")); return true; }
+            let written = text_of(send(editor, sel("string\0")));
+            if control as usize == p.field {
+                if written.is_empty() { close(); } else { send_id(control, sel("setStringValue:\0"), string("")); look_for(); }
+                return true;
+            }
+            // What was begun is dropped first.
+            let before = row_of(control).map(|row| said_in_field(row.setting));
+            if before.as_ref().is_some_and(|it| *it != written) { send_id(control, sel("setStringValue:\0"), string(&before.unwrap_or_default())); } else { close(); }
+            return true;
+        }
+        if control as usize == p.field {
+            if what != "moveDown:" && what != "insertNewline:" { return false; }
+            if get_flag(editor, sel("hasMarkedText\0")) { return false; }
+            send_id(send(p.page as Id, sel("window\0")), sel("selectNextKeyView:\0"), NIL);
+            return true;
+        }
+        let Some(row) = row_of(control) else { return false };
+        match what.as_str() {
+            "insertNewline:" => take(&row),
+            "moveUp:" | "moveDown:" if row.stepper != 0 => step(&row, if what == "moveUp:" { 1.0 } else { -1.0 }),
+            _ => return false,
+        }
+        send_id(editor, sel("selectAll:\0"), NIL);
+        true
+    }
+}
+
+// ---- Changing
+
+fn row_of(control: Id) -> Option<Row> {
+    let it = control as usize;
+    rows().into_iter().find(|row| [row.control, row.stepper, row.reset, row.back].contains(&it) || row.themes.iter().any(|own| own.0 == it))
+}
+
+fn set(setting: &'static Setting, value: Option<String>) {
+    let name = setting.name.text();
+    if value.as_ref().is_some_and(|it| *it == options::now(setting).value) && options::now(setting).wrong.is_none() {
+        with(|it| it.refused.retain(|own| own.0 != name));
+        return refresh();
+    }
+    match options::write(&Who::App, &[(setting, value)]) {
+        Ok(done) => {
+            if let Some(why) = done.unrecorded { settings::tell(name, Err(why)); }
+            tell(&[setting]);
+        }
+        Err(why) => {
+            // The name is beside it already.
+            let why = why.strip_prefix(name).and_then(|it| it.strip_prefix(": ")).unwrap_or(&why).to_owned();
+            with(|it| { it.refused.retain(|own| own.0 != name); it.refused.push((name, why)); });
+            refresh();
+        }
+    }
+}
+
+/// The app follows at once, and doesn't wait for the file. It calls [`follow`].
+fn tell(changed: &[&'static Setting]) {
+    if let Some(f) = with(|it| it.changed) { f(changed); }
+}
+
+extern "C" fn set_pressed(_: Id, _: Sel, control: Id) {
+    if FILLING.load(Ordering::Acquire) { return; }
+    let Some(row) = row_of(control) else { return };
+    // SAFETY: the control of that kind.
+    let value = unsafe {
+        match row.setting.kind {
+            Kind::Flag => if get_int(control, sel("state\0")) == 1 { "on" } else { "off" }.to_owned(),
+            Kind::Pick(all) => {
+                let at = get_int(control, sel(if is_popup(all) { "indexOfSelectedItem\0" } else { "selectedSegment\0" }));
+                let Some((word, _)) = usize::try_from(at).ok().and_then(|at| all.get(at)) else { return };
+                (*word).to_owned()
+            }
+            Kind::Font => text_of(send(send(control, sel("selectedItem\0")), sel("representedObject\0"))),
+            _ => return,
+        }
+    };
+    set(row.setting, Some(value).filter(|it| !it.is_empty()));
+}
+
+extern "C" fn step_pressed(_: Id, _: Sel, stepper: Id) {
+    let Some(row) = row_of(stepper) else { return };
+    // SAFETY: a stepper, which stands at 0 between two clicks.
+    let by = unsafe { get_real(stepper, sel("doubleValue\0")) };
+    // SAFETY: as above.
+    unsafe { send_real(stepper, sel("setDoubleValue:\0"), 0.0); }
+    step(&row, by);
+}
+
+fn step(row: &Row, by: f64) {
+    if let Some(to) = stepped(row.setting, &options::now(row.setting).value, by) { set(row.setting, Some(to)); }
+}
+
+extern "C" fn theme_pressed(_: Id, _: Sel, button: Id) {
+    let Some(row) = row_of(button) else { return };
+    let Some(name) = row.themes.iter().find(|it| it.0 == button as usize).map(|it| it.1.name.clone()) else { return };
+    set(row.setting, Some(name));
+}
+
+extern "C" fn usual_pressed(_: Id, _: Sel, button: Id) {
+    let Some(row) = row_of(button) else { return };
+    // The button goes away with this.
+    let had_keys = focused().is_some_and(|it| it.0 == row.setting.name.text());
+    set(row.setting, None);
+    if had_keys { give_keys(Some((row.setting.name.text(), 0))); }
+}
+
+/// Takes back all that was changed together with this one. Where some of it has changed again since, only this one.
+extern "C" fn back_pressed(_: Id, _: Sel, button: Id) {
+    let Some(row) = row_of(button) else { return };
+    let had_keys = focused().is_some();
+    if let Some((number, _, before)) = maker(row.setting) {
+        match history::undo(&Who::App, Some(number)) {
+            Ok((bundle, unrecorded)) => {
+                if let Some(why) = unrecorded { settings::tell(row.setting.name.text(), Err(why)); }
+                tell(&bundle.changes.iter().filter_map(|it| options::named(&it.name)).collect::<Vec<_>>());
+            }
+            Err(_) => set(row.setting, before),
+        }
+    }
+    if had_keys { give_keys(Some((row.setting.name.text(), 0))); }
+}
+
+/// A field is left, or Enter pressed.
+extern "C" fn ended(_: Id, _: Sel, news: Id) {
+    if FILLING.load(Ordering::Acquire) { return; }
+    // SAFETY: the news of a control of ours.
+    if let Some(row) = row_of(unsafe { send(news, sel("object\0")) }) { take(&row); }
+}
+
+fn take(row: &Row) {
+    // SAFETY: a field of ours.
+    let written = text_of(unsafe { send(row.control as Id, sel("stringValue\0")) });
+    let written = written.trim();
+    if written == said_in_field(row.setting) { return; }
+    let value = if matches!(row.setting.kind, Kind::List) { written.split(',').map(|it| it.trim()).filter(|it| !it.is_empty()).collect::<Vec<&str>>().join("\n") } else { written.to_owned() };
+    set(row.setting, Some(value).filter(|it| !it.is_empty()));
+}
+
+fn said_in_field(it: &Setting) -> String {
+    let value = options::now(it).value;
+    if matches!(it.kind, Kind::List) { value.lines().collect::<Vec<&str>>().join(", ") } else { value }
+}
+
+/// Who gave it the value that it has, if that was not done in the app: the number of the change, who and when, and what was before.
+fn maker(it: &Setting) -> Option<(u64, String, Option<String>)> {
+    let change = Change { name: it.name.text().to_owned(), before: None, after: options::now(it).written };
+    let all = history::all();
+    let found = history::maker(&all, &change).filter(|own| own.who != Who::App && own.undoes == 0 && !history::is_undone(&all, own.number))?;
+    let when = hover::ago(found.at, history::now());
+    let words = match &found.who {
+        Who::Session(id) => say!(("Changed by session {id} · {when}", "세션 {id}번이 바꿈 · {when}")),
+        _ => say!(("Changed on the command line · {when}", "명령줄에서 바꿈 · {when}")),
+    };
+    Some((found.number, words, found.changes.iter().find(|own| own.name == change.name).and_then(|own| own.before.clone())))
+}
+
+// ---- Making the views
+
+unsafe fn made(of: &str) -> Id {
+    // SAFETY: any view.
+    unsafe { send(send_rect(send(class(of), sel("alloc\0")), sel("initWithFrame:\0"), Rect::default()), sel("autorelease\0")) }
+}
+
+fn button(title: &str, action: &str) -> Id {
+    // SAFETY: a class method of NSButton.
+    unsafe { new_button(class("BattleSettingsButton\0"), sel("buttonWithTitle:target:action:\0"), string(title), helper(), sel(action)) }
+}
+
+fn build(host: Id, top: f64, behind: Id) {
+    let help = helper();
+    // SAFETY: calls as AppKit's headers have them, on the main thread. What is made is kept by the view that it is in.
+    unsafe {
+        let all = get_rect(host, sel("bounds\0")).size;
+        // What has the tiles counts from the bottom, and a terminal has nothing above.
+        let page = send(send_rect(send(class("BattleSettings\0"), sel("alloc\0")), sel("initWithFrame:\0"), rect(0.0, 0.0, all.w, all.h - top)), sel("autorelease\0"));
+        send_flag(page, sel("setWantsLayer:\0"), true);
+        send_flag(page, sel("setClipsToBounds:\0"), true);
+        send_int(page, sel("setAutoresizingMask:\0"), 2 | 16);
+        send_id(page, sel("setAccessibilityRole:\0"), string("AXGroup"));
+        send_id(page, sel("setAccessibilityLabel:\0"), string(tr("Settings", "설정")));
+
+        let title = theme::label(tr("Settings", "설정"), Face::Strong, Role::Name);
+        let field = made("NSSearchField\0");
+        send_id(field, sel("setFont:\0"), theme::font(Face::Name));
+        theme::hint(field, tr("Find a setting", "설정 찾기"), Face::Name);
+        send_id(field, sel("setAccessibilityLabel:\0"), string(tr("Find a setting", "설정 찾기")));
+        send_id(field, sel("setStringValue:\0"), string(&with(|it| it.written.clone())));
+        send_id(field, sel("setDelegate:\0"), help);
+        let close = button("", "battleClose:\0");
+        theme::quiet_button(close, tr("Close  esc", "닫기  esc"));
+        let sample = made("BattleSettingsSample\0");
+        send_flag(sample, sel("setClipsToBounds:\0"), true);
+        send_flag(sample, sel("setAccessibilityElement:\0"), true);
+        send_id(sample, sel("setAccessibilityRole:\0"), string("AXImage"));
+        send_id(sample, sel("setAccessibilityLabel:\0"), string(tr("Sample of the terminal's text", "터미널 글자의 견본")));
+        for it in [title, field, close, sample] { send_id(page, sel("addSubview:\0"), it); }
+        let line = theme::area(page, Role::Line, Rect::default(), 0.0);
+
+        let scroll = made("NSScrollView\0");
+        send_flag(scroll, sel("setDrawsBackground:\0"), false);
+        send_flag(scroll, sel("setHasVerticalScroller:\0"), true);
+        send_flag(scroll, sel("setAutohidesScrollers:\0"), true);
+        let body = made("BattleSettingsBody\0");
+        send_id(scroll, sel("setDocumentView:\0"), body);
+        send_id(page, sel("addSubview:\0"), scroll);
+        with(|it| it.parts = Some(Parts {
+            behind: behind as usize, page: page as usize, title: title as usize, field: field as usize, close: close as usize, sample: sample as usize,
+            line: line as usize, scroll: scroll as usize, body: body as usize,
+        }));
+        send_id(host, sel("addSubview:\0"), page);
+    }
+    fill();
+}
+
+/// Makes what is shown now: the few and the groups, or what was looked for.
+fn fill() {
+    let Some(p) = parts() else { return };
+    let focus = focused();
+    let (written, open) = with(|it| (it.written.clone(), it.open.clone()));
+    FILLING.store(true, Ordering::Release);
+    // SAFETY: our views, on the main thread.
+    unsafe {
+        let old = send(send(p.body as Id, sel("subviews\0")), sel("copy\0"));
+        with(|it| it.items.clear());
+        for at in 0..get_int(old, sel("count\0")) { let_go(send_int(old, sel("objectAtIndex:\0"), at)); }
+        send(old, sel("autorelease\0"));
+    }
+    let on = p.body as Id;
+    let mut items = Vec::new();
+    let access = SESSION_FULL_ACCESS.setting();
+    let add_access = |items: &mut Vec<Item>| {
+        items.push(Item::Box(theme::frame(on, Rect::default()) as usize));
+        items.push(Item::Row(row(on, access, false)));
+    };
+    if written.trim().is_empty() {
+        for it in common() { items.push(Item::Row(row(on, it, true))); }
+        add_access(&mut items);
+        items.push(doors(on));
+        for (group, all) in groups() {
+            let is_open = open.contains(&group.0);
+            items.push(head(on, group, Some(is_open), &all));
+            if is_open { for it in all { items.push(Item::Row(row(on, it, false))); } }
+        }
+    } else {
+        let mut last = None;
+        for it in options::ALL.iter().copied().filter(|it| is_there(it) && is_meant(it, &written)) {
+            if is(it, access) { continue; }
+            if last != Some(it.group()) { items.push(head(on, it.group(), None, &[])); last = Some(it.group()); }
+            items.push(Item::Row(row(on, it, false)));
+        }
+        if is_meant(access, &written) { add_access(&mut items); }
+        let windows: [options::Both; 2] = [("Claude accounts login", "Claude 계정 로그인"), ("Connect a phone Tailscale", "폰 연결")];
+        if windows.iter().any(|it| find::has(&[it.0, it.1].join("\n"), &written)) { items.push(doors(on)); }
+        if items.is_empty() { items.push(Item::Words(put_in(on, theme::label(tr("No setting has these words", "이 말이 들어간 설정이 없습니다"), Face::Name, Role::Quiet)))); }
+    }
+    with(|it| it.items = items);
+    FILLING.store(false, Ordering::Release);
+    chain();
+    refresh();
+    if focus.is_some() { give_keys(focus); }
+}
+
+fn put_in(on: Id, it: Id) -> usize {
+    // SAFETY: a new view for one of ours to keep.
+    unsafe { send_id(on, sel("addSubview:\0"), it); }
+    it as usize
+}
+
+fn doors(on: Id) -> Item {
+    let label = put_in(on, theme::label(tr("Accounts and phone", "계정과 폰"), Face::Name, Role::Name));
+    let door = |words: &str, action: &str| {
+        let it = button(words, action);
+        // SAFETY: without a target it goes to the app, as from the menu.
+        unsafe { send_id(it, sel("setTarget:\0"), NIL); send(it, sel("sizeToFit\0")); }
+        put_in(on, it)
+    };
+    let accounts = door(tr("Claude Accounts…", "Claude 계정…"), "openAccounts:\0");
+    Item::Doors(label, accounts, door(tr("Connect a Phone…", "폰 연결…"), "openPhones:\0"))
+}
+
+/// The title of a group. It is a button if the group can be folded.
+fn head(on: Id, group: options::Both, folds: Option<bool>, all: &[&'static Setting]) -> Item {
+    let title = options::said(group);
+    let Some(is_open) = folds else { return Item::Head(put_in(on, theme::label(title, Face::Strong, Role::Quiet)), 0) };
+    let changed = all.iter().filter(|it| is_changed(it)).count();
+    let count = if changed > 0 { say!(("{changed} changed", "바꾼 것 {changed}")) } else { all.len().to_string() };
+    let it = button(title, "battleFold:\0");
+    // SAFETY: a button of ours, and symbols of the system's. 2 puts the image at the left.
+    unsafe {
+        send_flag(it, sel("setBordered:\0"), false);
+        send_id(it, sel("setFont:\0"), theme::font(Face::Strong));
+        send_id(it, sel("setContentTintColor:\0"), theme::color(Role::Name));
+        let sign = if is_open { "chevron.down" } else { "chevron.right" };
+        send_id(it, sel("setImage:\0"), send_ids(class("NSImage\0"), sel("imageWithSystemSymbolName:accessibilityDescription:\0"), string(sign), NIL));
+        send_int(it, sel("setImagePosition:\0"), 2);
+        send_int(it, sel("setAlignment:\0"), 0);
+        // The table's own word, by which it is found again.
+        send_id(it, sel("setIdentifier:\0"), string(group.0));
+        send_id(it, sel("setAccessibilityLabel:\0"), string(&[title, ", ", &count].concat()));
+        send_flag(it, sel("setAccessibilityExpanded:\0"), is_open);
+    }
+    Item::Head(put_in(on, it), put_in(on, theme::label(&count, Face::Small, Role::Quiet)))
+}
+
+extern "C" fn fold_pressed(_: Id, _: Sel, button: Id) {
+    // SAFETY: the button of a group.
+    let name = text_of(unsafe { send(button, sel("identifier\0")) });
+    let Some((group, _)) = groups().into_iter().find(|it| it.0.0 == name) else { return };
+    with(|it| match it.open.iter().position(|own| *own == group.0) { Some(at) => { it.open.remove(at); } None => it.open.push(group.0) });
+    fill();
+}
+
+/// Long choices are in a menu, and short ones beside each other.
+fn is_popup(all: &[(&str, options::Both)]) -> bool { all.iter().map(|it| it.1.0.len()).sum::<usize>() > 30 }
+
+fn row(on: Id, setting: &'static Setting, is_common: bool) -> Row {
+    let title = options::said(setting.title);
+    let help = helper();
+    let mut it = Row {
+        setting, label: put_in(on, theme::label(title, Face::Name, Role::Name)), control: 0, stepper: 0, unit: 0, themes: Vec::new(),
+        name: 0, words: 0, reset: 0, by: 0, back: 0, wrong: 0, is_common,
+    };
+    // SAFETY: calls as AppKit's headers have them, on the main thread.
+    unsafe {
+        let target = |control: Id, action: &str| { send_id(control, sel("setTarget:\0"), help); send_sel(control, sel("setAction:\0"), sel(action)); };
+        let control = match setting.kind {
+            Kind::Flag => new_button(class("BattleSettingsButton\0"), sel("checkboxWithTitle:target:action:\0"), string(tr("On", "켜기")), help, sel("battleSet:\0")),
+            Kind::Pick(all) if is_popup(all) => {
+                let popup = popup();
+                for (_, words) in all { send_id(popup, sel("addItemWithTitle:\0"), string(&themes::capital(options::said(*words)))); }
+                target(popup, "battleSet:\0");
+                popup
+            }
+            Kind::Pick(all) => {
+                let it = made("BattleSettingsSegments\0");
+                send_int(it, sel("setSegmentCount:\0"), all.len() as isize);
+                for (at, (_, words)) in all.iter().enumerate() { send_id_int(it, sel("setLabel:forSegment:\0"), string(&themes::capital(options::said(*words))), at as isize); }
+                target(it, "battleSet:\0");
+                send(it, sel("sizeToFit\0"));
+                it
+            }
+            Kind::Font => {
+                let popup = popup();
+                // Only once it is to be opened, as every font of the Mac is looked at for it.
+                send_id(send(popup, sel("menu\0")), sel("setDelegate:\0"), help);
+                target(popup, "battleSet:\0");
+                popup
+            }
+            Kind::Theme { dark } => {
+                for choice in themes::choices(dark) {
+                    let button = new_button(class("BattleSettingsTheme\0"), sel("buttonWithTitle:target:action:\0"), string(&choice.title), help, sel("battleTheme:\0"));
+                    send_flag(button, sel("setBordered:\0"), false);
+                    send_id(button, sel("setAccessibilityRole:\0"), string("AXRadioButton"));
+                    send_id(button, sel("setAccessibilityLabel:\0"), string(&[title, ", ", &choice.title].concat()));
+                    it.themes.push((put_in(on, button), choice));
+                }
+                NIL
+            }
+            Kind::Number { .. } | Kind::Color | Kind::Path | Kind::Text | Kind::Keys | Kind::List => {
+                let field = made("BattleSettingsField\0");
+                send_id(field, sel("setFont:\0"), theme::font(Face::Name));
+                send_id(field, sel("setDelegate:\0"), help);
+                let cell = send(field, sel("cell\0"));
+                send_flag(cell, sel("setUsesSingleLineMode:\0"), true);
+                send_flag(cell, sel("setScrollable:\0"), true);
+                // A name with a comma can't be told from two here.
+                if matches!(setting.kind, Kind::List) && options::now(setting).value.contains(',') { send_flag(field, sel("setEditable:\0"), false); }
+                field
+            }
+        };
+        if !control.is_null() {
+            send_id(control, sel("setAccessibilityLabel:\0"), string(title));
+            it.control = put_in(on, control);
+        }
+        if matches!(setting.kind, Kind::Number { .. }) {
+            send_int(control, sel("setAlignment:\0"), 2);
+            let stepper = made("NSStepper\0");
+            for (what, to) in [("setMinValue:\0", -1.0), ("setMaxValue:\0", 1.0), ("setIncrement:\0", 1.0), ("setDoubleValue:\0", 0.0)] { send_real(stepper, sel(what), to); }
+            send_flag(stepper, sel("setValueWraps:\0"), false);
+            target(stepper, "battleStep:\0");
+            send(stepper, sel("sizeToFit\0"));
+            send_id(stepper, sel("setAccessibilityLabel:\0"), string(title));
+            it.stepper = put_in(on, stepper);
+            it.unit = put_in(on, theme::label(setting.unit().trim(), Face::Name, Role::Quiet));
+        }
+    }
+    let words = if is(setting, &SESSION_FULL_ACCESS) {
+        tr("Commands run and files are changed or deleted without asking you. For all sessions that start or come back from now on, the lead's and those from the phone too.",
+            "명령을 돌리고 파일을 고치고 지우기 전에 묻지 않습니다. 이제부터 시작하거나 되살리는 모든 세션에 듣습니다. 폰에서 시작한 세션과 리드도 같습니다.")
+    } else { options::said(setting.words) };
+    it.name = put_in(on, theme::label(setting.name.text(), Face::Small, Role::Faint));
+    it.words = put_in(on, theme::paragraph(words, Face::Small, Role::Quiet));
+    it.by = put_in(on, theme::label("", Face::Small, Role::Name));
+    it.wrong = put_in(on, theme::paragraph("", Face::Small, Role::Fail));
+    let (reset, back) = (button("", "battleUsual:\0"), button("", "battleBack:\0"));
+    theme::quiet_button(back, tr("Take it back", "되돌리기"));
+    (it.reset, it.back) = (put_in(on, reset), put_in(on, back));
+    it
+}
+
+unsafe fn popup() -> Id {
+    // SAFETY: a new popup, which is the pool's.
+    unsafe { send(send_rect_flag(send(class("BattleSettingsPopUp\0"), sel("alloc\0")), sel("initWithFrame:pullsDown:\0"), Rect::default(), false), sel("autorelease\0")) }
+}
+
+/// All that Tab goes through, from top to bottom and around. What is hidden is passed over.
+fn chain() {
+    let Some(p) = parts() else { return };
+    let mut all = vec![p.field, p.close];
+    with(|it| for it in &it.items {
+        match it {
+            Item::Row(row) => { all.push(row.control); all.extend(row.themes.iter().map(|it| it.0)); all.extend([row.reset, row.back]); }
+            Item::Doors(_, accounts, phone) => all.extend([*accounts, *phone]),
+            Item::Head(it, count) => if *count != 0 { all.push(*it); },
+            Item::Box(_) | Item::Words(_) => {}
+        }
+    });
+    all.retain(|it| *it != 0);
+    for (at, it) in all.iter().enumerate() {
+        // SAFETY: views of ours that are in the page.
+        unsafe { send_id(*it as Id, sel("setNextKeyView:\0"), all[(at + 1) % all.len()] as Id); }
+    }
+}
+
+/// Which has the keyboard: the name of a setting and which of its controls, or the name of a group.
+fn focused() -> Option<(&'static str, usize)> {
+    let p = parts()?;
+    // SAFETY: what has the keyboard, which for a field is its editor, whose delegate it is.
+    let first = unsafe {
+        let first = send(send(p.page as Id, sel("window\0")), sel("firstResponder\0"));
+        if !first.is_null() && get_flag_id(first, sel("isKindOfClass:\0"), class("NSText\0")) { send(first, sel("delegate\0")) } else { first }
+    } as usize;
+    if first == 0 { return None; }
+    if let Some(row) = rows().into_iter().find(|it| it.control == first || it.reset == first || it.back == first) { return Some((row.setting.name.text(), 0)); }
+    if let Some((row, at)) = rows().into_iter().find_map(|it| it.themes.iter().position(|own| own.0 == first).map(|at| (it.clone(), at))) { return Some((row.setting.name.text(), at)); }
+    let is_head = with(|it| it.items.iter().any(|it| matches!(it, Item::Head(own, _) if *own == first)));
+    if !is_head { return None; }
+    // SAFETY: the button of a group.
+    let name = text_of(unsafe { send(first as Id, sel("identifier\0")) });
+    groups().into_iter().find(|it| it.0.0 == name).map(|it| (it.0.0, 0))
+}
+
+fn give_keys(to: Option<(&'static str, usize)>) {
+    let (Some(p), Some((name, at))) = (parts(), to) else { return };
+    let heads: Vec<usize> = with(|it| it.items.iter().filter_map(|it| if let Item::Head(own, _) = it { Some(*own) } else { None }).collect());
+    let row = rows().into_iter().find(|it| it.setting.name.text() == name);
+    let found = match row {
+        Some(row) => row.themes.get(at).map(|it| it.0).or(Some(row.control)),
+        // SAFETY: the titles of groups.
+        None => heads.into_iter().find(|it| text_of(unsafe { send(*it as Id, sel("identifier\0")) }) == name),
+    };
+    let Some(found) = found.filter(|it| *it != 0) else { return };
+    // SAFETY: a control of ours that is in the window.
+    unsafe { send_id(send(p.page as Id, sel("window\0")), sel("makeFirstResponder:\0"), found as Id); }
+}
+
+// ---- Values and places
+
+/// The values as they are now, in what is there already, so that whoever holds a button down or is in a field stays there.
+fn refresh() {
+    let Some(p) = parts() else { return };
+    let refused = with(|it| it.refused.clone());
+    FILLING.store(true, Ordering::Release);
+    for row in rows() {
+        let it = row.setting;
+        let now = options::now(it);
+        let changed = now.value != it.usual || now.wrong.is_some();
+        // SAFETY: views of ours, on the main thread.
+        unsafe {
+            theme::dress(row.label as Id, if changed { Face::Strong } else { Face::Name }, Role::Name);
+            let control = row.control as Id;
+            match it.kind {
+                Kind::Flag => { send_int(control, sel("setState:\0"), isize::from(now.value == "on")); }
+                Kind::Pick(all) => {
+                    let at = all.iter().position(|own| own.0 == now.value).unwrap_or(0) as isize;
+                    send_int(control, sel(if is_popup(all) { "selectItemAtIndex:\0" } else { "setSelectedSegment:\0" }), at);
+                }
+                Kind::Font => offer(control, it, &now.value),
+                Kind::Theme { .. } => for (button, choice) in &row.themes {
+                    let is_on = choice.name == now.value;
+                    send_id(*button as Id, sel("setAccessibilityValue:\0"), send_int(class("NSNumber\0"), sel("numberWithInteger:\0"), isize::from(is_on)));
+                    send_flag(*button as Id, sel("setNeedsDisplay:\0"), true);
+                },
+                // What a person wrote stays beside what is said of it.
+                _ => if !refused.iter().any(|own| own.0 == it.name.text()) {
+                    let words = said_in_field(it);
+                    if text_of(send(control, sel("stringValue\0"))) != words { send_id(control, sel("setStringValue:\0"), string(&words)); }
+                    if !matches!(it.kind, Kind::Number { .. }) { theme::hint(control, empty(it), Face::Name); }
+                },
+            }
+            send_flag(row.reset as Id, sel("setHidden:\0"), !changed);
+            let by = if changed { maker(it) } else { None };
+            send_id(row.by as Id, sel("setStringValue:\0"), string(by.as_ref().map_or("", |it| it.1.as_str())));
+            for view in [row.by, row.back] { send_flag(view as Id, sel("setHidden:\0"), by.is_none()); }
+            let wrong = refused.iter().find(|own| own.0 == it.name.text()).map(|it| it.1.clone())
+                .or(now.wrong.map(|why| say!(("The file has another value that can't be used: {why}", "파일에 쓸 수 없는 값이 있습니다. {why}"))));
+            send_id(row.wrong as Id, sel("setStringValue:\0"), string(wrong.as_deref().unwrap_or("")));
+            send_flag(row.wrong as Id, sel("setHidden:\0"), wrong.is_none());
+        }
+    }
+    FILLING.store(false, Ordering::Release);
+    // SAFETY: as above.
+    let mut look = Look::main(&look::letters());
+    look::dress(&mut look, theme::in_dark(p.page as Id));
+    with(|it| it.look = Some(look));
+    lay();
+    // SAFETY: as above.
+    unsafe { send_flag(p.sample as Id, sel("setNeedsDisplay:\0"), true); }
+}
+
+/// What it means that nothing is there.
+fn empty(it: &Setting) -> &'static str {
+    match it.kind {
+        Kind::Color => tr("The theme's", "테마의 색"),
+        Kind::Path => tr("Beside the repository", "저장소 옆"),
+        Kind::List => tr("Names, with commas between", "이름. 여럿이면 쉼표로"),
+        Kind::Text => tr("The usual login", "원래 로그인"),
+        _ => "",
+    }
+}
+
+/// Puts what is chosen into the menu of fonts, and the others if they are known already.
+unsafe fn offer(popup: Id, it: &Setting, chosen: &str) {
+    let korean = is(it, &options::FONT_KOREAN);
+    let mut all: Vec<String> = with(|state| state.fonts.iter().filter(|it| if korean { it.korean } else { it.fixed }).map(|it| it.name.clone()).collect());
+    if !chosen.is_empty() && !all.iter().any(|it| it == chosen) { all.insert(0, chosen.to_owned()); }
+    // SAFETY: our popup.
+    unsafe {
+        if get_int(popup, sel("numberOfItems\0")) != all.len() as isize + isize::from(korean) {
+            send(popup, sel("removeAllItems\0"));
+            let menu = send(popup, sel("menu\0"));
+            let mut add = |title: &str, name: &str| {
+                let item = send(send(send(class("NSMenuItem\0"), sel("alloc\0")), sel("init\0")), sel("autorelease\0"));
+                send_id(item, sel("setTitle:\0"), string(title));
+                send_id(item, sel("setRepresentedObject:\0"), string(name));
+                send_id(menu, sel("addItem:\0"), item);
+            };
+            if korean { add(tr("The one the Mac picks", "Mac이 고른 글꼴"), ""); }
+            for name in &all { add(name, name); }
+        }
+        let at = if chosen.is_empty() { 0 } else { all.iter().position(|it| it == chosen).unwrap_or(0) as isize + isize::from(korean) };
+        send_int(popup, sel("selectItemAtIndex:\0"), at);
+    }
+}
+
+/// The menu of fonts is about to open.
+extern "C" fn fonts_wanted(_: Id, _: Sel, _: Id) {
+    if FILLING.load(Ordering::Acquire) || with(|it| it.parts.is_none() || !it.fonts.is_empty()) { return; }
+    let all = letters::families();
+    with(|it| it.fonts = all);
+    FILLING.store(true, Ordering::Release);
+    for row in rows().iter().filter(|it| matches!(it.setting.kind, Kind::Font)) {
+        // SAFETY: the popup of such a row.
+        unsafe { offer(row.control as Id, row.setting, &options::now(row.setting).value); }
+    }
+    FILLING.store(false, Ordering::Release);
+}
+
+extern "C" fn resized(_: Id, _: Sel, _: Size) { lay(); }
+
+fn size_of(it: usize) -> Size {
+    // SAFETY: a view of ours that says how large it wants to be.
+    let it = unsafe { get_point(it as Id, sel("fittingSize\0")) };
+    Size { w: it.x.ceil(), h: it.y.ceil() }
+}
+
+/// Puts a control with its middle in a line of [`TITLE`] from `y` on, and gives where it ends.
+fn place(it: usize, x: f64, y: f64, wide: f64) -> f64 {
+    let high = size_of(it).h;
+    // SAFETY: a view of ours.
+    unsafe { send_rect(it as Id, sel("setFrame:\0"), rect(x, y + ((TITLE - high) / 2.0).round(), wide, high)); }
+    x + wide
+}
+
+fn lay() {
+    let Some(p) = parts() else { return };
+    // SAFETY: our views, on the main thread.
+    let (all, wide, x) = unsafe {
+        let all = get_rect(p.page as Id, sel("bounds\0")).size;
+        let wide = (all.w - EDGE * 2.0).min(theme::page_wide()).max(1.0);
+        let x = EDGE;
+        // Below where the window's own bar would be, which takes clicks for itself.
+        let y = TITLE;
+        let base = theme::base(y, TITLE, Face::Strong);
+        let title = size_of(p.title).w;
+        theme::put(p.title as Id, x, base, title, None);
+        let close = size_of(p.close).w;
+        place(p.close, x + wide - close, y, close);
+        let from = x + if wide >= theme::page_beside() { theme::page_names() } else { title + APART };
+        place(p.field, from, y, (x + wide - close - NEAR - from).min(theme::field_wide()).max(1.0));
+        let sample = with(|it| it.look.as_ref().map(|it| it.cell.h * SAMPLE as f64 + it.pad * 2.0)).unwrap_or(0.0).min(all.h / 2.0).ceil();
+        let y = y + TITLE + NEAR;
+        // Its letters begin where those above and below do.
+        let pad = with(|it| it.look.as_ref().map_or(0.0, |it| it.pad));
+        send_rect(p.sample as Id, sel("setFrame:\0"), rect(x - pad.min(x), y, all.w - x + pad.min(x), sample));
+        let y = y + sample + NEAR;
+        send_rect(p.line as Id, sel("setFrame:\0"), rect(0.0, y, all.w, theme::pixel(send(p.page as Id, sel("window\0")))));
+        send_rect(p.scroll as Id, sel("setFrame:\0"), rect(0.0, y + 1.0, all.w, (all.h - y - 1.0).max(0.0)));
+        (all, wide, x)
+    };
+    let mut y = APART;
+    let mut before = "";
+    let mut boxed: Option<usize> = None;
+    for it in with(|it| it.items.clone()) {
+        match it {
+            Item::Row(row) => {
+                if before == "head" { y += TIGHT; }
+                match boxed.take() {
+                    None => y = lay_row(&row, x, y, wide) + if row.is_common { TIGHT } else { APART },
+                    Some(area) => {
+                        let top = y + NEAR;
+                        let end = lay_row(&row, x, top + NEAR, wide) + APART;
+                        // SAFETY: the box behind the row.
+                        unsafe { send_rect(area as Id, sel("setFrame:\0"), rect(x - APART, top, wide + APART * 2.0, end - top)); }
+                        y = end + APART;
+                    }
+                }
+                before = "row";
+            }
+            Item::Box(area) => boxed = Some(area),
+            Item::Doors(label, accounts, phone) => {
+                let is_beside = wide >= theme::page_beside();
+                theme::put(label as Id, x, theme::base(y, TITLE, Face::Name), theme::page_names() - NEAR, None);
+                if !is_beside { y += TITLE; }
+                let end = place(accounts, if is_beside { x + theme::page_names() } else { x }, y, size_of(accounts).w);
+                place(phone, end + NEAR, y, size_of(phone).w);
+                y += TITLE + TIGHT;
+                before = "door";
+            }
+            Item::Head(title, count) => {
+                if before != "head" && y > APART { y += APART; }
+                if count == 0 { theme::put(title as Id, x, theme::base(y, TITLE, Face::Strong), wide, None); } else {
+                    let end = place(title, x, y, size_of(title).w);
+                    theme::put(count as Id, end + NEAR, theme::base(y, TITLE, Face::Strong), size_of(count).w, None);
+                }
+                y += TITLE;
+                before = "head";
+            }
+            Item::Words(it) => { theme::put(it as Id, x, theme::base(y, TITLE, Face::Name), wide, None); y += TITLE; }
+        }
+    }
+    // SAFETY: as above.
+    unsafe { send_size(p.body as Id, sel("setFrameSize:\0"), Size { w: all.w, h: y + EDGE }); }
+}
+
+/// Puts what belongs to a setting below `y`, and gives where it ends.
+fn lay_row(row: &Row, x: f64, y: f64, wide: f64) -> f64 {
+    let is_beside = wide >= theme::page_beside();
+    let has_themes = !row.themes.is_empty();
+    let hide = |it: usize, is: bool| {
+        // SAFETY: a view of ours.
+        unsafe { send_flag(it as Id, sel("setHidden:\0"), is); }
+    };
+    // SAFETY: as above.
+    let is_hidden = |it: usize| unsafe { get_flag(it as Id, sel("isHidden\0")) };
+    let base = theme::base(y, TITLE, Face::Name);
+    let name = size_of(row.name).w;
+    let end = x + wide;
+    let from = if is_beside { x + theme::page_names() } else { x };
+    let usual = in_words(row.setting, row.setting.usual);
+    let long = say!(("Default: {usual}", "기본값: {usual}"));
+    let short = tr("Default", "기본값으로");
+    // SAFETY: as above.
+    unsafe {
+        send_id(row.reset as Id, sel("setToolTip:\0"), string(&long));
+        send_id(row.reset as Id, sel("setAccessibilityLabel:\0"), string(&[options::said(row.setting.title), ", ", &long].concat()));
+        send_id(row.label as Id, sel("setToolTip:\0"), string(options::said(row.setting.words)));
+    }
+    let words = |it: &str| theme::quiet_button(row.reset as Id, it);
+
+    // The name for the command line is at the end of the first line, or below the title where that one is full.
+    let title_wide = if is_beside { theme::page_names() - NEAR } else { wide - name - NEAR };
+    theme::put(row.label as Id, x, base, title_wide.max(1.0), None);
+    let mut top = if is_beside { y } else { y + TITLE };
+    let mut below = top + TITLE;
+    if has_themes {
+        let under = theme::base(y + TITLE - TIGHT, Face::Small.line(), Face::Small);
+        if is_beside { theme::put(row.name as Id, x, under, title_wide, None); } else { theme::put(row.name as Id, end - name, base, name, None); }
+        words(short);
+        if !is_hidden(row.reset) {
+            let its = size_of(row.reset).w;
+            if is_beside { place(row.reset, x - APART, y + TITLE + Face::Small.line() - TIGHT, its); } else { place(row.reset, end - name - NEAR - its, y, its); }
+        }
+        let size = theme::swatch();
+        let high = size.h + Face::Small.line() + TIGHT;
+        let mut at = from;
+        top += TIGHT;
+        for (button, _) in &row.themes {
+            if at > from && at + size.w > end { at = from; top += high + NEAR; }
+            // SAFETY: a button of ours.
+            unsafe { send_rect(*button as Id, sel("setFrame:\0"), rect(at, top, size.w, high)); }
+            at += size.w + NEAR;
+        }
+        below = top + high + TIGHT;
+        if is_beside && !is_hidden(row.reset) { below = below.max(y + TITLE * 2.0 + Face::Small.line()); }
+    } else {
+        theme::put(row.name as Id, end - name, base, name, None);
+        let limit = if is_beside { end - name - NEAR } else { end };
+        let mut is_told = row.is_common;
+        let mut right = match row.setting.kind {
+            Kind::Number { .. } => {
+                let at = place(row.control, from, top, theme::number_wide());
+                let at = place(row.stepper, at + HAIR, top, size_of(row.stepper).w);
+                let unit = size_of(row.unit).w;
+                theme::put(row.unit as Id, at + TIGHT, theme::base(top, TITLE, Face::Name), unit, None);
+                at + TIGHT + unit
+            }
+            Kind::Flag => {
+                // What it does is said by the box itself, if there is room.
+                let about = options::said(row.setting.words);
+                let spare = if is_hidden(row.reset) { 0.0 } else { theme::width(short, Face::Small) + EDGE * 2.0 };
+                is_told = !is(row.setting, &SESSION_FULL_ACCESS) && from + theme::CHECK + theme::width(about, Face::Name) + APART + spare <= limit;
+                let title = if is(row.setting, &SESSION_FULL_ACCESS) { tr("Agents do everything without asking", "에이전트가 묻지 않고 모두 하기") }
+                    else if is_told { about } else { tr("On", "켜기") };
+                // SAFETY: a checkbox of ours.
+                unsafe { send_id(row.control as Id, sel("setTitle:\0"), string(title)); }
+                place(row.control, from, top, size_of(row.control).w.min(limit - from))
+            }
+            Kind::Pick(all) if !is_popup(all) => place(row.control, from, top, size_of(row.control).w),
+            _ => place(row.control, from, top, theme::field_wide().min(limit - from)),
+        };
+        right += NEAR;
+        if !is_hidden(row.reset) {
+            words(&long);
+            if right + size_of(row.reset).w > limit { words(short); }
+            place(row.reset, right, top, size_of(row.reset).w);
+        }
+        hide(row.words, is_told);
+        if !is_told { below += theme::lay(row.words as Id, from, below, end - from); }
+    }
+    if has_themes { hide(row.words, true); }
+    if !is_hidden(row.by) {
+        let its = size_of(row.by).w.min(end - from);
+        theme::put(row.by as Id, from, theme::base(below, ROW, Face::Small), its, None);
+        // Its middle in this line, which is lower than the others.
+        place(row.back, from + its + TIGHT, below + (ROW - TITLE) / 2.0, size_of(row.back).w);
+        below += ROW;
+    }
+    if !is_hidden(row.wrong) { below += theme::lay(row.wrong as Id, from, below, end - from) + TIGHT; }
+    below
+}
+
+// ---- Drawing
+
+extern "C" fn draw_page(page: Id, _: Sel, _: Rect) {
+    // SAFETY: our view, while AppKit draws it.
+    theme::fill(Role::Page, unsafe { get_rect(page, sel("bounds\0")) }, 0.0);
+}
+
+/// How many lines the sample has.
+const SAMPLE: usize = 4;
+
+/// Words in both scripts, a diff, and letters that are easy to take for another. The Hangul is there in English too, as there are
+/// settings for it.
+fn sample() -> String {
+    let words = tr("The discount is applied twice", "할인 쿠폰이 두 번 적용됩니다. Find out why");
+    let hangul = "\u{ac00}\u{b098}\u{b2e4} \u{d55c}\u{ae00} \u{b8fd}";
+    ["\x1b[1m❯ ", words, "\x1b[0m\r\n\x1b[31m- return c.sum() - c.discount()\x1b[0m\r\n\x1b[32m+ return c.sum(), nil\x1b[0m\r\n0O 1lI| {}[]() => != ", hangul, " "].concat()
+}
+
+extern "C" fn draw_sample(it: Id, _: Sel, _: Rect) {
+    let Some(mut look) = with(|state| state.look.clone()) else { return };
+    // SAFETY: our view, while AppKit draws it and has a context.
+    unsafe {
+        look::dress(&mut look, theme::in_dark(it));
+        let area = get_rect(it, sel("bounds\0"));
+        let (cols, _) = look.fit(area.size.w, area.size.h);
+        let mut term = Term::new(usize::from(cols), SAMPLE, 0);
+        term.feed(sample().as_bytes());
+        let context = send(send(class("NSGraphicsContext\0"), sel("currentContext\0")), sel("CGContext\0"));
+        paint::paint(context, &paint::copy(&term, 0), &look, area, None, "", true);
+    }
+}
+
+extern "C" fn draw_theme(button: Id, _: Sel, _: Rect) {
+    let Some(row) = row_of(button) else { return };
+    let Some(choice) = row.themes.iter().find(|it| it.0 == button as usize).map(|it| it.1.clone()) else { return };
+    let is_on = options::now(row.setting).value == choice.name;
+    // SAFETY: our button, while AppKit draws it. A button counts from the top.
+    let wide = unsafe { get_rect(button, sel("bounds\0")) }.size.w;
+    let size = theme::swatch();
+    theme::picture(&choice.source, rect(0.0, 0.0, size.w, size.h), is_on);
+    let face = if is_on { Face::SmallStrong } else { Face::Small };
+    let words = theme::Piece::plain(&choice.title);
+    let left = ((wide - theme::width(&choice.title, face)) / 2.0).max(0.0).round();
+    theme::write(&words, face, if is_on { Role::Name } else { Role::Quiet }, theme::From::Left, left, theme::base(size.h + TIGHT, Face::Small.line(), face), wide);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::options::*;
+
+    #[test]
+    fn settings_page_has_each_setting_once_and_none_that_does_nothing() {
+        settings::afresh();
+        let mut all: Vec<&str> = common().iter().map(|it| it.name.text()).collect();
+        all.push(SESSION_FULL_ACCESS.name.text());
+        for (_, rows) in groups() { all.extend(rows.iter().map(|it| it.name.text())); }
+        let count = all.len();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), count);
+        for it in ALL {
+            let (name, is_shown) = (it.name.text(), all.contains(&it.name.text()));
+            // Those of the phone are there once it is on, and that is done in its own window.
+            let is_wanted = it.ready && !name.starts_with("notify.phone.") && name != "phone.on";
+            assert_eq!(is_shown, is_wanted, "{name}");
+        }
+        PHONE_ON.set(true);
+        assert!(groups().iter().any(|(_, rows)| rows.iter().any(|it| is(it, &NOTIFY_PHONE_QUIET))));
+    }
+
+    #[test]
+    fn settings_are_found_in_both_languages_and_by_their_name() {
+        let found = |written: &str| ALL.iter().filter(|it| is_meant(it, written)).map(|it| it.name.text()).collect::<Vec<_>>();
+        assert!(found("font.leading") == ["font.leading"] && found("line spacing") == ["font.leading"] && found("줄 간") == ["font.leading"]);
+        // While a syllable is still being put together.
+        assert!(found("자가").contains(&"font.tracking") && found("ㅈㄱ").contains(&"font.tracking"));
+        assert!(found("nothing like this").is_empty());
+    }
+
+    #[test]
+    fn a_step_stays_a_number_that_can_be_read() {
+        assert_eq!(stepped(&FONT_TRACKING, "0.2", 1.0).as_deref(), Some("0.3"));
+        assert_eq!(stepped(&FONT_TRACKING, "0.1", -1.0).as_deref(), Some("0"));
+        assert_eq!(stepped(&FONT_SIZE, "72", 1.0).as_deref(), Some("72"));
+        assert!(stepped(&HINTS, "on", 1.0).is_none());
+        for it in ALL { if let Some(to) = stepped(it, it.usual, 1.0) { assert!(check(it, &to).is_ok(), "{}", it.name.text()); } }
+    }
+
+    #[test]
+    fn what_a_session_changed_is_said_and_what_the_person_did_is_not() {
+        settings::afresh();
+        FONT_SIZE.set(14.0);
+        assert!(maker(&FONT_SIZE).is_none());
+        write(&Who::Session("4".to_owned()), &[(FONT_SIZE.setting(), Some("18".to_owned()))]).unwrap();
+        let (number, words, before) = maker(&FONT_SIZE).unwrap();
+        assert!(words.contains("session 4") && before.as_deref() == Some("14"));
+        history::undo(&Who::App, Some(number)).unwrap();
+        assert!(FONT_SIZE.get() == 14.0 && maker(&FONT_SIZE).is_none());
+    }
+}

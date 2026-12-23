@@ -82,11 +82,13 @@ async function ask(method, path, body, wait = 10000) {
   const token = store.get("token");
   const headers = {};
   if (token) headers.Authorization = "Bearer " + token;
-  if (body) headers["Content-Type"] = "application/json";
+  // A picture goes as it is.
+  const isFile = body instanceof Blob;
+  if (body) headers["Content-Type"] = isFile ? "application/octet-stream" : "application/json";
   try {
     const answer = await fetch(path, {
       method, headers, signal: stop.signal, cache: "no-store", credentials: "omit", redirect: "error",
-      body: body && JSON.stringify(body),
+      body: isFile ? body : body && JSON.stringify(body),
     });
     const said = await answer.json().catch(error => {
       if (answer.ok) throw error;
@@ -109,6 +111,7 @@ const WHY = {
   blocked: ["It is waiting for an answer. Answer that first.", "질문에 답을 기다리고 있습니다. 먼저 답해 주세요."],
   not_ready: ["The program doesn't take text yet.", "프로그램이 아직 글을 받을 준비가 되지 않았습니다."],
   not_seen: ["It didn't show up on the screen, so Enter wasn't pressed.", "화면에 보이지 않아 Enter를 누르지 않았습니다."],
+  not_a_picture: ["The Mac can't read it as a picture.", "Mac이 그림으로 읽지 못했습니다."],
   not_paired: ["Check the code, and allow it on the Mac.", "코드를 확인하고 Mac에서 허락해 주세요."],
   refused: ["The Mac doesn't let this device in.", "Mac이 이 기기를 받지 않습니다."],
 };
@@ -143,6 +146,11 @@ function age(at) {
 /// What it says at the right of its name.
 function howOf(s) {
   const kinds = { permission: ["Permission", "허락"], question: ["Question", "질문"], auth: ["Login", "로그인"] };
+  // Put off at the Mac: when it will ask again.
+  if (s.need === "later" && s.later) {
+    if (s.later.at) return t(`at ${clock(s.later.at)}`, `${clock(s.later.at)}에`);
+    return s.later.after ? t(`after ${s.later.after}`, `${s.later.after} 뒤에`) : t("Put off", "미룸");
+  }
   let word = "";
   if (waits(s)) word = been(s) ? t("Seen", "봄") : t(...kinds[s.blocked_kind] || ["Waiting", "기다림"]);
   else if (s.state === "lost") word = t("Lost", "잃음");
@@ -164,7 +172,7 @@ function givenOf(s) {
 }
 /// The second line: what it asks, or how its last words begin, or else where it works.
 function underOf(s) {
-  if (waits(s) && s.message) return one(s.message);
+  if ((waits(s) || s.need === "later") && s.message) return one(s.message);
   if (news(s) && s.said) return one(s.said.replace(/\*\*|`/g, ""));
   if (leads(s)) return givenOf(s);
   return [s.branch || s.folder, s.account && accountOf(s.account), s.program !== "claude" && s.program].filter(Boolean).join(" · ");
@@ -462,17 +470,31 @@ function until(at, isWeek) {
   return h ? t(`in ${h} h ${rest} min`, `${h}시간 ${rest}분 뒤`) : t(`in ${rest} min`, `${rest}분 뒤`);
 }
 
-/// Each line: what it is about, the part in use, words, and whether it runs short.
+/// A window of an account's limits: the part in use, and words. It can have ended since the Mac said this.
+function windowOf(it) {
+  const isWeek = it.name === "seven_day";
+  if (it.state === "reset" || it.resets_at * 1000 <= Date.now()) return [null, t("unknown since reset", "초기화 뒤 모름")];
+  return [it.used_percentage / 100, `${until(it.resets_at, isWeek)} (${Math.floor(it.used_percentage)}%${it.state === "now" ? "" : "+"})`];
+}
+
+/// An account of several: both windows as two meters in one line. The words are about the five hours, unless the week is all used.
+function meterOf(it) {
+  const all = it.limits.map(windowOf), full = it.limits.findIndex((one, n) => one.name === "seven_day" && all[n][0] >= 1);
+  const said = !all.length ? t("not known yet", "아직 모름") : full > 0 ? `${t("Week", "주간")} ${all[full][1]}` : all[0][1];
+  return [accountOf(it.name), all.length > 1 ? all.map(one => one[0]) : all.length ? all[0][0] : null, said, it.here];
+}
+
+/// Each line: what it is about, the part in use or two of them, words, and whether it stands out.
 function drawGauges() {
   const box = $("gauges"), g = gauges;
   box.hidden = !g;
   if (!g) return box.replaceChildren();
-  const limits = g.limits.map((it, n) => {
-    const isWeek = it.name === "seven_day", name = (n ? "" : "Claude ") + (isWeek ? t("Week", "주간") : t("5 h", "5시간"));
-    // It can have ended since the Mac said this.
-    if (it.state === "reset" || it.resets_at * 1000 <= Date.now()) return [name, null, t("unknown since reset", "초기화 뒤 모름"), false];
-    return [name, it.used_percentage / 100, `${until(it.resets_at, isWeek)} (${Math.floor(it.used_percentage)}%${it.state === "now" ? "" : "+"})`, it.used_percentage > 90];
+  const limits = g.each ? g.each.map(meterOf) : g.limits.map((it, n) => {
+    const name = (n ? "" : (g.account ? accountOf(g.account) : "Claude") + " ") + (it.name === "seven_day" ? t("Week", "주간") : t("5 h", "5시간"));
+    const [part, said] = windowOf(it);
+    return [name, part, said, part > .9];
   });
+  if (g.more) limits.push([t(`${g.more} more`, `외 ${g.more}`), null, "", false]);
   const part = (some, all) => all ? some / all : 0, percent = it => Math.round(it * 100);
   const cpu = part(g.cpu, g.cores), memory = part(g.memory_used, g.memory), free = part(g.disk_free, g.disk);
   const mac = [
@@ -495,8 +517,9 @@ function drawGauges() {
     name.textContent = what;
     words.textContent = said;
     name.className = words.className = isShort ? "short" : "";
-    bar.className = [isShort && "short", part === null && "none"].filter(Boolean).join(" ");
-    bar.style.setProperty("--part", Math.min(1, part || 0));
+    const two = Array.isArray(part), parts = two ? part : [part, null];
+    bar.className = [isShort && "short", two && "two", parts.every(it => it === null) && "none"].filter(Boolean).join(" ");
+    parts.forEach((it, n) => bar.style.setProperty(n ? "--second" : "--part", it === null ? 0 : Math.min(1, it)));
   }));
 }
 
@@ -745,7 +768,7 @@ let newest = null;
 glass.begin({
   newest: it => { newest = it; if (open) drawFoot(); },
   token: () => store.get("token"), forgotten: () => forgotten(store.get("token")), change: () => { if (open) { drawFoot(); if (!drawsTerm() && !open.lines.length) look(); } },
-  link: follow, picture, live: () => link.live, write: goWrite, tint, reading: is => { reading = is; if (open) drawBare(); },
+  link: follow, picture, live: () => link.live, asks: () => { const s = current(); return !!s && waits(s); }, write: goWrite, tint, reading: is => { reading = is; if (open) drawBare(); },
   failed(id) {
     const v = open;
     if (!v || v.id !== id) return;
@@ -880,6 +903,18 @@ async function look() {
 
 $("newer").addEventListener("click", () => { $("newer").hidden = true; toEnd(); look(); });
 
+/// Where the longer text goes on as the shorter one begins. An agent says the same few lines again and again, so it is where most of them
+/// follow each other as before; the last ones may have changed meanwhile.
+function whereItGoesOn(old, lines) {
+  let at = Math.max(0, lines.length - old.length), most = 3;
+  for (let n = lines.length - 1; n >= 0; n--) {
+    let same = 0;
+    while (same < old.length && lines[n + same] === old[same]) same++;
+    if (same > most) { most = same; at = n; }
+  }
+  return at;
+}
+
 async function earlier() {
   const v = open, button = $("more");
   if (!v || button.disabled) return;
@@ -890,14 +925,12 @@ async function earlier() {
     const said = (await read(v)).body;
     if (v !== open) return;
     said.asked = v.history;
-    // The line that was at the top stays where it was: the same few lines are looked for in the longer text.
-    const old = v.lines, lines = linesOf(said), key = old.slice(0, 4).join("\n");
-    let at = lines.length - old.length;
-    for (let n = Math.max(0, lines.length - 4); n >= 0; n--) if (lines.slice(n, n + 4).join("\n") === key) { at = n; break; }
+    // The line that was at the top stays where it was.
+    const old = v.lines, lines = linesOf(said), at = whereItGoesOn(old, lines);
     const top = screen.scrollTop, first = $("text").firstElementChild, was = first ? first.offsetTop : 0;
     stuck = false;
     show(v, said);
-    const now = $("text").children[Math.max(0, at)];
+    const now = $("text").children[at];
     if (now) screen.scrollTop = top + now.offsetTop - was;
     button.hidden = noMore(said);
   } catch { /* the button is still there */ }
@@ -1014,7 +1047,7 @@ function goWrite() {
   closePad();
   writing = true;
   drawFoot();
-  draft.focus({ preventScroll: true });
+  draft.focus();
   draft.setSelectionRange(draft.value.length, draft.value.length);
 }
 
@@ -1182,7 +1215,9 @@ const glimpse = button("thumb", "");
 glimpse.append(make("img"));
 glimpse.firstChild.alt = "";
 glimpse.addEventListener("click", () => { if (newest) newest.open(); });
-$("row").append(glimpse, pen, ...usual, ...asking, ...["esc", "up", "down", "enter"].map(keyButton), dots);
+const photo = button("key photo", "", t("Add a picture", "사진 넣기"));
+photo.append($("write-photo").firstElementChild.cloneNode(true));
+$("row").append(glimpse, pen, ...usual, ...asking, photo, ...["esc", "up", "down", "enter"].map(keyButton), dots);
 // It opens a keyboard, which a phone allows only in the click itself.
 const directly = button("key long", "");
 directly.addEventListener("click", () => { if (straight) endStraight(); else goStraight(); });
@@ -1222,6 +1257,8 @@ function drawPad(asked, off) {
   pen.classList.toggle("has", !!begun);
   pen.setAttribute("aria-label", begun ? t("Go on writing: ", "이어 쓰기: ") + begun.slice(0, 80) : t("Write", "글 쓰기"));
   for (const it of asking) it.hidden = !asked;
+  // It keeps its place, or the keys after it would move when a question comes.
+  photo.disabled = asked || off || adding;
   for (const it of $("row").children) it.setAttribute("aria-disabled", off);
   dots.textContent = names ? "✕" : "⋯";
   dots.classList.toggle("lit", names);
@@ -1378,7 +1415,7 @@ function emptyHold() {
   const held = making && document.activeElement === hold;
   if (held) hold.blur();
   hold.value = went = "";
-  if (held) hold.focus({ preventScroll: true });
+  if (held) hold.focus();
   clearing = making = false;
   drawHeld();
 }
@@ -1399,7 +1436,7 @@ function goStraight() {
   stuck = true;
   emptyHold();
   note(open, null);
-  hold.focus({ preventScroll: true });
+  hold.focus();
   look();
 }
 function leaveStraight() { straight = false; closePad(); emptyHold(); hold.blur(); }
@@ -1413,14 +1450,17 @@ hold.addEventListener("input", event => settle(event.isComposing));
 hold.addEventListener("click", () => { if (pad.panel) { closePad(); drawFoot(); } });
 /// More than a line is for the other field, from which it goes as one piece.
 hold.addEventListener("paste", event => {
+  if (pastes(event)) return;
   const text = event.clipboardData ? event.clipboardData.getData("text/plain").replace(/\r\n?/g, "\n") : "";
   if (text.length <= 500 && !text.includes("\n")) return;
   event.preventDefault();
-  const v = open;
+  asOnePiece(open, text);
+});
+function asOnePiece(v, text) {
   endStraight();
   setDraft(v, (draft.value ? draft.value + "\n" : "") + text);
   note(v, { text: t("What you pasted is below, to be sent as one piece.", "붙여넣은 글은 아래에 있습니다. 한 번에 보내세요.") });
-});
+}
 /// A keyboard with real keys. Which one it is says `code`, as a Korean layout has other letters there, and `keyCode` is Enter for
 /// Ctrl+C on an iPad. A bare Enter isn't here: it comes as a new line in the field, whoever makes it.
 const HARD = { Escape: "esc", Tab: "tab", ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right", Home: "home", End: "end", PageUp: "pgup", PageDown: "pgdn" };
@@ -1545,6 +1585,10 @@ function drawFoot() {
   $("send").disabled = busy || !link.live || !draft.value.trim() || free && !v.mark;
   $("send").textContent = v.sending ? t("Sending", "보내는 중") : t("Send", "보내기");
   draft.readOnly = v.sending;
+  $("write-photo").disabled = v.sending || !link.live || adding;
+  $("write-paste").disabled = v.sending || adding || pasting;
+  $("paste").hidden = gone || asked && !free;
+  $("paste").disabled = !link.live || adding || pasting;
   $("note").classList.toggle("stays", !!gone);
   const ended = !v.note && gone && s ? endedNote(v) : null;
   $("note").classList.toggle("ended", !!ended);
@@ -1565,7 +1609,7 @@ $("keys").addEventListener("click", () => {
 /// With the keyboard gone the keys are back. What was written is on the pen.
 draft.addEventListener("blur", () => setTimeout(foldAway, 0));
 function foldAway() {
-  if (!writing || !open || wanted || open.sending || document.activeElement === draft) return;
+  if (!writing || !open || wanted || pasting || open.sending || document.activeElement === draft) return;
   writing = false;
   drawFoot();
 }
@@ -1685,6 +1729,129 @@ function first(v, said) {
 function setDraft(v, text) {
   if (text) store.set("draft." + v.id, text); else store.drop("draft." + v.id);
   if (v === open) { draft.value = text; fit(draft); drawFoot(); }
+}
+
+// ---- A picture from this device. It goes to the Mac, and its path to where one writes, as when a file is dropped on the terminal
+// there. Nothing is sent to the session by that.
+
+const file = $("photo-file");
+const MOST_FILE = 32 << 20;
+/// For which session one is being chosen, and whether one is on its way.
+let photoFor = null, adding = false;
+/// The phone asks where from: its camera, its pictures or its files. It does so only in the click itself.
+function choosePhoto() {
+  if (!open || !link.live || adding) return;
+  photoFor = open;
+  file.value = "";
+  file.click();
+}
+for (const it of [photo, $("write-photo")]) it.addEventListener("click", choosePhoto);
+file.addEventListener("change", () => { if (file.files[0] && photoFor) addPhoto(photoFor, file.files[0]); });
+/// Whether a picture was pasted. Text that comes with one is what was meant.
+function pastes(event) {
+  const from = event.clipboardData, it = from && [...from.files].find(it => it.type.startsWith("image/"));
+  if (!it || !open || from.getData("text/plain")) return false;
+  event.preventDefault();
+  addPhoto(open, it);
+  return true;
+}
+$("draft").addEventListener("paste", pastes);
+
+/// What was copied on this device, by a button: to hold a finger on the field is hard to hit, and iOS offers no picture there. The
+/// phone asks for itself whether the page may have it, and only in the click.
+let pasting = false;
+async function paste() {
+  const v = open;
+  if (!v || pasting || adding) return;
+  const none = text => { if (v === open) note(v, { text, bad: true }); };
+  if (!navigator.clipboard || !navigator.clipboard.read) return none(t("This browser has no button for that. Hold a finger on the field to paste.", "이 브라우저에서는 단추로 붙여넣을 수 없습니다. 쓰는 칸을 길게 눌러 붙여넣으세요."));
+  pasting = true;
+  let text = "", picture = null, refused = null;
+  try {
+    for (const it of await navigator.clipboard.read()) {
+      const kind = it.types.find(it => it.startsWith("image/"));
+      // Text that comes with a picture is what was meant.
+      if (it.types.includes("text/plain")) text ||= await (await it.getType("text/plain")).text();
+      if (kind) picture ||= await it.getType(kind);
+    }
+  } catch (error) { refused = error; }
+  pasting = false;
+  if (!refused && v === open) closePad();
+  drawFoot();
+  if (text.trim()) typeIn(v, text.replace(/\r\n?/g, "\n"));
+  else if (picture) await addPhoto(v, await lighter(picture));
+  // Who presses beside the phone's own question has only changed their mind.
+  else if (!refused) none(t("Nothing to paste: neither text nor a picture was copied.", "붙여넣을 것이 없습니다. 복사한 글이나 그림이 없습니다."));
+  else if (refused.name !== "NotAllowedError") none(t("It couldn't be read. Hold a finger on the field to paste.", "읽지 못했습니다. 쓰는 칸을 길게 눌러 붙여넣으세요."));
+  foldAway();
+}
+for (const id of ["paste", "write-paste"]) $(id).addEventListener("click", paste);
+/// A copied photo comes as a PNG, many times as large as the photo was. The Mac would make it smaller too, but only once it is there.
+async function lighter(it) {
+  if (it.size < 6 << 20) return it;
+  try {
+    const all = await createImageBitmap(it), by = Math.min(1, 3072 / Math.max(all.width, all.height)), on = make("canvas");
+    on.width = Math.round(all.width * by);
+    on.height = Math.round(all.height * by);
+    on.getContext("2d").drawImage(all, 0, 0, on.width, on.height);
+    all.close();
+    return await new Promise(done => on.toBlob(small => done(small && small.size < it.size ? small : it), "image/jpeg", .88));
+  } catch { return it; }
+}
+function typeIn(v, text) {
+  if (v !== open) return setDraft(v, (store.get("draft." + v.id) || "") + text);
+  if (straight && !question()) {
+    if (text.length > 500 || text.includes("\n")) return asOnePiece(v, text);
+    flush();
+    return push(v, [{ text }]);
+  }
+  const [from, to] = [draft.selectionStart, draft.selectionEnd], at = from + text.length;
+  setDraft(v, draft.value.slice(0, from) + text + draft.value.slice(to));
+  draft.setSelectionRange(at, at);
+  if (!$("write").hidden) return;
+  note(v, { text: t("What you pasted is in your text. Nothing was sent yet.", "붙여넣은 글을 쓰는 칸에 넣었습니다. 아직 보내지 않았습니다."), act: t("Go on writing", "이어 쓰기"), run: () => { note(v, null); goWrite(); } });
+}
+
+async function addPhoto(from, it) {
+  if (adding) return;
+  // One may have left the session meanwhile and come back.
+  const here = () => open && open.id === from.id ? open : from;
+  const large = { text: t("The picture is too large: 32 MB at most.", "사진이 너무 큽니다. 32MB까지입니다."), bad: true };
+  if (it.size > MOST_FILE) return note(here(), large);
+  adding = true;
+  drawFoot();
+  const coming = { text: t("The picture is on its way to the Mac.", "사진을 Mac으로 옮기는 중입니다.") };
+  const slow = setTimeout(() => note(here(), coming), 600);
+  let path = "", failed = null;
+  try { path = (await ask("POST", "/api/upload", it, 200000)).body.path; } catch (error) { failed = error; }
+  clearTimeout(slow);
+  adding = false;
+  if (here().note === coming) here().note = null;
+  drawFoot();
+  if (failed) {
+    // It changed nothing that one could see, so once more does no harm.
+    const again = failed.body.error === "not_a_picture" ? {} : { act: t("Try again", "다시"), run: () => { note(here(), null); addPhoto(here(), it); } };
+    const said = failed.status ? why(failed) : t("No answer from the Mac.", "Mac에서 답이 없습니다.");
+    return note(here(), failed.status === 413 ? large : { text: t("The picture wasn't added. ", "사진을 넣지 못했습니다. ") + said, bad: true, ...again });
+  }
+  // What is being sent is cleared when it has arrived, and this isn't a part of it.
+  while (here().sending) await new Promise(done => setTimeout(done, 100));
+  put(here(), path);
+}
+
+/// Puts a path where one writes: where the caret was, or directly into the program if one types there.
+function put(v, path) {
+  if (v === open && straight && !question()) { flush(); push(v, [{ text: path + " " }]); return; }
+  const isHere = v === open, text = isHere ? draft.value : store.get("draft." + v.id) || "";
+  const [from, to] = isHere ? [draft.selectionStart, draft.selectionEnd] : [text.length, text.length];
+  const before = text.slice(0, from), begun = before + (/\S$/.test(before) ? " " : "") + path + " ";
+  setDraft(v, begun + text.slice(to).replace(/^ /, ""));
+  if (isHere) draft.setSelectionRange(begun.length, begun.length);
+  const isSeen = isHere && !$("write").hidden;
+  const done = { text: t("The picture is on the Mac, and its path is in your text. Nothing was sent yet.", "사진을 Mac에 두고 경로를 쓰는 글에 넣었습니다. 아직 보내지 않았습니다."),
+    ...isSeen ? {} : { act: t("Go on writing", "이어 쓰기"), run: () => { note(v, null); goWrite(); } } };
+  note(v, done);
+  setTimeout(() => { if (v.note === done) note(v, null); }, 8000);
 }
 
 // ---- A new session
@@ -2238,45 +2405,37 @@ $("push-act").addEventListener("click", () => {
 // A notice was pressed while the page was there.
 if (navigator.serviceWorker) navigator.serviceWorker.addEventListener("message", event => { if (event.data === "next") go("#/next"); });
 
-// ---- The keyboard: iOS lays it over the page and only tells `visualViewport`.
+// ---- The keyboard: iOS lays it over the page, and moves the page up until the field that has the caret is above it.
+//
+// The page stays as high as it is, and the field where one writes is at its end. So it is iOS that keeps that field above the keyboard,
+// whatever `visualViewport` says: that tells late, or with the height from before (WebKit 254861, 218983, 265578). Its figures only
+// say how much of the page is out of sight, for what is read, and for forms, whose buttons are below their fields.
 
-let roomWas = "";
-function room(event) {
+let roomWas = "", fingers = 0;
+const writesNow = () => !!document.activeElement && document.activeElement.matches("input, textarea");
+function room() {
   const seen = window.visualViewport;
   if (!seen) return;
-  // Magnified, less of the page is seen, but no more of it is covered.
-  const scale = seen.scale > 1.01 ? seen.scale : 1, height = Math.round(seen.height * scale * 100) / 100, top = scale > 1 ? 0 : seen.offsetTop;
-  const is = height + " " + top;
-  if (is === roomWas && !event) return;
-  roomWas = is;
-  const style = document.documentElement.style;
-  style.setProperty("--height", height + "px");
-  style.setProperty("--top", top + "px");
-  document.body.classList.toggle("typing", document.documentElement.clientHeight - height > 120);
+  // Magnified, less of the page is seen, but no more of it is covered. Without a field there is no keyboard, whatever is said.
+  const scale = seen.scale > 1.01 ? seen.scale : 1, all = document.documentElement.clientHeight, covered = all - seen.height * scale, is = covered > 120 && writesNow();
+  const over = is && scale === 1 ? Math.min(covered, Math.max(0, seen.offsetTop)) : 0, now = Math.round(over) + " " + Math.round(is ? covered - over : 0);
+  // iOS may leave the page moved up when its keyboard went while another app was in front (WebKit 297779). It is put right, but not
+  // under a finger: iOS takes back a press or a drag when the page moves by itself.
+  if (covered <= 120 && scale === 1 && !fingers && (scrollY || seen.offsetTop)) scrollTo(0, 0);
+  if (now === roomWas) return;
+  roomWas = now;
+  const [above, below] = now.split(" ");
+  document.documentElement.style.setProperty("--over", above + "px");
+  document.documentElement.style.setProperty("--under", below + "px");
+  document.body.classList.toggle("typing", is);
   if (open && stuck) toEnd();
-  // In a form the field may be further down than what is left of the screen.
-  const field = document.activeElement;
-  if (event && event.type === "resize" && field && field.matches("#pair-form input")) field.scrollIntoView({ block: "center" });
-}
-
-/// iOS tells of its keyboard once, sometimes with the numbers from before it had moved, and after a while in the background not at
-/// all. So they are read again until it has come to rest, and now and then for as long as somebody writes.
-let roomLook = 0;
-function roomSoon() {
-  clearTimeout(roomLook);
-  const from = Date.now();
-  const look = () => {
-    room();
-    const writes = document.activeElement && document.activeElement.matches("input, textarea");
-    const wait = Date.now() - from < 1500 ? 100 : writes && !document.hidden ? 700 : 0;
-    if (wait) roomLook = setTimeout(look, wait);
-  };
-  look();
 }
 if (window.visualViewport) {
-  for (const event of ["resize", "scroll"]) visualViewport.addEventListener(event, it => { room(it); roomSoon(); });
-  for (const event of ["focusin", "focusout", "visibilitychange"]) document.addEventListener(event, roomSoon);
-  for (const event of ["pageshow", "orientationchange"]) window.addEventListener(event, roomSoon);
+  for (const event of ["resize", "scroll"]) visualViewport.addEventListener(event, room);
+  // The next field has the focus only after the one before has lost it.
+  for (const event of ["focusin", "focusout", "visibilitychange"]) document.addEventListener(event, () => setTimeout(room, 0));
+  addEventListener("pageshow", room);
+  for (const event of ["touchstart", "touchend", "touchcancel"]) addEventListener(event, ({ touches }) => { fingers = touches.length; if (!fingers) setTimeout(room, 50); }, { passive: true, capture: true });
 }
 
 /// The bar of the phone above the page is as what is below it.

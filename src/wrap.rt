@@ -1,0 +1,356 @@
+//! Loose ends: the sessions that ended or that nothing has happened in for a day, one at a time, each with what the person asked for,
+//! what came of it, and whether its worktree has anything to lose. They close it, go on in it, or leave it. `docs/DESIGN.md`,
+//! "벌여 놓은 일".
+//!
+//! Only the person opens it. It takes what there is when it opens ([`crate::list::List::loose`]) and ends after the last one. How many
+//! are left is all that it counts. Nothing is written down: one that was left is there the next time.
+//!
+//! What is on the card is that of `hover.rt`, read in the same way. `UI` is never locked across a call to AppKit.
+
+use crate::hover::{self, Drawing, Known, Read};
+use crate::mac::objc::*;
+use crate::sidebar::{self, Choice};
+use crate::theme::{self, APART, BUTTON, EDGE, FLOAT, Face, From, HAIR, NEAR, Piece, Role, TALL};
+use crate::words::tr;
+use crate::worktree::{self, Verdict};
+use crate::{list, say, tidy};
+use std::lang::rust::native::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// What closing would do to the folder.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+enum Folder {
+    /// It is still being looked at.
+    Unknown,
+    /// The worktree can go too.
+    Goes,
+    /// The worktree stays, for these reasons.
+    Stays(String),
+    /// It is no worktree of battle's, and stays.
+    Own,
+}
+
+#[derive(Clone, Drop)]
+struct One { known: Known, read: Read, folder: Folder, has_ended: bool }
+
+#[derive(Drop)]
+struct Ui {
+    window: usize, above: usize, body: usize,
+    /// Close, go on, leave.
+    buttons: [usize; 3],
+    go: fn(&str),
+    /// Those after this one.
+    rest: Vec<String>,
+    one: Option<One>,
+    /// Which one an answer is for.
+    turn: u64,
+    told: Vec<(u64, Told)>,
+}
+
+#[derive(Drop)]
+enum Told { Read(Read), Folder(Folder) }
+
+static UI: Mutex<Option<Ui>> = Mutex::new(None);
+static HELPER: AtomicUsize = AtomicUsize::new(0);
+
+/// `f` must not call AppKit.
+fn with<R>(f: impl FnOnce(&mut Ui) -> R + Drop) -> Option<R> { UI.lock().as_mut().map(f) }
+
+unsafe extern "C" {
+    #[link_name = "objc_msgSend"]
+    fn new_button(to: Id, sel: Sel, title: Id, target: Id, action: Sel) -> Id;
+    /// `addObserver:selector:name:object:`.
+    #[link_name = "objc_msgSend"]
+    fn observe(to: Id, sel: Sel, who: Id, what: Sel, name: Id, of: Id);
+}
+
+/// The panel, while it is open.
+pub fn panel() -> Option<Id> { with(|ui| ui.window as Id) }
+
+fn title() -> &'static str { tr("Loose ends", "벌여 놓은 일") }
+
+/// Opens over `window` with these sessions, and has `go` called with one that the person goes on in.
+pub fn open(window: Id, ids: Vec<String>, go: fn(&str)) {
+    if panel().is_some() { return close(); }
+    // SAFETY: calls as AppKit's headers have them, on the main thread.
+    unsafe {
+        if !send(window, sel("attachedSheet\0")).is_null() { return; }
+        let helper = helper();
+        let room = rect_of_rect(window, sel("convertRectToScreen:\0"), get_rect(send(window, sel("contentView\0")), sel("frame\0")));
+        // It has one size, or its buttons would be elsewhere with each session.
+        let (w, h) = (theme::wrap_wide().min(room.size.w - EDGE * 2.0).round(), theme::wrap_tall().min(room.size.h - EDGE * 2.0).round());
+        let area = rect((room.origin.x + (room.size.w - w) / 2.0).round(), (room.origin.y + (room.size.h - h) / 2.0).round(), w, h);
+        let panel = new_window(send(class("BattleWrapPanel\0"), sel("alloc\0")), sel("initWithContentRect:styleMask:backing:defer:\0"), area, 0, 2, false);
+        for off in ["setReleasedWhenClosed:\0", "setHidesOnDeactivate:\0", "setOpaque:\0"] { send_flag(panel, sel(off), false); }
+        theme::clear(panel);
+        send_flag(panel, sel("setHasShadow:\0"), true);
+        send_int(panel, sel("setAnimationBehavior:\0"), 2);
+        send_int(panel, sel("setCollectionBehavior:\0"), 1 << 8);
+        send_id(panel, sel("setAppearance:\0"), send(window, sel("appearance\0")));
+        let body = send(send_rect(send(class("BattleWrapBody\0"), sel("alloc\0")), sel("initWithFrame:\0"), rect(0.0, 0.0, w, h)), sel("autorelease\0"));
+        send_flag(body, sel("setAccessibilityElement:\0"), true);
+        send_id(body, sel("setAccessibilityRole:\0"), string("AXGroup"));
+        send_id(panel, sel("setContentView:\0"), body);
+        let buttons = ["battleClose:\0", "battleGoOn:\0", "battleLeave:\0"].map(|action| {
+            let it = new_button(class("NSButton\0"), sel("buttonWithTitle:target:action:\0"), string(""), helper, sel(action));
+            send_id(body, sel("addSubview:\0"), it);
+            it as usize
+        });
+        // Return never ends anything.
+        send_id(buttons[2] as Id, sel("setKeyEquivalent:\0"), string("\r"));
+        *UI.lock() = Some(Ui { window: panel as usize, above: window as usize, body: body as usize, buttons, go, rest: ids, one: None, turn: 0, told: Vec::new() });
+        next();
+        send_ids(window, sel("addChildWindow:ordered:\0"), panel, 1 as Id);
+        send_id(panel, sel("makeKeyAndOrderFront:\0"), NIL);
+        observe(send(class("NSNotificationCenter\0"), sel("defaultCenter\0")), sel("addObserver:selector:name:object:\0"), helper, sel("battleElsewhere:\0"),
+            string("NSWindowDidBecomeKeyNotification"), window);
+    }
+}
+
+/// The next of them that is still there. After the last it is over.
+fn next() {
+    let was_open = with(|ui| ui.one.is_some()) == Some(true);
+    loop {
+        let Some(id) = with(|ui| if ui.rest.is_empty() { None } else { Some(ui.rest.remove(0)) }).flatten() else {
+            // Without any it says so, and doesn't just stay away.
+            if was_open { close(); } else { show(); }
+            return;
+        };
+        let Some(known) = sidebar::known(&id) else { continue };
+        let Some(turn) = with(|ui| {
+            ui.turn += 1;
+            ui.one = Some(One { known: known.clone(), read: Read::none(), folder: Folder::Unknown, has_ended: sidebar::has_ended(&known.id) });
+            ui.turn
+        }) else { return };
+        show();
+        let folder = known.folder.clone();
+        std::thread::spawn(move || tell(turn, Told::Folder(look(&folder))));
+        hover::read_for(known, move |read| tell(turn, Told::Read(read)));
+        return;
+    }
+}
+
+/// What would become of the folder. Not on the main thread.
+fn look(folder: &str) -> Folder {
+    if !list::place(folder).linked { return Folder::Own; }
+    match worktree::check(folder) {
+        Ok(Verdict::Safe) => Folder::Goes,
+        Ok(Verdict::Keep(why)) => Folder::Stays(why.join(" · ").replace('\n', " ")),
+        Ok(Verdict::NotOurs) => Folder::Own,
+        Err(why) => Folder::Stays(why.replace('\n', " ")),
+    }
+}
+
+fn tell(turn: u64, what: Told) {
+    with(|ui| ui.told.push((turn, what)));
+    let to = HELPER.load(Ordering::Acquire);
+    if to != 0 { later(to as Id, "battleTold:\0"); }
+}
+
+extern "C" fn was_told(_: Id, _: Sel, _: Id) {
+    let is_new = with(|ui| {
+        let turn = ui.turn;
+        let mut is_new = false;
+        for (of, what) in std::mem::take(&mut ui.told) {
+            let Some(one) = ui.one.as_mut().filter(|_| of == turn) else { continue };
+            is_new = true;
+            match what { Told::Read(read) => one.read = read, Told::Folder(folder) => one.folder = folder }
+        }
+        is_new
+    });
+    if is_new == Some(true) { show(); }
+}
+
+/// The words of the button that closes it.
+fn close_words(one: &One) -> &'static str {
+    match (&one.folder, one.has_ended) {
+        (Folder::Goes, _) => tr("Close, with its worktree…", "닫기 (worktree까지)…"),
+        _ => tr("Close", "닫기"),
+    }
+}
+
+/// What closing does, before it is done.
+fn what_happens(one: &One) -> String {
+    let (program, ends) = (&one.known.program, !one.has_ended);
+    let end = if ends { say!(("Closing ends {program}. ", "닫으면 {program}을(를) 끝냅니다. ")) } else { String::new() };
+    end + &match &one.folder {
+        Folder::Unknown => tr("Looking at the folder…", "폴더를 살펴보는 중…").to_owned(),
+        Folder::Goes => tr("The worktree has nothing to lose and can go too.", "worktree는 잃을 것이 없어서 함께 지울 수 있습니다.").to_owned(),
+        Folder::Stays(why) => say!(("The worktree stays: {why}", "worktree는 남깁니다: {why}")),
+        Folder::Own => tr("The folder stays as it is.", "폴더는 그대로 둡니다.").to_owned(),
+    }
+}
+
+/// Puts what is known now on the panel.
+fn show() {
+    let Some((window, body, buttons, one)) = with(|ui| (ui.window as Id, ui.body as Id, ui.buttons, ui.one.clone())) else { return };
+    // SAFETY: the panel's own views, on the main thread.
+    unsafe {
+        let Size { w, .. } = get_rect(body, sel("frame\0")).size;
+        let [shut, go, leave] = buttons.map(|it| it as Id);
+        let words = match &one { Some(one) => close_words(one), None => "" };
+        send_id(shut, sel("setTitle:\0"), string(words));
+        send_flag(shut, sel("setHidden:\0"), one.is_none());
+        send_flag(go, sel("setHidden:\0"), one.is_none());
+        send_flag(shut, sel("setEnabled:\0"), one.as_ref().is_some_and(|it| it.folder != Folder::Unknown));
+        send_id(go, sel("setTitle:\0"), string(tr("Continue", "이어 가기")));
+        send_id(leave, sel("setTitle:\0"), string(if one.is_some() { tr("Leave as it is", "그대로 두기") } else { tr("Done", "확인") }));
+        // The body counts from the top.
+        let high = get_rect(body, sel("frame\0")).size.h;
+        let y = high - EDGE - BUTTON;
+        let wide = |it: Id| { send(it, sel("sizeToFit\0")); get_rect(it, sel("frame\0")).size.w.ceil() };
+        let (close_wide, go_wide, leave_wide) = (wide(shut), wide(go), wide(leave));
+        send_rect(shut, sel("setFrame:\0"), rect(EDGE - HAIR, y, close_wide, BUTTON));
+        send_rect(leave, sel("setFrame:\0"), rect(w - EDGE - leave_wide, y, leave_wide, BUTTON));
+        send_rect(go, sel("setFrame:\0"), rect(w - EDGE - leave_wide - NEAR - go_wide, y, go_wide, BUTTON));
+        send_id(window, sel("setTitle:\0"), string(title()));
+        send_id(body, sel("setAccessibilityLabel:\0"), string(&words_of(w)));
+        send_flag(body, sel("setNeedsDisplay:\0"), true);
+    }
+}
+
+fn left() -> String {
+    match with(|ui| ui.rest.len()).unwrap_or(0) {
+        0 => tr("the last one", "마지막").to_owned(),
+        n => say!(("{n} more", "{n}개 더")),
+    }
+}
+
+fn nothing() -> &'static str { tr("No session has ended or rested for a day.", "끝났거나 하루 넘게 쉰 세션이 없습니다.") }
+
+fn drawing(one: &One, w: f64) -> Drawing { hover::drawing(&one.known, &one.read, w, tidy::now()) }
+
+fn words_of(w: f64) -> String {
+    match with(|ui| ui.one.clone()).flatten() {
+        Some(one) => format!("{}, {}\n{}\n{}", title(), left(), drawing(&one, w).words(), what_happens(&one)),
+        None => format!("{}\n{}", title(), nothing()),
+    }
+}
+
+/// All that can be read on it. For tests.
+pub fn words() -> String { words_of(theme::wrap_wide()) }
+
+/// For when the language has changed: all of it is read anew, as the reasons are in the old one.
+pub fn speak() {
+    let Some(id) = with(|ui| ui.one.take().map(|it| it.known.id.clone())) else { return };
+    match id { Some(id) => { with(|ui| ui.rest.insert(0, id)); next(); } None => show() }
+}
+
+extern "C" fn draw(view: Id, _: Sel, _: Rect) {
+    let Some(one) = with(|ui| ui.one.clone()) else { return };
+    // SAFETY: our view, while AppKit draws it.
+    let (area, pixel) = unsafe { (get_rect(view, sel("bounds\0")), theme::pixel(send(view, sel("window\0")))) };
+    let w = area.size.w;
+    theme::fill(Role::Raised, area, FLOAT);
+    theme::outline(Role::Line, area, FLOAT, pixel);
+    theme::fill(Role::Line, rect(pixel, TALL - pixel, w - pixel * 2.0, pixel), 0.0);
+    let base = theme::base(0.0, TALL, Face::Strong);
+    theme::write(&Piece::plain(title()), Face::Strong, Role::Name, From::Left, EDGE, base, w / 2.0);
+    let Some(one) = one else {
+        theme::write(&Piece::plain(nothing()), Face::Name, Role::Quiet, From::Left, EDGE, theme::base(TALL + APART, TALL, Face::Name), w - EDGE * 2.0);
+        return;
+    };
+    theme::write(&Piece::plain(&left()), Face::Small, Role::Quiet, From::Right, w - EDGE, base, w / 2.0);
+    // Right above the button that does it.
+    let line = Face::Small.line() + HAIR;
+    let rows = hover::rows(&what_happens(&one), Face::Small, w - EDGE * 2.0, 2);
+    let foot = area.size.h - EDGE - BUTTON - APART - line * 2.0;
+    for (at, row) in rows.iter().enumerate() {
+        theme::write(&Piece::plain(row), Face::Small, Role::Name, From::Left, EDGE, theme::base(foot + line * at as f64, line, Face::Small), w - EDGE * 2.0);
+    }
+    drawing(&one, w).draw(TALL, foot - APART);
+}
+
+/// Closes the panel. The sessions are as they were.
+pub fn close() {
+    let Some(ui) = UI.lock().take() else { return };
+    // SAFETY: the panel leaves its window before it is let go, with the pool of the event under way.
+    unsafe {
+        let (above, panel) = (ui.above as Id, ui.window as Id);
+        send_ids3(send(class("NSNotificationCenter\0"), sel("defaultCenter\0")), sel("removeObserver:name:object:\0"), helper(), NIL, NIL);
+        send_id(above, sel("removeChildWindow:\0"), panel);
+        send_id(panel, sel("orderOut:\0"), NIL);
+        send(above, sel("makeKeyWindow\0"));
+        send(panel, sel("autorelease\0"));
+    }
+}
+
+extern "C" fn pressed_close(_: Id, _: Sel, _: Id) {
+    let Some(one) = with(|ui| ui.one.clone()).flatten() else { return };
+    let is_done = match one.folder {
+        Folder::Unknown => false,
+        // The same question as in the list.
+        Folder::Goes => sidebar::close(&one.known.id, Choice::Finish, true),
+        // What happens is said right above the button.
+        Folder::Stays(_) | Folder::Own => sidebar::close(&one.known.id, Choice::KeepFolder, false),
+    };
+    if is_done { next(); }
+}
+extern "C" fn pressed_go(_: Id, _: Sel, _: Id) {
+    let Some((id, go)) = with(|ui| Some((ui.one.as_ref()?.known.id.clone(), ui.go))).flatten() else { return };
+    close();
+    go(&id);
+}
+extern "C" fn pressed_leave(_: Id, _: Sel, _: Id) { if with(|ui| ui.one.is_some()) == Some(true) { next(); } else { close(); } }
+extern "C" fn elsewhere(_: Id, _: Sel, _: Id) {
+    // The question whether a worktree may go gives the keys back to whoever had them, and that can be the window.
+    // SAFETY: the app, on the main thread.
+    let is_asked = unsafe { !send(send(class("NSApplication\0"), sel("sharedApplication\0")), sel("modalWindow\0")).is_null() };
+    if !is_asked { close(); }
+}
+extern "C" fn cancelled(_: Id, _: Sel, _: Id) { close(); }
+extern "C" fn yes(_: Id, _: Sel) -> bool { true }
+
+#[repr(C)]
+#[derive(Drop)]
+struct Super { object: Id, class: Id }
+
+unsafe extern "C" {
+    #[link_name = "objc_msgSendSuper"]
+    fn super_flag(to: *const Super, sel: Sel, a: Id) -> bool;
+    #[link_name = "objc_msgSend"]
+    fn get_code(to: Id, sel: Sel) -> u16;
+}
+
+/// The menu is that of the window behind, whose keys would do something that can't be seen.
+extern "C" fn key_equivalent(panel: Id, me: Sel, event: Id) -> bool {
+    // SAFETY: a key event; what isn't ours goes on to NSPanel's own method.
+    unsafe {
+        if get_int(event, sel("modifierFlags\0")) & (1 << 20) != 0 {
+            match get_code(event, sel("keyCode\0")) {
+                // W closes it, H and Q are the app's.
+                13 => { close(); return true; }
+                4 | 12 => return false,
+                _ => return true,
+            }
+        }
+        super_flag(&Super { object: panel, class: class("NSPanel\0") }, me, event)
+    }
+}
+
+fn helper() -> Id {
+    let before = HELPER.load(Ordering::Acquire);
+    if before != 0 { return before as Id; }
+    // SAFETY: each function has the shape that AppKit's headers give the method.
+    unsafe {
+        let it = subclass("NSObject\0", "BattleWrap\0");
+        let mut ok = true;
+        for (name, f) in [("battleClose:\0", pressed_close as extern "C" fn(Id, Sel, Id)), ("battleGoOn:\0", pressed_go), ("battleLeave:\0", pressed_leave), ("battleTold:\0", was_told), ("battleElsewhere:\0", elsewhere)] {
+            ok &= add_one(it, sel(name), f, types::ONE.as_ptr());
+        }
+        objc_registerClassPair(it);
+        let panel = subclass("NSPanel\0", "BattleWrapPanel\0");
+        ok &= add_flag(panel, sel("canBecomeKeyWindow\0"), yes, types::FLAG.as_ptr());
+        ok &= add_one(panel, sel("cancelOperation:\0"), cancelled, types::ONE.as_ptr());
+        ok &= add_flag_one(panel, sel("performKeyEquivalent:\0"), key_equivalent, types::FLAG_ONE.as_ptr());
+        objc_registerClassPair(panel);
+        let body = subclass("NSView\0", "BattleWrapBody\0");
+        ok &= add_flag(body, sel("isFlipped\0"), yes, types::FLAG.as_ptr());
+        ok &= add_draw(body, sel("drawRect:\0"), draw, types::DRAW.as_ptr());
+        objc_registerClassPair(body);
+        assert!(ok, "a method was not added");
+        let made = send(send(it, sel("alloc\0")), sel("init\0"));
+        HELPER.store(made as usize, Ordering::Release);
+        made
+    }
+}

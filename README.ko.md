@@ -15,7 +15,7 @@
 brew install --cask midagedev/tap/battle
 ```
 
-**[Mac용 내려받기](https://github.com/midagedev/battle/releases/download/v0.1.0/battle-0.1.0-arm64.dmg)** · Apple silicon, macOS 15 이상 · [English](README.md)
+**[Mac용 내려받기](https://github.com/midagedev/battle/releases/download/v0.1.1/battle-0.1.1-arm64.dmg)** · Apple silicon, macOS 15 이상 · [English](README.md)
 
 ### Orca를 쓰고 있다면, Orca 세션에 이렇게 말하세요
 
@@ -42,7 +42,7 @@ battle이 없으면 먼저 설치해 줘. 그다음 Orca에 열려 있는 것을
 - **창을 닫아도, 앱을 꺼도, 새 판으로 바꿔도** 에이전트는 계속 돕니다.
 - **폰에서 답합니다.** 같은 터미널을, 내 Tailscale 안에서 엽니다.
 - **쓰던 에이전트 그대로.** Claude Code, Codex, 터미널에서 도는 무엇이든 제 화면으로 돕니다.
-- **작고 조용합니다.** 8.7MB. 웹뷰도, 텔레메트리도, 계정도 없습니다.
+- **작고 조용합니다.** 9.3MB. 웹뷰도, 텔레메트리도, 계정도 없습니다.
 
 ## 산만한 사람에게 맞춰
 
@@ -123,7 +123,7 @@ battle이 없으면 먼저 설치해 줘. 그다음 Orca에 열려 있는 것을
 잰 값이고, 앱마다 하는 일이 다릅니다. 잰 방법과 다른 앱들, battle에 불리한 점은 [docs/COMPARE.md](docs/COMPARE.md)에 있습니다. 거기의
 battle은 릴리스 조금 전의 판이고, 릴리스한 판은 담은 것이 더 많은 [자체 시험](docs/SIZE.md)에서 146MB입니다.
 
-앱은 디스크에서 8.7MB, 내려받을 때 3.4MB입니다. AppKit과 CoreText로 그리고, 웹뷰도 외부 패키지도 없습니다. 터미널 엔진은
+앱은 디스크에서 9.3MB, 내려받을 때 3.6MB입니다. AppKit과 CoreText로 그리고, 웹뷰도 외부 패키지도 없습니다. 터미널 엔진은
 [여울](https://github.com/midagedev/yeoul), 세션을 쥐는 것은 [타래](https://github.com/midagedev/tarae)입니다.
 
 ## 설치
@@ -132,7 +132,7 @@ battle은 릴리스 조금 전의 판이고, 릴리스한 판은 담은 것이 �
 brew install --cask midagedev/tap/battle
 ```
 
-[디스크 이미지를 받아](<https://github.com/midagedev/battle/releases/download/v0.1.0/battle-0.1.0-arm64.dmg>) battle을 응용 프로그램 폴더로 끌어 옮긴 뒤 거기서 열어도 됩니다. 서명하고 Apple의 공증을 거친 앱입니다.
+[디스크 이미지를 받아](<https://github.com/midagedev/battle/releases/download/v0.1.1/battle-0.1.1-arm64.dmg>) battle을 응용 프로그램 폴더로 끌어 옮긴 뒤 거기서 열어도 됩니다. 서명하고 Apple의 공증을 거친 앱입니다.
 [직접 빌드](CONTRIBUTING.md#build)할 수도 있습니다.
 
 Apple silicon Mac과 macOS 15 이상이 필요합니다. **지금까지 써 본 것은 macOS 27뿐입니다.** Claude Code는
@@ -162,7 +162,7 @@ Apple silicon Mac과 macOS 15 이상이 필요합니다. **지금까지 써 본 
 터미널의 링크는 클릭하면 열립니다. <kbd>⇧⌘T</kbd>에는 끝난 세션이 있습니다. <kbd>⇧⌘L</kbd>은 *리드*를 엽니다. 다른 세션에 일을 나눠 주고 흐름을
 기억하는 `claude` 세션입니다. 처음에는 없어도 됩니다.
 
-설정은 나도, 앱도, 에이전트도 고칠 수 있는 글 파일입니다: `battle config`, `battle theme`.
+설정은 <kbd>⌘,</kbd>에 있습니다. 글 파일이라 에이전트도 `battle config`와 `battle theme`으로 고칠 수 있고, 무엇을 고쳤는지 설정 화면이 말합니다.
 Ghostty의 테마도 읽습니다.
 
 ## 함께 일하는 에이전트
@@ -178,9 +178,8 @@ Ghostty의 테마도 읽습니다.
 에이전트는 다른 곳에서와 똑같이 묻습니다. battle은 대신 답하지 않고, 시키지 않으면 물음을 건너뛰는 플래그를 붙이지 않습니다.
 다만 터미널은 울타리가 아닙니다. 그 안의 프로그램은 내가 할 수 있는 일을 다 할 수 있습니다.
 
-**풀 액세스**는 직접 켜기 전에는 꺼져 있습니다. 세션 하나는 *바꾸기…* 에서, 새 세션 모두는
-battle 밖의 터미널에서 `/Applications/battle.app/Contents/MacOS/battle config session.full-access on`으로 켭니다. battle 안에서는
-에이전트가 쳤을 수도 있어서 거절합니다. 켜면 battle이 에이전트를 그 에이전트의 "묻지 않기" 플래그와 함께 띄웁니다.
+**풀 액세스**는 직접 켜기 전에는 꺼져 있습니다. 세션 하나는 *바꾸기…* 에서, 새 세션 모두는 설정(<kbd>⌘,</kbd>)에서 켭니다.
+에이전트가 세션 안에서 `battle config session.full-access on`을 치면 거절합니다. 켜면 battle이 에이전트를 그 에이전트의 "묻지 않기" 플래그와 함께 띄웁니다.
 에이전트는 **먼저 묻지 않고** 명령을 돌리고, 파일을 고치고 지우고, 네트워크를 씁니다. 내 권한 전부로 합니다. 실수도, 읽은 글에 적힌
 나쁜 지시도 곧바로 일이 됩니다.
 
@@ -196,12 +195,10 @@ battle 밖의 터미널에서 `/Applications/battle.app/Contents/MacOS/battle co
 ## 아직 안 되는 것
 
 - 갓 만든 앱입니다. 한 사람이 만들고 macOS 27.2인 Mac 한 대에서 써 봤습니다.
-- 폰에서 세션으로 그림을 보낼 수 없습니다.
-- 설정 창이 없습니다.
 - diff 보기, 파일 편집기, 브라우저가 없습니다. 원격 호스트도 더할 수 없습니다. 에이전트가 도는 Mac에서 씁니다.
 - Claude Code가 아닌 에이전트도 돌지만, 무엇을 하는지는 덜 압니다.
 - 앱은 영어와 한국어로 나옵니다. 문서는 대부분 한국어뿐입니다.
-- VoiceOver로는 써 보지 않았습니다.
+- VoiceOver로 일해 본 사람이 아직 없습니다. [아는 것](docs/ACCESS.md).
 
 ## 어떻게 만드나
 

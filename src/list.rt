@@ -12,6 +12,7 @@
 //! Nothing stays for ever: [`Shelf`] says what leaves the list by itself. That goes by what is so, and never by time alone
 //! for what the person hasn't seen or has to answer.
 
+use crate::later::{self, Later, Until};
 use crate::order::{Beside, Order};
 use std::path::{Path, PathBuf};
 
@@ -47,6 +48,8 @@ pub enum Need {
     Answer,
     /// It ended a turn, or failed, and nobody has looked since.
     Look,
+    /// It can't go on, but the person has put it off.
+    Later,
     Working,
     Resting,
     Exited,
@@ -71,11 +74,19 @@ pub struct Line {
     pub since: Option<u64>,
     /// Only while its need is an answer.
     pub ask: Option<Ask>,
+    /// Until when it is put off.
+    pub later: Option<Until>,
 }
 
 /// All that the list beside the terminal goes by.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
-pub struct Lines { pub all: Vec<Line>, pub lead: Option<Line>, pub shown: Option<String> }
+pub struct Lines {
+    pub all: Vec<Line>,
+    pub lead: Option<Line>,
+    pub shown: Option<String>,
+    /// What the person is at, as long as it has a turn that can end: the session on screen, and the one that they came from by the key.
+    pub busy: Vec<String>,
+}
 
 /// What a session waits for.
 #[derive(Clone, Copy, Debug)]
@@ -149,6 +160,9 @@ pub struct List {
     /// What sessions ask the person by a task, and those with a result of one that the person made and hasn't seen.
     asks: Vec<(String, String)>,
     results: Vec<String>,
+    /// What the person has put off, and which of these they have gone to since.
+    later: Vec<Later>,
+    visited: Vec<String>,
     /// There was an update, so whatever is new from now on has just begun.
     has_looked: bool,
     /// From the last time that the app ran, until the first update.
@@ -249,7 +263,9 @@ impl List {
             .map(|it| if it.been { Ask::Seen } else if self.calls.as_deref() == Some(&e.session.id) { Ask::Calls } else { Ask::New });
         let at = e.waits.map_or(e.since, |it| it.at);
         let is_known = e.is_known || at != e.since;
-        Line { need: self.need_of(&e.session, e.unseen), session: e.session.clone(), since: is_known.then_some(at), ask }
+        let need = self.need_of(&e.session, e.unseen);
+        let later = self.later.iter().find(|it| need == Need::Later && it.id == e.session.id).map(|it| it.until.clone());
+        Line { need, session: e.session.clone(), since: is_known.then_some(at), ask, later }
     }
 
     /// For the list beside the terminal.
@@ -258,8 +274,24 @@ impl List {
             all: self.in_order().into_iter().map(|e| self.line(e)).collect(),
             lead: self.entries.iter().find(|e| self.is_lead(&e.session.id)).map(|e| self.line(e)),
             shown: self.shown.clone(),
+            busy: self.shown().into_iter().chain(self.home()).filter(|id| self.get(id).is_some_and(|it| later::is_busy(it))).map(|id| id.to_owned()).collect(),
         }
     }
+
+    /// Every session, in no order.
+    pub fn all(&self) -> Vec<&Session> { self.entries.iter().map(|e| &e.session).collect() }
+
+    /// Those that are put off now.
+    pub fn later(&self) -> &[Later] { &self.later }
+
+    pub fn set_later(&mut self, later: Vec<Later>) {
+        if self.later == later { return; }
+        self.later = later;
+        self.count_waiting();
+    }
+
+    /// Those that were put off and that the person has gone to since the last call.
+    pub fn take_visited(&mut self) -> Vec<String> { std::mem::take(&mut self.visited) }
 
     /// Whether the person is away from the window. A turn that ends meanwhile is news even if it is on screen.
     pub fn set_away(&mut self, away: bool) {
@@ -299,6 +331,7 @@ impl List {
     fn need_of(&self, session: &Session, unseen: bool) -> Need {
         let need = need(session, unseen);
         if need == Need::Working { return need; }
+        if need == Need::Answer && self.later.iter().any(|it| it.id == session.id) { return Need::Later; }
         if self.asks.iter().any(|(id, _)| *id == session.id) { return Need::Answer; }
         if self.results.contains(&session.id) && self.watched() != Some(&session.id) { need.min(Need::Look) } else { need }
     }
@@ -338,6 +371,25 @@ impl List {
         if over(&e.session) { return Some(Shelf::Past); }
         let rests = need == Need::Resting && e.session.tasks == 0 && !self.kept.contains(&e.session.id);
         (rests && self.now >= e.since.max(e.left).saturating_add(DAY)).then_some(Shelf::Resting)
+    }
+
+    /// Those that the person may be done with, the longest untouched first: ended without having been looked at, ended with a worktree
+    /// that is still there, or as they are for a day. Not the one on screen, nor the lead, nor any that works, asks or is waited for.
+    pub fn loose(&self) -> Vec<String> {
+        let mut all: Vec<(u64, u64, &str)> = self.entries.iter().filter_map(|e| {
+            let (id, need, last) = (e.session.id.as_str(), self.need_of(&e.session, e.unseen), e.since.max(e.left));
+            if self.shown() == Some(id) || self.is_lead(id) || e.closed || self.kept.iter().any(|it| it == id) { return None; }
+            let is_old = e.session.tasks == 0 && self.now >= last.saturating_add(DAY);
+            let is_loose = match need {
+                Need::Answer | Need::Later | Need::Working => false,
+                Need::Look => over(&e.session) || is_old,
+                Need::Resting => is_old,
+                Need::Exited => place(&e.session.cwd).linked,
+            };
+            is_loose.then_some((last, age(id), id))
+        }).collect();
+        all.sort();
+        all.into_iter().map(|it| it.2.to_owned()).collect()
     }
 
     /// Those that are in the list no more, or only in its last line.
@@ -390,6 +442,11 @@ impl List {
     }
 
     pub fn show(&mut self, id: &str) {
+        // One that they put off while they were at it stays so until they come back to it.
+        if self.shown() != Some(id) && self.later.iter().any(|it| it.id == id) {
+            self.later.retain(|it| it.id != id);
+            self.visited.push(id.to_owned());
+        }
         let is_lead = self.is_lead(id);
         if is_lead && !self.at_lead { self.before = self.shown.clone(); }
         self.at_lead = is_lead;
@@ -707,7 +764,7 @@ mod tests {
     fn titles(all: &[Section]) -> Vec<(&str, Vec<&str>)> {
         all.iter().map(|s| (s.title.as_str(), s.rows.iter().map(|it| it.session.id.as_str()).collect())).collect()
     }
-    fn line(id: &str, state: &str, cwd: &str) -> Line { Line { need: Need::Resting, session: at(id, state, cwd), since: None, ask: None } }
+    fn line(id: &str, state: &str, cwd: &str) -> Line { Line { need: Need::Resting, session: at(id, state, cwd), since: None, ask: None, later: None } }
 
     #[test]
     fn sessions_are_by_folder_and_do_not_move_with_their_state() {
@@ -989,6 +1046,37 @@ mod tests {
     }
 
     #[test]
+    fn one_that_was_put_off_waits_no_more_until_its_time_or_until_the_person_goes_there() {
+        let mut list = List::default();
+        let all: Vec<Session> = some(4, &[2, 3]).into_iter().map(|it| Session { mark: Some(format!("m{}", it.id)), ..it }).collect();
+        list.update(all.clone());
+        list.show("1");
+        let off = |id: &str| vec![Later::new(all.iter().find(|it| it.id == id).unwrap(), Until::At(9)).unwrap()];
+        let before = calls(&list);
+        list.set_later(off("2"));
+        let line = |list: &List, id: &str| list.lines().all.iter().find(|it| it.session.id == id).unwrap().clone();
+        assert_eq!((line(&list, "2").need, line(&list, "2").ask, line(&list, "2").later.clone()), (Need::Later, None, Some(Until::At(9))));
+        // The next one calls instead, and the key goes there only.
+        assert_eq!((line(&list, "3").ask, list.next_waiting()), (Some(Ask::Calls), Some("3")));
+        assert!(list.shelved(Shelf::Resting).is_empty());
+        list.update(all.clone());
+        assert_eq!(line(&list, "2").need, Need::Later);
+        // Its time has come. It takes the call from nobody.
+        list.set_later(Vec::new());
+        assert_eq!((line(&list, "2").ask, line(&list, "3").ask), (Some(Ask::New), Some(Ask::Calls)));
+        assert!(list.take_visited().is_empty());
+        list.set_later(off("2"));
+        list.show("2");
+        assert_eq!((line(&list, "2").ask, list.take_visited().join(" ").as_str()), (Some(Ask::Seen), "2"));
+        // Put off while it is on screen: to come back to the window isn't to go there.
+        list.set_later(off("2"));
+        list.set_away(true);
+        list.set_away(false);
+        assert_eq!((line(&list, "2").need, list.take_visited().len()), (Need::Later, 0));
+        assert!(!before.is_empty());
+    }
+
+    #[test]
     fn of_forty_one_calls() {
         let mut list = List::default();
         let all: Vec<usize> = (1..=40).collect();
@@ -1177,6 +1265,27 @@ mod tests {
         // It can still be found and shown.
         list.show("2");
         assert!(shelf(&list, "2").is_none() && list.ordered().len() == 5);
+    }
+
+    #[test]
+    fn loose_ends_are_those_that_ended_or_rest_for_a_day() {
+        let mut list = List::default();
+        list.set_facts(1_000, Vec::new());
+        list.update(["1", "2", "3", "4", "5", "6"].into_iter().map(|id| session(id, "working")).collect());
+        list.show("1");
+        assert!(list.loose().is_empty());
+        let now = |ended_too: bool| vec![session("1", "idle"), session("2", "idle"), session("3", "blocked"), session("4", "working"), if ended_too { ended("5", "exited") } else { session("5", "working") }, session("6", "idle")];
+        list.update(now(false));
+        assert!(list.loose().is_empty());
+        list.set_facts(2_000, Vec::new());
+        list.update(now(true));
+        assert_eq!(list.loose().join(" "), "5");
+        list.set_facts(2_000 + DAY, vec!["6".to_owned()]);
+        assert_eq!(list.loose().join(" "), "2 5");
+        list.close("5");
+        assert_eq!(list.loose().join(" "), "2");
+        list.set_lead(Some("2".to_owned()));
+        assert!(list.loose().is_empty());
     }
 
     #[test]

@@ -8,6 +8,8 @@
 //!
 //! `POST /api/thumbs` says for the names in view which of them are pictures, and `small` gets one of those as large as a thumb. Nobody
 //! has pressed anything then, so both only look where [`Bounds`] lets them.
+//!
+//! [`received`] is the other way: a picture that comes from a phone.
 
 use crate::daemon;
 use crate::link;
@@ -32,6 +34,10 @@ const MOST_BYTES: u64 = 64 << 20;
 /// As in `image.rt`: decoding more takes a second and more than 160 MB.
 const MOST_PIXELS: isize = 40_000_000;
 const MOST_TEXT: usize = 4096;
+/// Of one that comes from a phone: the screenshot of any phone or tablet stays as it is, and a photo becomes smaller. Its pixels are
+/// those of a phone's camera, 48 million and some.
+const LONGEST_KEPT: isize = 3072;
+const MOST_RECEIVED: isize = 50_000_000;
 /// Of a small one: twice what a phone shows in six rows, for a wide one. A drawing that isn't solid has to be a PNG, and if that is
 /// more than so many bytes, half of it has to do.
 const SMALL: isize = 480;
@@ -245,6 +251,31 @@ pub fn of(kind: Kind, width: u32, height: u32, bytes: Vec<u8>) -> Option<Picture
     }
 }
 
+/// What is kept of a picture from a phone. It is always drawn anew and never the bytes that came: so it is a picture and nothing
+/// else, stands upright, and doesn't say where it was taken. What moves stands still.
+pub fn received(bytes: &[u8]) -> Option<Picture> {
+    let _one = ONE.lock();
+    // SAFETY: a pool around it, and what is created here is released here.
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let it = opened(bytes).and_then(|it| {
+            let can = it.width > 0 && it.height > 0 && it.width.checked_mul(it.height).is_some_and(|all| all <= MOST_RECEIVED);
+            let image = if can { sized(it.source, true, LONGEST_KEPT) } else { NIL };
+            CFRelease(it.source);
+            if image.is_null() { return None; }
+            let is_solid = matches!(CGImageGetAlphaInfo(image), 0 | 5 | 6);
+            // Of the others lines and letters stay sharp, unless that takes too much. No agent has to read HEIC.
+            let is_photo = matches!(it.kind, "image/jpeg" | "");
+            let mut made = written(image, is_photo, LONGEST_KEPT);
+            if is_solid && !is_photo && made.as_ref().is_some_and(|it| it.bytes.len() > AS_IT_IS) { made = written(image, true, LONGEST_KEPT); }
+            CFRelease(image);
+            made
+        });
+        objc_autoreleasePoolPop(pool);
+        it
+    }
+}
+
 /// # Safety
 /// There is a pool around it.
 unsafe fn pixels(bytes: &[u8], width: usize, height: usize, channels: usize) -> Option<Picture> {
@@ -263,8 +294,8 @@ unsafe fn pixels(bytes: &[u8], width: usize, height: usize, channels: usize) -> 
         CFRelease(space);
         CFRelease(from);
         if image.is_null() { return None; }
-        let mut it = written(image, false);
-        if is_solid && it.as_ref().is_some_and(|it| it.bytes.len() > PIXELS_AS_PNG) { it = written(image, true); }
+        let mut it = written(image, false, LONGEST);
+        if is_solid && it.as_ref().is_some_and(|it| it.bytes.len() > PIXELS_AS_PNG) { it = written(image, true, LONGEST); }
         CFRelease(image);
         it
     }
@@ -282,15 +313,17 @@ fn kind_of(start: &[u8]) -> Option<(&'static str, &'static [&'static str])> {
     None
 }
 
-/// The picture as it is, or smaller, once the system has said that it is one. `turned` as the camera was held, or as its bytes are.
-/// `small`: as large as a thumb, and nothing in it moves.
+/// A CGImageSource, which whoever gets it releases, and what it says of its first picture.
+#[derive(Drop)]
+struct Opened { source: Id, kind: &'static str, width: isize, height: isize, orientation: isize }
+
+/// A picture by its first bytes and by what the system says, which have to agree.
 ///
 /// # Safety
 /// There is a pool around it.
-unsafe fn fit(bytes: Vec<u8>, turned: bool, small: bool) -> Option<Picture> {
-    let (kind, names) = kind_of(&bytes)?;
-    // SAFETY: what is created here is released here, and the bytes that come out are copied before that. The names are the values
-    // of ImageIO's constants.
+unsafe fn opened(bytes: &[u8]) -> Option<Opened> {
+    let (kind, names) = kind_of(bytes)?;
+    // SAFETY: what is created here is released here but for the source. The names are the values of ImageIO's constants.
     unsafe {
         let data = CFDataCreate(NIL, bytes.as_ptr(), bytes.len() as isize);
         if data.is_null() { return None; }
@@ -304,10 +337,23 @@ unsafe fn fit(bytes: Vec<u8>, turned: bool, small: bool) -> Option<Picture> {
             let number = send_id(about, sel("objectForKey:\0"), string(name));
             if number.is_null() { 0 } else { get_int(number, sel("integerValue\0")) }
         };
-        let (width, height) = (side("PixelWidth"), side("PixelHeight"));
-        // A browser would turn it.
-        let stays = turned || side("Orientation") <= 1;
+        let it = Opened { source, kind, width: side("PixelWidth"), height: side("PixelHeight"), orientation: side("Orientation") };
         CFRelease(about);
+        Some(it)
+    }
+}
+
+/// The picture as it is, or smaller, once the system has said that it is one. `turned` as the camera was held, or as its bytes are.
+/// `small`: as large as a thumb, and nothing in it moves.
+///
+/// # Safety
+/// There is a pool around it.
+unsafe fn fit(bytes: Vec<u8>, turned: bool, small: bool) -> Option<Picture> {
+    // SAFETY: the pool is there, and the source is released on every way out.
+    unsafe {
+        let Opened { source, kind, width, height, orientation } = opened(&bytes)?;
+        // A browser would turn it.
+        let stays = turned || orientation <= 1;
         let can = width > 0 && height > 0 && width.checked_mul(height).is_some_and(|all| all <= MOST_PIXELS);
         if can && stays && !small && !kind.is_empty() && width.max(height) <= LONGEST && bytes.len() <= AS_IT_IS {
             CFRelease(source);
@@ -329,7 +375,7 @@ unsafe fn smaller(source: Id, turned: bool) -> Option<Picture> {
         if image.is_null() { return None; }
         // None, and two that say that the fourth byte means nothing.
         let is_solid = matches!(CGImageGetAlphaInfo(image), 0 | 5 | 6);
-        let it = written(image, is_solid);
+        let it = written(image, is_solid, LONGEST);
         CFRelease(image);
         it
     }
@@ -357,7 +403,7 @@ unsafe fn little(source: Id) -> Option<Picture> {
             let image = CGBitmapContextCreateImage(context);
             CFRelease(context);
             if image.is_null() { return None; }
-            last = written(image, is_solid);
+            last = written(image, is_solid, LONGEST);
             CFRelease(image);
             if last.as_ref().is_none_or(|it| it.bytes.len() <= SMALL_BYTES) { break; }
         }
@@ -383,11 +429,11 @@ unsafe fn sized(source: Id, turned: bool, longest: isize) -> Id {
     }
 }
 
-/// The file of a picture, with its longer side as long as may be at most.
+/// The file of a picture, with its longer side no longer than `longest`.
 ///
 /// # Safety
 /// `image` is a CGImage, and there is a pool.
-unsafe fn written(image: Id, as_jpeg: bool) -> Option<Picture> {
+unsafe fn written(image: Id, as_jpeg: bool, longest: isize) -> Option<Picture> {
     // SAFETY: as the caller says, and as in `fit`.
     unsafe {
         let (kind, name) = if as_jpeg { ("image/jpeg", "public.jpeg") } else { ("image/png", "public.png") };
@@ -399,8 +445,8 @@ unsafe fn written(image: Id, as_jpeg: bool) -> Option<Picture> {
             let set = |name: &str, value: Id| { send_ids(how, sel("setObject:forKey:\0"), value, string(name)); };
             set("kCGImageDestinationLossyCompressionQuality", send_real(class("NSNumber\0"), sel("numberWithDouble:\0"), 0.86));
             // It would make a small one larger.
-            if CGImageGetWidth(image).max(CGImageGetHeight(image)) > LONGEST as usize {
-                set("kCGImageDestinationImageMaxPixelSize", send_int(class("NSNumber\0"), sel("numberWithInteger:\0"), LONGEST));
+            if CGImageGetWidth(image).max(CGImageGetHeight(image)) > longest as usize {
+                set("kCGImageDestinationImageMaxPixelSize", send_int(class("NSNumber\0"), sel("numberWithInteger:\0"), longest));
             }
             CGImageDestinationAddImage(to, image, how);
             if CGImageDestinationFinalize(to) {
@@ -445,9 +491,7 @@ mod tests {
         assert_eq!((small.kind, sides(&small)), ("image/png", (30, 20)));
         let long = of(Kind::Rgb, 4096, 10, vec![9; 4096 * 10 * 3]).unwrap();
         assert_eq!((long.kind, sides(&long)), ("image/png", (2048, 5)));
-        // Noise, which a PNG file has no way to make small.
-        let mut last = 1u32;
-        let noise: Vec<u8> = (0..900 * 900 * 4).map(|n| { last = last.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); if n % 4 == 3 { 255 } else { (last >> 24) as u8 } }).collect();
+        let noise = noise();
         let large = of(Kind::Rgba, 900, 900, noise.clone()).unwrap();
         assert_eq!(large.kind, "image/jpeg");
         let mut clear = noise;
@@ -455,6 +499,56 @@ mod tests {
         assert_eq!(of(Kind::Rgba, 900, 900, clear).unwrap().kind, "image/png");
         assert!(of(Kind::Rgb, 2, 2, vec![0; 11]).is_none() && of(Kind::Rgb, 0, 0, Vec::new()).is_none() && of(Kind::File, 3, 3, b"secret".to_vec()).is_none());
         assert_eq!(of(Kind::File, 1, 1, crate::phone::icon::ICON.to_vec()).unwrap().bytes, crate::phone::icon::ICON);
+    }
+
+    #[test]
+    fn what_a_phone_sends() {
+        let side = |it: &Picture, at: usize| u32::from_be_bytes([it.bytes[at], it.bytes[at + 1], it.bytes[at + 2], it.bytes[at + 3]]);
+        let has = |it: &Picture, words: &[u8]| it.bytes.windows(words.len()).any(|here| here == words);
+        // A screenshot keeps its size, and nothing that was put behind it comes along.
+        let mut shot = of(Kind::Rgb, 600, 1300, vec![40; 600 * 1300 * 3]).unwrap().bytes;
+        shot.extend_from_slice(b"#!/bin/sh behind");
+        let kept = received(&shot).unwrap();
+        assert_eq!((kept.kind, side(&kept, 16), side(&kept, 20), has(&kept, b"behind")), ("image/png", 600, 1300, false));
+        // A photo with a comment, where cameras say more than one would like.
+        let photo = of(Kind::Rgba, 900, 900, noise()).unwrap();
+        assert_eq!(photo.kind, "image/jpeg");
+        let mut told = photo.bytes[..2].to_vec();
+        told.extend_from_slice(b"\xff\xfe\x00\x0csecretsign");
+        told.extend_from_slice(&photo.bytes[2..]);
+        let kept = received(&told).unwrap();
+        assert!(kept.kind == "image/jpeg" && !has(&kept, b"secretsign") && has(&Picture { kind: "", bytes: told }, b"secretsign"));
+        // Too long becomes shorter.
+        let long = wide(6144);
+        assert_eq!(side(&received(&long).unwrap(), 16), LONGEST_KEPT as u32);
+        for no in [&b""[..], b"secret", b"\x89PNG\r\n\x1a\nsecret", b"\xff\xd8\xff secret", b"<svg xmlns='http://www.w3.org/2000/svg'/>", b"%PDF-1.4"] { assert!(received(no).is_none()); }
+        // Its head says that it has more pixels than any camera.
+        let mut huge = crate::phone::icon::ICON.to_vec();
+        huge[16..24].copy_from_slice(&[0, 1, 0, 0, 0, 1, 0, 0]);
+        assert!(received(&huge).is_none());
+    }
+
+    /// Solid, and a PNG file has no way to make it small.
+    fn noise() -> Vec<u8> {
+        let mut last = 1u32;
+        (0..900 * 900 * 4).map(|n| { last = last.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); if n % 4 == 3 { 255 } else { (last >> 24) as u8 } }).collect()
+    }
+
+    /// A PNG file so many pixels wide, which `of` would have made smaller.
+    fn wide(width: usize) -> Vec<u8> {
+        // SAFETY: as in `pixels`.
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let bytes = vec![9u8; width * 10 * 3];
+            let data = CFDataCreate(NIL, bytes.as_ptr(), bytes.len() as isize);
+            let from = CGDataProviderCreateWithCFData(data);
+            let space = CGColorSpaceCreateWithName(string("kCGColorSpaceSRGB"));
+            let image = CGImageCreate(width, 10, 8, 24, width * 3, space, 0, from, NIL as *const f64, true, 0);
+            let it = written(image, false, width as isize).unwrap().bytes;
+            for one in [data, from, space, image] { CFRelease(one); }
+            objc_autoreleasePoolPop(pool);
+            it
+        }
     }
 
     #[test]

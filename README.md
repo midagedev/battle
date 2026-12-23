@@ -15,7 +15,7 @@ one needs you.
 brew install --cask midagedev/tap/battle
 ```
 
-**[Download for Mac](https://github.com/midagedev/battle/releases/download/v0.1.0/battle-0.1.0-arm64.dmg)** · Apple silicon, macOS 15 or newer · [한국어](README.ko.md)
+**[Download for Mac](https://github.com/midagedev/battle/releases/download/v0.1.1/battle-0.1.1-arm64.dmg)** · Apple silicon, macOS 15 or newer · [한국어](README.ko.md)
 
 ### Using Orca? Say this to a session there
 
@@ -42,7 +42,7 @@ battle keeps track of that for you.
 - **Close the window, quit the app, update it.** The agents go on.
 - **Answer from your phone**, in the same terminal, over your own Tailscale network.
 - **Your agents, as they are.** Claude Code, Codex, or anything else that runs in a terminal, with its own interface.
-- **Small and private.** 8.7 MB, no web view, no telemetry, no account.
+- **Small and private.** 9.3 MB, no web view, no telemetry, no account.
 
 ## Made for minds that wander
 
@@ -126,7 +126,7 @@ minutes. This is one Mac on one day, and the apps don't all do the same: [docs/C
 measured, has more apps, and what speaks against battle. battle was measured there shortly before the release; the released one has
 146 MB in [our own test](docs/SIZE.md), which gives it more to hold.
 
-The app is 8.7 MB on disk and 3.4 MB to download. It is AppKit and CoreText, without a web view or a package. The terminal
+The app is 9.3 MB on disk and 3.6 MB to download. It is AppKit and CoreText, without a web view or a package. The terminal
 engine is [yeoul](https://github.com/midagedev/yeoul), and [tarae](https://github.com/midagedev/tarae) keeps the sessions.
 
 ## Install
@@ -135,7 +135,7 @@ engine is [yeoul](https://github.com/midagedev/yeoul), and [tarae](https://githu
 brew install --cask midagedev/tap/battle
 ```
 
-Or [download the disk image](https://github.com/midagedev/battle/releases/download/v0.1.0/battle-0.1.0-arm64.dmg) and drag battle to Applications before you open it there. It is signed, and notarized
+Or [download the disk image](https://github.com/midagedev/battle/releases/download/v0.1.1/battle-0.1.1-arm64.dmg) and drag battle to Applications before you open it there. It is signed, and notarized
 by Apple. You can also [build it](CONTRIBUTING.md#build).
 
 Needs a Mac with Apple silicon and macOS 15 or newer. **It has only been used on macOS 27.** For Claude Code, install
@@ -162,11 +162,13 @@ Worktrees need `git` (`xcode-select --install`).
 
 Sessions and projects stay in their order until you drag them into another one.
 
+<kbd>⇧⌘F</kbd> is for when you want to stay at one session: nothing calls, here or on a phone, until you press it again.
+
 A click on a link in a terminal opens it. <kbd>⇧⌘T</kbd> has the sessions that ended. <kbd>⇧⌘L</kbd> opens the *lead*, a session of `claude`
 that hands work to the others and keeps the threads; you don't need it to begin with.
 
-Settings are a text file that you, the app and an agent can change: `battle config`, `battle theme`. It reads the themes of
-Ghostty too.
+<kbd>⌘,</kbd> has the settings. They are a text file that an agent can change too, with `battle config` and `battle theme`, and the page
+says what it changed. battle reads the themes of Ghostty.
 
 ## Agents that work together
 
@@ -181,9 +183,8 @@ itself. A program that says nothing isn't given a state that it might not have.
 An agent asks as it does anywhere else. battle never answers a question for you, and unless you say so it adds no flag that
 skips one. But a terminal is no sandbox: what a program in it may do is what you may do.
 
-**Full access** is off until you turn it on, for one session under *Change…*, or for all new ones with
-`/Applications/battle.app/Contents/MacOS/battle config session.full-access on` in a terminal outside battle (inside, it refuses,
-as an agent could have typed it). battle then starts the agent with that agent's own flag for not asking. It runs
+**Full access** is off until you turn it on, for one session under *Change…*, or for all new ones in the settings (<kbd>⌘,</kbd>).
+An agent that tries `battle config session.full-access on` in a session is refused. battle then starts the agent with that agent's own flag for not asking. It runs
 commands, changes and deletes files, and uses the network **without asking you first**, with all the rights that you have. A
 mistake, or a text that it reads and obeys, takes effect at once.
 
@@ -201,12 +202,10 @@ For new versions, watch this repository's releases on GitHub (*Watch → Custom 
 ## What isn't there yet
 
 - It is young. One person has built it and used it, on one Mac with macOS 27.2.
-- No picture can be sent from the phone to a session.
-- No window for the settings.
 - No diff view, no file editor, no browser, and no hosts to add: it runs on the Mac where your agents run.
 - Agents other than Claude Code run, but battle knows less of what they are doing.
 - The app speaks English and Korean. Most of the documents are in Korean only.
-- Not tried with VoiceOver.
+- Nobody has worked with it in VoiceOver yet. [What is known](docs/ACCESS.md).
 
 ## How it is made
 

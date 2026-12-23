@@ -1,0 +1,244 @@
+//! The terminal for VoiceOver: the rows that are on screen, as an area of text that one can go through by line, word and character.
+//!
+//! AppKit asks for this only if something that reads the screen is there, and then it is made from the terminal for each question.
+//! Nothing is kept, and nothing of it happens while the terminal is drawn.
+//!
+//! New text isn't announced: an agent draws its rows again several times in a second, and that would never be quiet.
+
+use super::*;
+use crate::words::tr;
+use crate::say;
+
+/// What is on screen. All numbers are of UTF-16, as Cocoa counts.
+#[derive(Debug, Default, Drop)]
+pub(super) struct Heard {
+    text: String,
+    rows: Vec<Row>,
+    /// Where the cursor is.
+    caret: usize,
+}
+
+/// A row: where it begins in the text, and how far its text is before each of its columns and after the last.
+#[derive(Debug, Drop)]
+struct Row { start: usize, before: Vec<usize> }
+
+impl Row {
+    fn len(&self) -> usize { self.before.last().copied().unwrap_or(0) }
+    /// The column whose character has this place in the row.
+    fn column(&self, at: usize) -> usize { self.before.iter().rposition(|before| *before <= at).unwrap_or(0) }
+}
+
+impl Heard {
+    /// The rows of the screen as it is `scroll` lines up. A line that goes on in the next row isn't broken there.
+    pub(super) fn of(term: &Term, scroll: usize) -> Heard {
+        let mut it = Heard::default();
+        let mut length = 0;
+        let cursor = (term.cursor().row + scroll, term.cursor().col);
+        let mut last = cursor.0.min(term.rows().saturating_sub(1));
+        for at in last..term.rows() { if term.row(at as isize - scroll as isize).is_some_and(|row| !row.text().is_empty()) { last = at; } }
+        for at in 0..=last {
+            let mut row = Row { start: length, before: vec![0] };
+            let mut goes_on = false;
+            if let Some(line) = term.row(at as isize - scroll as isize) {
+                goes_on = line.is_wrapped() && at < last;
+                // The spaces after the last word are only room, but for the cursor's sake up to there.
+                let end = line.cells().enumerate().filter(|(_, cell)| cell.ch != ' ').map(|(col, _)| col + 1).last().unwrap_or(0);
+                let end = if at == cursor.0 { end.max(cursor.1) } else { end };
+                let mut used = 0;
+                for cell in line.cells().take(end) {
+                    if !matches!(cell.width, CellWidth::Continuation) {
+                        // A part of a picture is no letter.
+                        let ch = if cell.ch == '\u{10eeee}' { ' ' } else { cell.ch };
+                        it.text.push(ch);
+                        used += ch.len_utf16();
+                        if ch == cell.ch { for mark in cell.marks() { it.text.push(mark); used += mark.len_utf16(); } }
+                    }
+                    row.before.push(used);
+                }
+            }
+            length += row.len();
+            if at == cursor.0 { it.caret = row.start + row.before.get(cursor.1).copied().unwrap_or(row.len()); }
+            if at < last && !goes_on { it.text.push('\n'); length += 1; }
+            it.rows.push(row);
+        }
+        if cursor.0 > last { it.caret = length; }
+        it
+    }
+
+    fn len(&self) -> usize { self.end(self.rows.len().saturating_sub(1)) }
+    fn end(&self, row: usize) -> usize { self.rows.get(row + 1).map_or_else(|| self.rows.get(row).map_or(0, |it| it.start + it.len()), |next| next.start) }
+    fn row_of(&self, at: usize) -> usize { self.rows.iter().rposition(|row| row.start <= at).unwrap_or(0) }
+    /// With the end of its line, as text views have it.
+    fn range_of(&self, row: usize) -> Range {
+        self.rows.get(row).map_or(NOT_FOUND, |it| Range { location: it.start, length: self.end(row) - it.start })
+    }
+    fn part(&self, range: Range) -> String {
+        let units: Vec<u16> = self.text.encode_utf16().collect();
+        let start = range.location.min(units.len());
+        String::from_utf16_lossy(&units[start..range.location.saturating_add(range.length).min(units.len())])
+    }
+    fn place(&self, row: usize, col: usize) -> usize { self.rows.get(row).map_or(self.len(), |it| it.start + it.before.get(col).copied().unwrap_or(it.len())) }
+    /// The cells that a part is in: its rows, and its columns if it is in only one.
+    fn cells(&self, range: Range) -> (usize, usize, Option<(usize, usize)>) {
+        let (first, last) = (self.row_of(range.location), self.row_of(range.location.saturating_add(range.length.saturating_sub(1))));
+        let columns = self.rows.get(first).filter(|_| first == last).map(|row| {
+            let from = range.location - row.start.min(range.location);
+            let (start, end) = (row.column(from.min(row.len())), row.column((from.saturating_add(range.length)).min(row.len())));
+            (start, end.max(start + 1))
+        });
+        (first, last, columns)
+    }
+}
+
+unsafe extern "C" {
+    #[link_name = "class_addMethod"]
+    fn add_number(class: Id, sel: Sel, f: extern "C" fn(Id, Sel) -> isize, types: *const u8) -> bool;
+    #[link_name = "class_addMethod"]
+    fn add_text_of(class: Id, sel: Sel, f: extern "C" fn(Id, Sel, Range) -> Id, types: *const u8) -> bool;
+    #[link_name = "class_addMethod"]
+    fn add_line_of(class: Id, sel: Sel, f: extern "C" fn(Id, Sel, isize) -> isize, types: *const u8) -> bool;
+    #[link_name = "class_addMethod"]
+    fn add_range_of(class: Id, sel: Sel, f: extern "C" fn(Id, Sel, isize) -> Range, types: *const u8) -> bool;
+    #[link_name = "class_addMethod"]
+    fn add_range_at(class: Id, sel: Sel, f: extern "C" fn(Id, Sel, Point) -> Range, types: *const u8) -> bool;
+    #[link_name = "class_addMethod"]
+    fn add_frame_of(class: Id, sel: Sel, f: extern "C" fn(Id, Sel, Range) -> Rect, types: *const u8) -> bool;
+    #[link_name = "class_addMethod"]
+    fn add_set(class: Id, sel: Sel, f: extern "C" fn(Id, Sel, bool), types: *const u8) -> bool;
+    #[link_name = "objc_msgSend"]
+    fn from_screen(to: Id, sel: Sel, at: Point) -> Point;
+}
+
+/// Adds the questions to the class of the view, which isn't registered yet.
+pub(super) unsafe fn teach(it: Id) -> bool {
+    // SAFETY: each function has the shape that the protocol NSAccessibility gives the method.
+    unsafe {
+        let mut ok = add_flag(it, sel("isAccessibilityElement\0"), yes, types::FLAG.as_ptr());
+        ok &= add_flag(it, sel("isAccessibilityFocused\0"), is_focused, types::FLAG.as_ptr());
+        ok &= add_set(it, sel("setAccessibilityFocused:\0"), focus, "v@:B\0".as_ptr());
+        for (name, f) in [("accessibilityRole\0", role as extern "C" fn(Id, Sel) -> Id), ("accessibilityLabel\0", label), ("accessibilityValue\0", value), ("accessibilitySelectedText\0", chosen)] {
+            ok &= add_get(it, sel(name), f, types::GET.as_ptr());
+        }
+        for (name, f) in [("accessibilityNumberOfCharacters\0", length as extern "C" fn(Id, Sel) -> isize), ("accessibilityInsertionPointLineNumber\0", caret_line)] {
+            ok &= add_number(it, sel(name), f, "q@:\0".as_ptr());
+        }
+        for (name, f) in [("accessibilityVisibleCharacterRange\0", all as extern "C" fn(Id, Sel) -> Range), ("accessibilitySelectedTextRange\0", chosen_range)] {
+            ok &= add_range(it, sel(name), f, types::RANGE.as_ptr());
+        }
+        ok &= add_text_of(it, sel("accessibilityStringForRange:\0"), string_for, "@@:{_NSRange=QQ}\0".as_ptr());
+        ok &= add_text_of(it, sel("accessibilityAttributedStringForRange:\0"), attributed_for, "@@:{_NSRange=QQ}\0".as_ptr());
+        ok &= add_line_of(it, sel("accessibilityLineForIndex:\0"), line_for, "q@:q\0".as_ptr());
+        ok &= add_range_of(it, sel("accessibilityRangeForLine:\0"), range_for_line, "{_NSRange=QQ}@:q\0".as_ptr());
+        ok &= add_range_at(it, sel("accessibilityRangeForPosition:\0"), range_at, "{_NSRange=QQ}@:{CGPoint=dd}\0".as_ptr());
+        ok & add_frame_of(it, sel("accessibilityFrameForRange:\0"), frame_for, "{CGRect={CGPoint=dd}{CGSize=dd}}@:{_NSRange=QQ}\0".as_ptr())
+    }
+}
+
+fn heard(view: Id) -> Heard { with_term(view, |pane, _, term| Heard::of(term, pane.hold.scroll(term))).unwrap_or_default() }
+fn number(it: usize) -> isize { isize::try_from(it).unwrap_or(isize::MAX) }
+
+extern "C" fn yes(_: Id, _: Sel) -> bool { true }
+extern "C" fn role(_: Id, _: Sel) -> Id { string("AXTextArea") }
+extern "C" fn label(view: Id, _: Sel) -> Id {
+    let name = with(view, |pane| pane.attached.as_ref().map(|it| it.session().to_owned())).flatten().and_then(|id| sidebar::title_of(&id));
+    string(&name.map_or_else(|| tr("Terminal", "터미널").to_owned(), |name| say!(("Terminal of {name}", "{name} 터미널"))))
+}
+extern "C" fn is_focused(view: Id, _: Sel) -> bool {
+    // SAFETY: a window or nil.
+    unsafe { send(send(view, sel("window\0")), sel("firstResponder\0")) == view }
+}
+extern "C" fn focus(view: Id, _: Sel, on: bool) {
+    // SAFETY: as above. One that is covered refuses.
+    if on { unsafe { send_id(send(view, sel("window\0")), sel("makeFirstResponder:\0"), view); } }
+}
+extern "C" fn value(view: Id, _: Sel) -> Id { string(&heard(view).text) }
+extern "C" fn length(view: Id, _: Sel) -> isize { number(heard(view).len()) }
+extern "C" fn all(view: Id, _: Sel) -> Range { Range { location: 0, length: heard(view).len() } }
+extern "C" fn caret_line(view: Id, _: Sel) -> isize { let it = heard(view); number(it.row_of(it.caret)) }
+extern "C" fn chosen(view: Id, _: Sel) -> Id { let range = chosen_range(view, std::ptr::null()); string(&heard(view).part(range)) }
+/// What is selected of the rows on screen, or else the place of the cursor.
+extern "C" fn chosen_range(view: Id, _: Sel) -> Range {
+    with_term(view, |pane, _, term| {
+        let scroll = pane.hold.scroll(term);
+        let it = Heard::of(term, scroll);
+        let caret = Range { location: it.caret, length: 0 };
+        let Some(picked) = pane.pick.as_ref().and_then(|pick| pick.selection(term)) else { return caret };
+        let place = |(line, col): (isize, usize)| usize::try_from(line + scroll as isize).map_or(0, |row| it.place(row, col));
+        let (start, end) = (place(picked.first), place((picked.last.0, picked.last.1 + 1)));
+        if start < end { Range { location: start, length: end - start } } else { caret }
+    }).unwrap_or(Range { location: 0, length: 0 })
+}
+extern "C" fn string_for(view: Id, _: Sel, range: Range) -> Id { string(&heard(view).part(range)) }
+extern "C" fn attributed_for(view: Id, it: Sel, range: Range) -> Id {
+    // SAFETY: a new string of the pool's.
+    unsafe { send(send_id(send(class("NSAttributedString\0"), sel("alloc\0")), sel("initWithString:\0"), string_for(view, it, range)), sel("autorelease\0")) }
+}
+extern "C" fn line_for(view: Id, _: Sel, at: isize) -> isize { number(heard(view).row_of(usize::try_from(at).unwrap_or(0))) }
+extern "C" fn range_for_line(view: Id, _: Sel, line: isize) -> Range { usize::try_from(line).map_or(NOT_FOUND, |line| heard(view).range_of(line)) }
+extern "C" fn range_at(view: Id, _: Sel, at: Point) -> Range {
+    // SAFETY: from the screen to the window to the view.
+    let at = unsafe { convert_point(view, sel("convertPoint:fromView:\0"), from_screen(send(view, sel("window\0")), sel("convertPointFromScreen:\0"), at), NIL) };
+    with_term(view, |pane, _, term| {
+        let look = &pane.look;
+        let spot = place::spot((at.x - look.pad, at.y - look.pad), (look.cell.w, look.cell.h), (term.cols(), term.rows()));
+        let it = Heard::of(term, pane.hold.scroll(term));
+        let (start, end) = (it.place(spot.row, spot.col), it.place(spot.row, spot.col + 1));
+        Range { location: start, length: end.saturating_sub(start) }
+    }).unwrap_or(NOT_FOUND)
+}
+extern "C" fn frame_for(view: Id, _: Sel, range: Range) -> Rect {
+    let area = with_term(view, |pane, _, term| {
+        let (first, last, columns) = Heard::of(term, pane.hold.scroll(term)).cells(range);
+        let (start, end) = columns.unwrap_or((0, term.cols()));
+        let (x, y) = pane.look.at(start, first);
+        rect(x, y, (end - start) as f64 * pane.look.cell.w, (last + 1 - first) as f64 * pane.look.cell.h)
+    });
+    let Some(area) = area else { return Rect::default() };
+    // SAFETY: from the view to the window to the screen.
+    unsafe { rect_of_rect(send(view, sel("window\0")), sel("convertRectToScreen:\0"), convert_rect(view, sel("convertRect:toView:\0"), area, NIL)) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn term(text: &str) -> Term {
+        let mut term = Term::new(10, 4, 100);
+        term.feed(text.as_bytes());
+        term
+    }
+
+    #[test]
+    fn rows_are_lines_and_blank_ones_at_the_end_are_none() {
+        let it = Heard::of(&term("one\r\n\r\ntwo"), 0);
+        assert!(it.text == "one\n\ntwo", "{:?}", it.text);
+        assert!(it.caret == 8 && it.row_of(it.caret) == 2 && it.len() == 8);
+        assert!(it.range_of(0) == Range { location: 0, length: 4 } && it.range_of(2) == Range { location: 5, length: 3 });
+        assert!(it.range_of(3) == NOT_FOUND && it.part(it.range_of(2)) == "two");
+    }
+
+    #[test]
+    fn a_line_that_goes_on_below_is_not_broken() {
+        let it = Heard::of(&term("0123456789ab"), 0);
+        assert!(it.text == "0123456789ab" && it.rows.len() == 2);
+        assert!(it.row_of(9) == 0 && it.row_of(10) == 1 && it.part(it.range_of(1)) == "ab");
+    }
+
+    #[test]
+    fn korean_takes_two_columns_and_one_place() {
+        let it = Heard::of(&term("가나 a"), 0);
+        assert!(it.text == "가나 a" && it.len() == 4);
+        assert!(it.place(0, 2) == 1 && it.place(0, 5) == 3);
+        assert!(it.cells(Range { location: 1, length: 1 }) == (0, 0, Some((2, 4))), "{:?}", it.cells(Range { location: 1, length: 1 }));
+    }
+
+    #[test]
+    fn nothing_and_what_is_beyond_the_end_are_no_harm() {
+        let it = Heard::default();
+        assert!(it.len() == 0 && it.part(Range { location: 5, length: usize::MAX }).is_empty() && it.range_of(0) == NOT_FOUND);
+        let _ = it.cells(Range { location: usize::MAX, length: usize::MAX });
+        let it = Heard::of(&term("$ "), 0);
+        assert!(it.text == "$ " && it.caret == 2);
+        let _ = it.cells(Range { location: usize::MAX, length: 2 });
+    }
+}

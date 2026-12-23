@@ -32,7 +32,7 @@ Then put battle.app in the Trash, and delete what is left:
 | Settings, themes, tasks, the allowed phones, the lead's notes, the link `bin/battle` | `~/Library/Application Support/battle` |
 | Folders of additional Claude accounts | the same, `accounts/`. Log out first (`claude auth logout` in a session of that account): the login itself is in the Keychain, where `claude` put it |
 | Sessions, letters between them, what it takes to bring them back | `~/.tarae` |
-| Pictures that you pasted | `~/Library/Caches/battle` |
+| Pictures that you pasted or sent from the phone | `~/Library/Caches/battle` |
 | What macOS notes for any app | `~/Library/Preferences/dev.midagedev.battle.plist`, `~/Library/Saved Application State/dev.midagedev.battle.savedState` |
 | Permissions | `tccutil reset All dev.midagedev.battle`, and *System Settings → Notifications* |
 

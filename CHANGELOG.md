@@ -1,5 +1,38 @@
 # Changes
 
+## 0.1.1 · 2026-12-24
+
+- **The phone opens a session where you left off reading**, if more has come since than fits on the screen: the first line you haven't
+  seen is at the top, below a thin line. Otherwise, and when a question waits, it opens at the end as before.
+- **A picture from the phone**: a button among the keys takes a photo or a screenshot to the Mac and puts its path into what you are
+  writing. Nothing is sent until you send it. HEIC becomes JPEG, large ones become smaller, and where a photo was taken is left out.
+- **Paste on the phone** is a button beside the field, and behind the dots: text, or a picture that you copied.
+- **On the phone the lines above are scrolled by the browser itself**, with its own momentum and its give at either end, also in
+  programs with the whole screen, such as Claude Code's.
+- Pictures that you pasted stay for as long as a conversation that can be resumed names them, and not only for a week.
+- **Settings** open with ⌘, in the place of the terminal, and the list stays beside them. The few that people change come first, the
+  others are folded in groups, and one field finds any of them, in English, in Korean or by its name. What you change is there at once.
+  What an agent changed says so, and can be taken back. *Claude Accounts…* is a button there and stays in the menu; ⌘, no longer opens it.
+- **Focus** (⇧⌘F, or the menu View): nothing calls until you end it. No notices, no number on the Dock and no
+  yellow; beside the window's buttons it says how many wait. Once you leave the Mac, a phone tells you again. When you end it, all of them are where they were.
+- **Put off a question** (the menu of its row, or the menu Session): until the session you are at is done, or for 30 minutes. Until then
+  it doesn't call, and its row says when it will. Going there yourself ends that. The agent isn't told.
+- **Loose ends** (the menu Session): the sessions that ended or have rested for a day, one at a time, with what you asked for, what came
+  of it and whether the worktree has anything to lose. Close it, continue, or leave it as it is. It only opens when you open it.
+- **VoiceOver** finds the terminal, as text by line, word and character, and the tiles. A row of the list also says for how long a session has
+  been so, and when one begins to wait for you that is said once. Nobody has worked with it yet: `docs/ACCESS.md` has what is known.
+- **Whose limits these are**: with sessions of more than one Claude account, the bottom of the list has a line for each of these accounts,
+  with one bar for the five hours and one for the week. The account of the session in view stands out. The same on the phone. With one
+  account it is as before, and has its name if there are others.
+- **Usage** (a click on those lines, or *Usage…* in the menu View): for each account how its five hours or its week were used up so far,
+  when that was seen and when it resets, and below it the sessions that ran as the account with the tokens they wrote. It has what Claude
+  Code said by itself and what is on this Mac. battle asks Anthropic nothing, and keeps eight days of these numbers in a file of its own.
+- Fixed: where the phone shows the words of a terminal, reading further up could throw one to the end, if the agent had said the same few
+  lines before.
+- Fixed: after a while in another app the page on the phone could stand too low, with a gap at the top.
+- Fixed: the keyboard of an iPhone could cover the field that one writes in, when iOS told its height late or wrong.
+- Fixed: on the phone the name of a picture that its program broke over two indented lines was looked for by its second half alone.
+
 ## 0.1.0 · 2026-12-23
 
 The first version. For Macs with Apple silicon and macOS 15 or newer; so far it has only been used on macOS 27.

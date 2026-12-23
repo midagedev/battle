@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 const MAX_TARGET: usize = 4 << 10;
 const MAX_HEAD: usize = 16 << 10;
 const MAX_BODY: usize = 1 << 20;
+/// Of a body that [`serve`]'s `most` allows, whatever that says.
+const MAX_LARGE: usize = 32 << 20;
 const MAX_METHOD: usize = 16;
 /// Connections at a time.
 const MAX_OPEN: usize = 32;
@@ -21,6 +23,7 @@ const MAX_TURNED_AWAY: usize = 4;
 
 const HEAD_TIME: Duration = Duration::from_secs(10);
 const BODY_TIME: Duration = Duration::from_secs(30);
+const LARGE_TIME: Duration = Duration::from_secs(180);
 const IDLE_TIME: Duration = Duration::from_secs(60);
 /// For one `send` or `chunk` to be taken by the other side.
 const WRITE_TIME: Duration = Duration::from_secs(30);
@@ -86,8 +89,9 @@ impl Scan {
 #[derive(Debug, Drop)]
 struct Head { request: Request, length: usize, closes: bool, waits: bool }
 
-/// `bytes` is all of a head that `Scan` found, with the empty line. An error is the status to answer with.
-fn head(bytes: &[u8]) -> Result<Head, u16> {
+/// `bytes` is all of a head that `Scan` found, with the empty line. An error is the status to answer with. `most` is asked how large
+/// the body may be if that is more than usual, before any of it is read.
+fn head(bytes: &[u8], most: fn(&Request) -> usize) -> Result<Head, u16> {
     let text = std::str::from_utf8(bytes).map_err(|_| 400u16)?;
     let mut lines = text.split("\r\n");
     let mut words = lines.next().unwrap_or("").split(' ');
@@ -125,6 +129,7 @@ fn head(bytes: &[u8]) -> Result<Head, u16> {
     let closes = request.headers.iter().any(|(name, value)| {
         name == "connection" && value.split(',').any(|word| word.trim().eq_ignore_ascii_case("close"))
     });
+    if length > MAX_BODY && length > most(&request) { return Err(413); }
     Ok(Head { request, length, closes, waits })
 }
 
@@ -134,7 +139,7 @@ fn length(text: &str) -> Result<usize, u16> {
     for digit in text.bytes() {
         // It stops long before it could overflow.
         length = length * 10 + usize::from(digit - b'0');
-        if length > MAX_BODY { return Err(413); }
+        if length > MAX_LARGE { return Err(413); }
     }
     Ok(length)
 }
@@ -368,6 +373,7 @@ struct Connection {
     /// What came after the last request.
     rest: Vec<u8>,
     is_new: bool,
+    most: fn(&Request) -> usize,
 }
 
 impl Connection {
@@ -406,7 +412,7 @@ impl Connection {
                 Got::Late => return Next::Refuse(408),
             }
         };
-        let Head { mut request, length, closes, waits } = match head(self.rest.get(..end).unwrap_or(&[])) {
+        let Head { mut request, length, closes, waits } = match head(self.rest.get(..end).unwrap_or(&[]), self.most) {
             Ok(head) => head,
             Err(status) => return Next::Refuse(status),
         };
@@ -415,9 +421,9 @@ impl Connection {
             let mut wire = Wire { stream: self.stream.clone() };
             if wire.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() { return Next::Leave; }
         }
-        let start = Instant::now();
+        let (start, time) = (Instant::now(), if length > MAX_BODY { LARGE_TIME } else { BODY_TIME });
         while self.rest.len() < whole {
-            match self.read(start, BODY_TIME) {
+            match self.read(start, time) {
                 Got::More => {}
                 Got::End => return Next::Leave,
                 Got::Late => return Next::Refuse(408),
@@ -484,8 +490,9 @@ fn part(stream: &TcpStream) {
 }
 
 /// Answers until the listener fails, each connection on a thread of its own, with a limit to how many.
-/// Refuses a listener that others than this machine can reach.
-pub fn serve(listener: TcpListener, handle: fn(&Request, &mut Reply<'_>)) -> io::Result<()> {
+/// Refuses a listener that others than this machine can reach. A body has 1 MB at most, or what `most` says for that request, of
+/// which only the head has come then: whoever isn't let in doesn't get to fill the memory either.
+pub fn serve(listener: TcpListener, handle: fn(&Request, &mut Reply<'_>), most: fn(&Request) -> usize) -> io::Result<()> {
     if !listener.local_addr()?.ip().is_loopback() { return Err(io::Error::other("only for an address of this machine")); }
     let room: Room = Arc::new(Mutex::new(Vec::new()));
     let turned_away = Arc::new(Mutex::new(0usize));
@@ -503,7 +510,7 @@ pub fn serve(listener: TcpListener, handle: fn(&Request, &mut Reply<'_>)) -> io:
         if enter(&room, id, &stream) {
             let own = room.clone();
             let started = thread::Builder::new().spawn(move || {
-                Connection { stream, rest: Vec::new(), is_new: true }.run(&own, id, handle);
+                Connection { stream, rest: Vec::new(), is_new: true, most }.run(&own, id, handle);
                 own.lock().retain(|it| it.id != id);
             });
             if started.is_err() { room.lock().retain(|it| it.id != id); }
@@ -531,7 +538,7 @@ mod tests {
     /// The request and what comes after it, as a connection reads it.
     fn parse(bytes: &[u8]) -> Result<Option<(Request, usize)>, u16> {
         let Some(end) = Scan::default().end(bytes)? else { return Ok(None) };
-        let Head { mut request, length, .. } = head(&bytes[..end])?;
+        let Head { mut request, length, .. } = head(&bytes[..end], |it| if it.path == "/large" { MAX_LARGE * 2 } else { 0 })?;
         let Some(body) = bytes.get(end..end + length) else { return Ok(None) };
         request.body = body.to_vec();
         Ok(Some((request, end + length)))
@@ -591,6 +598,9 @@ mod tests {
         assert_eq!(status(&with("Content-Length: 1048577\r\n")), 413);
         assert_eq!(status(&with("Content-Length: 99999999999999999999999999999999999\r\n")), 413);
         assert!(matches!(parse(with("Content-Length: 1048576\r\n").as_bytes()), Ok(None)));
+        // One way in may take more, and that has an end too.
+        let large = |length: usize| parse(format!("POST /large HTTP/1.1\r\nHost: a\r\nContent-Length: {length}\r\n\r\n").as_bytes()).err();
+        assert_eq!((large(MAX_LARGE), large(MAX_LARGE + 1)), (None, Some(413)));
     }
 
     #[test]
@@ -629,7 +639,7 @@ mod tests {
 
     #[test]
     fn who_closes() {
-        let closes = |lines: &str| head(with(lines).as_bytes()).unwrap().closes;
+        let closes = |lines: &str| head(with(lines).as_bytes(), |_| 0).unwrap().closes;
         assert!(closes("Connection: close\r\n") && closes("Connection: x, Close\r\n") && !closes("Connection: keep-alive\r\n"));
     }
 

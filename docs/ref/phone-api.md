@@ -5,11 +5,11 @@
 ## 모두에 해당하는 것
 
 - `/`, `/app.js`, `/link.js`, `/picture.js`, `/thumbs.js`, `/term.js`, `/view.js`, `/yeoul.wasm`, `/app.css`, `/theme.css`, `/push.js`, `/sw.js`, `/icon.png`, `/manifest.webmanifest`, `/home.webmanifest`와 `POST /api/pair`, `POST /api/home`을 뺀 모든 요청에 `Authorization: Bearer <토큰>`이 필요하다.
-- POST의 본문은 JSON 객체 하나다. 답도 JSON이고(`/api/events`는 줄마다 JSON, `GET /api/screen`은 바이트) `Cache-Control: no-store`가 붙는다.
+- POST의 본문은 JSON 객체 하나다(`/api/upload`만 그림의 바이트 그대로다). 답도 JSON이고(`/api/events`는 줄마다 JSON, `GET /api/screen`은 바이트) `Cache-Control: no-store`가 붙는다.
 - **오류의 답은 언제나 `{"error": 코드, "message": 영어 문장}`이다.** `message`는 고치는 사람이 보라고 있다. 사람에게는 페이지가 `error`를 보고 제 말로(영어·한국어) 말한다.
   `not_started`와 `not_closed`만 `message`를 그대로 보인다. Mac이 말한 까닭이기 때문이다.
 - `session`은 목록이 준 `id` 문자열이다(`"12"`). 이름(label)으로는 부를 수 없다.
-- 본문은 1MB까지다. 너무 크거나(413) 연결이 너무 많으면(503) 서버가 JSON이 아닌 답을 줄 수 있다. 그때는 상태만 본다.
+- 본문은 1MB까지다(`/api/upload`는 32MB). 너무 크거나(413) 연결이 너무 많으면(503) 서버가 JSON이 아닌 답을 줄 수 있다. 그때는 상태만 본다.
 - 모르는 필드가 답에 더 있어도 무시한다.
 
 | 상태 | `error` | 뜻과 페이지가 할 일 |
@@ -179,6 +179,17 @@
 - 그림인지는 확장자가 아니라 첫 바이트와 시스템(ImageIO)이 정한다. 링크를 다 따라간 뒤의 보통 파일만 본다. 64MB와 4천만 픽셀까지다. SVG와 PDF는 주지 않는다.
 - 없는 파일도, 그림이 아닌 파일도, 너무 큰 것도 똑같이 404 `no_picture`다.
 - `"small": true`: 사람이 누르지 않은 것. 긴 변 480의 멈춘 그림(JPEG, 비치면 PNG)이고, 아래의 폴더 밖이면 404다. 한 번에 둘까지 묻는다.
+
+## `POST /api/upload`
+
+폰의 사진 하나를 Mac에 둔다. 본문은 파일의 바이트 그대로다(JSON도 폼도 아니다) → 200 `{"path": "/Users/…/battle/paste/battle-1798038523411-22745-0.jpg"}`.
+
+- **세션에는 아무것도 가지 않는다.** `path`는 셸에서 치는 꼴이고(띄어쓰기 앞에 `\`), 페이지가 쓰는 칸에 넣는다. 바로 치는 중이면 `/api/keys`로 친다.
+- 그림인지는 첫 바이트와 ImageIO가 함께 정한다. 파일 이름이나 `Content-Type`은 보지 않는다. PNG, JPEG, HEIC, GIF, WebP이고 5천만 픽셀까지다. 아니면 400 `not_a_picture`.
+- **온 바이트는 두지 않고 언제나 다시 그린다.** 그래서 찍은 곳 같은 사진 속 기록과 뒤에 붙은 것이 남지 않고, 바로 서 있고, 움직이던 것은 멈춘다. 긴 변은 3,072까지다. JPEG와 HEIC는 JPEG로, 나머지는 PNG로 둔다(비치지 않는 PNG가 4MB를 넘으면 JPEG).
+- 본문이 1MB를 넘으면 머리만 보고 먼저 들일지 정한다. 들일 수 없으면 본문을 받기 전에 413이다. 1MB까지는 다른 요청처럼 401·403이다. 받는 데 180초까지 기다린다.
+- 폴더는 Mac에서 붙여넣은 그림과 같다(`~/Library/Caches/battle/paste`, 0700, 파일은 0600). 이름은 서버가 짓고, 폴더 자리에 링크가 있으면 쓰지 않고 500 `trouble`이다.
+- `request`가 없다. 답을 못 받아 다시 보내면 파일이 하나 더 생길 뿐이다.
 
 ## `POST /api/thumbs`
 
