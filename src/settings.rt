@@ -1,0 +1,613 @@
+//! What battle remembers: short texts by name. Kept in `$BATTLE_HOME`, or else in the person's Application Support.
+//!
+//! One file, `settings.txt`, for a person to read and change by hand:
+//!
+//! ```text
+//! # A line that starts so is a note, and stays.
+//! notify.bell = off
+//! recent = /src/one
+//! recent = /src/two
+//! ```
+//!
+//! A name that is there more than once has a text of more than one line, which is what a list is.
+//!
+//! Not for secrets: it is a plain file, and backups and other programs of this person read it. Those belong in the Keychain.
+//!
+//! Only names from the tables in `options.rt` can be read or changed: nothing else can make a [`Name`].
+#![dialect(Rust)]
+
+use crate::history::Change;
+use crate::options::Name;
+use std::ffi::{CString, c_char, c_int, c_void};
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::lang::rust::native::sync::{Arc, Mutex};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// What the file has for `name`. `None` if it was never set.
+pub fn text(name: Name) -> Option<String> { find(&entries(), name.text()) }
+
+/// All names in the file, in its order, each once.
+pub fn names() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (name, _) in entries().iter() { if !out.contains(name) { out.push(name.clone()); } }
+    out
+}
+
+/// Sets `name` to what `new` makes of its text now, or removes it for `None`. Nobody else changes the file meanwhile, in
+/// this app or in another one.
+pub fn change(name: Name, new: impl FnOnce(Option<String>) -> Option<String> + Drop) -> Result<(), String> {
+    change_in(&folder().ok_or("no home folder")?, is_own(), name.text(), new)
+}
+
+/// The same as [`text`], from the disk and not from what is remembered.
+pub fn in_file(name: Name) -> Option<String> { find(&load(&folder()?.join(FILE)), name.text()) }
+
+/// From here on this process reads these values, and the file for the others. Nothing is written. For the command line, to show
+/// how something would look.
+pub fn pretend(all: &[(String, String)]) {
+    let mut own = (*entries()).clone();
+    own.retain(|(name, _)| !all.iter().any(|it| it.0 == *name));
+    own.extend(all.iter().cloned());
+    let mut read = READ.lock();
+    (read.all, read.watched) = (Some(Arc::new(own)), true);
+}
+
+/// The name only: what is in it is nobody's business in a log.
+pub fn tell(name: &str, done: Result<(), String>) {
+    if let Err(why) = done { eprintln!("battle: {name} is not saved: {why}"); }
+}
+
+// ---- Where.
+
+pub const FILE: &str = "settings.txt";
+
+/// Whether the folder is battle's own, and not one that somebody named.
+fn is_own() -> bool { std::env::var_os("BATTLE_HOME").is_none() }
+
+/// Where battle keeps its files. It may not be there yet.
+pub fn folder() -> Option<PathBuf> {
+    match std::env::var_os("BATTLE_HOME") {
+        Some(home) if !home.is_empty() => Some(PathBuf::from(home)),
+        _ => Some(PathBuf::from(crate::env::home()?).join("Library/Application Support/battle")),
+    }
+}
+
+// ---- What was read.
+
+type Entries = Vec<(String, String)>;
+
+/// Tells one state of the file from another without opening it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+struct Stamp { dev: u64, ino: u64, size: u64, at: i64, nanos: i64 }
+
+/// The file as it was read last. While `watched` is on, a thread keeps it true and nobody has to look at the disk;
+/// otherwise each reading asks whether the file is still the same.
+///
+/// `own` are names that this program wrote itself while it was watched. They are told even if somebody has put the old value
+/// back before the thread looked: this program may have acted on the new one already.
+struct Known { all: Option<Arc<Entries>>, stamp: Option<Stamp>, watched: bool, own: Vec<String> }
+
+static READ: Mutex<Known> = Mutex::new(Known { all: None, stamp: None, watched: false, own: Vec::new() });
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let it = fs::metadata(path).ok()?;
+    Some(Stamp { dev: it.dev(), ino: it.ino(), size: it.size(), at: it.mtime(), nanos: it.mtime_nsec() })
+}
+
+fn entries() -> Arc<Entries> {
+    {
+        let read = READ.lock();
+        if let (true, Some(all)) = (read.watched, &read.all) { return Arc::clone(all); }
+    }
+    let Some(path) = folder().map(|it| it.join(FILE)) else { return Arc::new(Vec::new()) };
+    let now = stamp(&path);
+    {
+        let read = READ.lock();
+        if let (true, Some(all)) = (read.stamp == now, &read.all) { return Arc::clone(all); }
+    }
+    let all = Arc::new(load(&path));
+    let mut read = READ.lock();
+    // The stamp is from before the reading: a change in between is seen the next time.
+    (read.all, read.stamp) = (Some(Arc::clone(&all)), now);
+    all
+}
+
+fn load(path: &Path) -> Entries {
+    fs::read(path).map(|bytes| parsed(&String::from_utf8_lossy(&bytes))).unwrap_or_default()
+}
+
+fn parsed(file: &str) -> Entries {
+    file.split('\n').filter_map(|line| entry(line).ok().flatten()).map(|(name, value)| (name.to_owned(), value.to_owned())).collect()
+}
+
+fn find(all: &Entries, name: &str) -> Option<String> {
+    let lines: Vec<&str> = all.iter().filter(|(own, _)| own == name).map(|(_, value)| value.as_str()).collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+// ---- The text.
+
+/// The name and the value of a line. A note and an empty line have none; `Err` is one that can't be read.
+fn entry(line: &str) -> Result<Option<(&str, &str)>, ()> {
+    let start = line.trim_start();
+    if start.is_empty() || start.starts_with('#') { return Ok(None); }
+    let (name, value) = line.split_once('=').ok_or(())?;
+    let name = name.trim();
+    if name.is_empty() || line.contains(['\0', '\u{fffd}']) { return Err(()); }
+    // One space is ours; any more belong to the text.
+    Ok(Some((name, value.strip_prefix(' ').unwrap_or(value))))
+}
+
+fn value(file: &str, name: &str) -> Option<String> { find(&parsed(file), name) }
+
+/// The file with `name` changed, in the place where it was. All other lines stay.
+fn with(file: &str, name: &str, value: Option<&str>) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut new: Vec<String> = value.map(|v| v.split('\n').map(|line| format!("{name} = {line}")).collect()).unwrap_or_default();
+    for line in file.strip_suffix('\n').unwrap_or(file).split('\n') {
+        match entry(line) {
+            Ok(Some((own, _))) if own == name => out.append(&mut new),
+            _ => out.push(line.to_owned()),
+        }
+    }
+    if out.iter().all(|line| line.is_empty()) { out.clear(); }
+    out.append(&mut new);
+    let mut text = out.join("\n");
+    if !text.is_empty() { text.push('\n'); }
+    text
+}
+
+// ---- The file.
+
+fn change_in(folder: &Path, tighten: bool, name: &str, new: impl FnOnce(Option<String>) -> Option<String> + Drop) -> Result<(), String> {
+    if !is_name(name) { return Err("not a name for a setting".to_owned()); }
+    let mut held = hold_in(folder, tighten)?;
+    let after = new(value(&held.file, name));
+    held.put(&mut [Change { name: name.to_owned(), before: None, after }])
+}
+
+fn is_name(name: &str) -> bool {
+    !(name.is_empty() || name.trim() != name || name.starts_with('#') || name.contains(['=', '\n', '\0', '\u{fffd}']))
+}
+
+/// The settings while nobody else can change them.
+#[derive(Drop)]
+pub struct Held { folder: PathBuf, path: PathBuf, bytes: Vec<u8>, file: String, _lock: File }
+
+pub fn hold() -> Result<Held, String> { hold_in(&folder().ok_or("no home folder")?, is_own()) }
+
+fn hold_in(folder: &Path, tighten: bool) -> Result<Held, String> {
+    let text = |e: std::io::Error| e.to_string();
+    make_folder(folder, tighten).map_err(text)?;
+    // Each opening has a lock of its own, so this keeps out threads as well as other apps. It ends with `Held`.
+    let lock = private().create(true).open(folder.join("settings.lock")).map_err(text)?;
+    lock.lock().map_err(text)?;
+
+    // The file may be a link into a folder where the person keeps such files.
+    let path = folder.join(FILE);
+    let path = fs::canonicalize(&path).unwrap_or(path);
+    let bytes = match File::open(&path) {
+        Ok(mut file) => {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).map_err(text)?;
+            bytes
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
+        // It is there, and what is in it would be lost.
+        Err(e) => return Err(e.to_string()),
+    };
+    let file = String::from_utf8_lossy(&bytes).into_owned();
+    Ok(Held { folder: folder.to_owned(), path, bytes, file, _lock: lock })
+}
+
+fn make_folder(folder: &Path, tighten: bool) -> std::io::Result<()> {
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(folder)?;
+    if tighten { fs::set_permissions(folder, fs::Permissions::from_mode(0o700))?; }
+    Ok(())
+}
+
+/// The themes of the person, each a file, in a folder beside the settings. In a [`Change`] one is `themes/its name`, and its
+/// text is the whole file.
+pub const THEMES: &str = "themes/";
+
+/// Where the file of such a change is.
+fn file_in(folder: &Path, name: &str) -> Option<PathBuf> {
+    let name = name.strip_prefix(THEMES)?;
+    // It comes from the history too, which is a file that anybody can write in.
+    if name.is_empty() || name.starts_with('.') || name.contains(['/', '\0']) { return None; }
+    Some(folder.join(THEMES).join(format!("{name}.theme")))
+}
+
+impl Held {
+    /// What a setting has now, or a theme's file.
+    pub fn text(&self, name: &str) -> Option<String> {
+        if !name.starts_with(THEMES) { return value(&self.file, name); }
+        Some(String::from_utf8_lossy(&fs::read(file_in(&self.folder, name)?).ok()?).into_owned())
+    }
+
+    /// Those of the changes that are files. Each is whole, one after the other.
+    fn put_files(&self, all: &[Change]) -> Result<(), String> {
+        for it in all.iter().filter(|it| it.name.starts_with(THEMES) && it.before != it.after) {
+            let path = file_in(&self.folder, &it.name).ok_or("not a name for a theme")?;
+            let done = match &it.after {
+                Some(text) => make_folder(&self.folder.join(THEMES), false).and_then(|()| replace(&fs::canonicalize(&path).unwrap_or(path), text.as_bytes())),
+                None => fs::remove_file(&path),
+            };
+            done.map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Another file of battle's that changes together with this one.
+    pub fn beside(&self, name: &str) -> PathBuf { self.folder.join(name) }
+
+    /// Changes them all in one step, or none, and fills in what was there before. `None` removes one.
+    pub fn put(&mut self, all: &mut [Change]) -> Result<(), String> {
+        let text = |e: std::io::Error| e.to_string();
+        let mut same = true;
+        for it in all.iter_mut() {
+            if it.after.as_deref().is_some_and(|v| v.contains('\0')) { return Err("a text can't have a NUL".to_owned()); }
+            it.before = self.text(&it.name);
+            same &= it.before == it.after;
+        }
+        if same { return Ok(()); }
+        self.put_files(all)?;
+        if all.iter().all(|it| it.name.starts_with(THEMES)) { return Ok(()); }
+        let mut good = self.file.clone();
+        if self.file.split('\n').any(|line| entry(line).is_err()) {
+            set_aside(&self.path, &self.bytes)?;
+            good = self.file.split('\n').filter(|line| entry(line).is_ok()).collect::<Vec<_>>().join("\n");
+        }
+        for it in all.iter().filter(|it| !it.name.starts_with(THEMES)) { good = with(&good, &it.name, it.after.as_deref()); }
+        replace(&self.path, good.as_bytes()).map_err(text)?;
+        // What this program reads next is what it has just written, before any thread has heard of it.
+        if folder().is_some_and(|own| own == self.folder) {
+            let mut read = READ.lock();
+            (read.all, read.stamp) = (Some(Arc::new(parsed(&good))), stamp(&self.path));
+            if read.watched { for it in all.iter() { read.own.push(it.name.clone()); } }
+        }
+        self.bytes = good.clone().into_bytes();
+        self.file = good;
+        Ok(())
+    }
+}
+
+/// Puts a private file in the place of another in one step. Only while the settings are held.
+pub fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let next = path.with_extension("new");
+    // One that a crash left has no more use.
+    let _ = fs::remove_file(&next);
+    write(&next, bytes)?;
+    fs::rename(&next, path)
+}
+
+fn private() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.write(true).mode(0o600);
+    options
+}
+
+fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = private().create_new(true).open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// Keeps a file that has something unreadable beside the one that replaces it.
+fn set_aside(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    for n in 1..1000 {
+        let aside = path.with_extension(format!("broken-{n}"));
+        match write(&aside, bytes) {
+            Ok(()) => {
+                eprintln!("battle: the settings had lines that can't be read; the file as it was is {}", aside.display());
+                return Ok(());
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                // The same one again needs no second copy.
+                if fs::read(&aside).is_ok_and(|kept| kept == bytes) { return Ok(()); }
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("too many broken files are kept beside it".to_owned())
+}
+
+// ---- Changes from outside.
+
+#[repr(C)]
+#[derive(Clone, Copy, Drop)]
+struct Event { ident: usize, filter: i16, flags: u16, fflags: u32, data: isize, udata: *mut c_void }
+
+unsafe extern "C" {
+    #[link_name = "open"]
+    fn open_plain(path: *const c_char, flags: c_int) -> c_int;
+    fn kqueue() -> c_int;
+    fn kevent(queue: c_int, changes: *const Event, count: c_int, events: *mut Event, room: c_int, timeout: *const c_void) -> c_int;
+}
+
+/// How long the file has to stay the same before it is read. An editor empties it, or moves it away, before it writes.
+const CALM: Duration = Duration::from_millis(20);
+/// How often that is looked at, at most: after this a file that isn't there is one that was deleted.
+const LOOKS: usize = 15;
+
+/// From here on calls `told` with the names whose text has changed, whoever changed it, on a thread that sleeps in between.
+/// For the app. Reading a setting doesn't touch the disk any more.
+pub fn watch(told: fn(&[String])) {
+    std::thread::spawn(move || {
+        let done = follow(told);
+        READ.lock().watched = false;
+        if let Err(why) = done { eprintln!("battle: changes of the settings are not seen until the next start: {why}"); }
+    });
+}
+
+/// Sleeps until something happens to one of these files or folders.
+#[derive(Drop)]
+pub struct Watch { queue: File, _places: Vec<File> }
+
+impl Watch {
+    /// From now on: whoever looks at the files after this misses nothing. `None` if none of them can be opened.
+    pub fn new(paths: &[PathBuf]) -> Option<Watch> {
+        // SAFETY: a descriptor that is nobody else's.
+        let queue = unsafe {
+            let queue = kqueue();
+            if queue < 0 { return None; }
+            File::from_raw_fd(queue)
+        };
+        let mut places: Vec<File> = Vec::new();
+        for path in paths { places.append(&mut self::places(path)); }
+        for it in &places {
+            // EVFILT_VNODE; EV_ADD and EV_CLEAR; NOTE_DELETE, NOTE_WRITE, NOTE_EXTEND and NOTE_RENAME.
+            let change = Event { ident: it.as_raw_fd() as usize, filter: -4, flags: 0x21, fflags: 0x27, data: 0, udata: std::ptr::null_mut() };
+            // SAFETY: one event of ours, and both descriptors are open.
+            if unsafe { kevent(queue.as_raw_fd(), &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) } != 0 { return None; }
+        }
+        if places.is_empty() { None } else { Some(Watch { queue, _places: places }) }
+    }
+
+    pub fn wait(&self) {
+        let mut event = Event { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: std::ptr::null_mut() };
+        // SAFETY: room for one event, and no time limit.
+        if unsafe { kevent(self.queue.as_raw_fd(), std::ptr::null(), 0, &mut event, 1, std::ptr::null()) } < 0 {
+            // A signal, as a rule. Not in a circle if it is something else.
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+}
+
+/// Waits until a file has been the same for a moment, or isn't there after many of them.
+pub fn calm(path: &Path) {
+    let mut now = stamp(path);
+    for _ in 0..LOOKS {
+        std::thread::sleep(CALM);
+        let next = stamp(path);
+        if next == now && next.is_some() { break; }
+        now = next;
+    }
+}
+
+fn follow(told: fn(&[String])) -> Result<(), &'static str> {
+    let folder = folder().ok_or("no home folder")?;
+    if make_folder(&folder, is_own()).is_err() { return Err("its folder can't be made"); }
+    let path = folder.join(FILE);
+    let before = entries();
+    let (mut last, mut seen) = (before, None);
+    loop {
+        // First the watch and then the look, so that nothing falls in between. A closed file is no longer watched.
+        let Some(watch) = Watch::new(&[path.clone()]) else { return Err("its folder can't be watched") };
+        let now = stamp(&path);
+        if seen != Some(now) {
+            let all = Arc::new(load(&path));
+            seen = Some(now);
+            let own = {
+                let mut read = READ.lock();
+                (read.all, read.stamp, read.watched) = (Some(Arc::clone(&all)), now, true);
+                std::mem::take(&mut read.own)
+            };
+            let mut names = differing(&last, &all);
+            for it in own { if !names.contains(&it) { names.push(it); } }
+            last = all;
+            if !names.is_empty() { told(&names); }
+        }
+        watch.wait();
+        // Or it was something else in the folder.
+        if seen != Some(stamp(&path)) { calm(&path); }
+    }
+}
+
+/// What to watch: the file and its folder, and the same of each link on the way to it.
+fn places(path: &Path) -> Vec<File> {
+    let mut out = Vec::new();
+    let mut open = |path: &Path| {
+        let Some(name) = path.to_str().and_then(|it| CString::new(it).ok()) else { return };
+        // SAFETY: a path that ends with 0. O_EVTONLY and O_CLOEXEC.
+        let fd = unsafe { open_plain(name.as_ptr(), 0x8000 | 0x0100_0000) };
+        // SAFETY: a descriptor that is nobody else's.
+        if fd >= 0 { out.push(unsafe { File::from_raw_fd(fd) }); }
+    };
+    let mut path = path.to_owned();
+    for _ in 0..8 {
+        let Some(folder) = path.parent().map(|it| it.to_owned()) else { break };
+        open(&folder);
+        match fs::read_link(&path) {
+            Ok(to) => path = folder.join(to),
+            Err(_) => break,
+        }
+    }
+    open(&path);
+    out
+}
+
+fn differing(before: &Entries, after: &Entries) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for (name, _) in before.iter().chain(after.iter()) {
+        if !names.contains(name) && find(before, name) != find(after, name) { names.push(name.clone()); }
+    }
+    names
+}
+
+/// `tools/test.sh` gives all tests one folder, and this one wants to be the first in it.
+#[cfg(test)]
+pub fn afresh() {
+    assert!(!is_own());
+    let _ = fs::remove_dir_all(folder().unwrap());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn get(name: &str) -> Option<String> { find(&entries(), name) }
+    fn scratch(name: &str) -> PathBuf {
+        let folder = std::env::temp_dir().join(format!("battle-settings-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        folder
+    }
+    fn put(folder: &Path, name: &str, value: &str) -> Result<(), String> {
+        let value = value.to_owned();
+        change_in(folder, true, name, move |_| Some(value))
+    }
+    fn read(folder: &Path) -> String { fs::read_to_string(folder.join(FILE)).unwrap() }
+    fn mode(path: &Path) -> u32 { fs::metadata(path).unwrap().permissions().mode() & 0o777 }
+
+    #[test]
+    fn a_text_comes_back_as_it_was() {
+        for text in ["", "x", "a=b", " two  spaces ", "/one\n/two", "\n", "a\n", "# no note", "한글"] {
+            let file = with("other = 1\n", "it", Some(text));
+            assert_eq!(value(&file, "it").as_deref(), Some(text));
+            assert_eq!(value(&file, "other").as_deref(), Some("1"));
+        }
+        assert_eq!(value("a = 1\n", "b"), None);
+        assert_eq!(value("  a=1", "a").as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn a_change_leaves_the_rest_as_the_person_wrote_it() {
+        let file = "# mine\n\na=1\nlist = x\nlist = y\nunknown = z\n";
+        assert_eq!(with(file, "list", Some("n")), "# mine\n\na=1\nlist = n\nunknown = z\n");
+        assert_eq!(with(file, "list", None), "# mine\n\na=1\nunknown = z\n");
+        assert_eq!(with("", "a", Some("1")), "a = 1\n");
+        assert_eq!(with("a = 1\n", "a", None), "");
+    }
+
+    #[test]
+    fn only_the_person_can_read_it() {
+        let folder = scratch("mode").join("deep");
+        put(&folder, "a", "1").unwrap();
+        assert_eq!(mode(&folder), 0o700);
+        assert_eq!(mode(&folder.join(FILE)), 0o600);
+        assert!(put(&folder, "a=b", "1").is_err());
+        assert!(put(&folder, "a", "\0").is_err());
+        assert_eq!(read(&folder), "a = 1\n");
+        fs::remove_dir_all(folder.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_broken_file_is_kept_beside_the_new_one() {
+        let folder = scratch("broken");
+        put(&folder, "a", "1").unwrap();
+        let broken = b"a = 1\n<<<<<<<\nb = \xff\nc = 3\n";
+        fs::write(folder.join(FILE), &broken[..]).unwrap();
+        put(&folder, "a", "2").unwrap();
+        assert_eq!(read(&folder), "a = 2\nc = 3\n");
+        assert_eq!(fs::read(folder.join("settings.broken-1")).unwrap(), broken);
+        assert_eq!(mode(&folder.join("settings.broken-1")), 0o600);
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_may_not_be_read_is_not_replaced() {
+        let folder = scratch("closed");
+        put(&folder, "a", "1").unwrap();
+        fs::set_permissions(folder.join(FILE), fs::Permissions::from_mode(0)).unwrap();
+        assert!(put(&folder, "b", "2").is_err());
+        fs::set_permissions(folder.join(FILE), fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read(&folder), "a = 1\n");
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_link_stays_a_link() {
+        let folder = scratch("link");
+        fs::create_dir_all(folder.join("kept")).unwrap();
+        fs::write(folder.join("kept/mine.txt"), "a = 1\n").unwrap();
+        std::os::unix::fs::symlink(folder.join("kept/mine.txt"), folder.join(FILE)).unwrap();
+        put(&folder, "b", "2").unwrap();
+        assert!(fs::symlink_metadata(folder.join(FILE)).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(folder.join("kept/mine.txt")).unwrap(), "a = 1\nb = 2\n");
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn threads_lose_nothing() {
+        let folder = scratch("threads");
+        let all: Vec<_> = (0..8).map(|n| {
+            let folder = folder.clone();
+            std::thread::spawn(move || for i in 0..10 { put(&folder, &format!("t{n}.{i}"), "x").unwrap(); })
+        }).collect();
+        for one in all { one.join().unwrap(); }
+        assert_eq!(read(&folder).lines().count(), 80);
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// As the CLI, an editor that writes in place, one that moves the file away first, and a link to somewhere else.
+    #[test]
+    fn a_change_from_anywhere_is_told() {
+        afresh();
+        let folder = folder().unwrap();
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(FILE);
+        static HEARD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        fn hear(names: &[String]) { HEARD.lock().push(names.join(",")); }
+        watch(hear);
+        let heard = |what: &str| {
+            for _ in 0..200 {
+                std::thread::sleep(Duration::from_millis(10));
+                let mut all = HEARD.lock();
+                if !all.is_empty() { let now = all.join("|"); all.clear(); assert_eq!(now, what); return; }
+            }
+            panic!("nothing was told of {what}");
+        };
+        for _ in 0..200 { if READ.lock().watched { break; } std::thread::sleep(Duration::from_millis(10)); }
+        put(&folder, "a", "1").unwrap();
+        assert_eq!(get("a").as_deref(), Some("1"));
+        heard("a");
+        // There and back before the thread looks.
+        put(&folder, "a", "2").unwrap();
+        fs::write(&path, "a = 1\n").unwrap();
+        heard("a");
+        fs::write(&path, "a = 1\nb = 2\n").unwrap();
+        heard("b");
+        fs::rename(&path, folder.join("backup")).unwrap();
+        fs::write(&path, "a = 3\nb = 2\n").unwrap();
+        heard("a");
+        let kept = folder.join("kept");
+        fs::create_dir_all(&kept).unwrap();
+        fs::write(kept.join("mine"), "a = 3\nb = 4\n").unwrap();
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("kept/mine", &path).unwrap();
+        heard("b");
+        fs::write(kept.join("next"), "a = 5\nb = 4\n").unwrap();
+        fs::rename(kept.join("next"), kept.join("mine")).unwrap();
+        heard("a");
+        fs::write(folder.join("another"), "x").unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(HEARD.lock().is_empty());
+        assert_eq!(get("a").as_deref(), Some("5"));
+    }
+
+    #[test]
+    fn without_a_watch_a_change_is_seen_too() {
+        afresh();
+        let path = folder().unwrap().join(FILE);
+        assert_eq!(get("a"), None);
+        fs::create_dir_all(folder().unwrap()).unwrap();
+        for n in ["1", "2", "3"] {
+            fs::write(&path, format!("a = {n}\n")).unwrap();
+            assert_eq!(get("a").as_deref(), Some(n));
+        }
+    }
+}

@@ -1,0 +1,344 @@
+//! What battle knows about particular agents. Everything else runs as it is.
+
+use crate::{hook, quota, skill};
+
+/// Whose way of writing down a conversation it has, for how much was done and what was last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Record { None, Claude, Codex }
+
+/// One program. Where something isn't known it is left empty, and then nothing is done. What a program says itself comes first, and
+/// is asked for before its name: how it is (OSC 7501), and what brings it back (OSC 7577).
+#[derive(Drop)]
+pub struct Agent {
+    /// The name of its file.
+    pub program: &'static str,
+    /// Once it is up it always states how it is. One that hasn't isn't up yet, or asks its person something first, such as to log in.
+    pub speaks: bool,
+    /// What it always gets, unless one of `instead` is there.
+    adds: &'static [&'static str],
+    instead: &'static [&'static str],
+    /// The word before a conversation's number in the command that goes on with it.
+    pub resumes: Option<&'static str>,
+    /// What else may be in that command for it to be only that.
+    harmless: &'static [&'static str],
+    pub record: Record,
+    /// Whether it gets battle's hooks and a word about the other sessions. They are in Claude's own form.
+    has_hooks: bool,
+    /// What has it use another folder for its login and its records, and the one that it uses otherwise, in the home folder.
+    pub home: Option<(&'static str, &'static str)>,
+    /// Its commands that are a conversation, too. With any other word in front it is something like `login`.
+    verbs: &'static [&'static str],
+    /// With one of these it says something and ends.
+    once: &'static [&'static str],
+    /// The ways to give it full access. The first is the one that battle uses.
+    full: &'static [&'static str],
+    /// The flags by which the person says something about permissions. Then battle says nothing.
+    permits: &'static [&'static str],
+}
+
+/// The flags are from each program's `--help`: Claude Code 2.1.357, Codex 0.177.4, Grok 1.0.112, agy 1.6.1. Of
+/// pi only what its documents say of its words and its `--session`. Not `opencode`, which states nothing before version 2.
+const AGENTS: [Agent; 5] = [
+    Agent {
+        program: "claude", speaks: true, adds: &[], instead: &[], resumes: Some("--resume"), harmless: &[],
+        record: Record::Claude, has_hooks: true, home: Some(("CLAUDE_CONFIG_DIR", ".claude")),
+        verbs: &[], once: &["-p", "--print", "-v", "--version", "-h", "--help"],
+        full: &["--dangerously-skip-permissions", "--permission-mode=bypassPermissions"],
+        permits: &["--permission-mode", "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions"],
+    },
+    Agent {
+        program: "codex", speaks: true,
+        // Its server is one for all of its windows, and lives in the session that was first: what the others run would be that one's.
+        adds: &["--no-daemon"], instead: &["--no-daemon", "--remote", "--cloud"], resumes: Some("resume"), harmless: &["--no-daemon", "--no-alt-screen"],
+        record: Record::Codex, has_hooks: false, home: Some(("CODEX_HOME", ".codex")),
+        verbs: &["resume", "fork"], once: &["-V", "--version", "-h", "--help"],
+        full: &["--dangerously-bypass-approvals-and-sandbox", "--yolo"],
+        permits: &["-a", "--ask-for-approval", "-s", "--sandbox", "--dangerously-bypass-approvals-and-sandbox", "--yolo", "--approve-for-me",
+            "--not-so-yolo", "--full-auto"],
+    },
+    Agent {
+        program: "grok", speaks: true, adds: &[], instead: &[], resumes: Some("--resume"), harmless: &[],
+        record: Record::None, has_hooks: false, home: Some(("GROK_HOME", ".grok")),
+        verbs: &[], once: &["-p", "--single", "--prompt-file", "--prompt-json", "-v", "--version", "-h", "--help"],
+        full: &["--always-approve", "--permission-mode=bypassPermissions"],
+        permits: &["--permission-mode", "--always-approve"],
+    },
+    Agent {
+        program: "agy", speaks: true, adds: &[], instead: &[], resumes: Some("--conversation"), harmless: &[],
+        record: Record::None, has_hooks: false, home: None,
+        verbs: &[], once: &["-p", "--print", "--prompt", "-h", "--help", "--version"],
+        full: &["--dangerously-skip-permissions"], permits: &["--dangerously-skip-permissions", "--mode"],
+    },
+    Agent {
+        program: "pi", speaks: true, adds: &[], instead: &[], resumes: Some("--session"), harmless: &[], record: Record::None, has_hooks: false, home: None,
+        verbs: &[], once: &[], full: &[], permits: &[],
+    },
+];
+
+pub fn base(program: &str) -> &str { program.rsplit('/').next().unwrap_or("") }
+
+/// The row of a program, by its file, wherever that is.
+pub fn of(program: &str) -> Option<&'static Agent> { AGENTS.iter().find(|it| it.program == base(program)) }
+pub fn speaks(program: &str) -> bool { of(program).is_some_and(|it| it.speaks) }
+fn in_front(argv: &[String]) -> Option<&'static Agent> { of(argv.first()?) }
+
+/// Whether one of these flags is there, with a value or without.
+fn has(argv: &[String], flags: &[&str]) -> bool {
+    argv.iter().skip(1).any(|word| flags.contains(&word.split_once('=').map_or(word.as_str(), |(flag, _)| flag)))
+}
+
+impl Agent {
+    pub fn has_full(&self) -> bool { !self.full.is_empty() }
+
+    /// Where in the command something can be added, if it is a conversation.
+    fn place(&self, argv: &[String]) -> Option<usize> {
+        if has(argv, self.once) { return None; }
+        match argv.get(1) {
+            Some(word) if self.verbs.contains(&word.as_str()) => Some(2),
+            Some(word) if !word.starts_with('-') => None,
+            _ => Some(1),
+        }
+    }
+
+    /// Whether the person says something about permissions there. In doubt they do: then the program asks.
+    fn is_said(&self, argv: &[String]) -> bool {
+        const KEYS: [&str; 3] = ["approval_policy", "sandbox_mode", "approvals_reviewer"];
+        before_words(argv, 1).iter().any(|word| {
+            let flag = word.split_once('=').map_or(word.as_str(), |(flag, _)| flag);
+            // `-anever`
+            let is_short = |own: &&&str| !own.starts_with("--") && !word.starts_with("--") && word.starts_with(**own);
+            self.permits.contains(&flag) || self.permits.iter().any(|own| is_short(&own)) || KEYS.iter().any(|key| word.contains(*key))
+        })
+    }
+}
+
+/// The conversation that a command goes on with, if that is all it does.
+pub fn conversation_in<'a>(program: &str, command: &'a [String]) -> Option<&'a str> {
+    let known = of(program)?;
+    let (first, rest) = command.split_first()?;
+    let (number, rest) = rest.split_first()?;
+    let is_number = (8..=64).contains(&number.len()) && !number.starts_with('-') && number.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    let is_all = known.resumes == Some(first.as_str()) && is_number && rest.iter().all(|it| known.harmless.contains(&it.as_str()));
+    if is_all { Some(number.as_str()) } else { None }
+}
+
+/// The arguments up to `--`, from one of them on.
+fn before_words(argv: &[String], from: usize) -> &[String] {
+    let args = argv.get(from..).unwrap_or(&[]);
+    args.get(..args.iter().position(|it| it == "--").unwrap_or(args.len())).unwrap_or(&[])
+}
+
+/// Whether battle can give full access to what `argv` starts: it is a conversation of a program for which it knows how, and the person
+/// hasn't said anything about permissions there themselves.
+pub fn can_have_full_access(argv: &[String]) -> bool {
+    in_front(argv).is_some_and(|it| !it.full.is_empty() && it.place(argv).is_some() && !it.is_said(argv))
+}
+
+/// Whether the command has a word about permissions of its own.
+pub fn says_itself(argv: &[String]) -> bool { in_front(argv).is_some_and(|it| it.is_said(argv)) }
+
+/// Has the program do everything without asking. One that battle doesn't know how to tell starts as it is, and asks.
+pub fn with_full_access(argv: Vec<String>) -> Vec<String> {
+    if !can_have_full_access(&argv) { return argv; }
+    let Some(agent) = in_front(&argv) else { return argv };
+    let (Some(at), Some(way)) = (agent.place(&argv), agent.full.first()) else { return argv };
+    let mut argv = argv;
+    argv.insert(at, (*way).to_owned());
+    argv
+}
+
+/// Whether a session that was started like this surely has full access, for those that it starts. Beside another word about
+/// permissions it isn't known which one counts.
+pub fn has_full_access(argv: &[String]) -> bool {
+    let Some(agent) = in_front(argv) else { return false };
+    let (mut full, mut other) = (0, 0);
+    let mut words = before_words(argv, 1).iter().peekable();
+    while let Some(word) = words.next() {
+        if !agent.is_said(&["".to_owned(), word.clone()]) { continue; }
+        let pair = words.peek().map(|next| format!("{word}={next}")).unwrap_or_default();
+        if agent.full.iter().any(|it| *it == word.as_str() || *it == pair.as_str()) { full += 1; } else { other += 1; }
+    }
+    full == 1 && other == 0
+}
+
+/// Whether a command turns off an agent's questions, or some of them.
+pub fn skips(argv: &[String]) -> bool {
+    let Some((program, args)) = argv.split_first() else { return false };
+    // Elsewhere, as in `npx -y`, it is about something else.
+    let is_agent = of(program).is_some() || base(program) == "gemini";
+    let args: Vec<String> = args.iter().filter(|it| is_agent || *it != "-y").cloned().collect();
+    without_risk(&args) != args
+}
+
+/// Takes out what turns off an agent's questions, however it is called with different ones.
+pub fn without_risk(words: &[String]) -> Vec<String> {
+    const NAMES: [&str; 15] = ["dangerous", "danger-", "bypass", "yolo", "full-auto", "always-approve", "auto-approve", "approve-all",
+        "approve-for-me", "skip-permission", "allow-all", "trust-all", "no-sandbox", "no-approval", "skip-approval"];
+    const VALUES: [&str; 8] = ["danger", "bypass", "yolo", "full-access", "approval_policy", "sandbox_mode", "approvals_reviewer", "auto_edit"];
+    let has = |it: &str, all: &[&str]| all.iter().any(|risk| it.contains(risk));
+    let mut kept = Vec::new();
+    let mut words = words.iter().peekable();
+    while let Some(word) = words.next() {
+        if word == "--" { kept.push(word.clone()); break; }
+        if !word.starts_with('-') { kept.push(word.clone()); continue; }
+        let low = word.to_lowercase();
+        let (name, own) = match low.split_once('=') { Some((name, value)) => (name.to_owned(), Some(value.to_owned())), None => (low.clone(), None) };
+        if has(&name, &NAMES) || matches!(name.as_str(), "-y" | "-anever") { continue; }
+        let next = if own.is_none() { words.peek().filter(|it| !it.starts_with('-')).map(|it| it.to_lowercase()) } else { None };
+        let is_risky = own.as_ref().or(next.as_ref()).is_some_and(|value| {
+            has(value, &VALUES) || (value == "never" && (name == "-a" || name.contains("approv")))
+                || (matches!(value.as_str(), "auto" | "dontask" | "acceptedits") && name == "--permission-mode")
+        });
+        if !is_risky { kept.push(word.clone()); } else if own.is_none() { words.next(); }
+    }
+    kept.extend(words.cloned());
+    kept
+}
+
+/// The command to start in place of `argv`.
+///
+/// Of the table's `adds`, and for Claude Code more. For its state it needs nothing: it asks the terminal whether it takes status reports (OSC 7501), tarae says yes, and
+/// from then on it states when it works, asks, is done or was stopped. Measured with 2.1.356, this was never wrong and
+/// always as early as its hooks, which don't tell of a turn ended with Escape at all.
+///
+/// What is added: a name, as without one it comes up with the list of its background agents for those who have set that, and
+/// text typed there would start another agent; a word about the other sessions, with the skill that says how to reach them;
+/// and the hooks that bring letters. Not to its commands, such as `auth`. It takes `--settings` only once, so whoever gives their own has letters pasted as before.
+pub fn prepare(argv: Vec<String>, name: &str) -> Vec<String> { prepare_in(argv, name, None) }
+
+/// The same for a session whose folder and environment are known. Then it can also get the status line by which battle hears
+/// how much of its limits the account has used: see `quota.rt`.
+pub fn prepare_in(argv: Vec<String>, name: &str, place: Option<(&str, &[String])>) -> Vec<String> {
+    let mut argv = argv;
+    let Some(agent) = in_front(&argv) else { return argv };
+    let Some(at) = agent.place(&argv) else { return argv };
+    if !has(before_words(&argv, 0), agent.instead) { argv.splice(at..at, agent.adds.iter().map(|it| (*it).to_owned())); }
+    if !agent.has_hooks { return argv; }
+    let mut added = Vec::new();
+    if !has(&argv, &["-n", "--name", "-r", "--resume", "-c", "--continue"]) && !name.is_empty() { added.push(format!("--name={name}")); }
+    added.extend(skill::for_claude(!has(&argv, &["--append-system-prompt", "--append-system-prompt-file"])));
+    if !has(&argv, &["--settings"]) {
+        // With only some sources of settings there is no telling which status line the person would have.
+        let status = if has(&argv, &["--setting-sources"]) { None } else { place.and_then(|(cwd, env)| quota::for_claude(cwd, env)) };
+        if let Some(settings) = hook::for_claude(status) { added.push(format!("--settings={settings}")); }
+    }
+    // In front, or a prompt or `--` among the others would swallow them.
+    argv.splice(at..at, added);
+    argv
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn made(words: &[&str]) -> Vec<String> { prepare(words.iter().map(|it| (*it).to_owned()).collect(), "일꾼") }
+    fn names(argv: &[String]) -> String { argv.iter().map(|it| it.split('=').next().unwrap_or("")).collect::<Vec<&str>>().join(" ") }
+
+    #[test]
+    fn claude_gets_a_name_and_word_of_the_others() {
+        assert_eq!(names(&made(&["claude"])), "claude --name --append-system-prompt --plugin-dir --settings");
+        assert_eq!(made(&["/x/claude", "--model", "opus"])[1], "--name=일꾼");
+        assert_eq!(made(&["claude", "--", "글"]).last().map(|it| it.as_str()), Some("글"));
+    }
+
+    /// As it was before there was a table (2026-12-23).
+    fn before(argv: Vec<String>, name: &str) -> Vec<String> {
+        let mut argv = argv;
+        let is_claude = argv.first().is_some_and(|it| it.rsplit('/').next() == Some("claude"));
+        if !is_claude || argv.get(1).is_some_and(|it| !it.starts_with('-')) { return argv; }
+        let has = |argv: &Vec<String>, flags: &[&str]| argv.iter().skip(1).any(|word| {
+            flags.contains(&word.split_once('=').map_or(word.as_str(), |(flag, _)| flag))
+        });
+        if has(&argv, &["-p", "--print", "-v", "--version", "-h", "--help"]) { return argv; }
+        let mut added = Vec::new();
+        if !has(&argv, &["-n", "--name", "-r", "--resume", "-c", "--continue"]) && !name.is_empty() { added.push(format!("--name={name}")); }
+        added.extend(skill::for_claude(!has(&argv, &["--append-system-prompt", "--append-system-prompt-file"])));
+        if !has(&argv, &["--settings"]) && let Some(settings) = hook::for_claude(None) { added.push(format!("--settings={settings}")); }
+        argv.splice(1..1, added);
+        argv
+    }
+
+    #[test]
+    fn the_table_changes_nothing_for_claude() {
+        for command in ["claude", "/x/claude --model opus", "claude --resume 1", "claude -c", "claude --settings {}", "claude --append-system-prompt=x --name y",
+            "claude -p x", "claude --version", "claude auth login", "claude -- -p", "claude --permission-mode plan x", "claude agents", "notclaude", "tool x", "/bin/zsh -l",
+            "grok", "agy -c", "pi"] {
+            for name in ["", "일꾼"] {
+                let made = prepare(words(command), name);
+                assert!(made == before(words(command), name), "{command}");
+                assert!(!made.iter().any(|it| it.contains("dangerous") || it.contains("permissions")), "{command}");
+            }
+        }
+        assert!(prepare(Vec::new(), "a").is_empty());
+    }
+
+    #[test]
+    fn codex_keeps_to_its_own_session() {
+        for (command, is) in [("codex", "codex --no-daemon"), ("/x/codex -m o hello", "/x/codex --no-daemon -m o hello"), ("codex resume 1", "codex resume --no-daemon 1"),
+            ("codex fork --last", "codex fork --no-daemon --last"), ("codex -- --no-daemon", "codex --no-daemon -- --no-daemon"),
+            ("codex resume 1 --no-daemon", "codex resume 1 --no-daemon"), ("codex --remote=x", "codex --remote=x"), ("codex login", "codex login"),
+            ("codex exec x", "codex exec x"), ("codex --version", "codex --version"), ("codex hello", "codex hello")] {
+            assert_eq!(prepare(words(command), "a").join(" "), is);
+        }
+    }
+
+    #[test]
+    fn a_conversation_is_known_by_the_word_before_its_number() {
+        for (command, is) in [("codex resume 12345678 --no-daemon", true), ("codex resume 12345678 --search", false), ("codex resume --last", false), ("codex resume", false),
+            ("grok --resume 12345678", true), ("agy --conversation 12345678", true), ("pi --session 12345678", true), ("tool resume 12345678", false)] {
+            let argv = words(command);
+            assert!(conversation_in(&argv[0], &argv[1..]) == Some("12345678").filter(|_| is), "{command}");
+        }
+        assert!(speaks("/x/grok") && !speaks("opencode") && !speaks("zsh"));
+    }
+
+    fn words(text: &str) -> Vec<String> { text.split(' ').map(|it| it.to_owned()).collect() }
+
+    #[test]
+    fn full_access_is_said_in_the_words_of_each_program() {
+        for (command, full) in [
+            ("claude", "claude --dangerously-skip-permissions"),
+            ("/x/claude --resume 1", "/x/claude --dangerously-skip-permissions --resume 1"),
+            ("codex", "codex --dangerously-bypass-approvals-and-sandbox"),
+            ("codex resume 1 --no-daemon", "codex resume --dangerously-bypass-approvals-and-sandbox 1 --no-daemon"),
+            ("grok", "grok --always-approve"), ("agy", "agy --dangerously-skip-permissions"),
+        ] {
+            let argv = with_full_access(words(command));
+            assert_eq!(argv.join(" "), full);
+            assert!(has_full_access(&argv) && !has_full_access(&words(command)) && !can_have_full_access(&argv));
+        }
+        // What the person has written wins, and nothing is there twice; and what is no conversation stays as it is.
+        for command in ["claude --permission-mode plan", "claude --permission-mode=acceptEdits", "claude --dangerously-skip-permissions", "codex --yolo", "codex -a on-request",
+            "codex -aon-request", "codex -s read-only", "codex -c approval_policy=on-request", "codex resume --approve-for-me 1", "grok --always-approve", "agy --mode plan",
+            "claude auth login", "claude -p x", "codex login", "codex exec x", "codex --version", "pi", "tool", "/bin/zsh -l", "sh -c claude"] {
+            assert_eq!(with_full_access(words(command)).join(" "), command);
+        }
+        assert!(with_full_access(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn a_session_hands_on_only_what_it_surely_has() {
+        for command in ["claude --permission-mode bypassPermissions", "claude --permission-mode=bypassPermissions", "codex --yolo"] { assert!(has_full_access(&words(command)), "{command}"); }
+        for command in ["claude --dangerously-skip-permissions --permission-mode plan", "claude --allow-dangerously-skip-permissions", "codex -s danger-full-access",
+            "claude -- --dangerously-skip-permissions", "tool --yolo", "/bin/zsh", "claude --permission-mode auto"] { assert!(!has_full_access(&words(command)), "{command}"); }
+    }
+
+    #[test]
+    fn what_skips_questions_is_known_in_many_words() {
+        for bad in ["claude --dangerously-skip-permissions", "claude --permission-mode bypassPermissions", "codex --yolo", "codex -s danger-full-access", "codex -a never",
+            "codex -anever", "codex --ask-for-approval=never", "grok --always-approve", "gemini -y", "gemini --approval-mode yolo", "gemini --approval-mode=auto_edit"] {
+            assert!(skips(&words(bad)), "{bad}");
+        }
+        for good in ["claude --model opus", "codex -a on-request", "npx -y tool", "vi -- --yolo", "make", "claude --permission-mode plan"] { assert!(!skips(&words(good)), "{good}"); }
+    }
+
+    #[test]
+    fn what_is_said_already_stays() {
+        assert_eq!(names(&made(&["claude", "--name=a"])), "claude --append-system-prompt --plugin-dir --settings --name");
+        assert_eq!(names(&made(&["claude", "--resume"])), "claude --append-system-prompt --plugin-dir --settings --resume");
+        assert_eq!(names(&made(&["claude", "--settings", "{}"])), "claude --name --append-system-prompt --plugin-dir --settings {}");
+        for whole in [&["claude", "auth", "login"][..], &["claude", "-p", "a"], &["tool"], &["/bin/zsh", "-l"], &[]] {
+            assert_eq!(made(whole).join(" "), whole.join(" "));
+        }
+    }
+}

@@ -1,0 +1,395 @@
+//! Whether the surface that the terminal's layer has is what drawing everything anew gives, pixel by pixel, after all that
+//! can change it: `tools/drive.sh surface [FOLDER]`, which leaves the pictures there. Letters have to be the same. The
+//! colours of a picture can be off by 3 of 255, as the system rounds them differently for BGRA and RGBA.
+#![dialect(Rust)]
+use battle::attach::{self, Attached};
+use battle::drive::{self, Driver};
+use battle::mac::objc::*;
+use battle::paint::Look;
+use battle::{image, view};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Instant;
+
+unsafe extern "C" {
+    fn CGBitmapContextCreate(data: Id, w: usize, h: usize, bits: usize, row: usize, space: Id, info: u32) -> Id;
+    fn CGBitmapContextCreateImage(context: Id) -> Id;
+    fn CGBitmapContextGetData(context: Id) -> *const u8;
+    fn CGContextTranslateCTM(context: Id, x: f64, y: f64);
+    fn CGContextScaleCTM(context: Id, x: f64, y: f64);
+    fn CFRelease(it: Id);
+    fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
+    #[link_name = "objc_msgSend"]
+    fn mark(to: Id, sel: Sel, text: Id, selected: Range, replaced: Range);
+    #[link_name = "objc_msgSend"]
+    fn new_mouse(to: Id, sel: Sel, kind: usize, at: Point, flags: usize, time: f64, window: isize, context: Id,
+        number: isize, clicks: isize, pressure: f32) -> Id;
+}
+
+/// The surface's: BGRA.
+const FORM: u32 = 6 | 2 << 12;
+
+fn main() -> ExitCode { drive::main(body) }
+
+extern "C" fn nothing() {}
+
+fn megabytes() -> f64 {
+    let mut info = [0u64; 64];
+    // SAFETY: more than it writes.
+    unsafe { proc_pid_rusage(std::process::id() as i32, 4, info.as_mut_ptr()); }
+    info[9] as f64 / 1048576.0
+}
+
+struct Test { on: Driver, view: Id, attached: Arc<Attached>, folder: Option<String>, scale: f64, good: bool, sent: usize, quiet: bool }
+
+impl Drop for Test { fn drop(&mut self) {} }
+
+impl Test {
+    fn check(&mut self, what: &str, good: bool, said: &str) {
+        if !good || !self.quiet { println!("{} {what}{said}", if good { "ok    " } else { "FAILED" }); }
+        self.good &= good;
+    }
+
+    /// Has the terminal take `text`, which `cat` gives back, and waits until it did.
+    fn feed(&mut self, text: &str) {
+        self.sent += 1;
+        let title = format!("n{}", self.sent);
+        self.attached.send(format!("{text}\x1b]2;{title}\x07").as_bytes());
+        let attached = Arc::clone(&self.attached);
+        let came = self.on.until(5.0, move || attached.term().title() == title);
+        if !came { self.check("the text came", false, ""); }
+        view::changed(self.view);
+    }
+
+    fn draw(&self) {
+        // SAFETY: our window, on the main thread.
+        unsafe {
+            send(self.on.window, sel("displayIfNeeded\0"));
+            send(class("CATransaction\0"), sel("flush\0"));
+        }
+    }
+
+    fn surface(&self) -> Id {
+        // SAFETY: the layer of our view.
+        unsafe { send(send(self.view, sel("layer\0")), sel("contents\0")) }
+    }
+
+    /// Compares, and allows `off` of 255 in a colour.
+    fn same(&mut self, name: &str, off: u8) {
+        self.draw();
+        let it = self.surface();
+        // SAFETY: a surface that nobody writes to now, and a context that is as large.
+        let (count, most) = unsafe {
+            let bounds = get_rect(self.view, sel("bounds\0"));
+            let (w, h) = (get_int(it, sel("width\0")) as usize, get_int(it, sel("height\0")) as usize);
+            if (w, h) != ((bounds.size.w * self.scale).ceil() as usize, (bounds.size.h * self.scale).ceil() as usize) {
+                self.check(name, false, &format!(": the surface is {w}x{h}"));
+                return;
+            }
+            let space = send(send(self.on.window, sel("colorSpace\0")), sel("CGColorSpace\0"));
+            // As AppKit makes pictures of a view: RGBA. Among many as the surface is, which is quicker to compare.
+            let anew = CGBitmapContextCreate(NIL, w, h, 8, w * 4, space, if self.quiet { FORM } else { 1 | 4 << 12 });
+            CGContextTranslateCTM(anew, 0.0, h as f64);
+            CGContextScaleCTM(anew, self.scale, -self.scale);
+            view::draw_anew(self.view, anew, bounds);
+            let (ours, across) = (send(it, sel("baseAddress\0")) as *const u8, get_int(it, sel("bytesPerRow\0")) as usize);
+            let theirs = CGBitmapContextGetData(anew);
+            let (mut count, mut most) = (0, 0u8);
+            for y in 0..h {
+                let a = std::slice::from_raw_parts(ours.add(y * across), w * 4);
+                let b = std::slice::from_raw_parts(theirs.add(y * w * 4), w * 4);
+                if a == b { continue; }
+                for (a, b) in a.chunks(4).zip(b.chunks(4)) {
+                    let d = a[2].abs_diff(b[0]).max(a[1].abs_diff(b[1])).max(a[0].abs_diff(b[2]));
+                    if d > 0 { count += 1; most = most.max(d); }
+                }
+            }
+            if let (Some(folder), false) = (&self.folder, self.quiet) {
+                let shown = CGBitmapContextCreate(send(it, sel("baseAddress\0")), w, h, 8, across, space, FORM);
+                for (context, kind) in [(shown, "surface"), (anew, "anew")] {
+                    let image = CGBitmapContextCreateImage(context);
+                    let made = send_id(send(class("NSBitmapImageRep\0"), sel("alloc\0")), sel("initWithCGImage:\0"), image);
+                    let png = send_int_id(made, sel("representationUsingType:properties:\0"), 4, send(class("NSDictionary\0"), sel("dictionary\0")));
+                    send_id_flag(png, sel("writeToFile:atomically:\0"), string(&format!("{folder}/{}-{kind}.png", name.replace(' ', "-"))), true);
+                    CFRelease(made);
+                    CFRelease(image);
+                }
+                CFRelease(shown);
+            }
+            CFRelease(anew);
+            (count, most)
+        };
+        self.check(name, most <= off, &if count == 0 { String::new() } else { format!(": {count} pixels differ, by {most} at most") });
+    }
+
+    fn marked(&self, text: &str) {
+        // SAFETY: as the input method calls it.
+        unsafe {
+            mark(self.view, sel("setMarkedText:selectedRange:replacementRange:\0"), string(text),
+                Range { location: text.encode_utf16().count(), length: 0 }, NOT_FOUND);
+        }
+    }
+
+    fn drag(&self, from: (f64, f64), to: (f64, f64)) {
+        for (method, kind, at) in [("mouseDown:\0", 1, from), ("mouseDragged:\0", 6, to), ("mouseUp:\0", 2, to)] {
+            // SAFETY: an event of our own for our own view.
+            unsafe {
+                let at = convert_point(self.view, sel("convertPoint:toView:\0"), Point { x: at.0, y: at.1 }, NIL);
+                let event = new_mouse(class("NSEvent\0"),
+                    sel("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:\0"),
+                    kind, at, 0, 1.0, get_int(self.on.window, sel("windowNumber\0")), NIL, 0, 1, 1.0);
+                send_id(self.view, sel(method), event);
+            }
+        }
+    }
+
+    fn resize(&self, w: f64, h: f64) {
+        // SAFETY: our window.
+        unsafe { send_size(self.on.window, sel("setContentSize:\0"), Size { w, h }); }
+    }
+}
+
+fn base64(bytes: &[u8]) -> String {
+    let letters = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for three in bytes.chunks(3) {
+        let n = u32::from(three[0]) << 16 | u32::from(three[1]) << 8 | u32::from(three[2]);
+        for shift in [18, 12, 6, 0] { out.push(letters[(n >> shift & 63) as usize] as char); }
+    }
+    out
+}
+
+/// 48 by 30 pixels of all colours, that let through more and more of what is behind them.
+fn picture(keys: &str) -> String {
+    let mut pixels = Vec::new();
+    for y in 0..30u32 { for x in 0..48u32 { pixels.extend([(x * 5) as u8, (y * 8) as u8, 200 - (x * 3) as u8, (255 - x * 4) as u8]); } }
+    format!("\x1b_Ga=T,q=2,f=32,s=48,v=30,{keys};{}\x1b\\", base64(&pixels)).replace(&base64(&pixels), &{
+        // At most 4096 letters in each part.
+        let all = base64(&pixels);
+        let (first, rest) = all.split_at(4096.min(all.len()));
+        if rest.is_empty() { first.to_owned() } else { format!("{first}\x1b\\\x1b_Gm=0;{rest}") }
+    }).replacen("a=T,", if pixels.len() * 4 / 3 > 4096 { "a=T,m=1," } else { "a=T," }, 1)
+}
+
+fn page() -> String {
+    let mut text = "\x1b[H\x1b[2Jplain 한글 가나다 漢字 かな \x1b[1mbold 굵게\x1b[0m \x1b[3mitalic\x1b[0m \x1b[4munderline 밑줄\x1b[0m \x1b[4:3;58;5;1mcurly\x1b[0m \x1b[9mstrike\x1b[0m\r\n".to_owned();
+    text += "emoji 😀 👨\u{200d}👩\u{200d}👧 ❤\u{fe0f} 🇰🇷 e\u{301} ─│┌┐╭╮ ░▒▓█ ⣿⣀ \x1b[7minverse 반전\x1b[0m \x1b[2mdim\x1b[0m\r\n";
+    for n in 0..8 { text += &format!("\x1b[3{n}mcolour {n}\x1b[0m \x1b[4{n}m on {n} \x1b[0m "); }
+    text += "\r\n";
+    for n in 0..64 { text += &format!("\x1b[48;2;{};{};{}m ", n * 4, 255 - n * 4, 128); }
+    text + "\x1b[0m\r\n\x1b]8;;https://example.com\x07link 링크\x1b]8;;\x07\r\n"
+}
+
+fn all(t: &mut Test, at: &str) {
+    let of = |name: &str| format!("{at} {name}");
+    t.feed(&page());
+    t.same(&of("text"), 0);
+    t.feed("\x1b[7;1Hone row \x1b[31m바뀐 줄");
+    t.same(&of("one row"), 0);
+    t.feed("\x1b[9;3H");
+    t.same(&of("the cursor moves"), 0);
+    for (name, code) in [("bar", 6), ("underline", 4), ("block", 2)] {
+        t.feed(&format!("\x1b[{code} q\x1b[1;7H"));
+        t.same(&of(name), 0);
+    }
+    view::set_focus(t.view, true);
+    t.same(&of("with the focus"), 0);
+    t.marked("하");
+    t.same(&of("composing"), 0);
+    t.marked("한");
+    t.same(&of("composing more"), 0);
+    // SAFETY: as the input method calls it.
+    unsafe { mark(t.view, sel("setMarkedText:selectedRange:replacementRange:\0"), string(""), Range { location: 0, length: 0 }, NOT_FOUND); }
+    t.same(&of("composed"), 0);
+    t.feed("\x1b[1 q");
+    t.draw();
+    let view = t.view as usize;
+    let dark = t.on.until(3.0, move || view::cursor_is_dark(view as Id));
+    t.check(&of("the cursor blinks"), dark, "");
+    t.same(&of("without the cursor"), 0);
+    t.feed("\x1b[2 q");
+    view::set_focus(t.view, false);
+    t.drag((60.0, 14.0), (300.0, 50.0));
+    t.same(&of("selected"), 0);
+    t.feed("\x1b[12;1Hmore below the selection");
+    t.same(&of("selected and one row"), 0);
+    t.drag((60.0, 14.0), (60.0, 14.0));
+    t.same(&of("not selected"), 0);
+    t.feed(&format!("\x1b[5;4H{}\x1b[5;4Hover 글자 over it", picture("i=1,c=20,r=5,z=-1,C=1")));
+    t.same(&of("picture under"), 3);
+    t.feed(&format!("\x1b[7;30H{}", picture("i=2,c=20,r=5,C=1")));
+    t.same(&of("picture over"), 3);
+    t.feed("\x1b[8;32H\x1b[43mchanges below a picture\x1b[0m");
+    t.same(&of("row below a picture"), 3);
+    t.feed("\x1b_Ga=d,d=A,q=2\x1b\\");
+    t.same(&of("pictures gone"), 0);
+    t.feed("\x1b]11;#ffffff\x07\x1b]10;#202020\x07");
+    t.same(&of("light"), 0);
+    t.feed("\x1b]111\x07\x1b]110\x07");
+    t.same(&of("dark again"), 0);
+    let lines: String = (0..200).map(|n| format!("\r\n줄 {n} line")).collect();
+    t.feed(&format!("\x1b[99;1H{lines}"));
+    t.same(&of("lines"), 0);
+    t.on.key("\u{f72c}", 116, drive::SHIFT);
+    t.same(&of("scrolled back"), 0);
+    t.on.key("\u{f72d}", 121, drive::SHIFT);
+    t.same(&of("scrolled to the end"), 0);
+}
+
+/// Many small changes in a row, so that every surface has to catch up in every way.
+fn many(t: &mut Test) {
+    let mut seed = 7u32;
+    let mut next = |most: u32| { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 8) % most };
+    t.quiet = true;
+    let (mut most, mut different) = (0, Vec::new());
+    for turn in 0..300 {
+        match next(12) {
+            0 => t.drag((f64::from(next(500)), f64::from(next(400))), (f64::from(next(500)), f64::from(next(400)))),
+            1 => t.marked(["한", "글", "ㅎ"][next(3) as usize]),
+            2 => view::set_focus(t.view, next(2) == 0),
+            3 => t.feed("\r\n\r\n아래로"),
+            4 => t.on.key("", if next(2) == 0 { 116 } else { 121 }, drive::SHIFT),
+            5 => t.on.wait(0.02),
+            _ => {
+                let text: String = (0..1 + next(4)).map(|_| format!("\x1b[{};{}H\x1b[3{}m글자 {}\x1b[0m", 1 + next(30), 1 + next(60), next(8), next(1000))).collect();
+                t.feed(&text);
+            }
+        }
+        // Now and then two changes for one picture.
+        if next(4) != 0 { t.same(&format!("change {turn}"), 0); }
+        let now = t.surface();
+        if !different.contains(&now) { different.push(now); }
+        most = most.max(different.len());
+    }
+    t.quiet = false;
+    t.check("300 changes", true, &format!(", on {most} surfaces over time"));
+}
+
+/// What CoreAnimation makes of the window's layers, which is the nearest to the screen without a permission.
+fn good_layer(t: &mut Test) {
+    // SAFETY: the layer of the window's content, drawn into a context of our own that counts from the bottom, as it does.
+    let differ = unsafe {
+        let it = t.surface();
+        let (w, h) = (get_int(it, sel("width\0")) as usize, get_int(it, sel("height\0")) as usize);
+        let space = send(send(t.on.window, sel("colorSpace\0")), sel("CGColorSpace\0"));
+        let context = CGBitmapContextCreate(NIL, w, h, 8, w * 4, space, FORM);
+        CGContextScaleCTM(context, t.scale, t.scale);
+        send_id(send(send(t.on.window, sel("contentView\0")), sel("layer\0")), sel("renderInContext:\0"), context);
+        let (ours, across) = (send(it, sel("baseAddress\0")) as *const u8, get_int(it, sel("bytesPerRow\0")) as usize);
+        let (theirs, mut differ) = (CGBitmapContextGetData(context), 0);
+        for y in 0..h {
+            let (a, b) = (std::slice::from_raw_parts(ours.add(y * across), w * 4), std::slice::from_raw_parts(theirs.add(y * w * 4), w * 4));
+            differ += a.chunks(4).zip(b.chunks(4)).filter(|(a, b)| a[..3] != b[..3]).count();
+        }
+        if let Some(folder) = &t.folder {
+            let image = CGBitmapContextCreateImage(context);
+            let made = send_id(send(class("NSBitmapImageRep\0"), sel("alloc\0")), sel("initWithCGImage:\0"), image);
+            let png = send_int_id(made, sel("representationUsingType:properties:\0"), 4, send(class("NSDictionary\0"), sel("dictionary\0")));
+            send_id_flag(png, sel("writeToFile:atomically:\0"), string(&format!("{folder}/layer.png")), true);
+        }
+        differ
+    };
+    t.check("the layer as CoreAnimation draws it", differ == 0, &format!(": {differ} pixels differ"));
+}
+
+fn body(words: &[String]) -> bool {
+    let session = drive::session(&["/bin/sh", "-c", "stty raw -echo; exec cat"], "surface");
+    // SAFETY: calls as AppKit's headers have them, on the main thread.
+    let (on, view, look) = unsafe {
+        let app = send(class("NSApplication\0"), sel("sharedApplication\0"));
+        send_int(app, sel("setActivationPolicy:\0"), 1);
+        let window = new_window(send(class("NSWindow\0"), sel("alloc\0")),
+            sel("initWithContentRect:styleMask:backing:defer:\0"), rect(80.0, 80.0, 760.0, 560.0), 15, 2, false);
+        send_flag(window, sel("setReleasedWhenClosed:\0"), false);
+        view::register();
+        let look = Look::new("Menlo", 13.0);
+        let view = view::create(rect(0.0, 0.0, 760.0, 560.0), look.clone());
+        send_int(view, sel("setAutoresizingMask:\0"), 2 | 16);
+        send_id(send(window, sel("contentView\0")), sel("addSubview:\0"), view);
+        send(app, sel("finishLaunching\0"));
+        send_id(window, sel("orderBack:\0"), NIL);
+        (Driver { app, window }, view, look)
+    };
+    let (cols, rows) = view::size(view);
+    let attached = Arc::new(attach::open(&session, cols, rows, image::cell_pixels(&look), || {}).unwrap());
+    view::show(view, Some(Arc::clone(&attached)));
+    on.wait(0.5);
+    let mut t = Test { on, view, attached, folder: words.first().cloned(), scale: look.scale, good: true, sent: 0, quiet: false };
+    let own = look.scale;
+    all(&mut t, &format!("{own}x"));
+    let other = if own == 1.0 { 2.0 } else { 1.0 };
+    view::set_look(view, look.on(other));
+    t.scale = other;
+    all(&mut t, &format!("{other}x"));
+    view::set_look(view, look.clone());
+    t.scale = own;
+    t.feed(&page());
+    t.same("back to the first scale", 0);
+
+    t.quiet = true;
+    let mut took = Vec::new();
+    for n in 0..40 {
+        let began = Instant::now();
+        t.resize(760.0 - f64::from(n) * 7.0, 560.0 - f64::from(n) * 5.5);
+        t.draw();
+        took.push(began.elapsed().as_secs_f64() * 1e3);
+        t.same(&format!("size {n}"), 0);
+    }
+    t.quiet = false;
+    took.sort_by(|a, b| a.total_cmp(b));
+    t.check("40 sizes", true, &format!(", {:.1} ms for each", took[20]));
+    t.resize(760.0, 560.0);
+    t.same("the first size", 0);
+    many(&mut t);
+
+    // Where nobody sees it.
+    // SAFETY: our window and view, of which this function keeps the view.
+    unsafe {
+        send_id(on.window, sel("orderOut:\0"), NIL);
+        t.feed("\x1b[3;1Hwhile the window was away");
+        on.wait(0.2);
+        send_id(on.window, sel("orderBack:\0"), NIL);
+        t.same("the window comes back", 0);
+        send_flag(view, sel("setHidden:\0"), true);
+        t.feed("\x1b[4;1Hwhile the view was hidden");
+        on.wait(0.2);
+        send_flag(view, sel("setHidden:\0"), false);
+        t.same("the view comes back", 0);
+        send(view, sel("removeFromSuperview\0"));
+        t.feed("\x1b[5;1Hwhile the view had no window");
+        on.wait(0.2);
+        send_id(send(on.window, sel("contentView\0")), sel("addSubview:\0"), view);
+        t.same("the view is in the window again", 0);
+        // As when the window goes to another screen, of which AppKit tells. A window whose colours are set tells nobody.
+        let tell = || send_ids(send(class("NSNotificationCenter\0"), sel("defaultCenter\0")), sel("postNotificationName:object:\0"),
+            string("NSWindowDidChangeScreenProfileNotification"), on.window);
+        send_id(on.window, sel("setColorSpace:\0"), send(class("NSColorSpace\0"), sel("sRGBColorSpace\0")));
+        tell();
+        t.same("a window in sRGB", 0);
+        send_id(on.window, sel("setColorSpace:\0"), NIL);
+        tell();
+        t.same("a window in the colours of the screen", 0);
+    }
+
+    on.wait(0.1);
+    let before = megabytes();
+    on.wait(3.0);
+    let shown = t.surface();
+    println!("       {before:.1} MB, and {:.1} MB after a rest", megabytes());
+    t.same("after a rest", 0);
+    t.check("a rest draws nothing", shown == t.surface(), "");
+    t.feed("\x1b[6;1Hafter a rest");
+    t.same("one row after a rest", 0);
+
+    good_layer(&mut t);
+    let one = Arc::clone(&t.attached);
+    view::show(view, None);
+    t.draw();
+    t.check("without a session there is no surface", t.surface().is_null(), "");
+    if let Some(folder) = &t.folder { on.picture(&format!("{folder}/nothing.png")); }
+    view::show(view, Some(one));
+    t.same("the session again", 0);
+    if let Some(folder) = &t.folder { on.picture(&format!("{folder}/window.png")); }
+    println!("{}", if t.good { "all passed" } else { "NOT all passed" });
+    t.good
+}

@@ -1,0 +1,676 @@
+//! The terminal for a moment: ⌃` pulls a shell up over the session on screen, and pushes it away again. `docs/DESIGN.md`,
+//! "잠깐 쓰는 터미널".
+//!
+//! There is one at a time, and closed means gone. Only while something runs in it, which the system says and not the screen,
+//! it stays behind, and comes back with the same key until its end has been seen.
+//!
+//! It is a session of tarae like any other but for its name, [`MARK`], which is all that tells it apart: an app that starts
+//! again finds it by that, and [`without`] leaves it out of every list. "Keep as a session" takes the name away.
+//!
+//! For the app, on the main thread: [`begin`] once, [`toggle`], [`keep`] and [`close`], [`woken`] whenever its own `wake` was
+//! called, [`look`] when the daemon tells of a change, [`hint`] for what to show of one that runs on, and [`quit`].
+//!
+//! AppKit calls back into this file while a call to it is under way, so `STATE` is never locked across one.
+
+use crate::attach::{self, Attached, Link};
+use crate::mac::objc::*;
+use crate::motion::Motion;
+use crate::paint::Look;
+use crate::theme::{self, APART, Face, HAIR, NEAR, Role, SIDE, TALL};
+use crate::words::tr;
+use crate::{clipboard, env, image, list, say, view};
+use std::ffi::{c_int, c_void};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::lang::rust::native::sync::{Arc, Mutex};
+use std::time::Duration;
+use tarae::client::Client;
+use tarae::json::Value;
+use tarae::sys::c;
+use yeoul::Event;
+
+// ---- What tells it apart.
+
+/// The name of such a session. While it is out of sight it is [`LEFT`], so that what came of it is still shown if the app
+/// itself was gone when it ended.
+const MARK: &str = "battle.instant";
+const LEFT: &str = "battle.instant.left";
+
+/// Whether a session, as tarae describes it, is one of these.
+pub fn is_one(session: &Value) -> bool { matches!(session.get("label").and_then(Value::as_str), Some(MARK | LEFT)) }
+
+/// tarae's list of sessions without these. Whoever shows, records or writes to sessions gets the list through here.
+pub fn without(sessions: Value) -> Value {
+    match sessions {
+        Value::Array(all) => Value::Array(all.into_iter().filter(|it| !is_one(it)).collect()),
+        other => other,
+    }
+}
+
+// ---- What runs in it.
+
+unsafe extern "C" {
+    fn proc_listchildpids(parent: c_int, out: *mut c_void, size: c_int) -> c_int;
+}
+
+const STOPPED: u32 = 4;
+
+/// What is at the front of a terminal.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+enum Front {
+    /// Only the shell, at its prompt.
+    Shell,
+    /// A program, by its name. Also one that was stopped with ⌃Z, which would lose what it has.
+    Runs(String),
+    /// The shell itself has ended.
+    Gone,
+}
+
+fn read(pid: i32) -> Option<c::proc_bsdinfo> {
+    // SAFETY: zeroed is a valid value, and the kernel writes at most its size.
+    unsafe {
+        let mut info: c::proc_bsdinfo = std::mem::zeroed();
+        let size = size_of::<c::proc_bsdinfo>() as c_int;
+        (c::proc_pidinfo(pid, c::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) == size).then_some(info)
+    }
+}
+
+fn started(info: &c::proc_bsdinfo) -> u64 { info.pbi_start_tvsec.saturating_mul(1_000_000).saturating_add(info.pbi_start_tvusec) }
+
+fn name(info: &c::proc_bsdinfo) -> String {
+    let long: Vec<u8> = info.pbi_name.iter().map(|b| *b as u8).take_while(|b| *b != 0).collect();
+    let short: Vec<u8> = info.pbi_comm.iter().map(|b| *b as u8).take_while(|b| *b != 0).collect();
+    String::from_utf8_lossy(if long.is_empty() { &short } else { &long }).into_owned()
+}
+
+fn front(it: &Held) -> Front {
+    let Some(shell) = read(it.pid).filter(|info| it.born == 0 || started(info) == it.born) else { return Front::Gone };
+    if shell.e_tpgid != shell.pbi_pgid {
+        // The first of a pipe may have ended before the others.
+        return Front::Runs(read(shell.e_tpgid as i32).map(|info| name(&info)).unwrap_or_default());
+    }
+    // `exec` puts a program in the place of the shell.
+    let own = name(&shell);
+    if own != it.shell { return Front::Runs(own); }
+    let mut below = [0i32; 256];
+    // SAFETY: the size is the buffer's. What the call gives back is a count in one release and bytes in another, so the
+    // numbers that it wrote are taken by what they are.
+    unsafe { proc_listchildpids(it.pid, below.as_mut_ptr().cast(), size_of_val(&below) as c_int); }
+    let stopped = below.iter().filter(|pid| **pid > 0).filter_map(|pid| read(*pid)).find(|info| info.pbi_status == STOPPED);
+    stopped.map_or(Front::Shell, |info| Front::Runs(name(&info)))
+}
+
+// ---- The sessions.
+
+#[derive(Clone, Debug, Drop)]
+struct Held {
+    id: String,
+    pid: i32,
+    /// When the shell started, as numbers are used again. 0 if it was gone when it was found.
+    born: u64,
+    /// The name of its program.
+    shell: String,
+    folder: String,
+    /// What was at its front when it went out of sight, and whether that has ended since.
+    program: String,
+    is_over: bool,
+}
+
+fn call(method: &str, params: Value) -> Result<Value, String> {
+    let mut client = Client::connect().map_err(|e| format!("cannot reach the daemon: {e}"))?;
+    client.call(method, params).map_err(|e| e.to_string())?.map_err(|refused| refused.message)
+}
+
+fn is_folder(path: &str) -> bool { std::fs::metadata(path).is_ok_and(|it| it.is_dir()) }
+
+/// Another shell than the person's own, for tests: what is typed there would be in the history of theirs.
+static SHELL: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn use_shell(path: &str) { *SHELL.lock() = Some(path.to_owned()); }
+
+/// Starts the person's shell in a terminal of this size.
+fn start(folder: &str, (cols, rows): (u16, u16), cell: (u16, u16)) -> Result<Held, String> {
+    let mut env = env::for_sessions();
+    // As in `launch.rt`.
+    if let Ok(home) = std::env::var("BATTLE_HOME") { env.push(format!("BATTLE_HOME={home}")); }
+    let own = env.iter().find_map(|pair| pair.strip_prefix("SHELL=")).filter(|it| it.starts_with('/')).unwrap_or("/bin/zsh").to_owned();
+    let shell = SHELL.lock().clone().unwrap_or(own);
+    let number = |it: u16| Value::from(u64::from(it));
+    let answer = call("run", Value::object([
+        // A login shell, as every terminal of a Mac has.
+        ("argv", Value::Array(vec![shell.as_str().into(), "-l".into()])),
+        ("cwd", folder.into()), ("label", MARK.into()),
+        ("env", Value::Array(env.iter().map(|it| Value::from(it.as_str())).collect())),
+        ("cols", number(cols)), ("rows", number(rows)),
+        ("images", true.into()), ("cell_width", number(cell.0)), ("cell_height", number(cell.1)),
+    ]))?;
+    let id = answer.get("id").and_then(Value::as_str).ok_or("the daemon gave no id")?.to_owned();
+    let pid = answer.get("pid").and_then(Value::as_u64).unwrap_or(0) as i32;
+    Ok(Held { id, pid, born: read(pid).map_or(0, |it| started(&it)), shell: list::base(&shell).to_owned(), folder: folder.to_owned(), program: String::new(), is_over: false })
+}
+
+fn rename(id: &str, label: &str) -> Result<(), String> { call("label", Value::object([("session", id.into()), ("label", label.into())])).map(drop) }
+
+/// Ends what is left in it, and takes it away.
+fn remove(id: &str) {
+    if let Err(why) = call("remove", Value::object([("session", id.into()), ("force", true.into())])) { eprintln!("battle: a terminal stays: {why}"); }
+}
+
+/// How long the shell has for beginning what was typed right before the key.
+const LAST_WORD: Duration = Duration::from_millis(80);
+
+/// Not on the main thread, as a shell can take its time to end.
+fn let_go(it: Held) {
+    std::thread::spawn(move || {
+        std::thread::sleep(LAST_WORD);
+        match front(&it) {
+            Front::Runs(program) => leave(it, program),
+            _ => remove(&it.id),
+        }
+    });
+}
+
+/// It runs on, out of sight. From any thread; the name follows, as that takes a question to the daemon.
+fn leave(it: Held, program: String) {
+    let id = it.id.clone();
+    let hooks = with(|state| {
+        state.left.push(Held { program, is_over: false, ..it });
+        state.hooks
+    });
+    std::thread::spawn(move || if let Err(why) = rename(&id, LEFT) { eprintln!("battle: a terminal out of sight: {why}"); });
+    if let Some(hooks) = hooks { (hooks.changed)(); }
+}
+
+/// What an app that is gone had: those with nothing in them go, the others are there for the key.
+fn find() -> Result<Vec<Held>, String> {
+    let mut found = Vec::new();
+    for it in call("list", Value::object([]))?.as_array().into_iter().flatten().filter(|it| is_one(it)) {
+        // Another window has it open.
+        if it.get("attached").and_then(Value::as_u64).unwrap_or(0) > 0 { continue; }
+        let text = |key: &str| it.get(key).and_then(Value::as_str).unwrap_or("").to_owned();
+        let shell = it.get("argv").and_then(Value::as_array).and_then(|all| all.first()).and_then(Value::as_str).unwrap_or("").to_owned();
+        let runs = it.get("exit").is_none_or(|exit| exit.is_null());
+        let pid = if runs { it.get("pid").and_then(Value::as_u64).unwrap_or(0) as i32 } else { 0 };
+        let mut held = Held {
+            id: text("id"), pid, born: read(pid).map_or(0, |it| started(&it)), shell: list::base(&shell).to_owned(), folder: text("cwd"),
+            program: String::new(), is_over: false,
+        };
+        match front(&held) {
+            Front::Runs(program) => {
+                if text("label") != LEFT { let _ = rename(&held.id, LEFT); }
+                held.program = program;
+            }
+            _ if text("label") == LEFT => held.is_over = true,
+            _ => { remove(&held.id); continue; }
+        }
+        found.push(held);
+    }
+    Ok(found)
+}
+
+// ---- The state.
+
+#[derive(Clone, Copy)]
+pub struct Hooks {
+    /// As `attach::open` has it; [`woken`] is to be called for it on the main thread. From any thread.
+    pub wake: fn(),
+    /// What [`hint`] says is another. From any thread.
+    pub changed: fn(),
+    /// This one is a session like the others from now on. On the main thread, as is the next.
+    pub kept: fn(&str),
+    /// What did not work, and why.
+    pub failed: fn(&str, &str),
+}
+
+#[derive(Clone, Drop)]
+struct Open {
+    held: Held,
+    /// It had ended before it was shown again, so its end is no reason to close.
+    had_ended: bool,
+    attached: Arc<Attached>,
+    parts: Parts,
+}
+
+#[derive(Clone, Copy)]
+struct Parts { behind: usize, shade: usize, sheet: usize, title: usize, view: usize }
+
+#[derive(Drop)]
+struct State {
+    hooks: Option<Hooks>,
+    /// The environment is known, and what an earlier app left has been found.
+    is_ready: bool,
+    open: Option<Open>,
+    /// Out of sight, the oldest first. More than one only if something began in one that was about to go.
+    left: Vec<Held>,
+    /// Being folded away. Nothing of it can be used any more.
+    folding: Option<Parts>,
+}
+
+static STATE: Mutex<State> = Mutex::new(State { hooks: None, is_ready: false, open: None, left: Vec::new(), folding: None });
+/// What the buttons call. It stays.
+static HELPER: AtomicUsize = AtomicUsize::new(0);
+
+/// `f` must not call AppKit.
+fn with<R>(f: impl FnOnce(&mut State) -> R + Drop) -> R { f(&mut STATE.lock()) }
+
+pub fn begin(hooks: Hooks) {
+    with(|state| state.hooks = Some(hooks));
+    std::thread::spawn(move || {
+        let found = find();
+        // The first call waits for the login shell.
+        env::for_sessions();
+        let any = with(|state| {
+            state.is_ready = true;
+            match found {
+                Ok(found) => { let any = !found.is_empty(); state.left.splice(0..0, found); any }
+                Err(why) => { eprintln!("battle: terminals of before: {why}"); false }
+            }
+        });
+        if any { (hooks.changed)(); }
+    });
+}
+
+/// Whether the key works yet: not in the first moment after the app has started.
+pub fn is_ready() -> bool { with(|state| state.is_ready) }
+
+pub fn is_open() -> bool { with(|state| state.open.is_some()) }
+
+/// The view that its terminal is in, while it is open.
+pub fn terminal() -> Option<Id> { with(|state| state.open.as_ref().map(|it| it.parts.view as Id)) }
+
+/// One that is out of sight.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Hint { pub program: String, pub folder: String, pub is_over: bool }
+
+impl Hint {
+    /// For one quiet line. It never is yellow, as nothing waits for the person here.
+    pub fn words(&self) -> String {
+        let folder = title(&self.folder);
+        if self.is_over { say!(("{} ended · {folder}", "{} 끝남 · {folder}"), self.program) } else { format!("{} · {folder}", self.program) }
+    }
+}
+
+pub fn hint() -> Option<Hint> {
+    with(|state| state.left.first().map(|it| Hint { program: it.program.clone(), folder: it.folder.clone(), is_over: it.is_over }))
+}
+
+/// Looks whether what is out of sight has ended. Costs a question to the system for each, which is one at most as a rule.
+pub fn look() {
+    let left = with(|state| state.left.iter().filter(|it| !it.is_over).cloned().collect::<Vec<Held>>());
+    let over: Vec<String> = left.iter().filter(|it| !matches!(front(it), Front::Runs(_))).map(|it| it.id.clone()).collect();
+    if over.is_empty() { return; }
+    let hooks = with(|state| {
+        for it in &mut state.left { if over.contains(&it.id) { it.is_over = true; } }
+        state.hooks
+    });
+    if let Some(hooks) = hooks { (hooks.changed)(); }
+}
+
+// ---- Opening and closing.
+
+/// Where it opens for the session on screen, given as its number and folder. The lead's folder is battle's own, where a person
+/// has nothing to do: from there it is at home.
+pub fn folder_for(shown: Option<(String, String)>, lead: Option<&str>) -> Option<String> {
+    shown.filter(|(id, _)| lead != Some(id.as_str())).map(|(_, folder)| folder)
+}
+
+/// Opens it over `behind`, a view of `view.rt`, in `folder` or else at home; or closes it.
+pub fn toggle(behind: Id, folder: Option<String>, look: Look) {
+    if is_open() { return close(); }
+    let Some(hooks) = with(|state| state.hooks.filter(|_| state.is_ready)) else { return };
+    // SAFETY: a view of ours; a message to nil gives nil.
+    let is_busy = unsafe {
+        let app = send(class("NSApplication\0"), sel("sharedApplication\0"));
+        !send(send(behind, sel("window\0")), sel("attachedSheet\0")).is_null() || !send(app, sel("modalWindow\0")).is_null()
+    };
+    if is_busy { return; }
+    let home = || env::home().unwrap_or_else(|| "/".to_owned());
+    // A worktree can be gone while its session is still in the list.
+    let folder = folder.filter(|it| is_folder(it)).unwrap_or_else(home);
+    let before = with(|state| if state.left.is_empty() { None } else { Some(state.left.remove(0)) });
+    let is_elsewhere = before.as_ref().is_some_and(|it| it.folder != folder);
+    view::finish_composing(behind);
+    let from = clear();
+    let parts = build(behind, before.as_ref().map_or(&folder, |it| &it.folder), is_elsewhere, look);
+    let shown = parts.view as Id;
+    let (size, cell) = (view::size(shown), view::cell(shown));
+    image::expect_cell(cell);
+    let had_ended = before.as_ref().is_some_and(|it| front(it) == Front::Gone);
+    let was_left = before.is_some();
+    let done = match before {
+        Some(held) => Ok(held),
+        None => start(&folder, size, cell),
+    }.and_then(|held| match attach::open(&held.id, size.0, size.1, cell, hooks.wake) {
+        Ok(attached) => Ok((held, Arc::new(attached))),
+        Err(e) => {
+            // One that can't be shown isn't kept for ever, unless something may run in it.
+            if was_left && !had_ended { with(|state| state.left.insert(0, held.clone())); } else { let_go(held); }
+            Err(e.to_string())
+        }
+    });
+    let (held, attached) = match done {
+        Ok(it) => it,
+        Err(why) => {
+            take_down(parts);
+            return (hooks.failed)(tr("The terminal didn't open", "터미널을 열지 못했습니다"), &why);
+        }
+    };
+    if was_left && !had_ended {
+        let id = held.id.clone();
+        std::thread::spawn(move || { let _ = rename(&id, MARK); });
+    }
+    with(|state| state.open = Some(Open { held, had_ended, attached: Arc::clone(&attached), parts }));
+    view::show(shown, Some(attached));
+    slide(parts, from.unwrap_or(1.0), 0.0);
+    if was_left { (hooks.changed)(); }
+}
+
+/// Closes it, if it is open. What is at rest ends, and what runs goes on.
+pub fn close() { close_with(true); }
+
+/// The same for when something else comes on screen, which is there at once.
+pub fn close_now() {
+    close_with(false);
+    clear();
+}
+
+fn close_with(folds: bool) {
+    let Some(open) = with(|state| state.open.take()) else { return };
+    if folds { fold(open.parts); } else { take_down(open.parts); }
+    let Open { held, .. } = open;
+    match front(&held) {
+        Front::Runs(program) => leave(held, program),
+        _ => let_go(held),
+    }
+}
+
+/// Makes a session of the list out of it.
+pub fn keep() {
+    let Some((id, hooks)) = with(|state| Some((state.open.as_ref()?.held.id.clone(), state.hooks?))) else { return };
+    if let Err(why) = rename(&id, "") { return (hooks.failed)(tr("It wasn't kept as a session", "세션으로 남기지 못했습니다"), &why); }
+    // Whoever writes the sessions down looks at them when one has come or gone, which this folder's time says.
+    if let Ok(home) = tarae::home::dir() {
+        let _ = std::fs::File::open(home.join("sessions")).and_then(|it| it.set_modified(std::time::SystemTime::now()));
+    }
+    let Some(open) = with(|state| state.open.take()) else { return };
+    take_down(open.parts);
+    (hooks.kept)(&id);
+}
+
+/// Before the app ends. Whatever this misses, the next [`begin`] finds.
+pub fn quit() {
+    let Some(open) = with(|state| state.open.take()) else { return };
+    match front(&open.held) {
+        Front::Runs(_) => { let _ = rename(&open.held.id, LEFT); }
+        _ => remove(&open.held.id),
+    }
+}
+
+/// Something is new in it.
+pub fn woken() {
+    let Some(open) = with(|state| state.open.clone()) else { return };
+    for event in open.attached.take_events() { if let Event::Copy(text) = event { clipboard::copy(&text); } }
+    view::changed(open.parts.view as Id);
+    match open.attached.link() {
+        // `exit` and ⌃D.
+        Link::Ended if !open.had_ended => close(),
+        Link::Lost(why) => name_it(open.parts, &say!(("cut off: {why}", "끊겼습니다: {why}"))),
+        _ => {}
+    }
+}
+
+/// Another font, or other colours.
+pub fn set_look(look: Look) { if let Some(view) = terminal() { view::set_look(view, look); } }
+
+/// ⌃` and ⌃⇧`, by the key's place, as in Korean it types another letter. For `view::keys_first`: gives what it asks for.
+pub fn key(code: u16, mods: crate::keys::Mods) -> Option<Asked> {
+    if code != 50 || !mods.ctrl || mods.cmd || mods.alt { return None; }
+    Some(if is_repeated() { Asked::Nothing } else if mods.shift { Asked::Keep } else { Asked::Toggle })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asked { Toggle, Keep, /** The key is held. */ Nothing }
+
+/// Whether the key that is being handled is only held.
+pub fn is_repeated() -> bool {
+    // SAFETY: the event being handled, or nil. Only a key can say it.
+    unsafe {
+        let event = send(send(class("NSApplication\0"), sel("sharedApplication\0")), sel("currentEvent\0"));
+        !event.is_null() && get_int(event, sel("type\0")) == 10 && get_flag(event, sel("isARepeat\0"))
+    }
+}
+
+// ---- What is on screen.
+
+unsafe extern "C" {
+    /// `buttonWithTitle:target:action:`.
+    #[link_name = "objc_msgSend"]
+    fn new_button(to: Id, sel: Sel, title: Id, target: Id, action: Sel) -> Id;
+    #[link_name = "objc_msgSend"]
+    fn perform_in(to: Id, sel: Sel, what: Sel, with: Id, seconds: f64, modes: Id);
+    /// `cancelPreviousPerformRequestsWithTarget:selector:object:`.
+    #[link_name = "objc_msgSend"]
+    fn cancel(to: Id, sel: Sel, target: Id, what: Sel, with: Id);
+}
+
+extern "C" fn press_keep(_: Id, _: Sel, _: Id) { keep(); }
+extern "C" fn press_close(_: Id, _: Sel, _: Id) { close(); }
+
+fn helper() -> Id {
+    if HELPER.load(Ordering::Acquire) == 0 {
+        // SAFETY: each function has the shape of an action's method. The object is never released.
+        unsafe {
+            let it = subclass("NSObject\0", "BattleInstant\0");
+            let mut ok = add_one(it, sel("battleKeep:\0"), press_keep, types::ONE.as_ptr());
+            ok &= add_one(it, sel("battleClose:\0"), press_close, types::ONE.as_ptr());
+            ok &= add_none(it, sel("battleFolded\0"), folded, types::NONE.as_ptr());
+            objc_registerClassPair(it);
+            assert!(ok, "a method was not added");
+            HELPER.store(send(send(it, sel("alloc\0")), sel("init\0")) as usize, Ordering::Release);
+        }
+    }
+    HELPER.load(Ordering::Acquire) as Id
+}
+
+fn title(folder: &str) -> String {
+    if env::home().as_deref() == Some(folder) { "~".to_owned() } else { list::base(folder).to_owned() }
+}
+
+/// Everything is inside of the view behind, so that it goes where that one goes, and is cut where that one ends.
+fn build(behind: Id, folder: &str, is_elsewhere: bool, look: Look) -> Parts {
+    // SAFETY: calls as AppKit's headers have them, on the main thread. What is made is kept by the view that it is in.
+    unsafe {
+        let Size { w, h } = get_rect(behind, sel("bounds\0")).size;
+        let high = (h * theme::PULLED).round();
+        send_flag(behind, sel("setClipsToBounds:\0"), true);
+        let shade = theme::shade(behind, look.back);
+        send_flag(shade, sel("setWantsLayer:\0"), true);
+        // The view behind counts from the top, and these from the bottom.
+        let sheet = send(send_rect(send(class("NSView\0"), sel("alloc\0")), sel("initWithFrame:\0"), rect(0.0, h - high, w, high)), sel("autorelease\0"));
+        send_flag(sheet, sel("setWantsLayer:\0"), true);
+        send_int(sheet, sel("setAutoresizingMask:\0"), 2 | 8 | 16);
+        let head = theme::area(sheet, Role::Raised, rect(0.0, high - TALL, w, TALL), 0.0);
+        send_int(head, sel("setAutoresizingMask:\0"), 2 | 8);
+
+        // Beside it and not in it, as a box puts what it has a little further in.
+        let foot = high - TALL;
+        let button = |words: &str, says: &str, action: &str, right: f64| {
+            let it = new_button(class("NSButton\0"), sel("buttonWithTitle:target:action:\0"), string(words), helper(), sel(action));
+            theme::quiet_button(it, words);
+            let size = get_rect(it, sel("frame\0")).size;
+            let left = (right - size.w).round();
+            send_rect(it, sel("setFrame:\0"), rect(left, foot + ((TALL - size.h) / 2.0).round(), size.w, size.h));
+            send_int(it, sel("setAutoresizingMask:\0"), 1 | 8);
+            // A click leaves the keyboard with the terminal.
+            send_flag(it, sel("setRefusesFirstResponder:\0"), true);
+            send_id(it, sel("setToolTip:\0"), string(says));
+            send_id(sheet, sel("addSubview:\0"), it);
+            left
+        };
+        let left = button(tr("Close  ⌃`", "닫기  ⌃`"), tr("Ends the shell. What runs goes on out of sight", "셸을 끝냅니다. 돌고 있는 것은 뒤에서 마저 돕니다"), "battleClose:\0", w - SIDE);
+        let left = button(tr("Keep as a session  ⌃⇧`", "세션으로 남기기  ⌃⇧`"), tr("Puts it in the list", "목록에 올립니다"), "battleKeep:\0", left - HAIR);
+
+        let base = theme::base(0.0, TALL, Face::Strong);
+        let words = theme::label(&title(folder), Face::Strong, Role::Name);
+        let wide = (get_real_size(words) + HAIR).min((left - NEAR * 2.0).max(1.0)).ceil();
+        // Above the first column of the terminal.
+        theme::put(words, NEAR, base, wide, Some(high));
+        send_int(words, sel("setAutoresizingMask:\0"), 8);
+        send_id(words, sel("setToolTip:\0"), string(folder));
+        send_id(sheet, sel("addSubview:\0"), words);
+        let more = theme::label(if is_elsewhere { tr("not the folder of this session", "이 세션의 폴더가 아닙니다") } else { "" }, Face::Small, Role::Quiet);
+        let from = NEAR + wide + APART;
+        theme::put(more, from, base, (left - from - NEAR).max(1.0), Some(high));
+        send_int(more, sel("setAutoresizingMask:\0"), 2 | 8);
+        send_id(sheet, sel("addSubview:\0"), more);
+
+        let view = view::create(rect(0.0, 0.0, w, high - TALL), look);
+        send_int(view, sel("setAutoresizingMask:\0"), 2 | 16);
+        send_id(sheet, sel("addSubview:\0"), view);
+        send_id(behind, sel("addSubview:\0"), sheet);
+        // First, or the program behind hears that the focus goes.
+        view::cover(behind);
+        send_id(send(behind, sel("window\0")), sel("makeFirstResponder:\0"), view);
+        Parts { behind: behind as usize, shade: shade as usize, sheet: sheet as usize, title: more as usize, view: view as usize }
+    }
+}
+
+/// How wide a label's words are.
+fn get_real_size(label: Id) -> f64 {
+    // SAFETY: a label.
+    unsafe { get_point(label, sel("fittingSize\0")).x }
+}
+
+fn name_it(parts: Parts, words: &str) {
+    // SAFETY: the label of an open one.
+    unsafe { send_id(parts.title as Id, sel("setStringValue:\0"), string(words)); }
+}
+
+fn may_move() -> bool {
+    // SAFETY: a question to the shared workspace.
+    unsafe { !get_flag(send(class("NSWorkspace\0"), sel("sharedWorkspace\0")), sel("accessibilityDisplayShouldReduceMotion\0")) }
+}
+
+const DOWN: &str = "transform.translation.y";
+
+/// Moves the sheet, and the shade with it. 0 is up and 1 is out of sight. It takes keys from the first moment.
+fn slide(parts: Parts, from: f64, to: f64) {
+    if !may_move() { return; }
+    // SAFETY: layers of ours.
+    unsafe {
+        let (sheet, shade) = (send(parts.sheet as Id, sel("layer\0")), send(parts.shade as Id, sel("layer\0")));
+        let high = get_rect(parts.sheet as Id, sel("frame\0")).size.h;
+        theme::move_layer(sheet, DOWN, high * from, high * to, Motion::Cover);
+        // The session behind sinks as a tile does, and is bright at once when it has the keyboard again.
+        if to > 0.0 { send_flag(parts.shade as Id, sel("setHidden:\0"), true); } else { theme::move_layer(shade, "opacity", 0.0, 1.0, Motion::Sink); }
+    }
+}
+
+/// How far down it is on screen.
+fn seen(parts: Parts) -> f64 {
+    // SAFETY: a view of ours that has a layer.
+    unsafe { theme::seen(send(parts.sheet as Id, sel("layer\0")), DOWN) / get_rect(parts.sheet as Id, sel("frame\0")).size.h.max(1.0) }
+}
+
+/// The session behind has everything back at once, and the sheet goes down over it.
+fn fold(parts: Parts) {
+    if !may_move() { return take_down(parts); }
+    clear();
+    give_back(parts);
+    // Neither the mouse nor the keyboard can get to it any more.
+    view::cover(parts.view as Id);
+    slide(parts, seen(parts), 1.0);
+    with(|state| state.folding = Some(parts));
+    // SAFETY: the helper stays, and has the method.
+    unsafe {
+        let modes = send_id(class("NSArray\0"), sel("arrayWithObject:\0"), string("kCFRunLoopCommonModes"));
+        perform_in(helper(), sel("performSelector:withObject:afterDelay:inModes:\0"), sel("battleFolded\0"), NIL, Motion::Cover.lasts(), modes);
+    }
+}
+
+extern "C" fn folded(_: Id, _: Sel) { clear(); }
+
+/// Takes away what is being folded, and says how far down it was.
+fn clear() -> Option<f64> {
+    let parts = with(|state| state.folding.take())?;
+    // SAFETY: the helper is there, as it was asked to do this. Another one may be folded before its time is over.
+    unsafe { cancel(class("NSObject\0"), sel("cancelPreviousPerformRequestsWithTarget:selector:object:\0"), helper(), sel("battleFolded\0"), NIL); }
+    let at = seen(parts);
+    remove_views(parts);
+    Some(at)
+}
+
+fn give_back(parts: Parts) {
+    let behind = parts.behind as Id;
+    // SAFETY: a view of ours; its window or nil.
+    let has_keys = unsafe { send(send(behind, sel("window\0")), sel("firstResponder\0")) == parts.view as Id };
+    // Not from a field that the person writes in.
+    view::uncover(behind, has_keys);
+}
+
+fn take_down(parts: Parts) {
+    give_back(parts);
+    remove_views(parts);
+}
+
+fn remove_views(parts: Parts) {
+    // SAFETY: the parts of one that is no longer open, which nobody uses after this.
+    unsafe {
+        view::destroy(parts.view as Id);
+        // One of its buttons may have been pressed for this.
+        send(send(parts.sheet as Id, sel("retain\0")), sel("autorelease\0"));
+        send(parts.sheet as Id, sel("removeFromSuperview\0"));
+        send(parts.shade as Id, sel("removeFromSuperview\0"));
+    }
+}
+
+/// Where the sheet is in the view behind, from the top, as it is on screen now. For tests.
+pub fn top() -> Option<f64> {
+    let parts = with(|state| state.open.as_ref().map(|it| it.parts).or(state.folding))?;
+    // SAFETY: the frame of the layer that is shown has the movement in it.
+    unsafe { Some(get_rect(send(send(parts.sheet as Id, sel("layer\0")), sel("presentationLayer\0")), sel("frame\0")).origin.y) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::darwin::process::Command;
+
+    fn session(id: &str, label: Option<&str>) -> Value { Value::object([("id", id.into()), ("label", label.map_or(Value::Null, Value::from))]) }
+
+    #[test]
+    fn instant_opens_at_home_from_the_lead() {
+        let shown = || Some(("7".to_owned(), "/x/shop".to_owned()));
+        assert_eq!(folder_for(shown(), Some("3")).as_deref(), Some("/x/shop"));
+        assert_eq!(folder_for(shown(), None).as_deref(), Some("/x/shop"));
+        assert!(folder_for(shown(), Some("7")).is_none() && folder_for(None, Some("7")).is_none());
+    }
+
+    #[test]
+    fn instant_ones_are_in_no_list() {
+        let all = Value::Array(vec![session("1", None), session("2", Some(MARK)), session("3", Some("battle")), session("4", Some(LEFT))]);
+        let ids: Vec<String> = without(all).as_array().unwrap().iter().map(|it| it["id"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(ids.join(" "), "1 3");
+    }
+
+    #[test]
+    fn instant_front_is_gone_with_the_shell() {
+        let mut child = Command::new("/bin/sleep").args(&["20"]).spawn().unwrap();
+        let pid = child.id() as i32;
+        let born = started(&read(pid).unwrap());
+        let held = |born: u64| Held { id: String::new(), pid, born, shell: "zsh".to_owned(), folder: String::new(), program: String::new(), is_over: false };
+        // Another program under the shell's number is none of ours.
+        assert!(front(&held(born + 1)) == Front::Gone);
+        assert!(matches!(front(&held(born)), Front::Runs(_)));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(front(&held(born)) == Front::Gone);
+    }
+
+    #[test]
+    fn instant_keys_go_by_their_place() {
+        let ctrl = crate::keys::Mods { ctrl: true, ..Default::default() };
+        assert_eq!(key(50, ctrl), Some(Asked::Toggle));
+        assert_eq!(key(50, crate::keys::Mods { shift: true, ..ctrl }), Some(Asked::Keep));
+        assert!(key(50, Default::default()).is_none() && key(49, ctrl).is_none() && key(50, crate::keys::Mods { cmd: true, ..ctrl }).is_none());
+    }
+}

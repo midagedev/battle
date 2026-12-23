@@ -1,0 +1,392 @@
+//! Claude Code's own hooks, by which letters get into a `claude` that battle started, and by which it says what it did.
+//! See `docs/TALK.md`.
+//!
+//! `claude --settings` gets them for that one session: the person's settings are not changed, and their hooks go on
+//! beside these. Of a status line there is only one, so `quota.rt` first looks whether the person has one. Each runs `battle hook EVENT`, with the event as JSON on stdin. A hook that fails must not be in anybody's
+//! way: whatever goes wrong here, it says nothing and exits with 0.
+//!
+//! One hook, `wait`, stays behind while the session is at rest. Claude Code starts a turn when it exits with 2
+//! (`asyncRewake`), so nothing has to be typed into the terminal.
+
+use crate::{quota, record, settings, talk};
+use std::ffi::{c_char, c_int, c_void};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+use tarae::json::{self, Value};
+
+mod title;
+
+/// Claude Code cuts what a hook says at 10,000 characters.
+pub const LONGEST: usize = 9_000;
+/// How much of a request and of the last words is kept.
+const KEPT: usize = 8_000;
+/// A week, in seconds. Then Claude Code ends the one that waits, and letters are pasted until the next turn is over.
+const PATIENCE: u64 = 604_800;
+
+/// What other parts of battle want an agent to know, together with the letters. It is asked at a session's start, at a prompt and
+/// between tool calls, and at a turn's end only if a letter goes on with the turn anyway. It has to be quick, and to say
+/// a thing once: whatever it gives stays in the conversation.
+fn extra(session: &str) -> Option<String> { crate::task::context(session) }
+
+// ---- What a session said by its hooks.
+
+/// Kept in tarae's folder of the session, so it is gone with it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+pub struct Facts {
+    /// Claude Code's name for the conversation, and the file with it.
+    pub conversation: String,
+    pub transcript: String,
+    /// The turn is over, though commands may still run in the background.
+    pub is_over: bool,
+    /// When the turn began, or ended if it is over. In milliseconds since 1970.
+    pub since: u64,
+    /// How many turns have ended.
+    pub turns: u64,
+    /// The last request, from the person or in a letter.
+    pub task: String,
+    /// The last words of the last turn that ended.
+    pub said: String,
+    /// What still ran in the background then.
+    pub background: Vec<String>,
+    /// The seal of the last letters that began a turn.
+    pub seal: String,
+    /// A usage limit ended the last turn, and when that one resets, in seconds since 1970, or 0. See [`quota::limit_of`].
+    pub is_limited: bool,
+    pub until: u64,
+}
+
+fn place(session: &str, name: &str) -> Option<PathBuf> {
+    if session.is_empty() || !session.chars().all(|c| c.is_ascii_alphanumeric()) { return None; }
+    let folder = tarae::home::session_dir(&tarae::home::dir().ok()?, session);
+    folder.is_dir().then(|| folder.join(name))
+}
+
+fn string(value: &Value, key: &str) -> String { value.get(key).and_then(Value::as_str).unwrap_or("").to_owned() }
+
+pub fn facts(session: &str) -> Option<Facts> {
+    let it = json::parse(&fs::read_to_string(place(session, "battle.json")?).ok()?).ok()?;
+    let number = |key: &str| it.get(key).and_then(Value::as_u64).unwrap_or(0);
+    Some(Facts {
+        conversation: string(&it, "conversation"), transcript: string(&it, "transcript"),
+        is_over: it.get("is_over").and_then(Value::as_bool) == Some(true), since: number("since"), turns: number("turns"),
+        task: string(&it, "task"), said: string(&it, "said"), seal: string(&it, "seal"),
+        is_limited: it.get("is_limited").and_then(Value::as_bool) == Some(true), until: number("until"),
+        background: it.get("background").and_then(Value::as_array).into_iter().flatten()
+            .filter_map(|it| it.as_str().map(|it| it.to_owned())).collect(),
+    })
+}
+
+fn keep(session: &str, it: &Facts) -> Option<()> {
+    let background: Vec<Value> = it.background.iter().map(Value::from).collect();
+    write(session, "battle.json", &Value::object([
+        ("conversation", (&it.conversation).into()), ("transcript", (&it.transcript).into()), ("is_over", it.is_over.into()),
+        ("since", it.since.into()), ("turns", it.turns.into()), ("task", (&it.task).into()), ("said", (&it.said).into()),
+        ("background", Value::Array(background)), ("seal", (&it.seal).into()),
+        ("is_limited", it.is_limited.into()), ("until", it.until.into()),
+    ]))
+}
+
+/// Puts it in the place of an older one in one step.
+fn write(session: &str, name: &str, it: &Value) -> Option<()> {
+    let path = place(session, name)?;
+    let new = path.with_extension(format!("new-{}", std::process::id()));
+    let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&new).ok()?;
+    file.write_all(it.to_string().as_bytes()).ok()?;
+    fs::rename(&new, &path).ok()
+}
+
+/// Whether the turn is over while commands go on in the background. The state stays `working` for as long, with a message that
+/// says so. Both have to say it, as either can be a moment late.
+pub fn only_background(session: &Value) -> bool {
+    is_waiting_for_commands(session) && facts(&string(session, "id")).is_some_and(|it| it.is_over)
+}
+
+/// The half of it that the program's status says.
+pub fn is_waiting_for_commands(session: &Value) -> bool {
+    session.get("status").is_some_and(|it| string(it, "state") == "working" && string(it, "source") == "osc7501"
+        && string(it, "message").ends_with("still running"))
+}
+
+// ---- The settings.
+
+/// For `claude --settings`. None if this program has no path that a shell can be given. `status` is what [`quota::for_claude`]
+/// gave for a status line.
+pub fn for_claude(status: Option<Value>) -> Option<String> {
+    // The link stays where it is when the app is moved or replaced.
+    let link = settings::folder().map(|it| it.join("bin/battle")).filter(|it| it.is_absolute() && it.exists());
+    let program = link.or_else(|| fs::canonicalize(std::env::current_exe().ok()?).ok())?;
+    let program = format!("'{}'", program.to_str()?.replace('\'', "'\\''"));
+    let run = |event: &str| Value::object([
+        ("type", "command".into()), ("command", format!("[ ! -x {program} ] || exec {program} hook {event}").into()),
+        ("timeout", 10u64.into()),
+    ]);
+    let wait = Value::object([
+        ("type", "command".into()), ("command", format!("[ ! -x {program} ] || exec {program} hook wait").into()),
+        ("timeout", PATIENCE.into()), ("asyncRewake", true.into()),
+    ]);
+    let on = |hooks: Vec<Value>| Value::Array(vec![Value::object([("hooks", Value::Array(hooks))])]);
+    let mut all = Value::object([("hooks", Value::object([
+        ("SessionStart", on(vec![run("start"), wait.clone()])),
+        ("UserPromptSubmit", on(vec![run("prompt")])),
+        ("PostToolBatch", on(vec![run("tools")])),
+        ("Stop", on(vec![run("stop"), wait])),
+        ("StopFailure", Value::Array(vec![Value::object([("matcher", "rate_limit".into()), ("hooks", Value::Array(vec![run("limit")]))])])),
+    ]))]);
+    if let (Value::Object(all), Some(Value::Object(mut line))) = (&mut all, status) {
+        line.insert("type".to_owned(), "command".into());
+        line.insert("command".to_owned(), format!("[ ! -x {program} ] || exec {program} statusline").into());
+        all.insert("statusLine".to_owned(), Value::Object(line));
+    }
+    Some(all.to_string())
+}
+
+// ---- The hooks.
+
+/// `battle hook EVENT`
+pub fn main(words: &[String]) -> ExitCode {
+    let session = std::env::var("TARAE_SESSION").unwrap_or_default();
+    let event = words.first().map_or("", |it| it.as_str());
+    if event == "wait" {
+        return match wait(&session) {
+            Some(text) => { eprint!("{text}"); ExitCode::from(2) }
+            None => ExitCode::SUCCESS,
+        };
+    }
+    if let Some(answer) = happened(&session, event) { println!("{answer}"); }
+    ExitCode::SUCCESS
+}
+
+/// What Claude Code is told: what to add to the conversation, and what to call it from now on. None if there is neither.
+fn answer(event: &str, text: Option<String>, title: Option<String>) -> Option<Value> {
+    if text.is_none() && title.is_none() { return None; }
+    let mut all = Value::object([("hookEventName", event.into())]);
+    if let Value::Object(all) = &mut all {
+        if let Some(text) = text { all.insert("additionalContext".to_owned(), text.into()); }
+        if let Some(title) = title { all.insert("sessionTitle".to_owned(), title.into()); }
+    }
+    Some(Value::object([("hookSpecificOutput", all)]))
+}
+
+/// Notes what happened, and gives the answer to it.
+fn happened(session: &str, event: &str) -> Option<Value> {
+    let mut input = std::io::stdin().lock();
+    if event == "tools" {
+        // What the tools said comes with it, which can be megabytes, and nothing of it is needed.
+        let mut head = Vec::new();
+        let read = (&mut input).take(4096).read_to_end(&mut head);
+        let _ = std::io::copy(&mut input, &mut std::io::sink());
+        read.ok()?;
+        // Letters are for the conversation, not for an agent inside it.
+        if String::from_utf8_lossy(&head).contains("\"agent_id\":") { return None; }
+        return answer("PostToolBatch", gather(session, false, false), None);
+    }
+    let mut text = String::new();
+    input.read_to_string(&mut text).ok()?;
+    let it = json::parse(&text).ok()?;
+    if it.get("agent_id").is_some() { return None; }
+    if event == "limit" {
+        if string(&it, "error") != "rate_limit" { return None; }
+        let named = Facts { conversation: string(&it, "session_id"), transcript: string(&it, "transcript_path"), ..Facts::default() };
+        // Before the facts are read, as it can wait for the record.
+        let until = if record::is_named(&named) { quota::at_limit(&named.transcript) } else { 0 };
+        let mut facts = facts(session).unwrap_or_default();
+        (facts.is_limited, facts.until) = (true, until);
+        keep(session, &facts);
+        return None;
+    }
+    let mut facts = facts(session).unwrap_or_default();
+    facts.conversation = string(&it, "session_id");
+    facts.transcript = string(&it, "transcript_path");
+    match event {
+        "start" => {
+            // Also after `/clear` and after the conversation was made shorter, in the middle of a turn.
+            if string(&it, "source") != "compact" { facts.is_over = true; facts.since = talk::now(); }
+            if string(&it, "source") == "clear" { facts.task.clear(); facts.said.clear(); }
+            keep(session, &facts);
+            let title = title::settle(session, &it);
+            answer("SessionStart", extra(session), title)
+        }
+        "prompt" => {
+            facts.is_over = false;
+            facts.is_limited = false;
+            facts.since = talk::now();
+            let prompt = string(&it, "prompt");
+            // A notice of Claude Code's own, such as the end of a command, is no request; but letters come as one, too.
+            let is_notice = prompt.starts_with("<task-notification>");
+            let seal = talk::seal_in(&prompt);
+            if let Some(task) = if is_notice && seal.is_none() { None } else { talk::request_in(&prompt) } { facts.task = cut(&task, KEPT); }
+            let is_person = !is_notice && seal.is_none();
+            if let Some(seal) = seal { facts.seal = seal; }
+            keep(session, &facts);
+            // Before the letters are taken: they would be lost if Claude Code gave up on this hook meanwhile.
+            let title = title::settle(session, &it);
+            answer("UserPromptSubmit", gather(session, true, is_person), title)
+        }
+        "stop" => {
+            facts.is_over = true;
+            facts.is_limited = false;
+            facts.since = talk::now();
+            facts.turns = facts.turns.saturating_add(1);
+            facts.said = cut(&string(&it, "last_assistant_message"), KEPT);
+            facts.background = it.get("background_tasks").and_then(Value::as_array).into_iter().flatten().take(20).map(|it| {
+                let command = string(it, "command");
+                cut(&if command.is_empty() { string(it, "description") } else { command }, 200)
+            }).collect();
+            keep(session, &facts);
+            // A turn that a hook has gone on with, or begun, ends here. What came meanwhile begins another, which
+            // the carrier counts.
+            if it.get("stop_hook_active").and_then(Value::as_bool) != Some(false) { return None; }
+            let letters = talk::take(session, false, false)?;
+            facts.is_over = false;
+            keep(session, &facts);
+            answer("Stop", with_extra(session, Some(letters)), None)
+        }
+        _ => None,
+    }
+}
+
+fn cut(text: &str, most: usize) -> String { text.chars().take(most).collect() }
+
+/// What goes into the conversation now: the letters that wait, and with `notes` what battle has to say as well.
+fn gather(session: &str, notes: bool, is_person: bool) -> Option<String> { with_extra(session, talk::take(session, notes, is_person)) }
+
+fn with_extra(session: &str, letters: Option<String>) -> Option<String> {
+    match (letters, extra(session)) {
+        (Some(letters), Some(extra)) => Some(format!("{letters}\n\n{extra}")),
+        (letters, extra) => letters.or(extra),
+    }
+}
+
+// ---- Waiting at rest.
+
+#[repr(C)]
+#[derive(Clone, Copy, Drop)]
+struct Event { ident: usize, filter: i16, flags: u16, fflags: u32, data: isize, udata: *mut c_void }
+
+unsafe extern "C" {
+    fn mkfifo(path: *const c_char, mode: u16) -> c_int;
+    #[link_name = "open"]
+    fn open_plain(path: *const c_char, flags: c_int) -> c_int;
+    fn kqueue() -> c_int;
+    fn kevent(queue: c_int, changes: *const Event, count: c_int, events: *mut Event, room: c_int, timeout: *const c_void) -> c_int;
+    fn getppid() -> c_int;
+}
+
+const NONBLOCK: c_int = 4;
+const CLOEXEC: c_int = 0x0100_0000;
+
+/// Without waiting for the other side: to write, somebody has to be reading.
+fn open_pipe(session: &str, to_write: bool) -> Option<File> {
+    let path = std::ffi::CString::new(place(session, "letters")?.to_str()?).ok()?;
+    // SAFETY: a path that ends with 0, and a descriptor that is nobody else's.
+    unsafe {
+        if !to_write { mkfifo(path.as_ptr(), 0o600); }
+        let fd = open_plain(path.as_ptr(), i32::from(to_write) | NONBLOCK | CLOEXEC);
+        (fd >= 0).then(|| File::from_raw_fd(fd))
+    }
+}
+
+/// Stays until there is something for the session, or until the program that started it is gone. It doesn't wake up meanwhile.
+fn wait(session: &str) -> Option<String> {
+    let lock = OpenOptions::new().write(true).create(true).mode(0o600).open(place(session, "waiter")?).ok()?;
+    // One is enough. The last one may be just about to end.
+    if !(0..20).any(|n| {
+        if n > 0 { std::thread::sleep(Duration::from_millis(25)); }
+        lock.try_lock().is_ok()
+    }) { return None; }
+    let mut pipe = open_pipe(session, false)?;
+    // SAFETY: the events are ours, and the two descriptors are open until the end.
+    unsafe {
+        let parent = getppid();
+        let queue = kqueue();
+        if parent <= 1 || queue < 0 { return None; }
+        let nothing = std::ptr::null_mut();
+        // EVFILT_READ, and EVFILT_PROC with NOTE_EXIT; EV_ADD, and EV_CLEAR so that an end that was seen isn't told again.
+        let changes = [
+            Event { ident: pipe.as_raw_fd() as usize, filter: -1, flags: 0x21, fflags: 0, data: 0, udata: nothing },
+            Event { ident: parent as usize, filter: -5, flags: 0x1, fflags: 0x8000_0000, data: 0, udata: nothing },
+        ];
+        if kevent(queue, changes.as_ptr(), 2, std::ptr::null_mut(), 0, std::ptr::null()) != 0 { return None; }
+        let mut got = Vec::new();
+        loop {
+            let mut event = changes[0];
+            if kevent(queue, std::ptr::null(), 0, &mut event, 1, std::ptr::null()) != 1 || event.filter == -5 { return None; }
+            let mut part = [0u8; 4096];
+            while let Ok(n) = pipe.read(&mut part) {
+                if n == 0 { break; }
+                got.extend_from_slice(part.get(..n)?);
+            }
+            // It is between a one and a zero. What was cut short before it isn't used.
+            if got.last() == Some(&0) {
+                got.pop();
+                let from = got.iter().rposition(|it| *it == 1)? + 1;
+                return String::from_utf8(got.split_off(from)).ok();
+            }
+        }
+    }
+}
+
+/// Whether something can be handed to the session now.
+pub fn is_waiting(session: &str) -> bool { open_pipe(session, true).is_some() }
+
+/// Hands over what begins a turn there. False if nobody took it.
+pub fn wake(session: &str, text: &str) -> bool {
+    let Some(mut pipe) = open_pipe(session, true) else { return false };
+    let mut bytes = vec![1];
+    bytes.extend(text.bytes().filter(|it| *it > 1));
+    bytes.push(0);
+    // A pipe holds less than a long letter.
+    let mut at = 0;
+    for _ in 0..200 {
+        match pipe.write(bytes.get(at..).unwrap_or_default()) {
+            Ok(n) => at += n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
+            Err(_) => return false,
+        }
+        if at >= bytes.len() { return true; }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_settings_name_only_hooks() {
+        let text = for_claude(None).unwrap();
+        let it = json::parse(&text).unwrap();
+        assert!(it.get("statusLine").is_none());
+        let hooks = it.get("hooks").unwrap();
+        for name in ["SessionStart", "UserPromptSubmit", "PostToolBatch", "Stop", "StopFailure"] {
+            let all = hooks.get(name).and_then(Value::as_array).unwrap()[0].get("hooks").unwrap().as_array().unwrap();
+            assert!(all.iter().all(|it| string(it, "command").contains(" hook ")));
+            let waits = all.iter().filter(|it| it.get("asyncRewake").is_some()).count();
+            assert_eq!(waits, usize::from(matches!(name, "SessionStart" | "Stop")));
+        }
+    }
+
+    #[test]
+    fn a_status_line_keeps_what_the_person_set() {
+        let text = for_claude(Some(Value::object([("padding", 2u64.into())]))).unwrap();
+        let line = json::parse(&text).unwrap().get("statusLine").cloned().unwrap();
+        assert!(string(&line, "type") == "command" && string(&line, "command").ends_with(" statusline"));
+        assert!(line.get("padding").and_then(Value::as_u64) == Some(2));
+    }
+
+    #[test]
+    fn facts_come_back() {
+        let home = tarae::home::dir().unwrap();
+        fs::create_dir_all(tarae::home::session_dir(&home, "7")).unwrap();
+        assert!(facts("7").is_none() && !is_waiting("7") && !wake("7", "x"));
+        let it = Facts { task: "\"한글\"\n".to_owned(), is_over: true, since: 5, turns: 2, is_limited: true, until: 9, background: vec!["npm run dev".to_owned()],
+            ..Facts::default() };
+        keep("7", &it).unwrap();
+        assert!(facts("7") == Some(it) && facts("../7").is_none() && facts("8").is_none());
+    }
+}

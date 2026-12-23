@@ -1,0 +1,283 @@
+//! Notices for the phone from the first to the last step, with a push server of our own: `tools/drive.sh phone_push`.
+//! `tools/drive.sh phone_push here` is of a person who is at the Mac, and leaves. Whether they are is made up here.
+//!
+//! The server is a Python program that knows nothing of battle and has `openssl` check the signatures. The library sends to
+//! Apple's address only; what is sent there goes to the server instead by the function that this gives to `start_with`.
+#![dialect(Rust)]
+
+use battle::drive;
+use battle::phone::push::{self, Answer, Post, Refused};
+use battle::phone::devices;
+use std::os::darwin::process::{Child, Command};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::time::{Duration, Instant};
+use tarae::client::Client;
+use tarae::json::Value;
+
+/// Answers by the name in the path and writes a line for each request: path, time, what was wrong (or `good`), key.
+const SERVER: &str = r##"
+import base64, http.server, json, os, subprocess, sys, time
+home = sys.argv[1]
+busy = set()
+
+def raw(text): return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+def number(half):
+    half = half.lstrip(b"\0") or b"\0"
+    if half[0] & 128: half = b"\0" + half
+    return b"\x02" + bytes([len(half)]) + half
+
+def verified(signed, signature, key):
+    numbers = number(signature[:32]) + number(signature[32:])
+    head = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107034200")
+    for name, what in (("sig", b"\x30" + bytes([len(numbers)]) + numbers), ("der", head + key), ("said", signed)):
+        with open(os.path.join(home, name), "wb") as f: f.write(what)
+    pem = subprocess.run(["/usr/bin/openssl", "pkey", "-pubin", "-inform", "DER", "-in", home + "/der", "-out", home + "/pem"])
+    said = subprocess.run(["/usr/bin/openssl", "dgst", "-sha256", "-verify", home + "/pem", "-signature", home + "/sig", home + "/said"],
+        capture_output=True)
+    return pem.returncode == 0 and said.returncode == 0 and b"Verified OK" in said.stdout
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *_): pass
+    def do_GET(self): self.do_POST()
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        wrong, key = [], "-"
+        def need(what, it):
+            if not it: wrong.append(what)
+        try:
+            kind, rest = self.headers["Authorization"].split(" ", 1)
+            parts = dict(p.strip().split("=", 1) for p in rest.split(","))
+            key, (head, claims, signature) = parts["k"], parts["t"].split(".")
+            said = json.loads(raw(claims))
+            need("kind", kind == "vapid" and json.loads(raw(head)) == {"typ": "JWT", "alg": "ES256"})
+            need("key", len(raw(key)) == 65 and raw(key)[0] == 4 and "=" not in key + parts["t"].replace(".", ""))
+            need("signature", len(raw(signature)) == 64 and verified((head + "." + claims).encode(), raw(signature), raw(key)))
+            need("a changed text passes", not verified((head + "." + claims + "x").encode(), raw(signature), raw(key)))
+            need("claims", set(said) == {"aud", "exp", "sub"} and said["aud"] == "https://web.push.apple.com")
+            need("exp", time.time() < said["exp"] < time.time() + 86400)
+            need("sub", said["sub"].startswith("https://"))
+        except Exception as error: wrong.append(repr(error))
+        need("method", self.command == "POST")
+        need("body", body == b"" and self.headers.get("Content-Length") == "0" and "Content-Encoding" not in self.headers)
+        need("headers", (self.headers["TTL"], self.headers["Urgency"], self.headers["Topic"]) == ("14400", "high", "waiting"))
+        # Nothing but what is known to be there, so nothing can slip out unseen.
+        known = {"host", "authorization", "ttl", "urgency", "topic", "content-length", "accept", "accept-language", "accept-encoding",
+            "user-agent", "connection"}
+        need("more headers: " + str(set(n.lower() for n in self.headers) - known), set(n.lower() for n in self.headers) <= known)
+        need("agent", self.headers["User-Agent"] == "battle" and self.headers["Accept-Language"] == "en")
+        status, more = 201, {}
+        if self.path.startswith("/gone"): status = 410
+        if self.path.startswith("/away"): status, more = 302, {"Location": "/stolen"}
+        if self.path.startswith("/busy") and self.path not in busy: busy.add(self.path); status, more = 429, {"Retry-After": "2"}
+        with open(home + "/heard", "a") as f: f.write("\t".join([self.path, str(int(time.time() * 1000)), "; ".join(wrong) or "good", key]) + "\n")
+        self.send_response(status)
+        for name in more: self.send_header(name, more[name])
+        self.send_header("Set-Cookie", "a=b")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+with open(home + "/port.new", "w") as f: f.write(str(server.server_port))
+os.rename(home + "/port.new", home + "/port")
+server.serve_forever()
+"##;
+
+static PORT: AtomicU16 = AtomicU16::new(0);
+
+/// The real request, but to our server.
+fn to_ours(it: &Post) -> Answer {
+    let path = it.url.strip_prefix("https://web.push.apple.com").expect("another server");
+    push::post(&Post { url: format!("http://127.0.0.1:{}{path}", PORT.load(Ordering::Acquire)), headers: it.headers.clone() })
+}
+
+static AT_MAC: AtomicBool = AtomicBool::new(false);
+fn at_mac() -> bool { AT_MAC.load(Ordering::Acquire) }
+
+#[derive(Clone, Debug, Drop)]
+struct Heard { path: String, at: u64, verdict: String, key: String }
+
+fn heard(home: &str) -> Vec<Heard> {
+    let text = std::fs::read_to_string(format!("{home}/heard")).unwrap_or_default();
+    text.lines().map(|line| {
+        let mut parts = line.split('\t').map(|part| part.to_owned());
+        let mut part = || parts.next().unwrap_or_default();
+        Heard { path: part(), at: part().parse().unwrap_or(0), verdict: part(), key: part() }
+    }).collect()
+}
+
+fn report(id: &str, state: &str) {
+    let mut client = Client::connect().expect("no daemon");
+    let said = client.call("report", Value::object([("session", id.into()), ("state", state.into())])).expect("no answer");
+    if let Err(refused) = said { panic!("report: {}", refused.message); }
+}
+
+/// A phone with a code, a yes at the Mac and a token, as in life.
+fn paired(name: &str) -> String {
+    let code = devices::offer().expect("no code");
+    let given = name.to_owned();
+    let asks = std::thread::spawn(move || devices::pair(&code, &given, "user@example.com").is_ok());
+    let started = Instant::now();
+    while devices::waiting().is_empty() && started.elapsed() < Duration::from_secs(5) { rest(50); }
+    let id = devices::waiting().first().expect("nobody asked").id.clone();
+    devices::allow(&id, true).expect("no yes");
+    assert!(asks.join().unwrap());
+    id
+}
+
+fn rest(ms: u64) { std::thread::sleep(Duration::from_millis(ms)); }
+
+#[derive(Drop)]
+struct Checks { good: bool, began: Instant }
+impl Checks {
+    fn that(&mut self, what: &str, it: bool) {
+        println!("{} {:>4.1}s {what}", if it { "ok    " } else { "FAILED" }, self.began.elapsed().as_secs_f64());
+        self.good &= it;
+    }
+}
+
+fn main() -> ExitCode { drive::main(body) }
+
+fn body(words: &[String]) -> bool {
+    let home = std::env::var("BATTLE_HOME").expect("use tools/drive.sh");
+    std::fs::create_dir_all(&home).expect("no folder");
+    let mut server = Command::new("/usr/bin/python3").args(&["-I", "-c", SERVER, &home]).spawn().expect("no python");
+    let good = if words.first().is_some_and(|word| word == "here") { here(&home) } else { checks(&home) };
+    let _ = server.kill();
+    let _ = server.wait();
+    good
+}
+
+fn find_server(home: &str) -> Checks {
+    let mut check = Checks { good: true, began: Instant::now() };
+    while PORT.load(Ordering::Acquire) == 0 && check.began.elapsed() < Duration::from_secs(10) {
+        rest(50);
+        let port = std::fs::read_to_string(format!("{home}/port")).ok().and_then(|text| text.parse().ok());
+        PORT.store(port.unwrap_or(0), Ordering::Release);
+    }
+    check.that("the server is there", PORT.load(Ordering::Acquire) != 0);
+    check
+}
+
+/// A program that says what it is told to, in OSC 7501: lines of its input, such as `id=a:state=working`.
+const SPEAKER: &str = "stty -echo; while read -r it; do printf '\\033]7501;%s\\007' \"$it\"; done";
+
+fn say(id: &str, what: &str) {
+    let mut client = Client::connect().expect("no daemon");
+    let text = format!("{what}\n");
+    let said = client.call("type", Value::object([("session", id.into()), ("text", text.as_str().into())])).expect("no answer");
+    if let Err(refused) = said { panic!("type: {}", refused.message); }
+}
+
+fn here(home: &str) -> bool {
+    let mut check = find_server(home);
+    battle::options::NOTIFY_PHONE_DONE.set(true);
+    let phone = paired("하나");
+    push::subscribe(&phone, "https://web.push.apple.com/ok").expect("not subscribed");
+    let ids: Vec<String> = ["가", "나", "다", "라"].iter().map(|name| drive::session(&["/bin/sh", "-c", SPEAKER], name)).collect();
+    rest(500);
+    push::start_with(to_ours, at_mac);
+    AT_MAC.store(true, Ordering::Release);
+    rest(1000);
+
+    say(&ids[0], "state=blocked:kind=permission");
+    say(&ids[1], "state=blocked:kind=question");
+    say(&ids[2], "state=working");
+    say(&ids[3], "state=working");
+    rest(1000);
+    say(&ids[2], "state=done");
+    say(&ids[3], "id=shell:state=working");
+    say(&ids[3], "state=done");
+    rest(7000);
+    check.that("nothing while the person is at the Mac", heard(home).is_empty());
+    say(&ids[0], "state=working");
+    rest(1000);
+    AT_MAC.store(false, Ordering::Release);
+    rest(5000);
+    check.that("one for what is left when they leave", heard(home).len() == 1);
+    rest(12_000);
+    check.that("and no more, with work in the background", heard(home).len() == 1);
+    say(&ids[3], "id=shell:state=done");
+    rest(5000);
+    check.that("one when all of it is done", heard(home).len() == 2);
+
+    AT_MAC.store(true, Ordering::Release);
+    say(&ids[0], "state=blocked:kind=permission");
+    rest(17_000);
+    say(&ids[0], "state=working");
+    rest(1000);
+    AT_MAC.store(false, Ordering::Release);
+    rest(5000);
+    check.that("none for what was answered at the Mac", heard(home).len() == 2);
+    say(&ids[3], "id=shell:state=working");
+    say(&ids[3], "state=blocked:kind=question");
+    rest(5000);
+    check.that("a question is told with work in the background", heard(home).len() == 3);
+    check.that("all were right", heard(home).iter().all(|it| it.verdict == "good"));
+    check.good
+}
+
+fn checks(home: &str) -> bool {
+    let mut check = find_server(home);
+    let (a, b) = (paired("하나"), paired("둘"));
+    let at = |path: &str| format!("https://web.push.apple.com/{path}");
+    let ours = format!("http://127.0.0.1:{}/x", PORT.load(Ordering::Acquire));
+    check.that("our own server is refused as an address", matches!(push::subscribe(&a, &ours), Err(Refused::Address)));
+    push::subscribe(&a, &at("ok-a")).expect("a");
+    push::subscribe(&b, &at("gone-b")).expect("b");
+    let is_on = |id: &str| push::state(id).expect("no state").1;
+    check.that("both phones are on", is_on(&a) && is_on(&b));
+
+    let sessions: Vec<String> = ["비밀-0", "비밀-1", "비밀-2", "비밀-3"].iter().map(|name| drive::session(&["/bin/cat"], name)).collect();
+    report(&sessions[0], "blocked");
+    push::start_with(to_ours, at_mac);
+    rest(5000);
+    check.that("nothing for what waited before", heard(home).is_empty());
+
+    report(&sessions[3], "blocked");
+    rest(1000);
+    report(&sessions[3], "working");
+    rest(4000);
+    check.that("nothing for a moment", heard(home).is_empty());
+
+    report(&sessions[1], "blocked");
+    rest(300);
+    report(&sessions[2], "blocked");
+    rest(5000);
+    let all = heard(home);
+    for it in &all { println!("       {} {}", it.path, it.verdict); }
+    let count = |all: &[Heard], path: &str| all.iter().filter(|it| it.path == path).count();
+    check.that("one to each phone for two sessions", all.len() == 2 && count(&all, "/ok-a") == 1 && count(&all, "/gone-b") == 1);
+    check.that("signature, headers and empty body are right", all.iter().all(|it| it.verdict == "good"));
+    let key = push::state(&a).expect("no state").0;
+    check.that("signed with the key that the page gets", all.iter().all(|it| it.key == key));
+    check.that("410 ends a subscription", is_on(&a) && !is_on(&b));
+
+    push::subscribe(&a, &at("busy-a")).expect("a again");
+    report(&sessions[1], "working");
+    rest(500);
+    report(&sessions[1], "blocked");
+    let started = Instant::now();
+    while count(&heard(home), "/busy-a") < 2 && started.elapsed() < Duration::from_secs(20) { rest(100); }
+    rest(1500);
+    let all = heard(home);
+    let busy: Vec<u64> = all.iter().filter(|it| it.path == "/busy-a").map(|it| it.at).collect();
+    check.that("again after Retry-After, and then no more", busy.len() == 2 && busy[1] - busy[0] >= 2000);
+    check.that("nothing went to the old address or a dead one", all.len() == 4);
+
+    // The answer of a redirect is the redirect.
+    let away = to_ours(&Post { url: at("away"), headers: Vec::new() });
+    check.that("a redirect isn't followed", away.status == 302 && count(&heard(home), "/stolen") == 0);
+
+    devices::revoke(&a).expect("not revoked");
+    let before = heard(home).len();
+    report(&sessions[2], "working");
+    rest(500);
+    report(&sessions[2], "blocked");
+    rest(17_000);
+    check.that("a revoked phone hears nothing and is forgotten", heard(home).len() == before && !is_on(&a));
+    let file = std::fs::read_to_string(format!("{home}/phone/push")).unwrap_or_default();
+    check.that("no address is left in the file", file.starts_with("battle-push 1\n") && !file.contains("apple"));
+    check.good
+}

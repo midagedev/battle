@@ -1,0 +1,866 @@
+//! How much each session does, and which of those that say they work have come to a stand. `battle pace` prints it.
+//!
+//! For the views:
+//! - [`watch`] looks at all sessions every ten seconds, on a thread of its own, and calls back there with a [`Pace`] for each.
+//!   It is given what the descendants of a session use, in cores, or `None` where nobody knows.
+//! - [`Pace::tokens`] and [`Pace::calls`] have twelve parts of two minutes, the oldest first; the last is the one that runs. They
+//!   begin at even minutes, so a bar doesn't change once it is over. [`bars`] gives heights from 0 to 8 within one session.
+//! - [`Pace::still`] is there only for one that has come to a stand, and [`words`] says it: "nothing for 14 min".
+//! - [`Way`] has what a person can do about it. Nothing here does any of it by itself.
+//!
+//! What is counted comes from Claude Code's own record of the conversation, which a session's hooks name (`hook.rt`), and from
+//! those of the agents inside it; and from Codex's, where it says which conversation it has (`record/codex.rt`), without those of
+//! its agents. Only times, counts and hashes of ids are kept of it, never what was said. No other program's record is read: of
+//! those only the time of their last output is known, and `source` says so.
+//!
+//! The time in [`STILL`] was measured on 146 conversations of a week. Of 110,000 gaps while the model was awaited, 4 were over five
+//! minutes and 1 over ten, on a Mac that slept. A command may take ten minutes by Claude Code's own limit, and 17 did.
+//! Repeated failures of a tool aren't told: of 11 runs of three or more, all went on well within three calls.
+
+use crate::agent::{self, Record};
+use crate::record::{self, codex, find, is_named, time, Json};
+use crate::words::tr;
+use crate::{daemon, hook, say, talk};
+use std::ffi::c_void;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
+use std::process::ExitCode;
+use std::lang::rust::native::sync::Mutex;
+use std::time::Duration;
+use tarae::client::Client;
+use tarae::json::Value;
+
+pub const PARTS: usize = 12;
+/// One part, in milliseconds.
+pub const PART: u64 = 120_000;
+/// How long nothing may happen until a session has come to a stand.
+pub const STILL: u64 = 660_000;
+/// Descendants that use more, in cores, are at work. Servers that wait to be asked use less.
+pub const BUSY: f32 = 0.1;
+/// What [`Pace::per_minute`] is taken over.
+const RECENT: u64 = 300_000;
+const EVERY: Duration = Duration::from_secs(10);
+
+/// Where the numbers come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// The record of the conversation.
+    Record,
+    /// Only the time of the last output is known. The counts are 0 and mean nothing.
+    Terminal,
+    /// A `claude` whose conversation isn't known, such as one that was started with `--settings`. The same as `Terminal`, but its
+    /// output says nothing either, as it draws a clock while it waits.
+    Unknown,
+}
+
+#[derive(Clone, PartialEq, Drop)]
+pub struct Pace {
+    pub session: String,
+    pub source: Source,
+    /// Tokens that the model wrote, thoughts included.
+    pub tokens: [u32; PARTS],
+    /// Tools that it called.
+    pub calls: [u32; PARTS],
+    /// Tokens in a minute, over the last five.
+    pub per_minute: u32,
+    /// Since the last sign of work, in milliseconds.
+    pub silent: u64,
+    /// The same, if it says that it works and nothing shows it.
+    pub still: Option<u64>,
+}
+
+// ---- Whether it has come to a stand.
+
+/// What is known of a session at one look.
+#[derive(Clone, Copy, Drop)]
+pub struct Signs {
+    /// tarae's word is `working`, and not only for commands that go on after the turn.
+    pub works: bool,
+    pub source: Source,
+    /// A tool was called and hasn't answered.
+    pub in_tool: bool,
+    /// Since the last sign of work: a record, or descendants that were busy; without a record, output.
+    pub silent: u64,
+    /// What its descendants use now, without the agent itself.
+    pub cores: Option<f32>,
+}
+
+/// For how long nothing has happened, if that is worth telling. One that waits for a person or rests doesn't work, and one whose
+/// command may be busy without anybody knowing is let be.
+pub fn stand(it: &Signs) -> Option<u64> {
+    let can_tell = match it.source {
+        Source::Unknown => false,
+        Source::Record => !it.in_tool || it.cores.is_some(),
+        Source::Terminal => it.cores.is_some(),
+    };
+    (it.works && can_tell && it.silent >= STILL && it.cores.is_none_or(|it| it < BUSY)).then_some(it.silent)
+}
+
+pub fn words(still: u64) -> String {
+    match still / 60_000 {
+        minutes @ 0..=99 => say!(("nothing for {minutes} min", "{minutes}분째 그대로")),
+        minutes => say!(("nothing for {} h", "{}시간째 그대로"), minutes / 60),
+    }
+}
+
+/// Heights from 0 to 8 for one session's parts. Only an empty part is 0. They say nothing beside those of another session.
+pub fn bars(parts: &[u32; PARTS]) -> [u8; PARTS] {
+    let most = u64::from(parts.iter().copied().max().unwrap_or(0)).max(1);
+    let mut out = [0; PARTS];
+    for (to, part) in out.iter_mut().zip(parts) { *to = (u64::from(*part) * 8).div_ceil(most) as u8; }
+    out
+}
+
+// ---- What a person can do about it.
+
+/// In the order in which to offer them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    /// Show the session.
+    Go,
+    /// [`ask`]
+    Ask,
+    /// [`again`]
+    Again,
+}
+
+impl Way {
+    pub const ALL: [Way; 3] = [Way::Go, Way::Ask, Way::Again];
+
+    pub fn label(self) -> &'static str {
+        match self { Way::Go => tr("Go There", "가 보기"), Way::Ask => tr("Ask How It Goes", "상태 묻기"), Way::Again => tr("Stop and Go On", "멈추고 다시 시키기") }
+    }
+
+    /// What to know before.
+    pub fn note(self) -> &'static str {
+        match self {
+            Way::Go => "",
+            Way::Ask => tr("It reads the letter once its present step is over. If it is stuck for good, the letter doesn't arrive.",
+                "편지는 지금 하는 일이 끝나야 읽습니다. 완전히 멎었으면 닿지 않습니다."),
+            Way::Again => tr("Ends this turn with Esc and says to go on. A command that runs ends too.",
+                "Esc로 지금 차례를 멈추고, 이어서 하라고 보냅니다. 돌던 명령도 끝납니다."),
+        }
+    }
+}
+
+fn question() -> &'static str {
+    tr("Nothing new has been seen of you for a while. Say in a line or two what you are waiting for now, and whether something is in the way.",
+        "한동안 새로 한 일이 보이지 않습니다. 지금 무엇을 기다리는지, 막힌 것이 있는지 한두 줄로 알려 주세요.")
+}
+/// Typed by battle, not by the person: in English and in Korean.
+pub const GO_ON: [&str; 2] = ["This was stopped as nothing moved for a while. See how far it got, and go on from there.",
+    "한동안 진행이 없어 멈췄습니다. 어디까지 됐는지 확인하고 이어서 해 주세요."];
+
+/// Sends one letter that asks how it goes; `battle mail` has what became of it. Only when a person has chosen it, and not on the main thread.
+pub fn ask(session: &str) {
+    let words = ["tell", session, question()].map(|it| it.to_owned());
+    talk::main(&words);
+}
+
+/// Ends the turn with Escape and asks to go on. Only when a person has chosen it, and not on the main thread. One that has
+/// begun to ask something, or has ended its turn, meanwhile gets nothing.
+pub fn again(session: &str) -> Result<(), String> {
+    let mut client = Client::connect_existing().map_err(|e| e.to_string())?;
+    let mut call = |method: &str, params: Value| -> Result<Value, String> {
+        client.call(method, params).map_err(|e| e.to_string())?.map_err(|refused| refused.message)
+    };
+    let state = |it: &Value| it.get("status").map(|it| string(it, "state")).unwrap_or_default();
+    let which = || Value::object([("session", session.into())]);
+    if state(&call("get", which())?) != "working" { return Err(tr("It isn't working now", "지금은 일하는 중이 아닙니다").to_owned()); }
+    call("keys", Value::object([("session", session.into()), ("keys", Value::Array(vec!["escape".into()]))]))?;
+    for _ in 0..50 {
+        std::thread::sleep(Duration::from_millis(100));
+        match state(&call("get", which())?).as_str() {
+            "working" => {}
+            "blocked" => return Err(tr("The session asks something", "세션이 묻는 것이 있습니다").to_owned()),
+            _ => {
+                return call("send", Value::object([("session", session.into()), ("text", tr(GO_ON[0], GO_ON[1]).into()),
+                    ("ready_timeout_ms", 2000u64.into())])).map(drop);
+            }
+        }
+    }
+    Err(tr("It doesn't stop at Esc", "Esc를 눌러도 멈추지 않습니다").to_owned())
+}
+
+// ---- Looking.
+
+/// Keeps what was counted, so that each look reads only what is new.
+#[derive(Default, Drop)]
+pub struct Watch { all: Vec<Kept> }
+
+/// A message, or the call of a tool, which has no tokens of its own.
+#[derive(Clone, Copy, Drop)]
+struct Done { id: u64, at: u64, tokens: u32, is_call: bool }
+
+#[derive(Default, Drop)]
+struct Kept {
+    session: String,
+    /// A session's number is used again, its process hardly.
+    pid: u64,
+    transcript: String,
+    /// For Codex: the hash of its conversation's number, and when its record was looked for. 0 is for Claude.
+    codex: u64,
+    looked: u64,
+    tails: Vec<Tail>,
+    /// Each once, though a message is there for each of its parts, and again in the record of an agent that began as a copy.
+    done: Vec<Done>,
+    /// When something was written, and when its descendants were busy.
+    wrote: u64,
+    busy: u64,
+    /// When it was looked at for [`still`], and what came of it.
+    asked: u64,
+    still: Option<u64>,
+}
+
+impl Watch {
+    fn kept(&mut self, id: &str) -> Option<&mut Kept> { self.all.iter_mut().find(|it| it.session == id) }
+
+    /// `sessions` is tarae's `list`. `cores` gives what the descendants of a session use, without the agent itself.
+    pub fn look(&mut self, sessions: &Value, cores: &dyn Fn(&str) -> Option<f32>) -> Vec<Pace> {
+        let now = talk::now();
+        let running: Vec<&Value> = sessions.as_array().into_iter().flatten().filter(|it| !talk::has_ended(it)).collect();
+        self.all.retain(|kept| running.iter().any(|it| string(it, "id") == kept.session));
+        running.into_iter().map(|it| self.one(it, cores(&string(it, "id")), now)).collect()
+    }
+
+    fn one(&mut self, session: &Value, cores: Option<f32>, now: u64) -> Pace {
+        let id = string(session, "id");
+        let pid = session.get("pid").and_then(Value::as_u64).unwrap_or(0);
+        if self.kept(&id).is_none_or(|it| it.pid != pid) {
+            self.all.retain(|it| it.session != id);
+            self.all.push(Kept { session: id.clone(), pid, ..Kept::default() });
+        }
+        let none = Value::Null;
+        let status = session.get("status").unwrap_or(&none);
+        let program = session.get("argv").and_then(Value::as_array).and_then(|it| it.first()).and_then(Value::as_str).unwrap_or("");
+        let kind = agent::of(program).map_or(Record::None, |it| it.record);
+        let is_claude = kind == Record::Claude;
+        let facts = if is_claude { hook::facts(&id) } else { None };
+        let mut out = Pace {
+            session: id.clone(), source: if is_claude { Source::Unknown } else { Source::Terminal }, tokens: [0; PARTS], calls: [0; PARTS],
+            per_minute: 0, silent: status.get("quiet_ms").and_then(Value::as_u64).unwrap_or(0), still: None,
+        };
+        let Some(kept) = self.kept(&id) else { return out };
+        if cores.is_some_and(|it| it >= BUSY) { kept.busy = now; }
+        let mut works = string(status, "state") == "working";
+        let mut in_tool = false;
+        if let Some(facts) = facts && is_named(&facts) && kept.read(&facts.transcript, now, facts.turns == 0) {
+            out.source = Source::Record;
+            kept.count(&mut out, now);
+            in_tool = kept.in_tool();
+            // Its state stays the same while commands go on after the turn.
+            works &= !facts.is_over;
+            out.silent = now.saturating_sub(kept.wrote.max(facts.since));
+        }
+        if kind == Record::Codex && let Some(conversation) = codex::conversation(session) && let Some(path) = kept.find(&conversation, now)
+            && kept.read(&path, now, false) {
+            out.source = Source::Record;
+            kept.count(&mut out, now);
+            // It may be waiting for its agents, of which nothing is known here.
+            works &= !kept.in_tool();
+            if kept.wrote > 0 { out.silent = now.saturating_sub(kept.wrote); }
+        }
+        // Nobody works while the Mac sleeps.
+        let awake = now.saturating_sub(woke());
+        out.silent = out.silent.min(now.saturating_sub(kept.busy)).min(awake);
+        out.still = stand(&Signs { works, source: out.source, in_tool, silent: out.silent, cores });
+        out
+    }
+}
+
+impl Kept {
+    /// Codex's record. It is looked for once in a while, as a return to an earlier turn begins another.
+    fn find(&mut self, conversation: &str, now: u64) -> Option<String> {
+        let id = record::id(conversation.as_bytes());
+        if self.codex != id || now >= self.looked + 60_000 {
+            let path = codex::file(conversation, now).unwrap_or_default();
+            (self.codex, self.looked) = (id, now);
+            if path != self.transcript { self.transcript = path; self.tails.clear(); }
+        }
+        Some(self.transcript.clone()).filter(|it| !it.is_empty())
+    }
+
+    fn row(&self, line: &[u8]) -> Option<Row> { if self.codex == 0 { row(line) } else { codex_row(line, self.codex) } }
+
+    /// Reads what is new. False if there is no such file, unless it `may_miss`, as before the first request.
+    fn read(&mut self, transcript: &str, now: u64, may_miss: bool) -> bool {
+        let since = now.saturating_sub(PART * PARTS as u64);
+        if self.transcript != transcript {
+            // After `/clear` or another conversation: what was done stays done.
+            self.transcript = transcript.to_owned();
+            self.tails.clear();
+        }
+        let there = self.follow(transcript, true, since, now);
+        if self.codex == 0 && let Some(folder) = transcript.strip_suffix(".jsonl") {
+            for entry in fs::read_dir(format!("{folder}/subagents").as_str()).into_iter().flatten().filter_map(|it| it.ok()) {
+                if let Some(path) = entry.path().to_str().filter(|it| it.ends_with(".jsonl")) { self.follow(path, false, since, now); }
+            }
+        }
+        self.done.retain(|it| it.at >= since);
+        there || may_miss
+    }
+
+    fn follow(&mut self, path: &str, is_main: bool, since: u64, now: u64) -> bool {
+        let Ok(meta) = fs::metadata(path) else { return false };
+        if !meta.is_file() { return false; }
+        let file = (meta.dev(), meta.ino());
+        let at = match self.tails.iter().position(|it| it.path == path) {
+            Some(at) => at,
+            None => { self.tails.push(Tail { path: path.to_owned(), ..Tail::default() }); self.tails.len() - 1 }
+        };
+        let Some(mut tail) = self.tails.get_mut(at).map(std::mem::take) else { return false };
+        if tail.file != file || meta.len() < tail.at {
+            tail = Tail { path: path.to_owned(), file, ..Tail::default() };
+            let changed = (meta.mtime().max(0) as u64) * 1000;
+            // An agent that ended long ago, of which there can be hundreds.
+            tail.at = if !is_main && changed < since { tail.wrote = changed; meta.len() } else { start(path, meta.len(), since, &|line| self.row(line)) };
+        }
+        if meta.len() > tail.at { self.take(&mut tail, now); }
+        self.wrote = self.wrote.max(tail.wrote);
+        if let Some(place) = self.tails.get_mut(at) { *place = tail; }
+        true
+    }
+
+    fn take(&mut self, tail: &mut Tail, now: u64) {
+        let Some(mut lines) = Lines::open(&tail.path, tail.at) else { return };
+        while let Some(line) = lines.next() {
+            let Some(row) = self.row(line) else { continue };
+            let at = row.at.min(now);
+            tail.wrote = tail.wrote.max(at);
+            match row.kind {
+                Kind::Said => {
+                    if row.message != tail.message { tail.open.clear(); tail.message = row.message; }
+                    tail.open.extend(row.calls.iter().filter(|(_, is_agent)| !is_agent).map(|(id, _)| (*id, at)));
+                    // Brought along from another conversation, which has counted it.
+                    if row.is_copy { continue; }
+                    self.add(Done { id: row.message, at, tokens: row.tokens, is_call: false });
+                    for (id, _) in &row.calls { self.add(Done { id: *id, at, tokens: 0, is_call: true }); }
+                }
+                Kind::Answered => tail.open.retain(|(id, _)| !row.answers.contains(id)),
+                Kind::Asked => tail.open.clear(),
+                Kind::Counted => self.add(Done { id: row.message, at, tokens: row.tokens, is_call: false }),
+                Kind::Called => for (id, _) in &row.calls {
+                    tail.open.push((*id, at));
+                    self.add(Done { id: *id, at, tokens: 0, is_call: true });
+                },
+                Kind::Other => {}
+            }
+        }
+        tail.at = lines.at;
+    }
+
+    fn add(&mut self, new: Done) {
+        // As a rule it is one of the last.
+        match self.done.iter_mut().rev().find(|it| it.id == new.id) {
+            Some(old) => old.at = old.at.max(new.at),
+            None => self.done.push(new),
+        }
+    }
+
+    /// Whether one of the last things was a tool. What an agent left open that was ended is older.
+    fn in_tool(&self) -> bool {
+        self.tails.iter().any(|it| it.open.iter().any(|(_, at)| at + 2 * STILL >= self.wrote))
+    }
+
+    fn count(&self, out: &mut Pace, now: u64) {
+        let part = |at: u64| (PARTS - 1).checked_sub((now / PART).saturating_sub(at / PART) as usize);
+        let mut recent = 0u64;
+        for it in &self.done {
+            if it.at + RECENT > now { recent += u64::from(it.tokens); }
+            let Some(to) = part(it.at) else { continue };
+            if let Some(tokens) = out.tokens.get_mut(to) { *tokens = tokens.saturating_add(it.tokens); }
+            if let Some(calls) = out.calls.get_mut(to) { *calls += u32::from(it.is_call); }
+        }
+        out.per_minute = (recent * 60_000 / RECENT) as u32;
+    }
+}
+
+/// When the Mac last woke up, in milliseconds since 1970; 0 if it never slept.
+fn woke() -> u64 {
+    unsafe extern "C" {
+        fn sysctlbyname(name: *const u8, old: *mut c_void, size: *mut usize, new: *const c_void, new_size: usize) -> i32;
+    }
+    let mut time = [0i64; 2];
+    let mut size = 16;
+    // SAFETY: a name that ends with 0, and room for the `timeval` that it gives.
+    let status = unsafe { sysctlbyname("kern.waketime\0".as_ptr(), time.as_mut_ptr().cast(), &mut size, std::ptr::null(), 0) };
+    if status == 0 { time[0].max(0) as u64 * 1000 } else { 0 }
+}
+
+/// Calls `changed` with all sessions that run, from a thread of its own, now and every ten seconds. It starts no daemon.
+pub fn watch(cores: fn(&str) -> Option<f32>, changed: fn(Vec<Pace>)) {
+    std::thread::spawn(move || {
+        let mut watch = Watch::default();
+        loop {
+            if let Ok(sessions) = sessions() { changed(watch.look(&sessions, &cores)); }
+            std::thread::sleep(EVERY);
+        }
+    });
+}
+
+fn sessions() -> Result<Value, String> {
+    let mut client = Client::connect_existing().map_err(|_| "no daemon runs".to_owned())?;
+    daemon::sessions(&mut client)
+}
+
+/// For one session as tarae describes it: since when it has come to a stand, if it has. It can be asked often, as it looks only
+/// every ten seconds. The carrier in the daemon may call it.
+pub fn still(session: &Value, cores: Option<f32>) -> Option<u64> {
+    static WATCH: Mutex<Watch> = Mutex::new(Watch { all: Vec::new() });
+    if !session.get("status").is_some_and(|it| string(it, "state") == "working") { return None; }
+    let (id, now) = (string(session, "id"), talk::now());
+    let mut watch = WATCH.lock();
+    let pid = session.get("pid").and_then(Value::as_u64).unwrap_or(0);
+    if let Some(kept) = watch.kept(&id) && kept.pid == pid && now < kept.asked + EVERY.as_millis() as u64 { return kept.still; }
+    // Those that nobody asks about any more.
+    watch.all.retain(|it| now < it.asked + 3_600_000);
+    let still = watch.one(session, cores, now).still;
+    if let Some(kept) = watch.kept(&id) { kept.asked = now; kept.still = still; }
+    still
+}
+
+fn string(value: &Value, key: &str) -> String { value.get(key).and_then(Value::as_str).unwrap_or("").to_owned() }
+
+// ---- Records.
+
+/// How far one file has been read.
+#[derive(Default, Drop)]
+struct Tail {
+    path: String,
+    file: (u64, u64),
+    at: u64,
+    /// When the last row was written.
+    wrote: u64,
+    /// The message that came last, and which of its tools haven't answered, with the time of the call. Not those that only start
+    /// an agent, whose own record tells of it.
+    message: u64,
+    open: Vec<(u64, u64)>,
+}
+
+const CHUNK: usize = 1 << 18;
+/// A longer line is skipped, and no more than the last of these is read of a file.
+const LONGEST: usize = 1 << 26;
+const FARTHEST: u64 = 1 << 28;
+
+/// Where to begin to read, so that nothing since that time is missed: a file can have a hundred megabytes, and a day.
+fn start(path: &str, len: u64, since: u64, row: &dyn Fn(&[u8]) -> Option<Row>) -> u64 {
+    let mut back = CHUNK as u64;
+    loop {
+        if back >= len { return 0; }
+        let from = len - back;
+        let Some(mut lines) = Lines::open(path, from) else { return len };
+        // The rest of a line that began before.
+        if lines.next().is_none() { back *= 4; continue; }
+        let begin = lines.at;
+        let mut first = None;
+        while first.is_none() && let Some(line) = lines.next() { first = row(line).map(|it| it.at); }
+        if first.is_some_and(|it| it < since) || back >= FARTHEST { return begin; }
+        back *= 4;
+    }
+}
+
+/// The whole lines of a file from some place on.
+#[derive(Drop)]
+struct Lines {
+    file: File,
+    /// Where the next line begins.
+    at: u64,
+    held: Vec<u8>,
+    from: usize,
+}
+
+impl Lines {
+    fn open(path: &str, at: u64) -> Option<Lines> {
+        let mut file = File::open(path).ok()?;
+        file.seek(SeekFrom::Start(at)).ok()?;
+        Some(Lines { file, at, held: Vec::new(), from: 0 })
+    }
+
+    /// `None` at the end, and for a line that isn't whole yet, which is read again next time.
+    fn next(&mut self) -> Option<&[u8]> {
+        let mut seen = self.from;
+        loop {
+            if let Some(end) = find(b'\n', self.held.get(seen..)?) {
+                let (from, to) = (self.from, seen + end);
+                self.from = to + 1;
+                self.at += (to + 1 - from) as u64;
+                return self.held.get(from..to);
+            }
+            self.held.drain(..self.from);
+            self.from = 0;
+            if self.held.len() > LONGEST {
+                // Its rest is no row either.
+                self.at += self.held.len() as u64;
+                self.held.clear();
+            }
+            seen = self.held.len();
+            self.held.resize(seen + CHUNK, 0);
+            let read = self.held.get_mut(seen..).and_then(|it| self.file.read(it).ok()).unwrap_or(0);
+            self.held.truncate(seen + read);
+            if read == 0 { return None; }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    /// A part of a message of the model.
+    Said,
+    /// What tools gave.
+    Answered,
+    /// A request.
+    Asked,
+    /// Codex writes down tokens and calls each by itself.
+    Counted,
+    Called,
+    Other,
+}
+
+#[derive(Drop)]
+struct Row {
+    kind: Kind,
+    at: u64,
+    is_copy: bool,
+    message: u64,
+    tokens: u32,
+    /// Each with whether it only starts an agent.
+    calls: Vec<(u64, bool)>,
+    answers: Vec<u64>,
+}
+
+/// What a line says about work. `None` for the many that say nothing, or aren't understood.
+fn row(line: &[u8]) -> Option<Row> {
+    let mut it = Json { text: line, at: 0 };
+    let mut out = Row { kind: Kind::Other, at: 0, is_copy: false, message: 0, tokens: 0, calls: Vec::new(), answers: Vec::new() };
+    let mut kind: &[u8] = b"";
+    let (mut is_request, mut is_meta) = (false, false);
+    it.begin(b'{')?;
+    while let Some(key) = it.key() {
+        match key {
+            b"type" => {
+                kind = it.string()?;
+                if !matches!(kind, b"assistant" | b"user" | b"system" | b"attachment" | b"api-request" | b"call-started") { return None; }
+            }
+            b"timestamp" => out.at = time(it.string()?)?,
+            b"forkedFrom" => { out.is_copy = it.peek() == b'{'; it.skip()?; }
+            b"isMeta" => { is_meta = it.peek() == b't'; it.skip()?; }
+            b"message" => message(&mut it, &mut out, &mut is_request)?,
+            _ => it.skip()?,
+        }
+        // The rest of these is long, and nothing in it is needed.
+        if out.at > 0 && matches!(kind, b"system" | b"attachment" | b"api-request" | b"call-started") { break; }
+    }
+    if out.at == 0 { return None; }
+    out.kind = match kind {
+        b"assistant" if out.message != 0 => Kind::Said,
+        b"user" if !out.answers.is_empty() => Kind::Answered,
+        b"user" if is_request && !is_meta => Kind::Asked,
+        _ => Kind::Other,
+    };
+    Some(out)
+}
+
+fn message(it: &mut Json, out: &mut Row, is_request: &mut bool) -> Option<()> {
+    if it.peek() != b'{' { return it.skip(); }
+    it.begin(b'{')?;
+    while let Some(key) = it.key() {
+        match key {
+            b"id" => out.message = it.id()?,
+            b"usage" if it.peek() == b'{' => {
+                it.begin(b'{')?;
+                while let Some(key) = it.key() {
+                    if key == b"output_tokens" { out.tokens = it.number()?; } else { it.skip()?; }
+                }
+            }
+            b"content" if it.peek() == b'[' => {
+                it.begin(b'[')?;
+                while it.item() {
+                    if it.peek() != b'{' { it.skip()?; continue; }
+                    let (mut kind, mut id, mut of, mut is_agent): (&[u8], u64, u64, bool) = (b"", 0, 0, false);
+                    it.begin(b'{')?;
+                    while let Some(key) = it.key() {
+                        match key {
+                            b"type" => kind = it.string()?,
+                            b"id" => id = it.id()?,
+                            b"tool_use_id" => of = it.id()?,
+                            b"name" if it.peek() == b'"' => is_agent = matches!(it.string()?, b"Agent" | b"Task"),
+                            _ => it.skip()?,
+                        }
+                    }
+                    match kind {
+                        b"tool_use" => out.calls.push((id, is_agent)),
+                        b"tool_result" => out.answers.push(of),
+                        _ => *is_request = true,
+                    }
+                }
+            }
+            b"content" => { *is_request = true; it.skip()?; }
+            _ => it.skip()?,
+        }
+    }
+    Some(())
+}
+
+/// The same for a line of Codex, whose conversation has this hash.
+fn codex_row(line: &[u8], conversation: u64) -> Option<Row> {
+    let mut it = Json { text: line, at: 0 };
+    let mut out = Row { kind: Kind::Other, at: 0, is_copy: false, message: 0, tokens: 0, calls: Vec::new(), answers: Vec::new() };
+    let mut kind: &[u8] = b"";
+    it.begin(b'{')?;
+    while let Some(key) = it.key() {
+        match key {
+            b"timestamp" => out.at = time(it.string()?)?,
+            b"type" => {
+                kind = it.string()?;
+                if !matches!(kind, b"response_item" | b"event_msg" | b"token_usage_record") { return None; }
+            }
+            b"payload" if it.peek() == b'{' => {
+                let (mut what, mut call, mut thread): (&[u8], u64, u64) = (b"", 0, 0);
+                it.begin(b'{')?;
+                while let Some(key) = it.key() {
+                    match key {
+                        b"type" if it.peek() == b'"' => what = it.string()?,
+                        b"call_id" => call = it.id()?,
+                        b"response_id" => out.message = it.id()?,
+                        b"thread_id" => thread = it.id()?,
+                        b"usage" if it.peek() == b'{' => {
+                            it.begin(b'{')?;
+                            while let Some(key) = it.key() {
+                                if key == b"output_tokens" { out.tokens = it.number()?; } else { it.skip()?; }
+                            }
+                        }
+                        _ => it.skip()?,
+                    }
+                }
+                out.kind = match (kind, what) {
+                    // One that was brought along from another conversation counts there.
+                    (b"token_usage_record", _) if out.message != 0 && thread == conversation => Kind::Counted,
+                    (b"response_item", b"function_call" | b"custom_tool_call" | b"local_shell_call") if call != 0 => { out.calls.push((call, false)); Kind::Called }
+                    (b"response_item", b"function_call_output" | b"custom_tool_call_output") => { out.answers.push(call); Kind::Answered }
+                    (b"event_msg", b"task_started" | b"task_complete" | b"turn_aborted") => Kind::Asked,
+                    _ => Kind::Other,
+                };
+            }
+            _ => it.skip()?,
+        }
+    }
+    if out.at == 0 || kind.is_empty() { None } else { Some(out) }
+}
+
+// ---- The command.
+
+const USAGE: &str = "battle pace [--json]: how much each session has done in the last 24 minutes, two to a bar, with the tokens \
+that its model writes in a minute now, and which of those that work have come to a stand";
+
+/// `battle pace`. `cores` as for [`Watch::look`].
+pub fn main(words: &[String], cores: &dyn Fn(&str) -> Option<f32>) -> ExitCode {
+    let is_json = match words.first().map(|it| it.as_str()) {
+        None => false,
+        Some("--json") if words.len() == 1 => true,
+        Some("--help" | "-h" | "help") => { println!("{USAGE}"); return ExitCode::SUCCESS; }
+        _ => { eprintln!("{USAGE}"); return ExitCode::from(64); }
+    };
+    let sessions = match sessions() {
+        Ok(it) => it,
+        Err(why) => { eprintln!("battle pace: {why}"); return ExitCode::from(1); }
+    };
+    let all = Watch::default().look(&sessions, cores);
+    if is_json { println!("{}", Value::Array(all.iter().map(to_json).collect())); return ExitCode::SUCCESS; }
+    for it in &all {
+        let session = sessions.as_array().into_iter().flatten().find(|one| string(one, "id") == it.session);
+        let label = session.map(|it| crate::brief::one_line(&string(it, "label"), 24)).unwrap_or_default();
+        println!("{}", line(it, if label.is_empty() { "-" } else { &label }));
+    }
+    ExitCode::SUCCESS
+}
+
+fn line(it: &Pace, name: &str) -> String {
+    let done = match it.source {
+        Source::Record => {
+            let bars: String = bars(&it.tokens).iter().map(|n| [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'][usize::from(*n).min(8)]).collect();
+            format!("|{bars}|  {}/min", short(it.per_minute))
+        }
+        Source::Terminal => match it.silent / 1000 {
+            seconds @ 0..=99 => format!("terminal only: last output {seconds} s ago"),
+            seconds => format!("terminal only: last output {} min ago", seconds / 60),
+        },
+        Source::Unknown => "unknown".to_owned(),
+    };
+    let still = it.still.map(|it| format!("  nothing for {} min", it / 60_000)).unwrap_or_default();
+    format!("{} {name}  {done}{still}", it.session)
+}
+
+/// `1.2k`
+pub fn short(n: u32) -> String {
+    if n < 1000 { n.to_string() } else if n < 9_950 { let n = (n + 50) / 100; format!("{}.{}k", n / 10, n % 10) } else { format!("{}k", (n + 500) / 1000) }
+}
+
+fn to_json(it: &Pace) -> Value {
+    let parts = |all: &[u32; PARTS]| Value::Array(all.iter().map(|n| Value::from(u64::from(*n))).collect());
+    let source = match it.source { Source::Record => "record", Source::Terminal => "terminal", Source::Unknown => "unknown" };
+    let known = |value: Value| if it.source == Source::Record { value } else { Value::Null };
+    Value::object([
+        ("session", (&it.session).into()), ("source", source.into()), ("part_ms", PART.into()), ("tokens", known(parts(&it.tokens))),
+        ("calls", known(parts(&it.calls))), ("tokens_per_minute", known(u64::from(it.per_minute).into())),
+        ("silent_ms", it.silent.into()), ("still_ms", it.still.map_or(Value::Null, Value::from)),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    const NOW: u64 = 1_700_000_100_000;
+
+    fn stamp(at: u64) -> String {
+        // Within the one day that the tests are in.
+        let ms = at - 1_699_920_000_000;
+        format!("2023-11-14T{:02}:{:02}:{:02}.{:03}Z", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)
+    }
+    fn said(at: u64, id: &str, tokens: u32, tool: &str) -> String {
+        let part = if tool.is_empty() { "{\"type\":\"text\",\"text\":\"a \\\"b\\\\\"}".to_owned() }
+            else { format!("{{\"type\":\"tool_use\",\"id\":\"{tool}\",\"name\":\"Bash\",\"input\":{{\"id\":\"no\",\"type\":\"no\"}}}}") };
+        format!("{{\"parentUuid\":null,\"message\":{{\"id\":\"{id}\",\"content\":[{part}],\"usage\":{{\"iterations\":[{{\"output_tokens\":9}}],\
+            \"output_tokens\":{tokens}}}}},\"type\":\"assistant\",\"timestamp\":\"{}\"}}\n", stamp(at))
+    }
+    fn answered(at: u64, tool: &str) -> String {
+        format!("{{\"type\":\"user\",\"message\":{{\"content\":[{{\"tool_use_id\":\"{tool}\",\"type\":\"tool_result\",\"content\":\"\\\"timestamp\\\"\"}}]}},\"timestamp\":\"{}\"}}\n", stamp(at))
+    }
+    fn folder(name: &str) -> String {
+        let path = format!("{}/{name}", tarae::home::dir().unwrap().to_str().unwrap());
+        fs::create_dir_all(format!("{path}/one/subagents").as_str()).unwrap();
+        path
+    }
+    fn add(path: &str, text: &str) { fs::OpenOptions::new().create(true).append(true).open(path).unwrap().write_all(text.as_bytes()).unwrap(); }
+    fn counted(kept: &Kept) -> Pace {
+        let mut out = Pace { session: String::new(), source: Source::Record, tokens: [0; PARTS], calls: [0; PARTS], per_minute: 0, silent: 0, still: None };
+        kept.count(&mut out, NOW);
+        out
+    }
+
+    #[test]
+    fn a_time_is_read() {
+        assert_eq!(time(b"1970-01-02T00:00:01.005Z"), Some(86_401_005));
+        assert_eq!(time(b"2024-02-29T12:00:00Z"), Some(1_709_208_000_000));
+        assert_eq!(time(stamp(NOW).as_bytes()), Some(NOW));
+        assert!(time(b"2026-13-01T00:00:00Z").is_none() && time(b"now").is_none() && time(b"").is_none());
+    }
+
+    #[test]
+    fn a_message_counts_once_and_with_its_agents() {
+        let path = folder("once");
+        let main = format!("{path}/one.jsonl");
+        add(&main, &(said(NOW - 130_000, "m1", 100, "") + &said(NOW - 129_000, "m1", 100, "t1") + &answered(NOW - 120_000, "t1")));
+        // An agent that began as a copy, and has done something since.
+        add(&format!("{path}/one/subagents/agent-a.jsonl"), &(said(NOW - 129_000, "m1", 100, "t1") + &said(NOW - 1000, "m2", 50, "t2")));
+        let mut kept = Kept::default();
+        assert!(kept.read(&main, NOW, false) && kept.in_tool() && kept.wrote == NOW - 1000);
+        let it = counted(&kept);
+        assert_eq!((it.tokens[PARTS - 1], it.tokens[PARTS - 2] + it.tokens[PARTS - 3], it.calls.iter().sum::<u32>(), it.per_minute), (50, 100, 2, 30));
+        // Half a line is left for later, and nothing is read twice.
+        let more = said(NOW, "m3", 7, "");
+        add(&main, &more[..40]);
+        assert!(kept.read(&main, NOW, false) && counted(&kept).tokens.iter().sum::<u32>() == 150);
+        add(&main, &more[40..]);
+        assert!(kept.read(&main, NOW, false) && counted(&kept).tokens.iter().sum::<u32>() == 157);
+        // Another conversation after `/clear`: what was done stays.
+        let other = format!("{path}/two.jsonl");
+        assert!(!kept.read(&other, NOW, false) && kept.read(&other, NOW, true));
+        add(&other, &said(NOW, "m4", 3, ""));
+        assert!(kept.read(&other, NOW, false) && counted(&kept).tokens.iter().sum::<u32>() == 160);
+    }
+
+    #[test]
+    fn codex_counts_what_it_wrote_itself() {
+        let line = |at: u64, kind: &str, payload: &str| format!("{{\"timestamp\":\"{}\",\"ordinal\":1,\"type\":\"{kind}\",\"payload\":{{{payload}}}}}\n", stamp(at));
+        let used = |at: u64, thread: &str, id: &str, n: u32| line(at, "token_usage_record", &format!("\"thread_id\":\"{thread}\",\"turn_id\":\"t\",\"response_id\":\"{id}\",\
+            \"usage\":{{\"input_tokens\":900,\"output_tokens\":{n},\"reasoning_output_tokens\":5}},\"turn_token_usage\":{{\"output_tokens\":7000}}"));
+        let call = |at: u64, kind: &str, id: &str| line(at, "response_item", &format!("\"type\":\"{kind}\",\"name\":\"x\",\"arguments\":\"{{\\\"type\\\":1}}\",\"call_id\":\"{id}\""));
+        let path = format!("{}/rollout.jsonl", folder("codex"));
+        add(&path, &(line(NOW - 90_000, "event_msg", "\"type\":\"task_started\"") + &used(NOW - 80_000, "me", "r1", 100) + &used(NOW - 80_000, "me", "r1", 100) + &used(NOW - 80_000, "other", "r0", 5000)
+            + &call(NOW - 79_000, "function_call", "c1") + &call(NOW - 70_000, "function_call_output", "c1") + &call(NOW - 60_000, "custom_tool_call", "c2")));
+        let mut kept = Kept { codex: record::id(b"me"), ..Kept::default() };
+        assert!(kept.read(&path, NOW, false) && kept.in_tool() && kept.wrote == NOW - 60_000);
+        let it = counted(&kept);
+        assert_eq!((it.tokens.iter().sum::<u32>(), it.calls.iter().sum::<u32>(), it.per_minute), (100, 2, 20));
+        add(&path, &(line(NOW - 1000, "event_msg", "\"type\":\"turn_aborted\"") + "{\"timestamp\":\"x\"}\n" + &line(NOW, "session_meta", "\"a\":1")));
+        assert!(kept.read(&path, NOW, false) && !kept.in_tool() && kept.wrote == NOW - 1000);
+    }
+
+    #[test]
+    fn a_long_record_is_read_from_its_end() {
+        let path = folder("long");
+        let main = format!("{path}/one.jsonl");
+        let blob = format!("{{\"type\":\"api-request-blob\",\"message\":\"{}\"}}\n", "x".repeat(300_000));
+        let mut text = String::new();
+        for n in 0..30 { text += &said(NOW - 7_200_000 + n, &format!("old{n}"), 1000, ""); text += &blob; }
+        for n in 0..10 { text += &said(NOW - 600_000 + n, &format!("new{n}"), 10, ""); text += &blob; }
+        add(&main, &text);
+        let from = start(&main, text.len() as u64, NOW - PART * 12, &row);
+        assert!(from > text.len() as u64 / 3 && from < text.len() as u64 * 3 / 4);
+        let mut kept = Kept::default();
+        assert!(kept.read(&main, NOW, false) && counted(&kept).tokens.iter().sum::<u32>() == 100);
+        // Cut and written anew.
+        fs::write(&main, said(NOW, "m", 5, "")).unwrap();
+        assert!(kept.read(&main, NOW, false) && counted(&kept).tokens.iter().sum::<u32>() == 105);
+    }
+
+    #[test]
+    fn what_is_no_row_is_left_alone() {
+        for text in ["", "{", "[]", "{\"type\":\"mode\",\"timestamp\":\"2027-01-15T00:00:00Z\"}", "{\"type\":\"user\"", "{\"type\":\"assistant\",\"timestamp\":\"x\"}",
+            "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":", "{\"a\":}", "{\"a\":\"\\\"}"] {
+            assert!(row(text.as_bytes()).is_none(), "{text}");
+        }
+        let copy = said(NOW, "m", 5, "").replace("\"parentUuid\":null", "\"forkedFrom\":{\"a\":1}");
+        assert!(row(copy.as_bytes()).is_some_and(|it| it.is_copy && it.kind == Kind::Said));
+    }
+
+    #[test]
+    fn only_one_that_works_and_shows_nothing_stands() {
+        let it = Signs { works: true, source: Source::Record, in_tool: false, silent: 14 * 60_000, cores: Some(0.0) };
+        assert_eq!(stand(&it), Some(14 * 60_000));
+        // Waits for the model: nobody else has to be asked.
+        assert!(stand(&Signs { cores: None, ..it }).is_some());
+        // A command, of which nothing is known, or which builds.
+        assert!(stand(&Signs { cores: None, in_tool: true, ..it }).is_none() && stand(&Signs { cores: Some(3.0), in_tool: true, ..it }).is_none());
+        assert!(stand(&Signs { in_tool: true, ..it }).is_some());
+        // At rest, or at a question.
+        assert!(stand(&Signs { works: false, ..it }).is_none());
+        assert!(stand(&Signs { silent: 10 * 60_000, ..it }).is_none());
+        let other = Signs { source: Source::Terminal, ..it };
+        assert!(stand(&other).is_some() && stand(&Signs { cores: None, ..other }).is_none());
+        assert!(stand(&Signs { source: Source::Unknown, ..it }).is_none());
+    }
+
+    #[test]
+    fn a_damaged_record() {
+        assert!(time(b"1970-01-01T00:00:00Z") == Some(0) && time(b"1970-01-00T00:00:00Z").is_none() && time(b"9999-99-99T99:99:99.999Z").is_none());
+        let whole = said(NOW, "m1", 100, "t1") + &answered(NOW, "t1");
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        for _ in 0..20_000 {
+            let mut line = whole.lines().next().unwrap().as_bytes().to_vec();
+            for _ in 0..3 {
+                seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+                let at = (seed >> 8) as usize % line.len();
+                match seed % 3 {
+                    0 => line[at] = b"\"\\{}[],:09-Z"[(seed >> 40) as usize % 12],
+                    1 if line.len() > 1 => { line.remove(at); }
+                    _ => line.truncate(at.max(1)),
+                }
+            }
+            row(&line);
+        }
+    }
+
+    #[test]
+    fn it_is_said_in_few_words() {
+        assert_eq!(words(14 * 60_000 + 5) + ", " + &words(125 * 60_000), "nothing for 14 min, nothing for 2 h");
+        crate::words::set_korean(true);
+        assert_eq!(words(14 * 60_000 + 5) + &words(125 * 60_000), "14분째 그대로2시간째 그대로");
+        assert_eq!(bars(&[0, 1, 50, 100, 0, 0, 0, 0, 0, 0, 0, 800]), [0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 8]);
+        assert_eq!(bars(&[0; PARTS]), [0; PARTS]);
+        assert_eq!(short(999) + " " + &short(1234) + " " + &short(9_960) + " " + &short(12_400), "999 1.2k 10k 12k");
+    }
+}

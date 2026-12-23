@@ -1,0 +1,507 @@
+//! While ⌘ is held, what it does is said where it does it: numbers on the sessions, and other keys in the place of what they
+//! press. Those that have no place on screen stand together at the bottom of the list, where the lines about the Mac are,
+//! or in the line above the tiles. `docs/DESIGN.md` chapter 8.
+//!
+//! Whoever types ⌘C never sees any of it: ⌘ has to be held for [`motion::HOLD`], and any other key or a button of the mouse ends it
+//! until ⌘ has been let go. With ⇧, ⌥ or ⌃ beside it, there is what these do together, and nothing if they do nothing.
+//!
+//! Each is a small view in the row, strip or button that it belongs to, so it goes along when that moves. It stands in the place of the
+//! time or the plus there, and the words around it stay. There are no such views, no timer and no thread unless ⌘ is held.
+//!
+//! What a key is comes from the settings, and where a number goes from `sidebar::numbered`, which is also what ⌘1 to ⌘9 ask. All on
+//! the main thread.
+
+use crate::mac::objc::*;
+use crate::motion::{self, Motion};
+use crate::notify::block;
+use crate::options::{HINTS, KEY_FIND, KEY_LEAD, KEY_NEW, KEY_NEXT, KEY_PAST, KEY_TILES, KEY_TILES_GO, KEY_TILES_MOVE, KEY_TILES_UNDO, Words};
+use crate::theme::{self, EDGE, Face, From, NEAR, Piece, Role, TIGHT};
+use crate::words::tr;
+use crate::{find, glow, hover, sidebar, tiles, view};
+use std::lang::rust::native::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+const SHIFT: usize = 1 << 17;
+const CTRL: usize = 1 << 18;
+const ALT: usize = 1 << 19;
+const CMD: usize = 1 << 20;
+
+/// What this needs of the app.
+#[derive(Clone, Copy)]
+pub struct Hooks {
+    /// Where the key for the next one that waits goes now.
+    pub next: fn() -> Option<String>,
+    /// The project that the key for a new session begins with, if it isn't asked for.
+    pub project: fn() -> Option<String>,
+}
+
+/// What stands in the place of a time: a number or a key, and what else goes there, before it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+pub struct Keys { pub main: String, pub more: String }
+
+impl Keys {
+    fn wide(&self) -> f64 {
+        let width = |it: &str, face: Face| if it.is_empty() { 0.0 } else { theme::width(it, face).ceil() };
+        width(&self.main, Face::SmallStrong) + width(&self.more, Face::Small) + if self.main.is_empty() || self.more.is_empty() { 0.0 } else { NEAR }
+    }
+    /// Draws them up to `right`. Never in the yellow of what waits, but it can be read on that.
+    pub fn draw(&self, on_ask: bool, right: f64, base: f64) {
+        let (strong, quiet) = if on_ask { (Role::OnAsk, Role::OnAsk) } else { (Role::Name, Role::Quiet) };
+        let used = write(&self.main, Face::SmallStrong, strong, From::Right, right, base, right);
+        write(&self.more, Face::Small, quiet, From::Right, if used > 0.0 { right - used.ceil() - NEAR } else { right }, base, right);
+    }
+}
+
+fn write(text: &str, face: Face, role: Role, from: From, x: f64, base: f64, room: f64) -> f64 { theme::write(&Piece::plain(text), face, role, from, x, base, room) }
+
+/// A name and its key.
+type Line = (&'static str, String);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum What {
+    /// In the row of a session, or in the strip of its tile.
+    Row,
+    Tile,
+    /// For the plus of a project, and for the one at the top.
+    Plus,
+    New,
+    /// Those without a place.
+    Foot,
+    Head,
+}
+
+/// One of them: the view that it is put into, where in that, and what it says. Only a foot and a head have lines, and only the others
+/// have keys.
+#[derive(Clone, Debug, PartialEq, Drop)]
+struct Mark { on: usize, at: Rect, what: What, id: String, keys: Keys, lines: Vec<Line> }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step { None, Waits, Up, Leaves }
+
+#[derive(Drop)]
+struct State {
+    hooks: Option<Hooks>,
+    window: usize,
+    /// What the timers call.
+    own: usize,
+    step: Step,
+    held: usize,
+    began: Option<Instant>,
+    /// Something else was done with this ⌘.
+    is_spent: bool,
+    marks: Vec<(usize, Mark)>,
+}
+
+static STATE: Mutex<State> = Mutex::new(State { hooks: None, window: 0, own: 0, step: Step::None, held: 0, began: None, is_spent: false, marks: Vec::new() });
+/// Asked at every key, and whenever the list is laid out.
+static IS_ON: AtomicBool = AtomicBool::new(false);
+static PRETENDED: Mutex<Option<fn() -> (usize, f64)>> = Mutex::new(None);
+
+/// `f` must not call AppKit.
+fn with<R>(f: impl FnOnce(&mut State) -> R) -> R { f(&mut STATE.lock()) }
+
+unsafe extern "C" {
+    #[link_name = "class_addMethod"]
+    fn add_hit(class: Id, sel: Sel, f: extern "C" fn(Id, Sel, Point) -> Id, types: *const u8) -> bool;
+    #[link_name = "objc_msgSend"]
+    fn send_later(to: Id, sel: Sel, what: Sel, with: Id, seconds: f64) -> Id;
+    #[link_name = "objc_msgSend"]
+    fn cancel(to: Id, sel: Sel, target: Id);
+    /// `addObserver:selector:name:object:`.
+    #[link_name = "objc_msgSend"]
+    fn observe(to: Id, sel: Sel, who: Id, what: Sel, name: Id, object: Id);
+    /// How long ago the last event of a kind was, in any app. It says nothing of which key that was, and needs no permission.
+    fn CGEventSourceSecondsSinceLastEventType(of: i32, kind: u32) -> f64;
+}
+
+/// Once, for the window with the list and the tiles.
+pub fn begin(window: Id, hooks: Hooks) {
+    // SAFETY: each function has the shape that AppKit's headers give the method, and the object lives as long as the app.
+    unsafe {
+        let it = subclass("NSObject\0", "BattleHints\0");
+        let mut ok = true;
+        for (name, f) in [("battleHeld:\0", held as extern "C" fn(Id, Sel, Id)), ("battleLook:\0", look), ("battleGone:\0", gone), ("battleAway:\0", away)] {
+            ok &= add_one(it, sel(name), f, types::ONE.as_ptr());
+        }
+        objc_registerClassPair(it);
+        let mark = subclass("NSView\0", "BattleHint\0");
+        ok &= add_draw(mark, sel("drawRect:\0"), draw, types::DRAW.as_ptr());
+        ok &= add_flag(mark, sel("isFlipped\0"), yes, types::FLAG.as_ptr());
+        ok &= add_hit(mark, sel("hitTest:\0"), hits_nothing, "@@:{CGPoint=dd}\0".as_ptr());
+        objc_registerClassPair(mark);
+        assert!(ok, "a method was not added");
+        let own = send(send(it, sel("alloc\0")), sel("init\0"));
+        with(|it| (it.hooks, it.window, it.own) = (Some(hooks), window as usize, own as usize));
+        // The keys that are only held, keys, the buttons of the mouse, and a hand that drags.
+        let call: extern "C" fn(Id, Id) -> Id = seen;
+        if let Some(block) = block(call) {
+            send_int_id(class("NSEvent\0"), sel("addLocalMonitorForEventsMatchingMask:handler:\0"), 1 << 12 | 1 << 10 | 1 << 1 | 1 << 3 | 1 << 6 | 1 << 25, block);
+        }
+        let center = send(class("NSNotificationCenter\0"), sel("defaultCenter\0"));
+        for (name, of) in [("NSWindowDidResignKeyNotification", window), ("NSApplicationDidResignActiveNotification", NIL), ("NSMenuDidBeginTrackingNotification", NIL)] {
+            observe(center, sel("addObserver:selector:name:object:\0"), own, sel("battleAway:\0"), string(name), of);
+        }
+    }
+}
+
+/// What is held on the keyboard, and how many seconds ago a key was pressed, is this from now on. For tests.
+pub fn pretend(f: Option<fn() -> (usize, f64)>) { *PRETENDED.lock() = f; }
+
+/// All that is to be seen: a session's number or a name, and what stands there. For tests.
+pub fn shown() -> Vec<(String, String)> {
+    let marks: Vec<Mark> = with(|it| if it.step == Step::Up { it.marks.iter().map(|it| it.1.clone()).collect() } else { Vec::new() });
+    marks.iter().flat_map(|it| if it.lines.is_empty() { vec![(it.id.clone(), format!("{} {}", it.keys.more, it.keys.main).trim().to_owned())] }
+        else { it.lines.iter().map(|it| (it.0.to_owned(), it.1.clone())).collect() }).collect()
+}
+/// How many views there are, whether to be seen or on their way. For tests.
+pub fn count() -> usize { with(|it| it.marks.len()) }
+
+// ---- When they come and go
+
+extern "C" fn yes(_: Id, _: Sel) -> bool { true }
+extern "C" fn hits_nothing(_: Id, _: Sel, _: Point) -> Id { NIL }
+
+extern "C" fn seen(_: Id, event: Id) -> Id {
+    // SAFETY: an event of the app. 12 is one of the keys that are only held.
+    if unsafe { get_int(event, sel("type\0")) } == 12 { changed(event); } else if IS_ON.load(Ordering::Acquire) {
+        with(|it| it.is_spent = true);
+        end();
+    }
+    event
+}
+
+fn changed(event: Id) {
+    // SAFETY: as above.
+    let (now, window) = unsafe { (get_int(event, sel("modifierFlags\0")) as usize & (SHIFT | CTRL | ALT | CMD), send(event, sel("window\0")) as usize) };
+    if now & CMD == 0 {
+        with(|it| it.is_spent = false);
+        return end();
+    }
+    if is_in_hand() { with(|it| it.is_spent = true); return end(); }
+    let (is_ours, before, step) = with(|it| (it.window == window && !it.is_spent, it.held, it.step));
+    let is_there = matches!(step, Step::Waits | Step::Up);
+    if !is_ours || is_there && before == now || !HINTS.is_on() || find::panel().is_some() { return; }
+    with(|it| it.held = now);
+    if step == Step::Up { return put(marks(now), false); }
+    clear();
+    with(|it| (it.step, it.began) = (Step::Waits, Some(Instant::now())));
+    IS_ON.store(true, Ordering::Release);
+    wait(motion::HOLD, "battleHeld:\0");
+}
+
+/// Whether something of the list or the tiles is held with the mouse. What it is let go over mustn't be hidden, nor numbers change under it.
+fn is_in_hand() -> bool { sidebar::drag::is_dragging() || tiles::is_in_hand() }
+
+/// Whether ⌘ is still held and nothing else was pressed since. The system keeps some keys for itself, as Tab, and another app may have
+/// been told that ⌘ was let go.
+fn is_held() -> bool {
+    const KEY: u32 = 10;
+    let pretended = *PRETENDED.lock();
+    // SAFETY: questions to the system.
+    let (now, since) = pretended.map_or_else(|| unsafe { (get_int(class("NSEvent\0"), sel("modifierFlags\0")) as usize, CGEventSourceSecondsSinceLastEventType(0, KEY)) }, |it| it());
+    now & CMD != 0 && with(|it| it.began).is_some_and(|it| since > it.elapsed().as_secs_f64())
+}
+
+extern "C" fn held(_: Id, _: Sel, _: Id) {
+    if with(|it| it.step) != Step::Waits { return; }
+    if !is_held() || is_in_hand() { with(|it| it.is_spent = true); return end(); }
+    hover::dismiss();
+    let now = with(|it| { it.step = Step::Up; it.held });
+    put(marks(now), true);
+    wait(motion::LOOK, "battleLook:\0");
+}
+
+extern "C" fn look(_: Id, _: Sel, _: Id) {
+    if with(|it| it.step) != Step::Up { return; }
+    if is_held() { wait(motion::LOOK, "battleLook:\0"); } else { with(|it| it.is_spent = true); end(); }
+}
+
+/// Another window or app has the keys. It may be that nobody says when ⌘ is let go.
+extern "C" fn away(_: Id, _: Sel, _: Id) { with(|it| it.is_spent = false); end(); }
+extern "C" fn gone(_: Id, _: Sel, _: Id) { if with(|it| it.step) == Step::Leaves { clear(); } }
+
+fn end() {
+    match with(|it| it.step) {
+        Step::None | Step::Leaves => {}
+        Step::Waits => clear(),
+        Step::Up => {
+            if !sidebar::has_motion() { return clear(); }
+            IS_ON.store(false, Ordering::Release);
+            for view in with(|it| { it.step = Step::Leaves; it.marks.iter().map(|it| it.0).collect::<Vec<usize>>() }) {
+                // SAFETY: a view of ours with a layer, on the main thread.
+                glow::fade(view as Id, unsafe { theme::seen(send(view as Id, sel("layer\0")), "opacity") }, 0.0, Motion::Hint);
+            }
+            wait(Motion::Hint.lasts(), "battleGone:\0");
+        }
+    }
+}
+
+/// At once, and with nothing left of them.
+fn clear() {
+    IS_ON.store(false, Ordering::Release);
+    with(|it| it.step = Step::None);
+    wait(0.0, "");
+    take_away();
+}
+
+fn take_away() {
+    for (view, mark) in with(|it| std::mem::take(&mut it.marks)) {
+        // SAFETY: a view that `put` made, which nobody else keeps.
+        unsafe { send(view as Id, sel("removeFromSuperview\0")); send(view as Id, sel("release\0")); }
+        redraw_row(&mark);
+    }
+}
+
+/// Whether there are keys in the place of this session's time in the list.
+pub fn is_over(id: &str) -> bool { with(|it| it.marks.iter().any(|it| it.1.what == What::Row && it.1.id == id)) }
+
+/// A row draws its time itself, or leaves it out.
+fn redraw_row(it: &Mark) {
+    if it.what != What::Row { return; }
+    // SAFETY: a row of the list, which lives as long as the app.
+    unsafe { send_flag(it.on as Id, sel("setNeedsDisplay:\0"), true); }
+    glow::renew(it.on as Id);
+}
+
+/// Has the object be told once, and not of what it waited for before.
+fn wait(seconds: f64, what: &str) {
+    let own = with(|it| it.own) as Id;
+    // SAFETY: our object, which lives as long as the app.
+    unsafe {
+        cancel(class("NSObject\0"), sel("cancelPreviousPerformRequestsWithTarget:\0"), own);
+        if !what.is_empty() { send_later(own, sel("performSelector:withObject:afterDelay:\0"), sel(what), NIL, seconds); }
+    }
+}
+
+/// The list or the tiles are laid out anew, or look different. While ⌘ isn't held this is one question.
+pub fn renew() {
+    match with(|it| it.step) {
+        Step::None | Step::Waits => {}
+        // What they lie on is somewhere else by now.
+        Step::Leaves => clear(),
+        Step::Up => {
+            let new = marks(with(|it| it.held));
+            if with(|it| it.marks.iter().map(|it| &it.1).ne(new.iter())) { return put(new, false); }
+            for view in with(|it| it.marks.iter().map(|it| it.0).collect::<Vec<usize>>()) {
+                // SAFETY: a view of ours, on the main thread.
+                unsafe { send_flag(view as Id, sel("setNeedsDisplay:\0"), true); }
+            }
+        }
+    }
+}
+
+fn put(new: Vec<Mark>, softly: bool) {
+    take_away();
+    let softly = softly && sidebar::has_motion();
+    let made = new.into_iter().map(|it| {
+        // SAFETY: a view of ours in another one of ours, on the main thread.
+        let view = unsafe {
+            let view = send_rect(send(class("BattleHint\0"), sel("alloc\0")), sel("initWithFrame:\0"), it.at);
+            send_flag(view, sel("setWantsLayer:\0"), true);
+            send_flag(view, sel("setClipsToBounds:\0"), true);
+            // At the right end, however wide that gets.
+            send_int(view, sel("setAutoresizingMask:\0"), 1);
+            send_id(it.on as Id, sel("addSubview:\0"), view);
+            view
+        };
+        (view as usize, it)
+    }).collect::<Vec<(usize, Mark)>>();
+    let views: Vec<usize> = made.iter().map(|it| it.0).collect();
+    with(|it| it.marks = made.clone());
+    for (_, mark) in &made { redraw_row(mark); }
+    if softly { for view in views { glow::fade(view as Id, 0.0, 1.0, Motion::Hint); } }
+}
+
+// ---- What a key is
+
+/// What can be done with a key, in the order in which those without a place are said.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Do { Next, New, Find, Tiles, Walk, Accounts, Lead, Past, Phones, Go, Move, Undo, Copy }
+const ORDER: [Do; 13] = [Do::Next, Do::New, Do::Find, Do::Tiles, Do::Walk, Do::Accounts, Do::Lead, Do::Past, Do::Phones, Do::Go, Do::Move, Do::Undo, Do::Copy];
+/// As many as there is room for in two columns beside each other.
+const MOST: usize = 6;
+const ROWS: usize = 3;
+
+/// `cmd+shift+t` as what has to be held for it, and as the Mac writes it: `⇧⌘T`.
+fn chord(keys: &str) -> Option<(usize, String)> {
+    let (before, key) = keys.rsplit_once('+')?;
+    let (mut held, mut out) = (0, String::new());
+    for (name, bit, sign) in [("ctrl", CTRL, '⌃'), ("alt", ALT, '⌥'), ("shift", SHIFT, '⇧'), ("cmd", CMD, '⌘')] {
+        if before.split('+').any(|it| it == name) { held |= bit; out.push(sign); }
+    }
+    match key {
+        "arrow" => out.push_str("←→↑↓"),
+        "walk" => out.push_str("↑↓"),
+        "left" => out.push('←'),
+        "right" => out.push('→'),
+        "up" => out.push('↑'),
+        "down" => out.push('↓'),
+        _ => for it in key.chars() { out.push(it.to_ascii_uppercase()); },
+    }
+    Some((held, out))
+}
+
+/// The keys that do something now with just these held. What the tiles take comes before the menu, so a key that both have is theirs.
+fn keys(held: usize, has_tiles: bool) -> Vec<(Do, String)> {
+    // One that can be written into the file but that nothing follows yet is still what it was.
+    let set = |it: &Words| if it.ready { it.get() } else { Some(it.usual.to_owned()) };
+    let fixed = |it: &str| Some(it.to_owned());
+    let mut all: Vec<(Do, String)> = Vec::new();
+    for (what, keys) in [
+        (Do::Tiles, set(&KEY_TILES)), (Do::Undo, set(&KEY_TILES_UNDO)), (Do::Go, set(&KEY_TILES_GO)), (Do::Move, set(&KEY_TILES_MOVE)),
+        (Do::Next, set(&KEY_NEXT)), (Do::New, set(&KEY_NEW)), (Do::Find, set(&KEY_FIND)), (Do::Lead, set(&KEY_LEAD)), (Do::Past, set(&KEY_PAST)),
+        (Do::Walk, fixed("cmd+walk")), (Do::Accounts, fixed("cmd+,")), (Do::Phones, fixed("cmd+shift+p")), (Do::Copy, fixed("cmd+alt+c")),
+    ] {
+        if matches!(what, Do::Undo | Do::Go) && !has_tiles || what == Do::Copy && !has_text() { continue; }
+        let Some((needs, mut sign)) = keys.and_then(|it| chord(&it)) else { continue };
+        // The list only has an up and a down.
+        if what == Do::Move && !has_tiles { sign = sign.replace("←→", ""); }
+        if needs == held && !all.iter().any(|it| it.1 == sign) { all.push((what, sign)); }
+    }
+    all
+}
+
+/// Whether something is selected where the keys go.
+fn has_text() -> bool {
+    // SAFETY: a window of ours, or nil, which answers nil. What isn't a terminal has nothing selected as far as `view` knows.
+    view::has_selection(unsafe { send(with(|it| it.window) as Id, sel("firstResponder\0")) })
+}
+
+fn name(what: Do, has_tiles: bool) -> &'static str {
+    match what {
+        Do::Next => tr("Next waiting", "다음 기다림"),
+        Do::New => tr("New session", "새 세션"),
+        Do::Find => tr("Find", "찾기"),
+        Do::Tiles if has_tiles => tr("List", "목록"),
+        Do::Tiles => tr("Tiles", "타일"),
+        Do::Walk => tr("Up, down", "위, 아래"),
+        Do::Accounts => tr("Accounts", "계정"),
+        Do::Lead => tr("Lead", "리드"),
+        Do::Past => tr("Past sessions", "지난 세션"),
+        Do::Phones => tr("Phones", "폰"),
+        Do::Go => tr("Tile beside", "옆 타일"),
+        Do::Move if !has_tiles => tr("Move session", "세션 옮기기"),
+        Do::Move => tr("Trade places", "맞바꾸기"),
+        Do::Undo => tr("Undo layout", "배치 되돌리기"),
+        Do::Copy => tr("Copy as it looks", "화면 그대로 복사"),
+    }
+}
+
+/// What ⌘ and a number do to this session, for whoever can't see it.
+pub fn spoken(place: usize) -> String { crate::say!(("Shortcut: ⌘{place}", "단축키: ⌘{place}")) }
+
+// ---- Where they go
+
+fn marks(held: usize) -> Vec<Mark> {
+    let Some(hooks) = with(|it| it.hooks) else { return Vec::new() };
+    let has_tiles = tiles::is_on();
+    let keys = keys(held, has_tiles);
+    let mut rows: Vec<(String, Keys)> = Vec::new();
+    if held == CMD {
+        for (at, id) in sidebar::numbered().into_iter().enumerate() {
+            let main = (at + 1).to_string();
+            if !keys.iter().any(|own| own.1.strip_prefix('⌘') == Some(main.as_str())) { rows.push((id, Keys { main, more: String::new() })); }
+        }
+    }
+    let mut out = Vec::new();
+    let mut lines = Vec::new();
+    for what in ORDER {
+        let Some((_, sign)) = keys.iter().find(|it| it.0 == what) else { continue };
+        let own = Keys { main: String::new(), more: sign.clone() };
+        let is_placed = match what {
+            Do::Next => match (hooks.next)() {
+                None => continue,
+                Some(id) => {
+                    let is_there = if has_tiles { tiles::shows(&id) } else { sidebar::area_of(&id).is_some() };
+                    if is_there { of(&mut rows, &id).more.push_str(sign); }
+                    is_there
+                }
+            },
+            Do::New if !has_tiles => {
+                let place = sidebar::plus_of((hooks.project)().as_deref(), own.wide());
+                if let Some((on, at, is_top)) = place {
+                    out.push(Mark { on, at, what: if is_top { What::New } else { What::Plus }, id: if is_top { "new" } else { "plus" }.to_owned(), keys: own, lines: Vec::new() });
+                }
+                place.is_some()
+            }
+            // The line that starts one has its key already.
+            Do::Lead if !has_tiles => { if let Some(id) = sidebar::lead() { of(&mut rows, &id).more.push_str(sign); } true }
+            Do::Go | Do::Move if has_tiles => { for (id, arrow) in tiles::beside_all() { of(&mut rows, &id).main.push_str(arrow); } false }
+            _ => false,
+        };
+        if !is_placed && lines.len() < MOST { lines.push((name(what, has_tiles), sign.clone())); }
+    }
+    for (id, keys) in rows {
+        let place = if has_tiles { tiles::time_of(&id, keys.wide()) } else { sidebar::time_of(&id, keys.wide()) };
+        if let Some((on, at)) = place { out.push(Mark { on, at, what: if has_tiles { What::Tile } else { What::Row }, id, keys, lines: Vec::new() }); }
+    }
+    if !lines.is_empty() {
+        let (on, at) = if has_tiles { tiles::head() } else { sidebar::foot() };
+        out.push(Mark { on, at, what: if has_tiles { What::Head } else { What::Foot }, id: String::new(), keys: Keys::default(), lines });
+    }
+    out
+}
+
+/// What stands at that session, which may be nothing yet.
+fn of<'a>(rows: &'a mut Vec<(String, Keys)>, id: &str) -> &'a mut Keys {
+    let at = rows.iter().position(|it| it.0 == id).unwrap_or(rows.len());
+    if at == rows.len() { rows.push((id.to_owned(), Keys::default())); }
+    &mut rows[at].1
+}
+
+extern "C" fn draw(view: Id, _: Sel, _: Rect) {
+    let Some(Mark { on, at, what, keys, lines, .. }) = with(|it| it.marks.iter().find(|it| it.0 == view as usize).map(|it| it.1.clone())) else { return };
+    let on = on as Id;
+    let Rect { origin: Point { x, y }, size: Size { w, h } } = at;
+    // In the coordinates of the view that it is in.
+    theme::moved(Point { x: -x, y: -y }, || match what {
+        What::Row | What::Plus => sidebar::draw_keys(on, at, &keys),
+        What::Tile => tiles::draw_keys(on, &keys),
+        What::New => { theme::fill(Role::Ground, at, 0.0); keys.draw(false, x + w, theme::base(y, h, Face::Small)); }
+        What::Foot => {
+            theme::fill(Role::Ground, at, 0.0);
+            let wide = ((w - EDGE * 2.0 - EDGE) / 2.0).floor();
+            for (n, (name, keys)) in lines.iter().enumerate() {
+                let left = EDGE + (n / ROWS) as f64 * (wide + EDGE);
+                let base = theme::base(y + NEAR + (n % ROWS) as f64 * theme::meter_high(), theme::meter_high(), Face::Small);
+                let used = write(keys, Face::SmallStrong, Role::Name, From::Right, left + wide, base, wide);
+                write(name, Face::Small, Role::Quiet, From::Left, left, base, wide - used - TIGHT);
+            }
+        }
+        What::Head => {
+            theme::fill(Role::Ground, at, 0.0);
+            let (mut left, base) = (x, theme::base(y, h, Face::Small));
+            for (name, keys) in &lines {
+                // All of one, or none of it.
+                if left + theme::width(name, Face::Small) + NEAR + theme::width(keys, Face::SmallStrong) > x + w { break; }
+                left += write(name, Face::Small, Role::Quiet, From::Left, left, base, w) + NEAR;
+                left += write(keys, Face::SmallStrong, Role::Name, From::Left, left, base, w) + EDGE;
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hints_write_keys_as_the_mac_does() {
+        assert_eq!(chord("cmd+shift+t"), Some((CMD | SHIFT, "⇧⌘T".to_owned())));
+        assert_eq!(chord("cmd+alt+shift+arrow"), Some((CMD | ALT | SHIFT, "⌥⇧⌘←→↑↓".to_owned())));
+        assert_eq!(chord("cmd+\\"), Some((CMD, "⌘\\".to_owned())));
+        assert!(chord("").is_none());
+    }
+
+    #[test]
+    fn hints_are_only_of_what_is_held_and_works_now() {
+        let has = |held: usize, tiles: bool| keys(held, tiles).into_iter().map(|it| it.1).collect::<Vec<_>>().join(" ");
+        assert_eq!(has(CMD, false), "⌘\\ ⌘J ⌘N ⌘K ⌘↑↓ ⌘,");
+        assert_eq!(has(CMD | SHIFT, false), "⇧⌘L ⇧⌘T ⇧⌘P");
+        assert_eq!(has(CMD | ALT, true), "⌥⌘Z ⌥⌘←→↑↓");
+        assert_eq!(has(CMD | ALT | SHIFT, false), "⌥⇧⌘↑↓");
+        assert_eq!(has(CMD | ALT | SHIFT, true), "⌥⇧⌘←→↑↓");
+        assert!(has(CMD | ALT, false).is_empty() && has(CMD | CTRL, true).is_empty());
+    }
+}

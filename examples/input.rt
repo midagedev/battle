@@ -1,0 +1,546 @@
+//! Keys, compositions, the mouse and pastes, and the bytes that the program gets for them. In place of the person's input
+//! method there is one that follows a script, so what they type with doesn't matter and isn't changed.
+#![dialect(Rust)]
+use battle::drive::{self, CMD, CTRL, Driver, SHIFT};
+use battle::mac::objc::*;
+use battle::{app, clipboard, link, view};
+use std::process::ExitCode;
+use std::lang::rust::native::sync::Mutex;
+
+/// What an input method answers to one key.
+#[derive(Clone, Copy, Debug)]
+enum Call { Mark(&'static str), Insert(&'static str), Command(&'static str) }
+use Call::*;
+
+static SCRIPT: Mutex<Vec<Call>> = Mutex::new(Vec::new());
+
+unsafe extern "C" {
+    #[link_name = "objc_msgSend"]
+    fn mark(to: Id, sel: Sel, text: Id, selected: Range, replaced: Range);
+    #[link_name = "objc_msgSend"]
+    fn insert(to: Id, sel: Sel, text: Id, replaced: Range);
+    #[link_name = "objc_msgSend"]
+    fn first_rect(to: Id, sel: Sel, range: Range, actual: *mut Range) -> Rect;
+    /// `mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:`.
+    #[link_name = "objc_msgSend"]
+    fn new_mouse(to: Id, sel: Sel, kind: usize, at: Point, flags: usize, time: f64, window: isize, context: Id,
+        number: isize, clicks: isize, pressure: f32) -> Id;
+    /// An event of the system's own kind, made and never posted. This one has no variable arguments.
+    fn CGEventCreateScrollWheelEvent2(source: Id, units: u32, count: u32, up: i32, across: i32, third: i32) -> Id;
+}
+
+fn call(view: Id, it: Call) {
+    // SAFETY: methods of our view.
+    unsafe {
+        match it {
+            Mark(text) => mark(view, sel("setMarkedText:selectedRange:replacementRange:\0"), string(text),
+                Range { location: text.encode_utf16().count(), length: 0 }, NOT_FOUND),
+            Insert(text) => insert(view, sel("insertText:replacementRange:\0"), string(text), NOT_FOUND),
+            Command(name) => { send_sel(view, sel("doCommandBySelector:\0"), sel(name)); }
+        }
+    }
+}
+
+extern "C" fn interpret(view: Id, _: Sel, _: Id) {
+    let script = std::mem::take(&mut *SCRIPT.lock());
+    for it in script { call(view, it); }
+}
+
+extern "C" fn board(_: Id, _: Sel) -> Id {
+    // SAFETY: a clipboard of our own.
+    unsafe { send_id(class("NSPasteboard\0"), sel("pasteboardWithName:\0"), string("battle-test-drop")) }
+}
+
+/// A program that writes down what it gets.
+#[derive(Drop)]
+struct Taker { id: String, file: String, seen: usize }
+
+struct Test { driver: Driver, view: Id, good: bool }
+
+impl Drop for Test { fn drop(&mut self) {} }
+
+impl Test {
+    fn check(&mut self, what: &str, good: bool, said: &str) {
+        println!("{} {what}{}", if good { "ok    " } else { "FAILED" }, if good { String::new() } else { format!(": {said}") });
+        self.good &= good;
+    }
+
+    /// Runs `setup` in a shell first, for the modes that it sets.
+    fn taker(&mut self, name: &str, setup: &str) -> Taker {
+        let file = format!("{}/{name}", std::env::var("TARAE_HOME").unwrap_or_default());
+        let script = format!("stty raw -echo; {setup}; : > {file}; exec cat > {file}");
+        let taker = Taker { id: drive::session(&["/bin/sh", "-c", &script], name), file, seen: 0 };
+        app::show(&taker.id);
+        let file = taker.file.clone();
+        self.driver.until(5.0, move || std::fs::metadata(&file).is_ok());
+        self.driver.wait(0.3);
+        taker
+    }
+
+    /// The program got exactly this since the last time.
+    fn got(&mut self, what: &str, taker: &mut Taker, expected: &str) {
+        let (file, seen, enough) = (taker.file.clone(), taker.seen, expected.len());
+        self.driver.until(2.0, move || std::fs::read(&file).is_ok_and(|all| all.len() >= seen + enough));
+        // Time for what shouldn't come.
+        self.driver.wait(0.05);
+        let all = std::fs::read(&taker.file).unwrap_or_default();
+        let new = all[taker.seen.min(all.len())..].to_vec();
+        taker.seen = all.len();
+        let new = String::from_utf8_lossy(&new).into_owned();
+        self.check(what, new == expected, &format!("{new:?}, not {expected:?}"));
+    }
+
+    /// A key that the input method answers with `script`.
+    fn key(&self, text: &str, code: u16, flags: usize, script: &[Call]) {
+        *SCRIPT.lock() = script.to_vec();
+        self.driver.key(text, code, flags);
+        let left = std::mem::take(&mut *SCRIPT.lock()).len();
+        if left > 0 { println!("       ({text:?} did not go to the input method)"); }
+    }
+
+    fn compose(&self) {
+        self.key("ㅎ", 5, 0, &[Mark("ㅎ")]);
+        self.key("ㅏ", 40, 0, &[Mark("하")]);
+        self.key("ㄴ", 1, 0, &[Mark("한")]);
+    }
+
+    fn act(&self, name: &str) {
+        // SAFETY: an action of our view.
+        unsafe { send_id(self.view, sel(name), NIL); }
+    }
+
+    /// At a cell, `right` of its left side. Kinds are AppKit's: 1 down, 2 up, 5 moved, 6 dragged.
+    fn mouse(&self, method: &str, kind: usize, (col, row): (f64, f64), flags: usize, clicks: isize) {
+        // SAFETY: an event of our own for our own view.
+        unsafe {
+            let look = battle::paint::Look::new("Menlo", 13.0);
+            let (x, y) = look.at(0, 0);
+            let at = Point { x: x + col * look.cell.w, y: y + row * look.cell.h };
+            let at = convert_point(self.view, sel("convertPoint:toView:\0"), at, NIL);
+            let number = get_int(self.driver.window, sel("windowNumber\0"));
+            let event = new_mouse(class("NSEvent\0"),
+                sel("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:\0"),
+                kind, at, flags, 1.0, number, NIL, 0, clicks, 1.0);
+            send_id(self.view, sel(method), event);
+        }
+    }
+    fn click(&self, at: (f64, f64), flags: usize, clicks: isize) {
+        self.mouse("mouseDown:\0", 1, at, flags, clicks);
+        self.mouse("mouseUp:\0", 2, at, flags, clicks);
+    }
+    fn drag(&self, from: (f64, f64), to: (f64, f64), flags: usize) {
+        self.mouse("mouseDown:\0", 1, from, flags, 1);
+        self.mouse("mouseDragged:\0", 6, to, flags, 1);
+        self.mouse("mouseUp:\0", 2, to, flags, 1);
+    }
+    /// Whole lines, as a wheel gives them.
+    fn wheel(&self, notches: i32) {
+        // SAFETY: an event that only our view gets.
+        unsafe {
+            let made = CGEventCreateScrollWheelEvent2(NIL, 1, 1, notches, 0, 0);
+            let event = send_id(class("NSEvent\0"), sel("eventWithCGEvent:\0"), made);
+            send_id(self.view, sel("scrollWheel:\0"), event);
+        }
+    }
+    fn picture(&self, dir: &str, name: &str) { self.driver.picture(&format!("{dir}/{name}.png")); }
+}
+
+fn main() -> ExitCode { drive::main(body) }
+
+fn body(words: &[String]) -> bool {
+    let out = words.first().cloned().unwrap_or_else(|| "/tmp".to_owned());
+    link::pretend();
+    let driver = Driver::open();
+    // SAFETY: the main thread. The terminal's view is what the window gave the keys to.
+    let view = unsafe {
+        let it = class("BattleTerminal\0");
+        assert!(add_one(it, sel("interpretKeyEvents:\0"), interpret, types::ONE.as_ptr()));
+        let it = subclass("NSObject\0", "BattleDrop\0");
+        add_get(it, sel("draggingPasteboard\0"), board, types::GET.as_ptr());
+        objc_registerClassPair(it);
+        send(driver.window, sel("firstResponder\0"))
+    };
+    let mut t = Test { driver, view, good: true };
+    keyboard(&mut t, &out);
+    modes(&mut t);
+    pastes(&mut t);
+    mouse(&mut t);
+    scrolling(&mut t, &out);
+    size(&mut t);
+    println!("{}", if t.good { "all passed" } else { "NOT all passed" });
+    t.good
+}
+
+fn keyboard(t: &mut Test, out: &str) {
+    let mut a = t.taker("a", "true");
+    t.key("a", 0, 0, &[Insert("a")]);
+    t.got("a letter", &mut a, "a");
+
+    t.compose();
+    t.got("nothing goes out while composing", &mut a, "");
+    t.picture(out, "composing");
+    t.key("ㄱ", 15, 0, &[Insert("한"), Mark("ㄱ")]);
+    t.got("the next syllable sends the one before", &mut a, "한");
+    t.key("\r", 36, 0, &[Insert("ㄱ"), Command("insertNewline:\0")]);
+    t.got("Enter after the syllable", &mut a, "ㄱ\r");
+
+    let keys: [(&str, &str, u16, usize, &'static str, &str); 9] = [
+        ("Shift+Enter", "\r", 36, SHIFT, "insertNewline:\0", "한\r"),
+        ("Tab", "\t", 48, 0, "insertTab:\0", "한\t"),
+        ("Esc", "\x1b", 53, 0, "cancelOperation:\0", "한\x1b"),
+        ("Left", "\u{f702}", 123, 0, "moveLeft:\0", "한\x1b[D"),
+        ("Right", "\u{f703}", 124, 0, "moveRight:\0", "한\x1b[C"),
+        ("Up", "\u{f700}", 126, 0, "moveUp:\0", "한\x1b[A"),
+        ("Down", "\u{f701}", 125, 0, "moveDown:\0", "한\x1b[B"),
+        ("Option+Left", "\u{f702}", 123, drive::ALT, "moveWordLeft:\0", "한\x1bb"),
+        ("F5", "\u{f708}", 96, 0, "noop:\0", "한\x1b[15~"),
+    ];
+    for (what, text, code, flags, name, expected) in keys {
+        t.compose();
+        t.key(text, code, flags, &[Insert("한"), Command(name)]);
+        t.got(&format!("{what} while composing"), &mut a, expected);
+    }
+    // As an input method does that takes Enter for itself.
+    t.compose();
+    t.key("\r", 36, 0, &[Insert("한")]);
+    t.got("Enter that only ends the composition", &mut a, "한");
+
+    t.compose();
+    t.key("\u{7f}", 51, 0, &[Mark("하")]);
+    t.key("\u{7f}", 51, 0, &[Mark("ㅎ")]);
+    t.key("\u{7f}", 51, 0, &[Mark(""), Command("deleteBackward:\0")]);
+    t.got("Backspace takes a composition apart", &mut a, "");
+    t.key("\u{7f}", 51, 0, &[]);
+    t.got("and then erases", &mut a, "\u{7f}");
+
+    for (what, text, code, expected) in [("C", "ㅊ", 8, "한\x03"), ("R", "ㄱ", 15, "한\x12"), ("M", "ㅡ", 46, "한\r")] {
+        t.compose();
+        t.key(text, code, CTRL, &[]);
+        t.got(&format!("Ctrl+{what} while composing, in a Hangul layout"), &mut a, expected);
+    }
+    t.key("c", 8, CTRL, &[]);
+    t.got("Ctrl+C", &mut a, "\x03");
+
+    // The program is in out/, and is started from anywhere.
+    let source = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("src/menu.rt");
+    let menu = std::fs::read_to_string(&source).expect("the menu's source");
+    t.check("Cmd+B is still free, which the next ones need", menu.contains("\\0\", \"c\", CMD") && !menu.contains("\\0\", \"b\""), "take another letter for them");
+    for (what, text, code) in [("B", "b", 11), ("Enter", "\r", 36), ("Left", "\u{f702}", 123), ("Backspace", "\u{7f}", 51)] {
+        t.key(text, code, CMD, &[]);
+        t.got(&format!("Cmd+{what} isn't for the program"), &mut a, "");
+    }
+    t.compose();
+    t.key("ㅠ", 11, CMD, &[]);
+    t.got("nor while composing", &mut a, "");
+    t.key("\r", 36, 0, &[Insert("한"), Command("insertNewline:\0")]);
+    t.got("and the composition goes on", &mut a, "한\r");
+    t.compose();
+    // A Hangul layout gives Latin letters with Cmd.
+    t.key("k", 40, CMD, &[]);
+    t.check("Cmd+K opens a panel while composing", battle::find::panel().is_some(), "none");
+    t.got("and what was being composed goes to the program", &mut a, "한");
+    battle::find::close();
+    t.driver.wait(0.1);
+
+    call(t.view, Insert("👨\u{200d}👩\u{200d}👧"));
+    call(t.view, Insert("받아쓴 글\n"));
+    t.got("the palette and dictation", &mut a, "👨\u{200d}👩\u{200d}👧받아쓴 글\r");
+    t.key("´", 14, drive::ALT, &[Mark("´")]);
+    t.key("e", 14, 0, &[Insert("é")]);
+    t.key("å", 0, drive::ALT, &[Insert("å")]);
+    t.got("Option types accents", &mut a, "éå");
+    view::option_is_alt(true, false);
+    t.key("f", 3, drive::ALT, &[]);
+    t.got("or is Alt", &mut a, "\x1bf");
+    view::option_is_alt(false, false);
+
+    t.compose();
+    // SAFETY: methods of our view.
+    let (none, one) = unsafe {
+        let ask = |n| first_rect(t.view, sel("firstRectForCharacterRange:actualRange:\0"), Range { location: n, length: 1 }, std::ptr::null_mut());
+        (ask(0), ask(1))
+    };
+    let cell = battle::paint::Look::new("Menlo", 13.0).cell.w;
+    t.check("the candidates' place follows the composition", (one.origin.x - none.origin.x - 2.0 * cell).abs() < 0.01 && none.size.h > 1.0,
+        &format!("{none:?} {one:?}"));
+    // SAFETY: a method of our view.
+    unsafe { send(t.view, sel("unmarkText\0")); }
+    t.got("unmarkText accepts it", &mut a, "한");
+
+    t.compose();
+    t.click((3.0, 3.0), 0, 1);
+    t.got("a click ends the composition", &mut a, "한");
+    t.compose();
+    // SAFETY: our window.
+    unsafe { send_id(t.driver.window, sel("makeFirstResponder:\0"), NIL); }
+    t.got("losing the focus too", &mut a, "한");
+    unsafe { send_id(t.driver.window, sel("makeFirstResponder:\0"), t.view); }
+    clipboard::copy("붙인 글");
+    t.compose();
+    t.act("paste:\0");
+    t.got("a paste comes after it", &mut a, "한붙인 글");
+
+    t.compose();
+    let mut b = t.taker("b", "true");
+    t.got("another session: the syllable stays in its own", &mut a, "한");
+    t.got("and not in the new one", &mut b, "");
+    t.key("ㄱ", 15, 0, &[Mark("ㄱ")]);
+    t.key("ㅏ", 40, 0, &[Mark("가")]);
+    app::show(&a.id);
+    t.key("x", 7, 0, &[Insert("x")]);
+    t.got("the first syllable after a change is whole", &mut b, "가");
+    t.got("back in the first", &mut a, "x");
+}
+
+fn modes(t: &mut Test) {
+    let mut k = t.taker("kitty", "printf '\\033[>3u\\033[?1004h'");
+    t.key("\r", 36, SHIFT, &[]);
+    t.got("Shift+Enter for a program that can tell", &mut k, "\x1b[13;2u");
+    t.compose();
+    t.key("\r", 36, SHIFT, &[Insert("한"), Command("insertNewline:\0")]);
+    t.got("after a syllable", &mut k, "한\x1b[13;2u");
+    t.compose();
+    t.key("ㅊ", 8, CTRL, &[]);
+    t.got("Ctrl+C after a syllable", &mut k, "한\x1b[99;5u");
+    release(t, "\u{f700}", 126);
+    t.got("a release without its press", &mut k, "");
+    t.key("\u{f700}", 126, 0, &[]);
+    release(t, "\u{f700}", 126);
+    t.got("a press and its release", &mut k, "\x1b[A\x1b[1;1:3A");
+    t.compose();
+    release(t, "ㄴ", 1);
+    t.key("\r", 36, 0, &[Insert("한")]);
+    t.got("no release for a syllable", &mut k, "한");
+    // The app is in the background, so the window never has the keys by itself.
+    view::set_focus(t.view, true);
+    view::set_focus(t.view, true);
+    view::set_focus(t.view, false);
+    t.got("the focus, once for each change", &mut k, "\x1b[I\x1b[O");
+
+    let mut all = t.taker("all", "printf '\\033[>8u'");
+    t.key("a", 0, 0, &[]);
+    t.compose();
+    t.key(" ", 49, 0, &[Insert("한"), Insert(" ")]);
+    t.got("syllables even if all keys are told as codes", &mut all, "\x1b[97u한 ");
+}
+
+fn release(t: &Test, text: &str, code: u16) {
+    // SAFETY: an event of our own for our own view.
+    unsafe {
+        let number = get_int(t.driver.window, sel("windowNumber\0"));
+        let event = new_key(class("NSEvent\0"),
+            sel("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:\0"),
+            11, Point::default(), 0, 0.0, number, NIL, string(text), string(text), false, code);
+        send_id(t.view, sel("keyUp:\0"), event);
+    }
+}
+
+fn pastes(t: &mut Test) {
+    let mut p = t.taker("paste", "printf '\\033[?2004h'");
+    clipboard::copy("한\n두\x1b[201~\x03");
+    t.act("paste:\0");
+    t.got("a paste in brackets", &mut p, "\x1b[200~한\r두[201~\x1b[201~");
+    let file = "/tmp/battle-input 화면.png";
+    let _ = std::fs::write(file, "");
+    // SAFETY: a clipboard of our own, and an object that has it.
+    let done = unsafe {
+        let board = board(NIL, sel("draggingPasteboard\0"));
+        send(board, sel("clearContents\0"));
+        let url = |path| send_id(class("NSURL\0"), sel("fileURLWithPath:\0"), string(path));
+        let urls = send_id(class("NSArray\0"), sel("arrayWithObject:\0"), url(file));
+        send_id(board, sel("writeObjects:\0"), send_id(urls, sel("arrayByAddingObject:\0"), url("/tmp/b(2).txt")));
+        let info = send(send(class("BattleDrop\0"), sel("alloc\0")), sel("init\0"));
+        get_flag_id(t.view, sel("performDragOperation:\0"), info)
+    };
+    t.check("files can be dropped", done, "refused");
+    t.got("their paths", &mut p, "\x1b[200~/tmp/battle-input\\ 화면.png /tmp/b\\(2\\).txt\x1b[201~ ");
+    let _ = std::fs::remove_file(file);
+
+    clipboard::copy("before");
+    let _c = t.taker("osc52", "printf '\\033]52;c;7ZWc6riA\\007'");
+    // It could have come before the session was shown, and doesn't count then.
+    let c2 = drive::session(&["/bin/sh", "-c", "sleep 1; printf '\\033]52;c;7ZWc6riA\\007'; sleep 30"], "osc52 later");
+    app::show(&c2);
+    clipboard::copy("before");
+    t.driver.wait(1.6);
+    let has = clipboard::paste().unwrap_or_default();
+    t.check("a program copies", has == "한글", &has);
+}
+
+fn mouse(t: &mut Test) {
+    let mut m = t.taker("mouse", "printf 'hello mouse\\033[?1002h\\033[?1006h'");
+    t.mouse("mouseDown:\0", 1, (4.5, 2.5), 0, 1);
+    t.mouse("mouseDragged:\0", 6, (4.7, 2.5), 0, 1);
+    t.mouse("mouseDragged:\0", 6, (6.5, 3.5), 0, 1);
+    t.mouse("mouseUp:\0", 2, (6.5, 3.5), SHIFT, 1);
+    t.got("a drag, told once for each cell", &mut m, "\x1b[<0;5;3M\x1b[<32;7;4M\x1b[<4;7;4m");
+    t.mouse("mouseMoved:\0", 5, (1.5, 1.5), 0, 0);
+    t.got("a move without a button isn't asked for", &mut m, "");
+    t.mouse("mouseDown:\0", 1, (0.0, 0.5), SHIFT, 1);
+    t.mouse("mouseDragged:\0", 6, (5.0, 0.5), SHIFT, 1);
+    t.mouse("mouseUp:\0", 2, (5.0, 0.5), 0, 1);
+    t.got("with Shift the mouse selects", &mut m, "");
+    let text = view::selected_text(t.view).unwrap_or_default();
+    t.check("the text under it", text == "hello", &text);
+    t.act("copy:\0");
+    t.check("and copies", clipboard::paste().as_deref() == Some("hello"), "something else");
+    t.click((8.5, 0.5), SHIFT, 2);
+    let text = view::selected_text(t.view).unwrap_or_default();
+    t.check("Shift and a click make it longer", text == "hello mo", &text);
+    t.wheel(1);
+    t.driver.wait(0.3);
+    // Such an event is where the person's own pointer is.
+    let all = std::fs::read(&m.file).unwrap_or_default();
+    let told = String::from_utf8_lossy(&all[m.seen..]).into_owned();
+    m.seen = all.len();
+    t.check("the wheel, once for each line", told.matches("\x1b[<64;").count() == 3, &told);
+    t.click((0.5, 0.5), CMD, 1);
+    t.got("a click with Cmd isn't for the program", &mut m, "");
+
+    // What Claude Code asks for when it draws the whole screen.
+    let mut c = t.taker("claude", "printf '\\033[?1049h\\033[?1000h\\033[?1002h\\033[?1003h\\033[?1006hpick one'");
+    t.mouse("mouseMoved:\0", 5, (2.5, 1.5), 0, 0);
+    t.mouse("mouseMoved:\0", 5, (2.7, 1.5), 0, 0);
+    t.mouse("mouseMoved:\0", 5, (2.5, 2.5), 0, 0);
+    t.got("the row under the pointer, once for each cell", &mut c, "\x1b[<35;3;2M\x1b[<35;3;3M");
+    t.click((2.5, 2.5), 0, 1);
+    t.got("a click", &mut c, "\x1b[<0;3;3M\x1b[<0;3;3m");
+    t.drag((0.5, 0.5), (4.5, 0.5), 0);
+    t.got("a drag is Claude's own selection", &mut c, "\x1b[<0;1;1M\x1b[<32;5;1M\x1b[<0;5;1m");
+    t.check("and not ours", !picked(t), "something is selected");
+    drop(c);
+
+    let links = t.taker("links", "printf 'https://a.example/b battle-input-notes.txt gone.txt'; echo hi > /tmp/battle-input-notes.txt");
+    t.click((3.5, 0.5), CMD, 1);
+    t.check("Cmd and a click open a link", link::pretended().join(" ") == "https://a.example/b", "not that one");
+    t.click((3.5, 0.5), 0, 1);
+    t.check("and so does a click alone", link::pretended().join(" ") == "https://a.example/b", "not that one");
+    t.drag((3.5, 0.5), (9.5, 0.5), 0);
+    t.click((3.5, 0.5), SHIFT, 1);
+    t.click((3.5, 0.5), 0, 2);
+    t.click((24.5, 0.5), 0, 1);
+    t.mouse("mouseDown:\0", 1, (3.5, 0.5), CMD, 1);
+    t.mouse("mouseUp:\0", 2, (6.5, 0.5), CMD, 1);
+    t.click((45.5, 0.5), CMD, 1);
+    t.driver.wait(0.5);
+    let opened = link::pretended();
+    t.check("but not a drag, a second click, a word that isn't marked, or a name without a file", opened.is_empty(), &format!("{opened:?}"));
+    t.click((24.5, 0.5), CMD, 1);
+    t.driver.wait(0.5);
+    let opened = link::pretended();
+    t.check("a file", opened.len() == 1 && opened[0].ends_with("/tmp/battle-input-notes.txt"), &format!("{opened:?}"));
+    let _ = std::fs::remove_file("/tmp/battle-input-notes.txt");
+    drop(links);
+
+    // As Claude Code has it: it takes the mouse, and marks both addresses and files.
+    let mut own = t.taker("own", "touch /tmp/battle-input.png; printf '\\033[?1049h\\033[?1000h\\033[?1006h\\033]8;;https://a.example/c\\033\\\\words\\033]8;;\\033\\\\ \\033]8;;file:///tmp/battle-input.png\\033\\\\file\\033]8;;\\033\\\\'");
+    t.click((2.5, 0.5), 0, 1);
+    t.check("a click opens the web also where a program has the mouse", link::pretended().join(" ") == "https://a.example/c", "not that one");
+    t.got("which gets the click too", &mut own, "\x1b[<0;3;1M\x1b[<0;3;1m");
+    t.click((7.5, 0.5), 0, 1);
+    t.check("a file is the program's", link::pretended().is_empty(), "it was opened");
+    t.click((7.5, 0.5), CMD, 1);
+    let opened = link::pretended();
+    t.check("with Cmd one that isn't safe to open is shown in the Finder", opened == ["reveal /tmp/battle-input.png"], &format!("{opened:?}"));
+    t.mouse("mouseMoved:\0", 5, (2.5, 0.5), 0, 0);
+    t.driver.wait(0.2);
+    if let Some(to) = std::env::var("PICTURES").ok() { t.driver.picture(&format!("{to}/link.png")); }
+    let _ = std::fs::remove_file("/tmp/battle-input.png");
+    drop(own);
+
+    let mut v = t.taker("alt", "printf '\\033[?1049h\\033[?1h'");
+    t.wheel(-1);
+    t.got("the wheel moves in a pager", &mut v, "\x1bOB\x1bOB\x1bOB");
+    t.key("\u{f72c}", 116, SHIFT, &[]);
+    t.got("and has its own Shift+Page Up", &mut v, "\x1b[5;2~");
+}
+
+fn picked(t: &Test) -> bool { view::has_selection(t.view) }
+
+fn scrolling(t: &mut Test, out: &str) {
+    let mut s = t.taker("scroll", "i=0; while [ $i -lt 300 ]; do printf 'line %d\\r\\n' $i; i=$((i+1)); done");
+    let top = |t: &Test| view::top_line(t.view);
+    let newest = top(t);
+    t.key("\u{f72c}", 116, SHIFT, &[]);
+    let paged = top(t);
+    t.wheel(2);
+    let wheeled = top(t);
+    t.got("Shift+Page Up and the wheel tell the program nothing", &mut s, "");
+    let number = |text: &str| text.strip_prefix("line ").and_then(|n| n.parse::<i32>().ok()).unwrap_or(-1);
+    t.check("they scroll", number(&newest) > number(&paged) && number(&paged) == number(&wheeled) + 6, &format!("{newest}, {paged}, {wheeled}"));
+    t.picture(out, "scrolled");
+    t.key("a", 0, 0, &[Insert("a")]);
+    t.got("a letter", &mut s, "a");
+    t.check("goes back to the newest", top(t) == newest, &top(t));
+
+    // Up to the edge of the view and beyond it, with the button held.
+    t.mouse("mouseDown:\0", 1, (0.0, 5.5), 0, 1);
+    t.mouse("mouseDragged:\0", 6, (0.0, -2.0), 0, 1);
+    t.driver.wait(0.5);
+    t.mouse("mouseUp:\0", 2, (0.0, -2.0), 0, 1);
+    let pulled = top(t);
+    t.check("a drag out of the view scrolls", number(&pulled) < number(&newest) - 5, &pulled);
+    t.driver.wait(0.2);
+    t.check("until the button is up", top(t) == pulled, &top(t));
+    t.check("and selects", picked(t), "nothing");
+    t.picture(out, "selected");
+    t.key("a", 0, 0, &[Insert("a")]);
+    t.check("typing ends the selection", !picked(t), "it is there");
+    t.click((1.0, 2.5), 0, 3);
+    t.check("three clicks select a line", picked(t), "nothing");
+    t.click((1.0, 4.5), 0, 1);
+    t.check("a click ends it", !picked(t), "it is there");
+    t.act("selectAll:\0");
+    t.check("all", picked(t), "nothing");
+
+    let w = drive::session(&["/bin/sh", "-c",
+        "i=0; while [ $i -lt 100 ]; do printf 'line %d\\r\\n' $i; i=$((i+1)); done; sleep 2; while [ $i -lt 400 ]; do printf 'line %d\\r\\n' $i; i=$((i+1)); done; sleep 30"], "writes");
+    app::show(&w);
+    t.driver.wait(0.8);
+    t.wheel(3);
+    t.drag((0.0, 2.5), (6.0, 3.5), 0);
+    let before = top(t);
+    t.driver.wait(2.5);
+    t.check("output doesn't move what is read", number(&before) > 0 && top(t) == before, &format!("{before}, {}", top(t)));
+    t.check("nor end the selection", picked(t), "nothing");
+    t.picture(out, "held");
+
+    // The window never has the keys here, so the view is told that it does.
+    view::set_focus(t.view, true);
+    let blinks = drive::session(&["/bin/sh", "-c", "printf '\\033[1 q'; sleep 30"], "blinks");
+    app::show(&blinks);
+    t.driver.wait(0.5);
+    t.picture(out, "cursor");
+    let (mut there, mut gone) = (0, 0);
+    for _ in 0..30 {
+        if view::cursor_is_dark(t.view) { gone += 1; } else { there += 1; }
+        t.driver.wait(0.06);
+    }
+    view::set_focus(t.view, false);
+    t.driver.wait(0.8);
+    t.check("a cursor blinks", there > 5 && gone > 5, &format!("{there}, {gone}"));
+    t.check("and is still without the focus", !view::cursor_is_dark(t.view), "gone");
+}
+
+fn size(t: &mut Test) {
+    let r = drive::session(&["/bin/sh", "-c",
+        &format!("trap 'stty size >> {0}/sizes' WINCH; : > {0}/sizes; while :; do sleep 0.05; done", std::env::var("TARAE_HOME").unwrap_or_default())], "size");
+    app::show(&r);
+    t.driver.wait(0.6);
+    let file = format!("{}/sizes", std::env::var("TARAE_HOME").unwrap_or_default());
+    let _ = std::fs::write(&file, "");
+    for n in 0..20 {
+        // SAFETY: our window.
+        unsafe { send_size(t.driver.window, sel("setContentSize:\0"), Size { w: 1000.0 - 10.0 * n as f64, h: 700.0 - 10.0 * n as f64 }); }
+        t.driver.wait(0.02);
+    }
+    t.driver.wait(0.8);
+    let (cols, rows) = view::size(t.view);
+    let told = std::fs::read_to_string(&file).unwrap_or_default();
+    t.check("the program is told of a size once", told == format!("{rows} {cols}\n"), &format!("{told:?}, now {rows} {cols}"));
+    view::set_look(t.view, battle::paint::Look::new("Menlo", 20.0));
+    t.driver.wait(0.8);
+    let (cols, rows) = view::size(t.view);
+    let told = std::fs::read_to_string(&file).unwrap_or_default();
+    t.check("and of another font", told.lines().last() == Some(format!("{rows} {cols}").as_str()), &told);
+}

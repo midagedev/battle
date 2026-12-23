@@ -1,0 +1,1092 @@
+//! What a person sees who comes back to a session: what they said last, and what is asked now, or what the agent answered, or what it is at.
+//! The last three things done since are for the card (`hover.rt`). `battle back SESSION` prints them too, as they were run.
+//!
+//! For the views:
+//! - [`is_due`] says whether to show it, from the time when the person left the session.
+//! - [`read`] gives it for a session as tarae's `list` or `get` describes it. It reads up to [`FARTHEST`] of a file, so not on the main
+//!   thread. `None` is for a session whose record isn't known; there is nothing to show then, and nothing is guessed.
+//! - [`Back::is_empty`] is for a conversation in which nothing was said yet.
+//! - [`of`] is the same from text alone.
+//!
+//! Everything is taken from the own record of Claude Code or Codex, word for word. What isn't understood is left out: a row counts as the
+//! person's only if the record says so. Nothing is stored and nothing is logged. What looks like a secret in a command is
+//! hidden, see [`hide`]. A command that only looks at things, such as `git status | head`, isn't told.
+//!
+//! What other programs type into the terminal can't be told from the person's keys, except for what battle itself writes.
+
+pub mod plain;
+
+use crate::agent::{self, Record};
+use crate::record::{self, codex, field, items, text, Backward, Json};
+use crate::{brief, hook, pace, talk};
+use std::collections::BTreeMap;
+use std::process::ExitCode;
+use tarae::client::Client;
+use tarae::json::Value;
+
+/// How long a person has to be gone, in milliseconds.
+pub const AWAY: u64 = 300_000;
+/// How many things are told.
+pub const MOST: usize = 3;
+/// How much of a record is read. Of 110 conversations the last words were within 11 MB of the end in all, and within 2 MB in most.
+pub const FARTHEST: u64 = 64 << 20;
+/// Letters of what was said, of what is asked and of a command.
+const LONGEST: usize = 400;
+const COMMAND: usize = 200;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+pub struct Back {
+    /// `None` if it is too far back, or if no person has said anything.
+    pub said: Option<Said>,
+    /// The last things done since, the oldest first; at most [`MOST`].
+    pub done: Vec<Done>,
+    /// How many came before those. At least so many, if `said` is `None`.
+    pub more: usize,
+    /// What the session asks, while tarae says that it is blocked.
+    pub asks: Option<String>,
+    /// How the agent's last words begin, once it neither works nor asks. See [`plain::opening`].
+    pub answer: Option<String>,
+    /// What it is at while it works, if the record has words for that.
+    pub now: Option<Now>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub enum Now {
+    /// The agent's own words about what it runs.
+    Does(String),
+    /// A file, by its name.
+    Edits(String),
+}
+
+/// The text is on one line, and cut with `…`. Times are in milliseconds since 1970.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Said { pub text: String, pub at: u64 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Done { pub at: u64, pub what: What }
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub enum What {
+    /// Once for several edits of the same file in a row.
+    Edited(File),
+    /// The command is on one line, without a `cd` in front. `says` is that for a person: what the agent said it is for, or else
+    /// [`plain::called`]. The files are those that it changed, as far as the record names them.
+    Ran { command: String, says: Says, end: End, files: Vec<File> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct File {
+    /// In full, as the record has it.
+    pub path: String,
+    /// Lines that were added and taken away, if the record says it.
+    pub lines: Option<(u32, u32)>,
+    pub is_new: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub enum Says { For(String), /** Can be empty. */ Program(String) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    /// Also in the background.
+    Running,
+    Good,
+    /// With what it exited with. `None` where it was hidden, as in `make test | tail`, and Claude Code saw the failure in the output.
+    Failed(Option<i32>),
+    /// Somebody ended it.
+    Stopped,
+}
+
+impl Back {
+    pub fn is_empty(&self) -> bool { self.said.is_none() && self.done.is_empty() && self.asks.is_none() && self.answer.is_none() && self.now.is_none() }
+}
+
+/// Whether to show it to somebody who opens a session that they left at `left`; `None` if they weren't there yet.
+pub fn is_due(left: Option<u64>, now: u64) -> bool { left.is_some_and(|it| now.saturating_sub(it) >= AWAY) }
+
+// ---- Reading.
+
+/// Not on the main thread.
+pub fn read(session: &Value) -> Option<Back> {
+    let program = session.get("argv").and_then(Value::as_array).and_then(|it| it.first()).and_then(Value::as_str)?;
+    let kind = agent::of(program)?.record;
+    let mut seen = Seen::default();
+    let path = match kind {
+        Record::Claude => {
+            let facts = hook::facts(&string(session, "id")).filter(record::is_named)?;
+            // While a turn runs, or after one that was broken off, these are older than what the person said.
+            if facts.is_over { seen.answer = Some(plain::opening(&facts.said, LONGEST)); }
+            facts.transcript.clone()
+        }
+        Record::Codex => codex::file(&codex::conversation(session)?, talk::now())?,
+        Record::None => return None,
+    };
+    let mut lines = Backward::open(&path, FARTHEST)?;
+    while !seen.is_over && let Some(line) = lines.next() {
+        if kind == Record::Codex { seen.take_codex(line); } else { seen.take(line); }
+    }
+    // It has answered, though commands go on in the background.
+    let state = if hook::only_background(session) { "done".to_owned() } else { state(session) };
+    Some(seen.finish(&state, &brief::message(session)))
+}
+
+/// From a whole record. `state` and `message` are tarae's words about the session.
+pub fn of(record: &str, state: &str, message: &str) -> Back {
+    let mut seen = Seen::default();
+    for line in record.lines().rev() {
+        if seen.is_over { break; }
+        seen.take(line.as_bytes());
+    }
+    seen.finish(state, message)
+}
+
+/// One that has ended is `exited`, whatever its program said before.
+fn state(session: &Value) -> String {
+    if talk::has_ended(session) { return "exited".to_owned(); }
+    session.get("status").map(|it| string(it, "state")).unwrap_or_default()
+}
+
+fn string(value: &Value, key: &str) -> String { value.get(key).and_then(Value::as_str).unwrap_or("").to_owned() }
+
+/// What was seen of a record from its end on.
+#[derive(Default, Drop)]
+struct Seen {
+    said: Option<Said>,
+    /// The person's last words were found, also if they can't be read.
+    is_over: bool,
+    /// The newest first.
+    acts: Vec<Act>,
+    /// By the hash of the call's id: what tools gave, and how commands in the background ended.
+    answers: BTreeMap<u64, Answer>,
+    ended: BTreeMap<u64, End>,
+    /// The last message of the model, and whether anything was said to it since. Only its calls can still be running.
+    newest: u64,
+    is_closed: bool,
+    /// Of Codex: the last words in a turn, and how many acts came after them, until it is seen who began the turn.
+    words: Option<(Option<Said>, usize)>,
+    /// The agent's last words; empty if the last turn ended without any, and `None` before that is known.
+    answer: Option<String>,
+    /// What the last call is for, and whether it has its answer. One that hasn't counts before others of the same message.
+    now: Option<(bool, Option<Now>)>,
+}
+
+#[derive(Drop)]
+struct Act { done: Done, is_answered: bool }
+
+#[derive(Default, Drop)]
+struct Answer { is_error: bool, code: Option<i32>, is_background: bool, was_hidden: bool, lines: Option<(u32, u32)>, is_new: bool, files: Vec<File> }
+
+const TRUE: Option<&[u8]> = Some(b"true");
+
+impl Seen {
+    /// The next line towards the beginning.
+    fn take(&mut self, line: &[u8]) -> Option<()> {
+        let mut it = Json { text: line, at: 0 };
+        let mut kind: &[u8] = b"";
+        let mut at = 0;
+        let (mut message, mut attachment, mut result, mut origin, mut source, mut content) = (None, None, None, None, None, None);
+        let mut is_other = false;
+        it.begin(b'{')?;
+        while let Some(key) = it.key() {
+            match key {
+                b"type" => {
+                    kind = it.string()?;
+                    if !matches!(kind, b"assistant" | b"user" | b"attachment" | b"queue-operation") { return None; }
+                }
+                b"timestamp" => at = record::time(it.string()?)?,
+                b"message" => message = it.value(),
+                b"attachment" => attachment = it.value(),
+                b"toolUseResult" => result = it.value(),
+                b"origin" => origin = it.value(),
+                b"promptSource" => source = it.value(),
+                b"content" => content = it.value(),
+                // An agent's, in older records; what hooks and Claude Code add; and what a conversation was shortened to.
+                b"isSidechain" if it.value() == TRUE => return None,
+                b"isMeta" | b"isCompactSummary" | b"isVisibleInTranscriptOnly" => is_other |= it.value() == TRUE,
+                b"sourceToolUseID" => is_other |= it.value().is_some_and(|it| it != b"null"),
+                b"isSidechain" => {}
+                _ => it.skip()?,
+            }
+        }
+        match kind {
+            b"assistant" => self.calls(message?, at),
+            b"user" => {
+                let content = field(message?, "content")?;
+                let parts = items(content);
+                let answers: Vec<&[u8]> = parts.iter().copied().filter(|it| field(it, "type") == Some(b"\"tool_result\"")).collect();
+                if !answers.is_empty() {
+                    let result = if answers.len() == 1 { result } else { None };
+                    for it in answers { self.answer(it, result); }
+                    return Some(());
+                }
+                self.is_closed = true;
+                let is_person = !is_other && match origin.filter(|it| *it != b"null") {
+                    Some(origin) => field(origin, "kind") == Some(b"\"human\""),
+                    None => source == Some(b"\"typed\"") || source == Some(b"\"queued\""),
+                };
+                if is_person { self.person(content, at) } else { self.notice(content) }
+            }
+            // What was typed while the model worked, or came then.
+            b"attachment" => {
+                let it = attachment?;
+                if field(it, "type") != Some(b"\"queued_command\"") { return None; }
+                let prompt = field(it, "prompt")?;
+                let is_person = field(it, "origin").and_then(|it| field(it, "kind")) == Some(b"\"human\"")
+                    && field(it, "commandMode") == Some(b"\"prompt\"") && !is_other && field(it, "isMeta") != TRUE;
+                if is_person { self.person(prompt, at) } else { self.notice(prompt) }
+            }
+            // A notice that the model hasn't been given yet.
+            b"queue-operation" => self.notice(content?),
+            _ => None,
+        }
+    }
+
+    fn person(&mut self, content: &[u8], at: u64) -> Option<()> {
+        let said = whole(content);
+        if said.as_ref().is_some_and(|it| !is_typed(it)) { return None; }
+        self.is_over = true;
+        self.said = said.map(|it| brief::one_line(&it, LONGEST)).filter(|it| !it.is_empty() && at > 0).map(|text| Said { text, at });
+        Some(())
+    }
+
+    /// The next line towards the beginning, of Codex's record. Commands that run aren't there before they have ended.
+    fn take_codex(&mut self, line: &[u8]) -> Option<()> {
+        if field(line, "type")? != b"\"event_msg\"" { return None; }
+        let payload = field(line, "payload")?;
+        let kind = field(payload, "type")?;
+        if self.answer.is_none() && matches!(kind, b"\"task_complete\"" | b"\"turn_aborted\"" | b"\"task_started\"") {
+            self.answer = Some(field(payload, "last_agent_message").and_then(text).map(|it| plain::opening(&it, LONGEST)).unwrap_or_default());
+        }
+        match kind {
+            b"\"task_started\"" => {
+                let (said, after) = self.words.take()?;
+                // An automation has a turn begun as well.
+                if field(payload, "turn_attribution").and_then(|it| field(it, "turn_trigger")) != Some(b"\"user\"") { return None; }
+                self.acts.truncate(after);
+                (self.said, self.is_over) = (said, true);
+            }
+            b"\"item_completed\"" => {
+                let at = field(line, "timestamp").and_then(|it| Json { text: it, at: 0 }.string()).and_then(record::time)?;
+                let item = field(payload, "item")?;
+                let status = field(item, "status");
+                match field(item, "type")? {
+                    b"\"UserMessage\"" => {
+                        let said = whole(field(item, "content")?);
+                        if self.words.is_some() || said.as_ref().is_some_and(|it| !is_typed(it)) { return None; }
+                        let said = said.map(|it| brief::one_line(&it, LONGEST)).filter(|it| !it.is_empty()).map(|text| Said { text, at });
+                        self.words = Some((said, self.acts.len()));
+                    }
+                    b"\"CommandExecution\"" => {
+                        // The person's own `!ls`, and what is typed into a command that runs.
+                        if !matches!(field(item, "source")?, b"\"agent\"" | b"\"unified_exec_startup\"") { return None; }
+                        let code = field(item, "exit_code").and_then(|it| std::str::from_utf8(it).ok()).and_then(number);
+                        let end = match (status?, code) {
+                            (b"\"completed\"", None | Some(0)) => End::Good,
+                            (b"\"completed\"" | b"\"failed\"", code) => End::Failed(code),
+                            _ => return None,
+                        };
+                        let command = unwrapped(items(field(item, "command")?).into_iter().map(text).collect::<Option<Vec<String>>>()?);
+                        if only_looks(&command) { return None; }
+                        self.acts.push(Act { done: Done { at, what: What::Ran { says: Says::Program(plain::called(&command)), command, end, files: Vec::new() } }, is_answered: true });
+                    }
+                    b"\"FileChange\"" if status == Some(b"\"completed\"") => {
+                        let mut changes = Json { text: field(item, "changes")?, at: 0 };
+                        changes.begin(b'{')?;
+                        while let Some(path) = changes.key() {
+                            let change = changes.value()?;
+                            let path = text(&[b"\"", path, b"\""].concat())?;
+                            let kind = field(change, "type")?;
+                            let lines = match kind {
+                                b"\"add\"" => field(change, "content").map(|it| (lines(it), 0)),
+                                b"\"delete\"" => field(change, "content").map(|it| (0, lines(it))),
+                                _ => field(change, "unified_diff").and_then(text).map(|it| in_diff(&it)),
+                            };
+                            self.acts.push(Act { done: Done { at, what: What::Edited(File { path, lines, is_new: kind == b"\"add\"" }) }, is_answered: true });
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    /// How a command in the background ended.
+    fn notice(&mut self, content: &[u8]) -> Option<()> {
+        let said = whole(content)?;
+        let said = said.trim_start().strip_prefix("<task-notification>")?;
+        let between = |name: &str| said.split_once(format!("<{name}>").as_str())?.1.split_once(format!("</{name}>").as_str()).map(|it| it.0);
+        // The name of the command stands before, and may have the same words.
+        let code = between("summary").and_then(|it| it.rsplit_once("exit code ")).and_then(|it| number(it.1));
+        let end = match (between("status")?, code) {
+            ("completed", Some(0)) => End::Good,
+            ("completed" | "failed", Some(code)) => End::Failed(Some(code)),
+            ("failed", None) => End::Failed(None),
+            ("stopped" | "killed", _) => End::Stopped,
+            _ => return None,
+        };
+        self.ended.entry(record::id(between("tool-use-id")?.as_bytes())).or_insert(end);
+        Some(())
+    }
+
+    fn answer(&mut self, it: &[u8], result: Option<&[u8]>) -> Option<()> {
+        let id = Json { text: field(it, "tool_use_id")?, at: 0 }.id()?;
+        let mut out = Answer { is_error: field(it, "is_error") == TRUE, ..Answer::default() };
+        if out.is_error {
+            out.code = field(it, "content").and_then(whole).and_then(|it| number(it.strip_prefix("Exit code ")?));
+        }
+        if let Some(result) = result.filter(|it| it.first() == Some(&b'{')) {
+            let has = |key: &str| field(result, key).is_some_and(|it| !matches!(it, b"null" | b"false"));
+            out.is_background = has("backgroundTaskId");
+            out.was_hidden = has("hiddenRunFailure");
+            out.is_new = field(result, "type") == Some(b"\"create\"");
+            out.lines = if out.is_new { field(result, "content").map(|it| (lines(it), 0)) } else { field(result, "structuredPatch").map(changed) };
+            // `shared` ones may have been somebody else's.
+            if let Some(diff) = field(result, "bashEditDiff") && field(diff, "shared") != TRUE && field(diff, "unavailable") != TRUE {
+                out.files = field(diff, "files").map(items).unwrap_or_default().into_iter().filter_map(|it| Some(File {
+                    path: text(field(it, "filePath")?)?, lines: field(it, "hunks").map(changed), is_new: field(it, "created") == TRUE,
+                })).collect();
+            }
+        }
+        self.answers.insert(id, out);
+        Some(())
+    }
+
+    fn calls(&mut self, message: &[u8], at: u64) -> Option<()> {
+        let id = field(message, "id").and_then(|it| Json { text: it, at: 0 }.id()).unwrap_or(0);
+        if self.newest == 0 { self.newest = id; }
+        let is_last = !self.is_closed && id == self.newest;
+        for it in items(field(message, "content")?).into_iter().rev() {
+            if field(it, "type") != Some(b"\"tool_use\"") { continue; }
+            if is_last {
+                let is_answered = field(it, "id").and_then(|it| Json { text: it, at: 0 }.id()).is_some_and(|it| self.answers.contains_key(&it));
+                if self.now.as_ref().is_none_or(|now| now.0 && !is_answered) { self.now = Some((is_answered, now(it))); }
+            }
+            if let Some(act) = self.call(it, at, is_last) { self.acts.push(act); }
+        }
+        Some(())
+    }
+
+    /// `None` for what isn't told: tools that only look, and calls that never ran.
+    fn call(&mut self, it: &[u8], at: u64, is_last: bool) -> Option<Act> {
+        let id = Json { text: field(it, "id")?, at: 0 }.id()?;
+        let answer = self.answers.remove(&id);
+        let input = field(it, "input")?;
+        let command = match field(it, "name")? {
+            b"\"Edit\"" | b"\"MultiEdit\"" | b"\"Write\"" | b"\"NotebookEdit\"" => {
+                let answer = answer.filter(|it| !it.is_error)?;
+                let path = text(field(input, "file_path").or_else(|| field(input, "notebook_path"))?)?;
+                return Some(Act { done: Done { at, what: What::Edited(File { path, lines: answer.lines, is_new: answer.is_new }) }, is_answered: true });
+            }
+            b"\"Bash\"" => text(field(input, "command")?)?,
+            _ => return None,
+        };
+        let is_answered = answer.is_some();
+        let (end, files) = match answer {
+            None if is_last => (End::Running, Vec::new()),
+            None => return None,
+            // It was refused, by the person, a rule or a hook.
+            Some(it) if it.is_error && it.code.is_none() => return None,
+            Some(it) if it.is_error => (End::Failed(it.code), it.files),
+            Some(it) if it.is_background => (self.ended.get(&id).copied().unwrap_or(End::Running), it.files),
+            Some(it) if it.was_hidden => (End::Failed(None), it.files),
+            Some(it) => (End::Good, it.files),
+        };
+        if files.is_empty() && only_looks(&command) { return None; }
+        let says = purpose(input).map_or_else(|| Says::Program(plain::called(&command)), Says::For);
+        Some(Act { done: Done { at, what: What::Ran { command, says, end, files } }, is_answered })
+    }
+
+    fn finish(self, state: &str, message: &str) -> Back {
+        let mut done: Vec<Done> = Vec::new();
+        for act in self.acts.into_iter().rev() {
+            // A call without an answer may be the one that is asked about, or its program is gone.
+            if let What::Ran { end: End::Running, .. } = &act.done.what
+                && (state == "exited" || (!act.is_answered && state != "working")) { continue; }
+            if let (Some(Done { at, what: What::Edited(last) }), What::Edited(new)) = (done.last_mut(), &act.done.what) && last.path == new.path {
+                last.lines = match (last.lines, new.lines) { (Some(a), Some(b)) => Some((a.0.saturating_add(b.0), a.1.saturating_add(b.1))), _ => None };
+                *at = act.done.at;
+                continue;
+            }
+            done.push(act.done);
+        }
+        let more = done.len().saturating_sub(MOST);
+        done.drain(..more);
+        for it in &mut done {
+            if let What::Ran { command, .. } = &mut it.what { *command = shown(command); }
+        }
+        let asks = if state == "blocked" { Some(brief::one_line(message, LONGEST)).filter(|it| !it.is_empty()) } else { None };
+        let answer = self.answer.filter(|it| !it.is_empty() && !matches!(state, "blocked" | "working"));
+        let now = self.now.and_then(|it| it.1).filter(|_| state == "working");
+        Back { said: self.said, done, more, asks, answer, now }
+    }
+}
+
+/// What a call is for, as the agent itself has put it.
+fn purpose(input: &[u8]) -> Option<String> {
+    let said = text(field(input, "description")?)?;
+    Some(brief::one_line(&hide(&said), COMMAND)).filter(|it| !it.is_empty())
+}
+
+/// What a call does, if there are words for a person. A command by itself is none.
+fn now(call: &[u8]) -> Option<Now> {
+    let input = field(call, "input")?;
+    match field(call, "name")? {
+        b"\"Bash\"" | b"\"Agent\"" | b"\"Task\"" => Some(Now::Does(purpose(input)?)),
+        b"\"Edit\"" | b"\"MultiEdit\"" | b"\"Write\"" | b"\"NotebookEdit\"" => {
+            let path = text(field(input, "file_path").or_else(|| field(input, "notebook_path"))?)?;
+            Some(Now::Edits(brief::one_line(path.rsplit('/').next()?, COMMAND))).filter(|_| !path.ends_with('/'))
+        }
+        _ => None,
+    }
+}
+
+/// The text of a message, which is a string or has parts.
+fn whole(content: &[u8]) -> Option<String> {
+    if content.first() == Some(&b'"') { return text(content); }
+    let mut out = Vec::new();
+    for it in items(content) {
+        if field(it, "type") == Some(b"\"text\"") { out.push(text(field(it, "text")?)?); }
+    }
+    Some(out.join("\n"))
+}
+
+/// Not what battle wrote for the person, nor what is left of a command such as `/clear` or `!ls`.
+fn is_typed(said: &str) -> bool {
+    const MARKS: [&str; 13] = ["<command-name>", "<command-message>", "<command-args>", "<local-command-", "<bash-input>", "<bash-stdout>",
+        "<bash-stderr>", "<task-notification>", "<system-reminder>", "<agent-message", "<cross-session-message", "<teammate-message",
+        "[Request interrupted by user"];
+    let said = said.trim();
+    // `/clear`, but not `/tmp/a.png`.
+    let is_command = said.split_whitespace().next().and_then(|it| it.strip_prefix('/'))
+        .is_some_and(|it| !it.is_empty() && it.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':')));
+    !is_command && !pace::GO_ON.contains(&said) && !MARKS.iter().any(|it| said.starts_with(*it))
+        && !(said.starts_with("[battle mail] ") && talk::seal_in(said).is_some())
+}
+
+/// What a shell was given to run, or the command as a line.
+fn unwrapped(words: Vec<String>) -> String {
+    if let [shell, flag, script] = words.as_slice()
+        && matches!(agent::base(shell), "sh" | "bash" | "zsh") && matches!(flag.as_str(), "-c" | "-lc") { return script.clone(); }
+    let word = |it: &String| if !it.is_empty() && it.chars().all(|c| c.is_alphanumeric() || "-_./:=@%+,".contains(c)) { it.clone() } else { format!("'{}'", it.replace('\'', "'\\''")) };
+    words.iter().map(word).collect::<Vec<String>>().join(" ")
+}
+
+/// Lines added and taken away in a diff as `git` writes it.
+fn in_diff(diff: &str) -> (u32, u32) {
+    let lines = || diff.lines().skip_while(|it| !it.starts_with("@@"));
+    (lines().filter(|it| it.starts_with('+')).count() as u32, lines().filter(|it| it.starts_with('-')).count() as u32)
+}
+
+fn number(text: &str) -> Option<i32> {
+    let end = text.char_indices().find(|(n, c)| !(c.is_ascii_digit() || (*n == 0 && *c == '-'))).map_or(text.len(), |it| it.0);
+    text.get(..end)?.parse().ok()
+}
+
+/// How many lines a string has, as it is written in JSON.
+fn lines(text: &[u8]) -> u32 {
+    let text = text.strip_prefix(b"\"").and_then(|it| it.strip_suffix(b"\"")).unwrap_or(text);
+    let (mut count, mut at, mut ends) = (0u32, 0, true);
+    while let Some(byte) = text.get(at) {
+        ends = *byte == b'\\' && text.get(at + 1) == Some(&b'n');
+        count += u32::from(ends);
+        at += if *byte == b'\\' { 2 } else { 1 };
+    }
+    count + u32::from(!ends)
+}
+
+/// Lines added and taken away in the parts of a patch.
+fn changed(parts: &[u8]) -> (u32, u32) {
+    let mut out = (0, 0);
+    for part in items(parts) {
+        for line in field(part, "lines").map(items).unwrap_or_default() {
+            match line.get(1) { Some(b'+') => out.0 += 1, Some(b'-') => out.1 += 1, _ => {} }
+        }
+    }
+    out
+}
+
+// ---- Commands.
+
+/// For a reader: without the `cd` that agents put in front, without secrets, on one line.
+fn shown(command: &str) -> String {
+    let command = command.trim();
+    let rest = command.strip_prefix("cd ").and_then(|it| it.split_once(['&', ';', '\n']))
+        .filter(|(folder, _)| !folder.contains(['|', '#', '(', '`']) && folder.chars().filter(|c| matches!(c, '"' | '\'')).count() % 2 == 0)
+        .map(|it| it.1.trim_start_matches('&').trim()).filter(|it| !it.is_empty());
+    let command = rest.unwrap_or(command);
+    // No more than can be shown, with some to spare for spaces and for what is hidden.
+    let start: String = command.chars().take(COMMAND * 20).collect();
+    brief::one_line(&hide(&start), COMMAND)
+}
+
+/// Whether a command does nothing but show things. In doubt it does more.
+fn only_looks(command: &str) -> bool {
+    let (all, is_plain) = split(command);
+    is_plain && all.iter().all(|words| looks(words))
+}
+
+/// The simple commands in it, each as its words, up to where it is more than this understands. Whether that is all, and nothing is written
+/// to a file.
+fn split(command: &str) -> (Vec<Vec<String>>, bool) {
+    let all: Vec<char> = command.chars().collect();
+    let get = |at: usize| all.get(at).copied().unwrap_or('\0');
+    let mut out: Vec<Vec<String>> = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let mut word: Option<String> = None;
+    let mut at = 0;
+    let (mut is_plain, mut is_cut) = (true, false);
+    while at < all.len() && !is_cut {
+        let c = get(at);
+        at += 1;
+        match c {
+            '\\' => { if get(at) != '\n' { word.get_or_insert_with(String::new).push(get(at)); } at += 1; }
+            '\'' | '"' => {
+                let to = word.get_or_insert_with(String::new);
+                loop {
+                    if at >= all.len() { is_cut = true; break; }
+                    let inner = get(at);
+                    at += 1;
+                    if inner == c { break; }
+                    if c == '"' && (inner == '`' || (inner == '$' && get(at) == '(')) { is_cut = true; break; }
+                    if c == '"' && inner == '\\' { to.push(get(at)); at += 1; } else { to.push(inner); }
+                }
+                if is_cut { word = None; }
+            }
+            '#' if word.is_none() => while at < all.len() && get(at) != '\n' { at += 1; },
+            '>' => {
+                if word.as_ref().is_some_and(|it| it.chars().all(|c| c.is_ascii_digit())) { word = None; }
+                if let Some(word) = word.take() { words.push(word); }
+                if get(at) == '>' { at += 1; }
+                while matches!(get(at), ' ' | '&') { at += 1; }
+                let from = at;
+                while !matches!(get(at), '\0' | ' ' | '\t' | '\n' | ';' | '|' | '&' | ')') { at += 1; }
+                let to: String = all.get(from..at).unwrap_or_default().iter().collect();
+                is_plain &= matches!(to.as_str(), "/dev/null" | "1" | "2" | "-");
+            }
+            '<' if get(at) == '<' => is_cut = true,
+            ' ' | '\t' | '<' => if let Some(word) = word.take() { words.push(word); },
+            '\n' | ';' | '|' | '&' | '(' | ')' | '`' => {
+                if let Some(word) = word.take() { words.push(word); }
+                out.push(std::mem::take(&mut words));
+            }
+            '$' if get(at) == '(' => {}
+            _ => word.get_or_insert_with(String::new).push(c),
+        }
+    }
+    if let Some(word) = word { words.push(word); }
+    out.push(words);
+    (out, is_plain && !is_cut)
+}
+
+/// Without what is set for it, and what only leads up to it.
+fn simple(words: &[String]) -> &[String] {
+    let is_set = |it: &str| it.split_once('=').is_some_and(|(name, _)| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+    let from = words.iter().position(|it| !is_set(it) && !matches!(it.as_str(), "do" | "then" | "else" | "if" | "elif" | "while" | "until" | "!" | "{" | "time"));
+    from.and_then(|it| words.get(it..)).unwrap_or_default()
+}
+
+fn looks(words: &[String]) -> bool {
+    let Some((name, rest)) = simple(words).split_first() else { return true };
+    let has = |names: &[&str]| rest.iter().any(|it| names.contains(&it.as_str()));
+    let starts = |names: &[&str]| rest.iter().any(|it| names.iter().any(|name| it.starts_with(*name)));
+    // The first that is no option, and what is left after it.
+    let verb = |with_value: &[&str]| {
+        let mut at = 0;
+        while let Some(it) = rest.get(at).filter(|it| it.starts_with('-')) { at += if with_value.contains(&it.as_str()) { 2 } else { 1 }; }
+        rest.get(at..).unwrap_or_default()
+    };
+    match name.rsplit('/').next().unwrap_or("") {
+        "for" | "case" | "done" | "fi" | "esac" | "}" | "cd" | "pushd" | "popd" | "echo" | "printf" | "true" | "false" | "test" | "[" | "[[" | ":" | "sleep"
+        | "wait" | "read" | "set" | "export" | "exit" | "break" | "continue" | "local" | "ls" | "cat" | "bat" | "head" | "tail" | "less" | "wc" | "grep" | "egrep"
+        | "fgrep" | "rg" | "ag" | "awk" | "uniq" | "cut" | "tr" | "column" | "paste" | "comm" | "diff" | "cmp" | "jq" | "stat" | "file" | "du" | "df" | "date"
+        | "which" | "type" | "basename" | "dirname" | "realpath" | "readlink" | "tree" | "nl" | "od" | "xxd" | "hexdump" | "strings" | "md5" | "shasum"
+        | "sha256sum" | "printenv" | "uname" | "whoami" | "id" | "ps" | "pgrep" | "lsof" | "uptime" | "pwd" | "seq" | "man" => true,
+        "command" => starts(&["-v"]),
+        "sed" | "yq" => !starts(&["-i", "--in-place"]) && !rest.iter().any(|it| it.starts_with('-') && !it.starts_with("--") && it.ends_with('i')),
+        "sort" => !starts(&["-o", "--output"]),
+        "find" => !starts(&["-delete", "-exec", "-ok", "-fprint", "-fls"]),
+        "fd" => !has(&["-x", "-X", "--exec", "--exec-batch"]),
+        "xargs" => looks(verb(&["-n", "-I", "-P", "-L", "-d"])),
+        "git" => {
+            let it = verb(&["-C", "-c"]);
+            let second = it.get(1).map_or("", |it| it.as_str());
+            match it.first().map_or("", |it| it.as_str()) {
+                "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "ls-tree" | "ls-remote" | "blame" | "grep" | "describe" | "cat-file"
+                | "merge-base" | "rev-list" | "shortlog" | "for-each-ref" | "check-ignore" => !starts(&["--output"]),
+                "branch" => matches!(second, "" | "-a" | "-r" | "-v" | "-vv" | "--show-current" | "--list" | "--contains" | "--merged" | "--no-merged"),
+                "remote" => matches!(second, "" | "-v" | "get-url" | "show"),
+                "worktree" | "stash" => matches!(second, "list" | "show"),
+                "reflog" => matches!(second, "" | "show"),
+                _ => false,
+            }
+        }
+        "gh" => matches!(rest.get(1).map_or("", |it| it.as_str()), "view" | "list" | "status" | "checks" | "diff"),
+        _ => false,
+    }
+}
+
+/// Puts `•••` where a command has what looks like a password, a key or a token. It would rather hide too much. `$NAME` stays.
+pub fn hide(command: &str) -> String {
+    let all: Vec<char> = command.chars().collect();
+    let get = |at: usize| all.get(at).copied().unwrap_or('\0');
+    let mut hidden = vec![false; all.len()];
+    let mut mark = |from: usize, to: usize| for it in hidden.iter_mut().take(to).skip(from) { *it = true; };
+    let is_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
+    let is_quote = |c: char| matches!(c, '"' | '\'' | '\\');
+    // Where a value goes that begins at `from`: past its quote, and up to the next one or a space.
+    let value = |from: usize, spaces: bool| {
+        let mut at = from;
+        while is_quote(get(at)) { at += 1; }
+        let is_quoted = at > from;
+        let start = at;
+        while !matches!(get(at), '\0' | '\n' | '"' | '\'') && !(get(at).is_whitespace() && !(spaces && is_quoted))
+            && (is_quoted || !matches!(get(at), ';' | '&' | '|' | ')')) { at += 1; }
+        (start, if get(start) == '$' { start } else { at })
+    };
+    let mut at = 0;
+    while at < all.len() {
+        if get(at) == ':' && get(at + 1) == '/' && get(at + 2) == '/' {
+            // `https://name:password@host`
+            let from = at + 3;
+            let mut to = from;
+            while !matches!(get(to), '\0' | '/' | '@' | '"' | '\'') && !get(to).is_whitespace() { to += 1; }
+            if get(to) == '@' {
+                match (from..to).find(|it| get(*it) == ':') { Some(colon) => mark(colon + 1, to), None if to - from >= 16 => mark(from, to), None => {} }
+            }
+            at = from;
+            continue;
+        }
+        if !is_name(get(at)) { at += 1; continue; }
+        let from = at;
+        while is_name(get(at)) { at += 1; }
+        let word: String = all.get(from..at).unwrap_or_default().iter().collect();
+        if is_secret(&word) { mark(from, at); continue; }
+        if word.starts_with("-----BEGIN") { mark(from, all.len()); break; }
+        let lower = word.to_ascii_lowercase();
+        let mut next = at;
+        while get(next) == ' ' { next += 1; }
+        if matches!(lower.as_str(), "bearer" | "basic") && next > at {
+            let (from, to) = value(next, false);
+            if to - from >= 6 { mark(from, to); }
+        } else if matches!(lower.as_str(), "-u" | "--user") {
+            let (from, to) = value(if get(at) == '=' { at + 1 } else { next }, true);
+            if let Some(colon) = (from..to).find(|it| get(*it) == ':') { mark(colon + 1, to); }
+        } else if is_key(&lower) {
+            let mut sign = at;
+            while is_quote(get(sign)) { sign += 1; }
+            if get(sign) == '=' {
+                let (from, to) = value(sign + 1, true);
+                mark(from, to);
+            } else if get(sign) == ':' {
+                sign += 1;
+                while get(sign) == ' ' { sign += 1; }
+                let (mut from, mut to) = value(sign, false);
+                let kind: String = all.get(from..to).unwrap_or_default().iter().collect();
+                if matches!(kind.to_ascii_lowercase().as_str(), "bearer" | "basic" | "token") { (from, to) = value(to + 1, false); }
+                if to >= from + 6 { mark(from, to); }
+            } else if word.starts_with('-') && next > at && get(next) != '-' {
+                let (from, to) = value(next, true);
+                mark(from, to);
+            }
+        }
+    }
+    let mut out = String::new();
+    let mut before = false;
+    for (c, is) in all.iter().zip(&hidden) {
+        if !*is { out.push(*c); } else if !before { out.push_str("•••"); }
+        before = *is;
+    }
+    out
+}
+
+/// A name that a secret is given to.
+fn is_key(lower: &str) -> bool {
+    const INSIDE: [&str; 13] = ["secret", "token", "passw", "passphrase", "apikey", "api_key", "api-key", "access_key", "access-key", "accesskey",
+        "private_key", "private-key", "credential"];
+    const AT_END: [&str; 7] = ["authorization", "_pwd", "-pwd", "_pass", "-pass", "pgpass", "_auth"];
+    !lower.ends_with("tokens") && (INSIDE.iter().any(|it| lower.contains(*it)) || AT_END.iter().any(|it| lower.ends_with(*it)))
+}
+
+/// A word that is one by its looks.
+fn is_secret(word: &str) -> bool {
+    const STARTS: [&str; 17] = ["sk-", "sk_", "rk_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-", "AKIA",
+        "ASIA", "AIza", "npm_"];
+    let word = word.trim_start_matches('-');
+    if word.len() >= 16 && (STARTS.iter().any(|it| word.starts_with(*it)) || (word.starts_with("eyJ") && word.contains('.'))) { return true; }
+    word.split(['.', '-', '_']).any(|it| it.len() >= 32 && it.chars().any(|c| c.is_ascii_digit())
+        && ((it.chars().any(|c| c.is_ascii_uppercase()) && it.chars().any(|c| c.is_ascii_lowercase())) || it.chars().all(|c| c.is_ascii_hexdigit())))
+}
+
+// ---- The command.
+
+const USAGE: &str = "battle back SESSION [--json]: what you said last in a session, the last three things done there since, and what it \
+asks now. Nothing for a program whose conversation isn't known";
+
+/// `battle back`
+pub fn main(words: &[String]) -> ExitCode {
+    if matches!(words.first().map(|it| it.as_str()), Some("--help" | "-h" | "help")) { println!("{USAGE}"); return ExitCode::SUCCESS; }
+    let is_json = words.iter().any(|it| it == "--json");
+    let names: Vec<&String> = words.iter().filter(|it| *it != "--json").collect();
+    let [name] = names.as_slice() else { eprintln!("{USAGE}"); return ExitCode::from(64) };
+    if name.starts_with('-') { eprintln!("{USAGE}"); return ExitCode::from(64); }
+    let session = match session(name) {
+        Ok(it) => it,
+        Err(why) => { eprintln!("battle back: {why}"); return ExitCode::from(1); }
+    };
+    let it = read(&session);
+    if is_json { println!("{}", it.as_ref().map_or(Value::Null, to_json)); } else if let Some(it) = it { print!("{}", tell(&it, talk::now())); }
+    ExitCode::SUCCESS
+}
+
+fn session(name: &str) -> Result<Value, String> {
+    let mut client = Client::connect_existing().map_err(|_| "no daemon runs".to_owned())?;
+    client.call("get", Value::object([("session", name.into())])).map_err(|e| e.to_string())?.map_err(|refused| refused.message)
+}
+
+fn tell(it: &Back, now: u64) -> String {
+    let ago = |at: u64| match now.saturating_sub(at) / 60_000 {
+        0 => "now".to_owned(),
+        minutes @ 1..=59 => format!("{minutes} min ago"),
+        minutes @ 60..=1439 => format!("{} h ago", minutes / 60),
+        minutes => format!("{} days ago", minutes / 1440),
+    };
+    let file = |it: &File| {
+        let lines = it.lines.map(|(more, less)| format!(" +{more} −{less}")).unwrap_or_default();
+        format!("{}{lines}", brief::one_line(&it.path, COMMAND))
+    };
+    let mut out = String::new();
+    if let Some(said) = &it.said { out.push_str(&format!("you said ({}): {}\n", ago(said.at), said.text)); }
+    if it.more > 0 { out.push_str(&format!("  {} more before\n", it.more)); }
+    for done in &it.done {
+        let what = match &done.what {
+            What::Edited(it) => format!("{} {}", if it.is_new { "made" } else { "edited" }, file(it)),
+            What::Ran { command, end, files, .. } => {
+                let end = match end {
+                    End::Running => "running".to_owned(),
+                    End::Good => "good".to_owned(),
+                    End::Failed(Some(code)) => format!("failed {code}"),
+                    End::Failed(None) => "failed".to_owned(),
+                    End::Stopped => "stopped".to_owned(),
+                };
+                let files = files.iter().map(|it| format!("\n    edited {}", file(it))).collect::<Vec<_>>().join("");
+                format!("{end}: {command}{files}")
+            }
+        };
+        out.push_str(&format!("  {what}\n"));
+    }
+    if let Some(asks) = &it.asks { out.push_str(&format!("asks now: {asks}\n")); }
+    out
+}
+
+fn object(all: Vec<(&str, Value)>) -> Value { Value::Object(all.into_iter().map(|(key, value)| (key.to_owned(), value)).collect()) }
+
+pub fn to_json(it: &Back) -> Value {
+    let file = |it: &File| vec![
+        ("path", (&it.path).into()), ("added", it.lines.map_or(Value::Null, |it| u64::from(it.0).into())),
+        ("removed", it.lines.map_or(Value::Null, |it| u64::from(it.1).into())), ("is_new", it.is_new.into()),
+    ];
+    let done = |it: &Done| {
+        let mut out: Vec<(&str, Value)> = vec![("at", it.at.into())];
+        match &it.what {
+            What::Edited(it) => { out.push(("kind", "edited".into())); out.extend(file(it)); }
+            What::Ran { command, end, files, .. } => {
+                let (name, code) = match end {
+                    End::Running => ("running", None),
+                    End::Good => ("good", None),
+                    End::Failed(code) => ("failed", *code),
+                    End::Stopped => ("stopped", None),
+                };
+                out.extend(vec![("kind", "ran".into()), ("command", command.into()), ("end", name.into()),
+                    ("code", code.map_or(Value::Null, |it| i64::from(it).into())),
+                    ("files", Value::Array(files.iter().map(|it| object(file(it))).collect()))]);
+            }
+        }
+        object(out)
+    };
+    Value::object([
+        ("said", it.said.as_ref().map_or(Value::Null, |it| Value::object([("text", (&it.text).into()), ("at", it.at.into())]))),
+        ("done", Value::Array(it.done.iter().map(done).collect())), ("more", (it.more as u64).into()),
+        ("asks", it.asks.as_ref().map_or(Value::Null, |it| it.into())),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_tells_what_the_person_said_and_what_was_done() {
+        let line = |minute: u32, payload: &str| format!("{{\"timestamp\":\"2026-12-23T10:{minute:02}:00.000Z\",\"ordinal\":1,\"type\":\"event_msg\",\"payload\":{{{payload}}}}}");
+        let item = |minute: u32, item: &str| line(minute, &format!("\"type\":\"item_completed\",\"thread_id\":\"x\",\"turn_id\":\"t\",\"item\":{{{item}}}"));
+        let begun = |minute: u32, by: &str| line(minute, &format!("\"type\":\"task_started\",\"turn_attribution\":{{\"turn_trigger\":\"{by}\"}},\"turn_id\":\"t\""));
+        let said = |minute: u32, text: &str| item(minute, &format!("\"type\":\"UserMessage\",\"id\":\"u\",\"content\":[{{\"type\":\"text\",\"text\":\"{text}\",\"text_elements\":[]}}]"));
+        let ran = |minute: u32, command: &str, source: &str, end: &str| item(minute, &format!("\"type\":\"CommandExecution\",\"id\":\"c\",\"command\":{command},\"cwd\":\"/a\",\
+            \"source\":\"{source}\",{end},\"aggregated_output\":\"x\""));
+        let good = "\"status\":\"completed\",\"exit_code\":0";
+        let all = [
+            begun(1, "user"), said(1, "먼저"), ran(2, "[\"/bin/zsh\",\"-lc\",\"make old\"]", "agent", good),
+            begun(3, "user"), said(3, "고쳐 줘"), ran(4, "[\"/bin/zsh\",\"-lc\",\"git status | head\"]", "agent", good),
+            ran(5, "[\"/bin/zsh\",\"-lc\",\"make test\"]", "unified_exec_startup", "\"status\":\"failed\",\"exit_code\":2"),
+            ran(5, "[\"rm\",\"-r\",\"/\"]", "agent", "\"status\":\"declined\""), ran(5, "[\"make\",\"mine\"]", "user_shell", good),
+            item(6, "\"type\":\"FileChange\",\"id\":\"f\",\"changes\":{\"/a/b.rs\":{\"type\":\"update\",\"unified_diff\":\"--- a\\n+++ b\\n@@ -1 +1,2 @@\\n-x\\n+y\\n+z\\n\",\"move_path\":null}},\"status\":\"completed\""),
+            begun(7, "automation_heartbeat_scheduled"), said(7, "깨어나"), ran(8, "[\"touch\",\"a b\"]", "agent", good),
+            line(9, "\"type\":\"task_complete\",\"turn_id\":\"t\",\"last_agent_message\":\"## 결과\\n\\n**고쳤습니다.** `b.rs`입니다.\""),
+            line(9, "\"type\":\"turn_aborted\",\"turn_id\":\"t\""),
+        ];
+        let end = all.len() - 1;
+        let read = |upto: usize| {
+            let mut seen = Seen::default();
+            for line in all[..upto].iter().rev() { if seen.is_over { break; } seen.take_codex(line.as_bytes()); }
+            seen.finish("done", "")
+        };
+        let it = read(end);
+        assert_eq!(it.answer.as_deref(), Some("고쳤습니다. b.rs입니다."));
+        // Broken off, or not at its end yet.
+        assert!(read(all.len()).answer.is_none() && read(end - 1).answer.is_none());
+        assert!(it.said.as_ref().is_some_and(|it| it.text == "고쳐 줘" && Some(it.at) == record::time(b"2026-12-23T10:03:00Z")) && it.more == 0, "{it:?}");
+        assert_eq!(it.done.iter().map(|it| match &it.what {
+            What::Ran { command, end, .. } => format!("{command} {end:?}"),
+            What::Edited(it) => format!("{} {:?} {}", it.path, it.lines, it.is_new),
+        }).collect::<Vec<String>>().join(", "), "make test Failed(Some(2)), /a/b.rs Some((2, 1)) false, touch 'a b' Good");
+        assert!(read(3).said.is_some_and(|it| it.text == "먼저") && read(3).done.len() == 1);
+        // Who began the turn isn't known, so nobody has said it.
+        let mut seen = Seen::default();
+        for line in [said(1, "글"), begun(1, "user").replace("turn_trigger", "other")] { seen.take_codex(line.as_bytes()); }
+        assert!(!seen.is_over && seen.said.is_none());
+        for line in all.iter() { for end in (0..line.len()).filter(|it| line.is_char_boundary(*it)) { Seen::default().take_codex(line[..end].as_bytes()); } }
+    }
+
+    fn at(minute: u64) -> String { format!("\"timestamp\":\"2023-11-14T01:{minute:02}:00.000Z\"") }
+    const FIRST: u64 = 1_699_923_600_000;
+    fn json(text: &str) -> String { Value::from(text).to_string() }
+    /// A row of the person's, or of somebody else's with other `marks`.
+    fn asked(minute: u64, text: &str, marks: &str) -> String {
+        format!("{{\"parentUuid\":null,\"isSidechain\":false,\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":{}}},{},{marks}}}\n", json(text), at(minute))
+    }
+    const TYPED: &str = "\"origin\":{\"kind\":\"human\"},\"promptSource\":\"typed\"";
+    fn typed(minute: u64, text: &str) -> String { asked(minute, text, TYPED) }
+    fn call(minute: u64, id: &str, tool: &str, input: &str) -> String {
+        format!("{{\"message\":{{\"id\":\"m{id}\",\"content\":[{{\"type\":\"tool_use\",\"id\":\"{id}\",\"name\":\"{tool}\",\"input\":{input}}}]}},\"type\":\"assistant\",{}}}\n", at(minute))
+    }
+    fn gave(id: &str, error: Option<&str>, result: &str) -> String {
+        format!("{{\"type\":\"user\",\"message\":{{\"content\":[{{\"tool_use_id\":\"{id}\",\"type\":\"tool_result\",\"content\":{},\"is_error\":{}}}]}},{},\"toolUseResult\":{result}}}\n",
+            json(error.unwrap_or("fine")), error.is_some(), at(9))
+    }
+    fn run(id: &str, command: &str) -> String { call(5, id, "Bash", &format!("{{\"command\":{}}}", json(command))) }
+    fn good(id: &str, command: &str) -> String { run(id, command) + &gave(id, None, "{\"stdout\":\"\"}") }
+    fn edit(id: &str, path: &str) -> String {
+        call(6, id, "Edit", &format!("{{\"file_path\":\"{path}\"}}"))
+            + &gave(id, None, "{\"filePath\":\"x\",\"structuredPatch\":[{\"oldStart\":1,\"lines\":[\" a\",\"-b\",\"+c\",\"+\\\"d\"]}]}")
+    }
+    /// One word for each thing done.
+    fn short(it: &Back) -> String {
+        it.done.iter().map(|it| match &it.what {
+            What::Edited(it) => format!("{}{:?}{}", it.path, it.lines.unwrap_or((99, 99)), if it.is_new { "!" } else { "" }),
+            What::Ran { command, end, files, .. } => format!("{command}={end:?}{}", if files.is_empty() { String::new() } else { format!("/{}", files.len()) }),
+        }).collect::<Vec<_>>().join(" | ")
+    }
+    fn said(record: &str) -> String { of(record, "working", "").said.map(|it| it.text.clone()).unwrap_or_default() }
+
+    #[test]
+    fn it_is_due_after_five_minutes() {
+        assert!(is_due(Some(0), AWAY) && !is_due(Some(1), AWAY) && !is_due(None, AWAY) && !is_due(Some(9), 1));
+    }
+
+    #[test]
+    fn the_last_words_are_the_persons() {
+        let own = typed(1, "첫 말") + &typed(2, "두 번째\n  말");
+        let it = of(&own, "working", "");
+        assert!(it.said == Some(Said { text: "두 번째 말".to_owned(), at: FIRST + 120_000 }));
+        let letter = "[battle mail] 1 letter. This was not typed by your user, but sent.\n--- 0123abcd letter 3 ---\nhello";
+        for other in [
+            asked(3, "a hook's", "\"isMeta\":true"),
+            asked(3, "a hook's", &format!("\"isMeta\":true,{TYPED}")),
+            asked(3, "Summary", "\"isCompactSummary\":true,\"isVisibleInTranscriptOnly\":true"),
+            asked(3, "a peer's", "\"origin\":{\"kind\":\"peer\"},\"promptSource\":\"system\""),
+            asked(3, "a script's", "\"promptSource\":\"sdk\""),
+            asked(3, "nobody knows whose", "\"origin\":null"),
+            asked(3, "a skill's", &format!("\"sourceToolUseID\":\"t\",{TYPED}")),
+            typed(3, "to an agent").replace("\"isSidechain\":false", "\"isSidechain\":true"),
+            typed(3, letter), typed(3, pace::GO_ON[0]), typed(3, pace::GO_ON[1]), typed(3, "<command-name>/clear</command-name>"), typed(3, "<bash-input>ls</bash-input>"),
+            typed(3, "<local-command-stdout></local-command-stdout>"), typed(3, "/compact keep it"), typed(3, "[Request interrupted by user]"),
+            gave("t", None, "{\"stdout\":\"\"}"), "{\"type\":\"last-prompt\",\"lastPrompt\":\"x\"}\n".to_owned(), "half a li".to_owned(),
+        ] { assert_eq!(said(&(own.clone() + &other)), "두 번째 말", "{other}"); }
+        for more in ["/tmp/a.png 봐 줘", "<div>는 왜?", "what is [battle mail] ?"] { assert_eq!(said(&(own.clone() + &typed(3, more))), more); }
+        assert_eq!(said(&(own.clone() + &asked(3, "older", "\"promptSource\":\"typed\""))), "older");
+        assert!(said(&typed(3, &"가".repeat(500))).chars().count() == LONGEST + 1);
+        // Words that can't be read don't give way to earlier ones.
+        assert_eq!(said(&(own.clone() + &typed(3, "XX").replace("XX", "\\ud800"))), "");
+        let parts = typed(3, "XX").replace("\"XX\"", "[{\"type\":\"image\",\"source\":{}},{\"type\":\"text\",\"text\":\"그림\"}]");
+        assert_eq!(said(&(own + &parts)), "그림");
+    }
+
+    #[test]
+    fn what_was_typed_meanwhile_counts() {
+        let queued = |origin: &str, mode: &str| format!("{{\"attachment\":{{\"type\":\"queued_command\",\"prompt\":\"그것도\",\"commandMode\":\"{mode}\",\"origin\":{{\"kind\":\"{origin}\"}}}},\"type\":\"attachment\",{}}}\n", at(4));
+        assert_eq!(said(&(typed(1, "이것") + &queued("human", "prompt"))), "그것도");
+        assert_eq!(said(&(typed(1, "이것") + &queued("peer", "prompt") + &queued("task-notification", "task-notification"))), "이것");
+    }
+
+    #[test]
+    fn the_last_three_things_are_told() {
+        let record = good("a", "make old") + &typed(1, "해 줘") + &edit("b", "/a") + &edit("c", "/a") + &call(6, "r", "Read", "{\"file_path\":\"/a\"}")
+            + &gave("r", None, "{\"type\":\"text\"}") + &good("d", "git status | head -3") + &edit("e", "/a") + &good("f", "cd /x && make  test") + &edit("g", "/b")
+            + &call(7, "h", "Write", "{\"file_path\":\"/n\"}") + &gave("h", None, "{\"type\":\"create\",\"content\":\"1\\n2\\\\n\\n3\",\"structuredPatch\":[]}");
+        let it = of(&record, "done", "");
+        assert_eq!((short(&it).as_str(), it.more), ("make test=Good | /b(2, 1) | /n(3, 0)!", 1));
+        assert!(it.done[2].at == FIRST + 420_000 && it.asks.is_none());
+        assert_eq!(short(&of(&(typed(1, "x") + &edit("b", "/a") + &edit("c", "/a") + &good("d", "ls") + &edit("e", "/a")), "", "")), "/a(6, 3)");
+        // Too far back to know the words.
+        let it = of(&edit("b", "/a"), "", "");
+        assert!(it.said.is_none() && it.done.len() == 1 && !it.is_empty() && of("", "", "").is_empty());
+    }
+
+    #[test]
+    fn a_command_ends_as_the_record_says() {
+        let end = |rest: &str, state: &str| short(&of(&(typed(1, "x") + rest), state, ""));
+        let make = || run("a", "make");
+        assert_eq!(end(&(make() + &gave("a", Some("Exit code 137\nkilled"), "\"Error\"")), "done"), "make=Failed(Some(137))");
+        assert_eq!(end(&(make() + &gave("a", None, "{\"stdout\":\"\",\"hiddenRunFailure\":\"tests\"}")), "done"), "make=Failed(None)");
+        // Refused, or an edit that didn't fit.
+        assert_eq!(end(&(make() + &gave("a", Some("The user doesn't want to proceed"), "\"x\"")), "done"), "");
+        assert_eq!(end(&(call(5, "a", "Edit", "{\"file_path\":\"/a\"}") + &gave("a", Some("<tool_use_error>"), "\"x\"")), "done"), "");
+        // Without an answer it runs, unless it is the one that is asked about, or something came after.
+        assert_eq!(end(&make(), "working"), "make=Running");
+        assert_eq!(end(&make(), "blocked") + &end(&(make() + &asked(6, "x", "\"isMeta\":true")), "working") + &end(&(make() + &good("b", "ls")), "working"), "");
+        // In the background.
+        let behind = make() + &gave("a", None, "{\"backgroundTaskId\":\"b1\"}");
+        let notice = |status: &str, words: &str| asked(8, &format!("<task-notification>\n<task-id>b1</task-id>\n<tool-use-id>a</tool-use-id>\n<status>{status}</status>\n<summary>Background command \"exit code 9\" {words}</summary>\n</task-notification>"),
+            "\"origin\":{\"kind\":\"task-notification\"}");
+        assert_eq!(end(&behind, "done") + &end(&behind, "exited"), "make=Running");
+        assert_eq!(end(&(behind.clone() + &notice("completed", "completed (exit code 0)")), "done"), "make=Good");
+        assert_eq!(end(&(behind.clone() + &notice("failed", "failed with exit code 2")), "done"), "make=Failed(Some(2))");
+        assert_eq!(end(&(behind.clone() + &notice("stopped", "was stopped")), "done"), "make=Stopped");
+        let waits = format!("{{\"type\":\"queue-operation\",\"operation\":\"enqueue\",{},\"content\":{}}}\n", at(8),
+            json("<task-notification><tool-use-id>a</tool-use-id><status>completed</status><summary>x (exit code 0)</summary></task-notification>"));
+        assert_eq!(end(&(behind + &waits), "done"), "make=Good");
+    }
+
+    #[test]
+    fn files_that_a_command_changed_are_named() {
+        let diff = |more: &str| run("a", "cat a") + &gave("a", None, &format!("{{\"stdout\":\"\",\"bashEditDiff\":{{\"files\":[{{\"filePath\":\"/a\",\"hunks\":[{{\"lines\":[\"+a\"]}}],\"created\":true}}],\"moreFiles\":0{more}}}}}"));
+        let it = of(&diff(""), "", "");
+        assert!(matches!(&it.done[0].what, What::Ran { files, .. } if files[0] == File { path: "/a".to_owned(), lines: Some((1, 0)), is_new: true }));
+        assert!(of(&diff(",\"shared\":true"), "", "").done.is_empty());
+    }
+
+    #[test]
+    fn only_a_blocked_session_asks() {
+        let record = typed(1, "x");
+        assert_eq!(of(&record, "blocked", "지워도\n될까요?").asks.as_deref(), Some("지워도 될까요?"));
+        assert!(of(&record, "blocked", "").asks.is_none() && of(&record, "working", "Editing").asks.is_none());
+    }
+
+    #[test]
+    fn back_says_one_thing_by_how_the_session_is() {
+        let long = "cd /a && python3 -I - <<'E'\nimport os\nprint('x')\nE";
+        let run = |id: &str, about: &str| call(5, id, "Bash", &format!("{{\"command\":{}{about}}}", json(long)));
+        let now = |rest: &str, state: &str| match of(&(typed(1, "x") + rest), state, "?").now.clone() { Some(Now::Does(it)) => it.clone(), Some(Now::Edits(it)) => format!("edits {it}"), None => String::new() };
+        let told = run("a", ",\"description\":\"Count the\\n files\"");
+        assert_eq!(now(&told, "working"), "Count the files");
+        assert_eq!(now(&told, "blocked") + &now(&told, "done") + &now(&told, "exited"), "");
+        // A command never stands for itself.
+        assert_eq!(now(&run("a", ""), "working") + &now(&run("a", ",\"description\":\"\""), "working"), "");
+        assert_eq!(now(&call(6, "e", "Edit", "{\"file_path\":\"/a/b/한 글.rt\"}"), "working"), "edits 한 글.rt");
+        // Only what it is at: neither an earlier step nor what was before a notice.
+        assert_eq!(now(&(told.clone() + &gave("a", None, "{}") + &call(6, "r", "Read", "{\"file_path\":\"/a\"}")), "working"), "");
+        assert_eq!(now(&(told.clone() + &gave("a", None, "{}") + &asked(8, "<task-notification></task-notification>", "\"origin\":{\"kind\":\"task-notification\"}")), "working"), "");
+        // Of two calls at once the one that still runs.
+        let both = told.clone() + &call(5, "b", "Edit", "{\"file_path\":\"/b\"}").replace("\"mb\"", "\"ma\"");
+        assert_eq!(now(&both, "working"), "edits b");
+        assert_eq!(now(&(both + &gave("b", None, "{}")), "working"), "Count the files");
+        let says = |record: &str| match &of(record, "done", "").done[0].what { What::Ran { says: Says::For(it), .. } => format!("for {it}"), What::Ran { says: Says::Program(it), .. } => it.clone(), _ => String::new() };
+        assert_eq!(says(&(told + &gave("a", None, "{}"))) + "|" + &says(&(run("a", "") + &gave("a", None, "{}"))), "for Count the files|python3");
+    }
+
+    #[test]
+    fn looking_is_no_deed() {
+        for it in ["ls -la", "cd /a && git -C /b --no-pager log -3 | head", "grep -rn 'a > b; rm x' src 2>/dev/null", "sed -n 1,5p a", "A=1 cat a 2>&1 | wc -l",
+            "for f in a b; do echo $f; cat \"$f\"; done", "find . -name '*.rt' | xargs -n 1 grep x", "# why\ngit diff --stat", "git branch --show-current",
+            "gh pr view 3", "cat $(git ls-files)", "[ -f a ] && echo yes >&2"] { assert!(only_looks(it), "{it}"); }
+        for it in ["make", "ls; rm a", "sed -i '' s/a/b/ a", "echo a > b", "echo a >> b", "cat > a <<'E'\nx\nE", "python3 -c 'print(1)'", "find . -delete", "git commit -m x",
+            "git branch new", "echo \"$(rm a)\"", "ls | tee a", "echo 'half", "find . | xargs rm", "ls & ./run", "cat a &> b", "git stash", "curl x"] { assert!(!only_looks(it), "{it}"); }
+    }
+
+    #[test]
+    fn secrets_are_hidden() {
+        // Put together here, so that no scan takes them for real ones.
+        let long = "aB3".repeat(12);
+        let key = format!("sk-{}", "ab1-".repeat(6));
+        for (from, to) in [
+            (format!("API_KEY={long} make"), "API_KEY=••• make"), (format!("export DB_PASS='a b' x"), "export DB_PASS='•••' x"),
+            (format!("curl -H 'Authorization: Bearer {long}' u"), "curl -H 'Authorization: Bearer •••' u"),
+            (format!("curl -H \"X-Api-Key: {key}\" u"), "curl -H \"X-Api-Key: •••\" u"),
+            (format!("x --token abc --password=d e"), "x --token ••• --password=••• e"),
+            (format!("x '{{\"password\": \"hunter22\", \"a\": 1}}'"), "x '{\"password\": \"•••\", \"a\": 1}'"),
+            (format!("git clone https://me:pw@h.example/a"), "git clone https://me:•••@h.example/a"), (format!("curl -u me:pw u"), "curl -u me:••• u"),
+            (format!("echo {key} {long}"), "echo ••• •••"),
+            // Nothing to hide.
+            (format!("make TOKEN=$TOKEN --max-tokens 100 src/token.rs a:b"), "make TOKEN=$TOKEN --max-tokens 100 src/token.rs a:b"),
+            (format!("ssh -p 22 a@b 한글"), "ssh -p 22 a@b 한글"),
+        ] { assert_eq!(hide(&from), to); }
+        assert_eq!(shown(&format!("cd /a/b && x --secret {long}\n y")), "x --secret ••• y");
+        assert_eq!([shown("cd \"/a b\"\nmake"), shown("cd /a; make"), shown("cd /a || exit; make"), shown("cd '/a;b' && make")].join("|"),
+            "make|make|cd /a || exit; make|cd '/a;b' && make");
+        assert!(shown(&"x ".repeat(500)).chars().count() == COMMAND + 1);
+    }
+
+    #[test]
+    fn a_damaged_record() {
+        let whole = typed(1, "해 줘") + &good("a", "cd /x && curl -u a:b https://c:d@e -H \"Authorization: Bearer abcdefgh\" TOKEN=1 | head")
+            + &edit("b", "/a") + &call(6, "c", "Bash", "{}");
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 20) as usize % below
+        };
+        for _ in 0..3_000 {
+            let mut all: Vec<char> = whole.chars().collect();
+            for _ in 0..1 + next(6) {
+                let at = next(all.len());
+                match next(3) {
+                    0 => all[at] = *['"', '\\', '{', '}', '[', ']', ':', '=', '$', '\n', '\0', '가', '-', '>'].iter().nth(next(14)).unwrap(),
+                    1 if all.len() > 1 => { all.remove(at); }
+                    _ => { let one = all[next(all.len())]; all.insert(at, one); }
+                }
+            }
+            let text: String = all.iter().collect();
+            tell(&of(&text, "blocked", "?"), FIRST);
+            only_looks(&text);
+            hide(&text);
+            plain::called(&text);
+            plain::opening(&text, LONGEST);
+        }
+    }
+
+    #[test]
+    fn only_a_session_whose_hooks_name_a_record_has_one() {
+        let home = tarae::home::dir().unwrap().to_str().unwrap().to_owned();
+        std::fs::create_dir_all(format!("{home}/sessions/back1").as_str()).unwrap();
+        let path = format!("{home}/one.jsonl");
+        std::fs::write(&path, typed(1, "말")).unwrap();
+        let session = |program: &str| Value::object([("id", "back1".into()), ("argv", Value::Array(vec![program.into()])),
+            ("status", Value::object([("state", "blocked".into()), ("message", "?".into())]))]);
+        assert!(read(&session("/bin/claude")).is_none());
+        let names = |name: &str, path: &str| std::fs::write(format!("{home}/sessions/back1/battle.json").as_str(),
+            Value::object([("conversation", name.into()), ("transcript", path.into()), ("is_over", true.into()), ("said", "| a |\n|---|\n\n**됐습니다.**".into())]).to_string()).unwrap();
+        names("two", &path);
+        assert!(read(&session("claude")).is_none());
+        names("two", &format!("{home}/two.jsonl"));
+        assert!(read(&session("claude")).is_none());
+        names("one", &path);
+        let it = read(&session("/bin/claude")).unwrap();
+        assert!(it.said.is_some() && it.asks.as_deref() == Some("?") && it.answer.is_none() && read(&session("cat")).is_none());
+        let done = Value::object([("id", "back1".into()), ("argv", Value::Array(vec!["claude".into()])), ("status", Value::object([("state", "done".into())]))]);
+        assert_eq!(read(&done).unwrap().answer.as_deref(), Some("됐습니다."));
+        assert!(tell(&it, FIRST + 3_660_000).starts_with("you said (1 h ago): 말\n") && to_json(&it).to_string().contains("\"asks\":\"?\""));
+    }
+}

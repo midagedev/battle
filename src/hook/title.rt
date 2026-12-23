@@ -1,0 +1,171 @@
+//! One name for the session here and for the conversation in Claude Code. See `docs/TALK.md`.
+//!
+//! Its hooks say the name that a person gave the conversation, never one it made up, and can give it another. So the two are
+//! compared whenever a hook runs: whichever has changed since they were last alike goes to the other side.
+
+use super::{place, string};
+use crate::{brief, instant, meta};
+use std::fs;
+use tarae::client::Client;
+use tarae::json::{self, Value};
+
+/// As long as `battle start --label` lets a name be.
+const LONGEST: usize = 40;
+
+/// What is known from the last time, in tarae's folder of the session.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+struct Kept {
+    conversation: String,
+    /// The last name that both had, or were given.
+    name: String,
+    /// What Claude Code called it when it was given that name. Until it has taken it, this is no new name.
+    before: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+enum Step { Nothing, Take, Give }
+
+/// What to do, and what to keep after it. Both names are clean. `is_default` is whether Claude Code's is only what battle started
+/// it with, and `can_give` whether it would listen now.
+fn agree(kept: Option<&Kept>, conversation: &str, ours: &str, theirs: &str, is_default: bool, can_give: bool) -> (Step, Kept) {
+    let old = kept.cloned().unwrap_or_default();
+    let is_new = old.conversation != conversation;
+    let now = |name: &str, before: &str| Kept { conversation: conversation.to_owned(), name: name.to_owned(), before: before.to_owned() };
+    if ours == theirs { return (Step::Nothing, now(ours, "")); }
+    let has_changed = !theirs.is_empty() && theirs != old.name && if is_new { !is_default } else { theirs != old.before };
+    // The first time there is no telling which is newer, and the one here is what the person sees in the list.
+    if has_changed && (kept.is_some() || ours.is_empty()) { return (Step::Take, now(theirs, "")); }
+    if !ours.is_empty() && (is_new || ours != old.name) {
+        return if can_give { (Step::Give, now(ours, theirs)) } else { (Step::Nothing, old) };
+    }
+    (Step::Nothing, if is_new { now(if ours.is_empty() { theirs } else { ours }, "") } else { old })
+}
+
+fn read(session: &str) -> Option<Kept> {
+    let it = json::parse(&fs::read_to_string(place(session, "title.json")?).ok()?).ok()?;
+    Some(Kept { conversation: string(&it, "conversation"), name: string(&it, "name"), before: string(&it, "before") })
+}
+
+fn write(session: &str, it: &Kept) -> Option<()> {
+    super::write(session, "title.json", &Value::object([
+        ("conversation", (&it.conversation).into()), ("name", (&it.name).into()), ("before", (&it.before).into()),
+    ]))
+}
+
+/// Asks the daemon that runs. A hook starts none.
+fn ask(method: &str, params: Value) -> Option<Value> { Client::connect_existing().ok()?.call(method, params).ok()?.ok() }
+
+/// Whether battle itself has called the conversation that, for want of a name: by its folder. See `agent::prepare_in`.
+fn is_default(session: &str, title: &str) -> bool {
+    let Some(it) = ask("get", Value::object([("session", session.into())])) else { return true };
+    let clean = |text: &str| brief::one_line(text, LONGEST);
+    clean(string(&it, "cwd").trim_end_matches('/').rsplit('/').next().unwrap_or("")) == title
+        || it.get("argv").and_then(Value::as_array).into_iter().flatten()
+            .any(|it| it.as_str().and_then(|it| it.strip_prefix("--name=")).is_some_and(|it| clean(it) == title))
+}
+
+/// Makes the two names one. Gives the name that Claude Code is to take, if it is to take one.
+pub fn settle(session: &str, input: &Value) -> Option<String> {
+    let conversation = string(input, "session_id");
+    if conversation.is_empty() { return None; }
+    // The file is what tarae itself goes by, and there is none without a name.
+    let label = match fs::read_to_string(place(session, "label")?) {
+        Ok(it) => it,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return None,
+    };
+    let is_instant = |label: &str| instant::is_one(&Value::object([("label", label.into())]));
+    // Those two keep their names: by its name one is told apart, and the lead is called so everywhere.
+    if is_instant(&label) || meta::id().as_deref() == Some(session) { return None; }
+    let (ours, theirs) = (brief::one_line(&label, LONGEST), brief::one_line(&string(input, "session_title"), LONGEST));
+    if is_instant(&theirs) { return None; }
+    let kept = read(session);
+    let is_default = !theirs.is_empty() && kept.as_ref().is_none_or(|it| it.conversation != conversation) && is_default(session, &theirs);
+    // After these two it doesn't take a name. The next prompt gives it.
+    let can_give = !matches!(string(input, "source").as_str(), "clear" | "compact");
+    let (step, now) = agree(kept.as_ref(), &conversation, &ours, &theirs, is_default, can_give);
+    if step == Step::Take { ask("label", Value::object([("session", session.into()), ("label", theirs.as_str().into())]))?; }
+    if kept.as_ref() != Some(&now) && now != Kept::default() { write(session, &now)?; }
+    (step == Step::Give).then_some(ours)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both sides as they go on: what each is called, and what is kept.
+    #[derive(Drop)]
+    struct Two { ours: String, theirs: String, kept: Option<Kept>, talk: String }
+
+    impl Two {
+        fn new(ours: &str, theirs: &str) -> Two { Two { ours: ours.to_owned(), theirs: theirs.to_owned(), kept: None, talk: "a".to_owned() } }
+        /// A hook in the folder `battle`.
+        fn hook(&mut self, can_give: bool) -> Step {
+            let (step, now) = agree(self.kept.as_ref(), &self.talk, &self.ours, &self.theirs, self.theirs == "battle", can_give);
+            match step { Step::Take => self.ours = self.theirs.clone(), Step::Give => self.theirs = self.ours.clone(), Step::Nothing => {} }
+            self.kept = Some(now);
+            step
+        }
+        fn is(&self, name: &str) -> bool { self.ours == name && self.theirs == name }
+    }
+
+    #[test]
+    fn a_new_name_goes_to_the_other_side_once() {
+        let mut it = Two::new("하나", "battle");
+        assert!(it.hook(true) == Step::Give && it.is("하나") && it.hook(true) == Step::Nothing);
+        it.theirs = "둘".to_owned();
+        assert!(it.hook(true) == Step::Take && it.is("둘") && it.hook(true) == Step::Nothing);
+        it.ours = "셋".to_owned();
+        assert!(it.hook(true) == Step::Give && it.is("셋") && it.hook(true) == Step::Nothing);
+        // Back to one that it had before.
+        it.theirs = "둘".to_owned();
+        assert!(it.hook(true) == Step::Take && it.is("둘"));
+        (it.ours, it.theirs) = ("넷".to_owned(), "다섯".to_owned());
+        assert!(it.hook(true) == Step::Take && it.is("다섯") && it.hook(true) == Step::Nothing);
+    }
+
+    #[test]
+    fn no_name_and_a_default_one_go_nowhere() {
+        let mut it = Two::new("", "battle");
+        assert!(it.hook(true) == Step::Nothing && it.hook(true) == Step::Nothing && it.ours.is_empty());
+        it.theirs = "이름".to_owned();
+        assert!(it.hook(true) == Step::Take && it.is("이름"));
+        it.theirs.clear();
+        assert!(it.hook(true) == Step::Nothing && it.ours == "이름");
+        let mut it = Two::new("", "");
+        assert!(it.hook(true) == Step::Nothing && it.hook(true) == Step::Nothing);
+        assert!(Two::new("", "이름").hook(true) == Step::Take);
+    }
+
+    #[test]
+    fn a_name_that_was_not_taken_does_not_come_back_as_a_new_one() {
+        let mut it = Two::new("하나", "옛것");
+        assert!(it.hook(true) == Step::Give);
+        for _ in 0..3 {
+            it.theirs = "옛것".to_owned();
+            assert!(it.hook(true) == Step::Nothing && it.ours == "하나");
+        }
+    }
+
+    #[test]
+    fn another_conversation_in_the_same_session() {
+        // `/clear`: a name can't be given at once, and is at the next prompt.
+        let mut it = Two::new("하나", "하나");
+        it.hook(true);
+        (it.talk, it.theirs) = ("b".to_owned(), String::new());
+        assert!(it.hook(false) == Step::Nothing && it.hook(true) == Step::Give && it.is("하나"));
+        // `/resume` of one with a name of its own, and of one that has only battle's.
+        (it.talk, it.theirs) = ("c".to_owned(), "다른 일".to_owned());
+        assert!(it.hook(true) == Step::Take && it.is("다른 일"));
+        (it.talk, it.theirs) = ("d".to_owned(), "battle".to_owned());
+        assert!(it.hook(true) == Step::Give && it.is("다른 일"));
+    }
+
+    #[test]
+    fn a_clean_name_stays_as_it_is() {
+        for name in ["  한글\n이름\t\u{7} ", &"긴 이름 ".repeat(20), &"가".repeat(41), &format!("{} b", "a".repeat(39))] {
+            let once = brief::one_line(name, LONGEST);
+            assert!(!once.is_empty() && brief::one_line(&once, LONGEST) == once, "{once}");
+        }
+    }
+}

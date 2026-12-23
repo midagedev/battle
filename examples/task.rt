@@ -1,0 +1,343 @@
+//! The list of work between two made-up agents of different accounts, and the window for it, with a real daemon:
+//! `tools/drive.sh task OUT`. Pictures go to OUT/tasks-*.png, in both languages.
+#![dialect(Rust)]
+use battle::drive::{self, Driver};
+use battle::list::Session;
+use battle::mac::objc::*;
+use battle::start::Request;
+use battle::talk::Party;
+use battle::task::{self, Act, New, State, Task};
+use battle::{account, daemon, launch, talk, task_window, words};
+use std::fs;
+use std::os::darwin::process::Command;
+use std::process::ExitCode;
+use std::time::Instant;
+use tarae::client::Client;
+use tarae::json::Value;
+
+/// Takes pastes, notes each that is followed by Enter, and runs what it is told to, as an agent's tool would.
+const AGENT: &str = r#"
+import os, sys, tty, select, subprocess
+cli, folder = sys.argv[1], sys.argv[2]
+me = os.environ["TARAE_SESSION"]
+tty.setraw(0)
+os.write(1, b"\x1b[?2004h> ")
+subprocess.run([cli, "report", "idle"], stdout=subprocess.DEVNULL)
+line, got = b"", 0
+def put(name, data):
+    with open(f"{folder}/new-{me}", "wb") as f: f.write(data)
+    os.rename(f"{folder}/new-{me}", f"{folder}/{name}-{me}")
+while True:
+    order = f"{folder}/do-{me}"
+    if os.path.exists(order):
+        os.rename(order, order + ".sh")
+        out = subprocess.run(["/bin/sh", order + ".sh"], stdin=subprocess.DEVNULL, capture_output=True)
+        put("out", b"%d\n" % out.returncode + out.stdout + out.stderr)
+    if not select.select([0], [], [], 0.03)[0]: continue
+    line += os.read(0, 65536)
+    while b"\r" in line and not (b"\x1b[200~" in line and b"\x1b[201~" not in line):
+        end = line.find(b"\r", line.find(b"\x1b[201~") + 1)
+        if end < 0: break
+        got += 1
+        put(f"got{got}", line[:end].replace(b"\x1b[200~", b"").replace(b"\x1b[201~", b""))
+        line = line[end + 1:]
+        os.write(1, b"\r\n> ")
+"#;
+
+fn main() -> ExitCode {
+    // The commands are this same file, as they are in the app.
+    let words: Vec<String> = std::env::args_os().skip(1).map(|it| it.to_string_lossy().into_owned()).collect();
+    if words.first().is_some_and(|word| word == "task") { return task::main(&words[1..]); }
+    if words.first().is_some_and(|word| word == "report") { return tarae::cli::main(words); }
+    if let Some(code) = talk::main(&words) { return code; }
+    drive::main(body)
+}
+
+fn read(path: &str) -> Option<String> { fs::read_to_string(path).ok() }
+
+fn find(number: u64) -> Option<Task> { task::all().ok()?.into_iter().find(|it| it.number == number) }
+fn is(number: u64, state: State) -> bool { find(number).is_some_and(|it| it.state == state) }
+fn last() -> u64 { task::all().unwrap_or_default().iter().map(|it| it.number).max().unwrap_or(0) }
+
+#[derive(Drop)]
+struct Stage { on: Driver, cli: String, folder: String, out: String, good: bool, began: Instant }
+
+impl Stage {
+    fn check(&mut self, what: &str, so: bool) {
+        println!("{} {:5.1}s {what}", if so { "ok    " } else { "FAILED" }, self.began.elapsed().as_secs_f64());
+        if !so { println!("       {}", texts().join(" | ")); }
+        self.good &= so;
+    }
+    fn until(&self, done: impl Fn() -> bool + Drop) -> bool { self.on.until(6.0, done) }
+
+    fn words(&self) -> Vec<String> {
+        ["/usr/bin/python3", "-I", &format!("{}/agent.py", self.folder), &self.cli, &self.folder].iter().map(|it| (*it).to_owned()).collect()
+    }
+    fn agent(&self, label: &str, account: Option<&str>) -> String {
+        let id = launch::session(&Request {
+            argv: self.words(), cwd: self.folder.clone(), label: Some(label.to_owned()), account: account.map(|it| it.to_owned()), branch: None, full_access: None,
+        }).expect("a session");
+        self.until(|| daemon::list().is_ok_and(|all| all.iter().any(|it| it.id == id && it.state == "idle")));
+        id
+    }
+
+    /// What a session was sent the `n`th time.
+    fn got(&self, session: &str, n: usize) -> String {
+        let path = format!("{}/got{n}-{session}", self.folder);
+        self.until(|| read(&path).is_some());
+        read(&path).unwrap_or_default()
+    }
+    fn is_quiet(&self, session: &str, n: usize) -> bool {
+        self.on.wait(0.7);
+        read(&format!("{}/got{n}-{session}", self.folder)).is_none()
+    }
+
+    /// Has the session's program run `battle task …`: its exit code, and all that it said.
+    fn run(&self, session: &str, command: &str) -> (bool, String) {
+        let (order, out) = (format!("{}/do-{session}", self.folder), format!("{}/out-{session}", self.folder));
+        let _ = fs::remove_file(out.as_str());
+        fs::write(format!("{order}.new").as_str(), format!("B='{}'; $B task {command}\n", self.cli).as_str()).expect("a file");
+        fs::rename(format!("{order}.new").as_str(), order.as_str()).expect("a file");
+        self.until(|| read(&out).is_some());
+        let said = read(&out).unwrap_or_default();
+        let (code, said) = said.split_once('\n').unwrap_or(("", ""));
+        (code == "0", said.trim_end().to_owned())
+    }
+    fn outside(&self, words: &[&str]) -> (bool, String) {
+        let mut all = vec!["-u", "TARAE_SESSION", self.cli.as_str(), "task"];
+        all.extend(words.iter().copied());
+        let out = Command::new("/usr/bin/env").args(&all).output().expect("battle");
+        (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)).trim_end().to_owned())
+    }
+    fn kill_daemon(&self) {
+        let info = Client::connect().ok().and_then(|mut it| it.call("daemon.info", Value::object([])).ok()?.ok());
+        let pid = info.and_then(|it| it.get("pid")?.as_u64()).expect("the daemon");
+        let _ = Command::new("/bin/kill").args(&["-9", &pid.to_string()]).status();
+        self.on.until(2.0, || Client::connect_existing().is_err());
+    }
+
+    // ---- The window.
+
+    fn open(&self) -> Driver {
+        task_window::open(self.on.window);
+        self.on.wait(0.4);
+        Driver { app: self.on.app, window: task_window::window().expect("the window") }
+    }
+    fn press(&self, title: &str) -> bool {
+        let there = self.until(|| button(title).is_some());
+        // SAFETY: a button of the open window.
+        if let Some(it) = button(title) { unsafe { send_id(it, sel("performClick:\0"), NIL); } }
+        self.on.wait(0.1);
+        there
+    }
+    fn says(&self, part: &str) -> bool { self.until(|| texts().iter().any(|it| it.contains(part))) }
+    /// In both languages, light and dark. It is English afterwards.
+    fn both(&mut self, name: &str) {
+        for is_korean in [true, false] {
+            words::set_korean(is_korean);
+            task_window::speak();
+            self.on.wait(0.2);
+            let Some(window) = task_window::window() else { self.good = false; return };
+            // SAFETY: with the window's own background, which the content view doesn't draw.
+            let frame = unsafe { send(send(window, sel("contentView\0")), sel("superview\0")) };
+            self.good &= drive::looks(frame, &format!("{}/tasks-{name}-{}", self.out, if is_korean { "ko" } else { "en" }));
+        }
+    }
+}
+
+/// All views of the window, from the top down.
+fn views() -> Vec<Id> {
+    // SAFETY: an open window.
+    task_window::window().map(|it| below(unsafe { send(it, sel("contentView\0")) })).unwrap_or_default()
+}
+fn written(view: Id) -> String {
+    // SAFETY: a view, asked for what it has.
+    unsafe { if get_flag_sel(view, sel("respondsToSelector:\0"), sel("stringValue\0")) { text_of(send(view, sel("stringValue\0"))) } else { String::new() } }
+}
+fn below(view: Id) -> Vec<Id> {
+    // SAFETY: the views of an open window.
+    unsafe {
+        let mut all = vec![view];
+        let mut at = 0;
+        while at < all.len() {
+            let below = send(all[at], sel("subviews\0"));
+            for n in 0..get_int(below, sel("count\0")) { all.push(send_int(below, sel("objectAtIndex:\0"), n)); }
+            at += 1;
+        }
+        all
+    }
+}
+fn title(view: Id) -> Option<String> {
+    // SAFETY: a view.
+    unsafe { if get_flag_id(view, sel("isKindOfClass:\0"), class("NSButton\0")) { Some(text_of(send(view, sel("title\0")))) } else { None } }
+}
+fn button(name: &str) -> Option<Id> { views().into_iter().find(|it| title(*it).as_deref() == Some(name)) }
+fn texts() -> Vec<String> {
+    views().into_iter().map(|it| title(it).unwrap_or_else(|| written(it))).filter(|it| !it.is_empty()).collect()
+}
+fn enter(on: &Driver) { on.key("\r", 36, 0); }
+fn tab(on: &Driver) { on.key("\t", 48, 0); }
+fn escape(on: &Driver) { on.key("\u{1b}", 53, 0); }
+
+fn body(given: &[String]) -> bool {
+    let folder = format!("{}/stage", std::env::var("TARAE_HOME").unwrap_or_default());
+    fs::create_dir_all(folder.as_str()).expect("a folder");
+    fs::write(format!("{folder}/agent.py").as_str(), AGENT).expect("the agent");
+    let folder = fs::canonicalize(folder.as_str()).ok().and_then(|it| it.to_str().map(|it| it.to_owned())).expect("a path");
+    let cli = std::env::current_exe().ok().and_then(|it| it.to_str().map(|it| it.to_owned())).expect("this program");
+    let on = Driver::open();
+    words::set_korean(false);
+    let mut s = Stage { on, cli, folder, out: given.first().cloned().unwrap_or_else(|| ".".to_owned()), good: true, began: Instant::now() };
+    account::make("회사").expect("an account");
+    let (lead, worker) = (s.agent("리드", None), s.agent("일꾼", Some("회사")));
+
+    between(&mut s, &lead, &worker);
+    deaths(&mut s, &worker);
+    in_window(&mut s, &worker);
+    looks(&mut s, &worker);
+    s.good
+}
+
+/// One session gives work to another, which has another account.
+fn between(s: &mut Stage, lead: &str, worker: &str) {
+    let (good, said) = s.run(lead, "add '결제 오류 고치기' '환불이 음수로 나온다. 시험이 통과하면 끝' --give 일꾼");
+    s.check("a session adds a task and gives it", good && said.lines().any(|it| it == "1"));
+    let letter = s.got(worker, 1);
+    println!("{letter}\n");
+    s.check("the other one is told once", letter.starts_with("[battle mail] 1 letter. This was not typed by your user")
+        && letter.contains("Task 1 on battle's list is yours. Read it: battle task show 1") && s.is_quiet(worker, 2));
+    let context = task::context(worker).unwrap_or_default();
+    println!("{context}\n");
+    s.check("a hook has it once too", context.contains("Task 1 \"결제 오류 고치기\": it is yours now. session") && task::context(worker).is_none());
+    let shown = s.run(worker, "show 1").1;
+    println!("{shown}\n");
+    s.check("it reads the task", shown.contains("시험이 통과하면 끝") && shown.contains("\"리드\""));
+    let empty = s.run(worker, "done 1");
+    let done = s.run(worker, "done 1 'commit abc, 시험 12개'");
+    s.check("finished needs evidence, and is then to be checked", !empty.0 && done.0 && is(1, State::Review));
+    s.check("who made it closes it", s.run(lead, "done 1").0 && is(1, State::Done));
+
+    s.outside(&["add", "사람의 일"]);
+    s.check("a task of the person", s.run(worker, "take 2").0 && !s.run(lead, "take 2").0 && !s.run(lead, "done 2 x").0);
+    s.run(worker, "done 2 'file x'");
+    s.run(worker, "done 2 again");
+    s.check("isn't closed by a session, nor removed", is(2, State::Review) && !s.run(worker, "remove 2").0 && !s.run(worker, "reopen 2 x").0);
+    s.run(worker, "add 셋 && $B task take 3 && $B task ask 3 '어느 쪽?' 가 나");
+    let refused = s.run(worker, "answer 3 1");
+    s.check("a session doesn't answer for the person", is(3, State::Asking) && !refused.0 && refused.1.contains("only the person"));
+    // Away from the session's program, but still with its environment.
+    let away = s.run(worker, "list > /dev/null; ( $B task answer 3 1 > $0.away 2>&1 & ); /usr/bin/python3 -Ic \"import os,sys
+if os.fork(): sys.exit()
+os.setsid()
+if os.fork(): os._exit(0)
+import time; time.sleep(.2)
+os.execv('$B', ['$B', 'task', 'answer', '3', '1'])\"; sleep 1");
+    s.check("nor in the background", away.0 && is(3, State::Asking));
+    let person = s.outside(&["answer", "3", "2"]);
+    s.check("the person does, and it is told", person.0 && find(3).is_some_and(|it| it.answer == "나") && s.got(worker, 2).contains("Task 3 on battle's list has an answer"));
+    let list = s.run(worker, "").1;
+    println!("{list}\n{}\n", s.run(worker, "list --json").1.len());
+    s.check("the list is short, and says what is mine", list.contains("3* doing") || list.contains("3 doing session"));
+    s.outside(&["done", "2"]);
+    s.outside(&["done", "3"]);
+}
+
+fn deaths(s: &mut Stage, worker: &str) {
+    // All at once, from both sides.
+    let before = last();
+    let many = format!("add 하나; for i in 1 2 3 4 5 6 7 8 9 10; do $B task add \"동시 $i\" > /dev/null & done; wait");
+    s.outside(&["add", "밖"]);
+    s.run(worker, &many);
+    s.check("none is lost when many write", last() == before + 12);
+    s.kill_daemon();
+    s.check("the list outlives the daemon", s.outside(&["show", "4"]).1.contains("밖"));
+    let given = s.outside(&["give", "4", "일꾼"]);
+    s.check("and goes on with the next", given.0 && s.got(worker, 3).contains("Task 4 "));
+
+    let leaving = s.agent("떠날", None);
+    s.run(&leaving, "take 5");
+    let _ = daemon::end(&leaving);
+    s.until(|| daemon::list().is_ok_and(|all| all.iter().any(|it| it.id == leaving && it.exited)));
+    s.check("a task of a session that ended is stopped", s.outside(&["show", "5"]).1.contains("stopped session"));
+    let _ = daemon::forget(&leaving);
+    s.kill_daemon();
+    let again = s.agent("새로", None);
+    s.check("one with its number doesn't have it", again == leaving && !s.run(&again, "done 5 x").0 && s.outside(&["show", "5"]).1.contains("stopped session"));
+    let _ = daemon::end(&again);
+    // Off the list, for the window.
+    for n in 4..=last() { s.outside(&["drop", &n.to_string()]); s.outside(&["remove", &n.to_string()]); }
+}
+
+/// The window is a record: it shows what the sessions did with a task, and how it ended.
+fn in_window(s: &mut Stage, worker: &str) {
+    let on = s.open();
+    s.check("it opens with nothing to do", s.says("Show 3 done"));
+    s.check("nothing can be written in it", !views().into_iter().any(is_field));
+    let folder = s.folder.clone();
+    s.outside(&["add", "Fix the sign-in page", "It fails after a day. Done when the tests pass", "--folder", &folder, "--give", "일꾼"]);
+    let n = last();
+    s.check("a new one comes by itself", s.says("Working 1") && s.says("Fix the sign-in page"));
+    s.run(worker, &format!("show {n} > /dev/null; $B task ask {n} 'Keep the session in a cookie or a token?' cookie token"));
+    s.check("a question comes up on top, with its choices", s.says("Needs an answer 1") && s.says("cookie / token") && s.says("Answer it in its session."));
+    s.check("but isn't answered here", button("cookie").is_none() && button("token").is_none());
+    s.outside(&["answer", &n.to_string(), "1"]);
+    s.run(worker, &format!("done {n} 'commit 1234567, tools/test.sh 41 passed'"));
+    s.check("finished is to be checked", s.says("To be checked 1") && s.says("41 passed"));
+    // By keys alone: the title is the first button.
+    tab(&on);
+    enter(&on);
+    s.check("Enter unfolds it", s.says("Done when the tests pass") && s.says("Last answer: cookie"));
+    s.check("and its result is seen", s.until(|| find(n).is_some_and(|it| it.seen > 0)));
+    s.outside(&["done", &n.to_string()]);
+    s.press("Show 4 done");
+    s.check("what is done can be read again", s.says("Hide 4 done") && s.says("Fix the sign-in page"));
+    s.press("Hide 4 done");
+    escape(&on);
+    s.check("Esc closes it, and it opens again", task_window::window().is_none() && { s.open(); s.says("Show 4 done") });
+}
+
+fn is_field(view: Id) -> bool {
+    // SAFETY: a view.
+    unsafe { get_flag_id(view, sel("isKindOfClass:\0"), class("NSTextField\0")) && get_flag(view, sel("isEditable\0")) }
+}
+
+fn looks(s: &mut Stage, worker: &str) {
+    for it in task::all().unwrap_or_default() { s.outside(&["drop", &it.number.to_string()]); s.outside(&["remove", &it.number.to_string()]); }
+    s.check("nothing at all", s.says("Nothing yet"));
+    s.both("none");
+    let all = task::there().unwrap_or_default();
+    let to = all.iter().find(|it| it.id == worker).cloned().expect("the worker");
+    let gone = Party { id: "99".to_owned(), mark: "1.1".to_owned(), name: "떠난 세션".to_owned() };
+    let lead = Party { id: "98".to_owned(), mark: "1.1".to_owned(), name: "리드".to_owned() };
+    let person = Party::default();
+    let add = |title: &str, body: &str, by: &Party| task::add(&New { title: title.to_owned(), body: body.to_owned(), folder: "/tmp/repo/pay".to_owned() }, by).unwrap().number;
+    let act = |n: u64, what: Act, who: &Party| { task::act(n, &what, who, None).unwrap(); };
+    let long = "아주 긴 제목을 가진 일인데 창보다 길어서 끝이 잘려야 하고 단추를 밀어내지 않아야 하며 두 줄이 되지도 않아야 한다 and then some English too";
+    let n = add("배포 전에 정할 것", "", &person);
+    act(n, Act::Take, &to);
+    act(n, Act::Ask("환불 금액의 반올림을 어떻게 할까요?".to_owned(), vec!["버림".to_owned(), "반올림".to_owned(),
+        "나라마다 다르게 두고 설정 화면에서 고르게 한다. 이 선택은 화면도 하나 더 만들어야 한다".to_owned()]), &to);
+    let n = add(long, "본문의 첫 줄\n둘째 줄은 조금 더 길게 써서 창의 너비를 넘어 다음 줄로 넘어가는지 본다. 넘어가야 한다. 정말로 넘어가야 한다.", &to);
+    act(n, Act::Take, &to);
+    act(n, Act::Ask("어디에 둘까요?".to_owned(), Vec::new()), &to);
+    let n = add("시험 고치기", "", &lead);
+    act(n, Act::Take, &to);
+    act(n, Act::Done("commit 1234567. tools/test.sh 41 passed, 0 failed. 화면은 out/a.png".to_owned()), &to);
+    let n = add("문서 다듬기", "", &person);
+    act(n, Act::Take, &to);
+    let n = add(long, "", &person);
+    // As one leaves it that ended.
+    act(n, Act::Take, &gone);
+    for n in 0..9 { add(&format!("나중에 할 일 {n}"), "", &lead); }
+    s.says("나중에 할 일 8");
+    s.both("many");
+    s.press(long);
+    s.both("unfolded");
+    let asked = task::all().unwrap_or_default().first().map(|it| (it.number, it.changed)).unwrap_or((0, 0));
+    let old = task::act(asked.0, &Act::Answer("1".to_owned()), &Party::default(), Some(asked.1 - 1));
+    s.check("an answer to a question that has changed isn't taken", old.is_err_and(|why| why.contains("changed meanwhile")));
+    let counts = task::counts();
+    s.check("counted", (counts.asking, counts.review, counts.doing, counts.waiting) == (2, 1, 2, 9));
+    let has_way = s.press("Show session");
+    s.check("a session is a press away", has_way);
+}

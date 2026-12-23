@@ -1,0 +1,1519 @@
+//! The window for phones: turning the server on, pairing with a code, saying yes, and revoking.
+//!
+//! `battle phone` runs as a child of the app, kept up by one thread. `tailscale serve` is asked for only when the person
+//! presses a button, only for a port of our own, and what else is set there is compared before and after.
+//!
+//! The one thing that must never go unnoticed: `serve` brings the phones to a port of this Mac, and another program that
+//! listens there would be given their tokens.
+
+use crate::mac::objc::*;
+use crate::options::{Memory, PHONE_HTTPS, PHONE_ON, PHONE_PORT};
+use crate::phone::devices::{self, Device};
+use crate::theme::{self, APART, BUTTON, EDGE, Face, HAIR, NEAR, ROUND, Role, TALL, TIGHT};
+use crate::words::{is_korean, tr};
+use crate::{link, say, settings};
+use std::fs::{self, File, OpenOptions};
+use std::io::Read;
+use std::net::{TcpListener, TcpStream};
+use std::os::darwin::process::{Child, Command, Stdio};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::lang::rust::native::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+use tarae::json::{self, Value};
+
+/// The port here, and the one that phones use.
+const USUAL_PORT: u16 = 7317;
+const USUAL_HTTPS: u16 = 7443;
+/// How many ports from the usual one on are tried.
+const PORTS: u16 = 20;
+
+/// Opens it, or brings it to the front.
+pub fn open(above: Id) { show_window(above, true); }
+
+/// For when the app starts: the server runs again if the person had turned it on.
+pub fn start() {
+    if !PHONE_ON.is_on() { return; }
+    // For the alarm, which opens the window by itself.
+    helper();
+    keep();
+}
+
+/// For when the app ends.
+pub fn stop() {
+    KEEPER.lock().want = false;
+    let started = Instant::now();
+    while KEEPER.lock().runs && started.elapsed() < Duration::from_secs(3) { std::thread::sleep(Duration::from_millis(10)); }
+}
+
+/// The window, while it is open.
+pub fn window() -> Option<Id> { with(|ui| ui.window as Id) }
+
+/// From here on this program is asked instead of Tailscale. For tests; there is no other way to change it.
+pub fn pretend(program: &str) {
+    *INSTEAD.lock() = Some(program.to_owned());
+    *NET.lock() = None;
+}
+
+static INSTEAD: Mutex<Option<String>> = Mutex::new(None);
+
+// ---- Programs ----
+
+#[derive(Drop)]
+struct Said { code: Option<i32>, out: String, err: String }
+
+#[derive(Drop)]
+struct Heard { bytes: Vec<u8>, is_done: bool, is_cut: bool }
+
+/// Keeps the last `most` bytes of what comes, until the end.
+fn listen<R: Read + Send + Drop + 'static>(mut pipe: R, most: usize) -> Arc<Mutex<Heard>> {
+    let heard = Arc::new(Mutex::new(Heard { bytes: Vec::new(), is_done: false, is_cut: false }));
+    let ours = Arc::clone(&heard);
+    std::thread::spawn(move || {
+        let mut buffer = vec![0u8; 16 << 10];
+        loop {
+            let n = pipe.read(&mut buffer).unwrap_or(0);
+            let mut heard = ours.lock();
+            if n == 0 { heard.is_done = true; return; }
+            heard.bytes.extend_from_slice(&buffer[..n]);
+            let over = heard.bytes.len().saturating_sub(most);
+            if over > 0 { heard.bytes.drain(..over); heard.is_cut = true; }
+        }
+    });
+    heard
+}
+
+/// Runs a program with nothing to read, for `seconds` at the most.
+fn run(program: &str, words: &[&str], seconds: u64) -> Result<Said, String> {
+    let mut command = Command::new(program);
+    // Tailscale's own program is its app, unless it is told so; and all of them look for `lsof` to find that app.
+    command.args(words).current_dir("/").env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin").env("TAILSCALE_BE_CLI", "1");
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|e| say!(("It couldn't be started: {e}", "시작하지 못했습니다: {e}")))?;
+    let (out, err) = match (child.stdout.take(), child.stderr.take()) {
+        (Some(out), Some(err)) => (listen(out, 4 << 20), listen(err, 64 << 10)),
+        _ => { end(&mut child); return Err(tr("Its answer can't be read", "답을 받을 수 없습니다").to_owned()); }
+    };
+    let started = Instant::now();
+    let mut status = None;
+    loop {
+        if status.is_none() { status = child.try_wait().map_err(|e| e.to_string())?; }
+        if let Some(status) = status && out.lock().is_done && err.lock().is_done {
+            if out.lock().is_cut { return Err(tr("The answer is too long", "답이 너무 깁니다").to_owned()); }
+            let text = |heard: &Arc<Mutex<Heard>>| String::from_utf8_lossy(&heard.lock().bytes).into_owned();
+            return Ok(Said { code: status.code(), out: text(&out), err: text(&err) });
+        }
+        if started.elapsed().as_secs() >= seconds {
+            end(&mut child);
+            return Err(say!(("No answer within {seconds} s", "{seconds}초 안에 답이 없습니다")));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Asks it to end, ends it if it doesn't, and waits either way.
+fn end(child: &mut Child) {
+    if let Ok(Some(_)) = child.try_wait() { return; }
+    // SAFETY: a child that hasn't been waited for, so the number is still its own.
+    unsafe { kill(child.id() as i32, SIGTERM); }
+    for _ in 0..100 {
+        if let Ok(Some(_)) = child.try_wait() { return; }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+unsafe extern "C" {
+    fn kill(process: i32, signal: i32) -> i32;
+    fn flock(file: i32, how: i32) -> i32;
+    fn proc_pidinfo(process: i32, what: i32, more: u64, to: *mut u64, size: i32) -> i32;
+}
+const SIGTERM: i32 = 15;
+const SIGKILL: i32 = 9;
+
+/// The last line that isn't only a warning, short.
+fn reason(err: &str) -> String {
+    let lines = err.lines().map(|line| line.trim()).filter(|line| !line.is_empty() && !line.starts_with("Warning:"));
+    lines.last().unwrap_or(tr("it gave no reason", "까닭을 말하지 않았습니다")).chars().take(200).collect()
+}
+
+// ---- Tailscale ----
+
+/// What Tailscale says of this Mac.
+#[derive(Clone, Drop)]
+struct Net {
+    program: String,
+    /// The name that phones use, without a dot at the end.
+    name: String,
+    /// The port of ours, or a free one if we have none yet.
+    https: u16,
+    serve: Value,
+}
+
+impl PartialEq for Net {
+    fn eq(&self, other: &Net) -> bool {
+        self.program == other.program && self.name == other.name && self.https == other.https && self.serve.to_string() == other.serve.to_string()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+enum Trouble { Missing, Stopped, NoLogin, NoHttps, Failed(String) }
+
+/// What was heard last.
+static NET: Mutex<Option<Result<Net, Trouble>>> = Mutex::new(None);
+
+/// The app's own comes first, as it is never of another version than what runs.
+const PROGRAMS: [&str; 3] = ["/Applications/Tailscale.app/Contents/MacOS/Tailscale", "/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale"];
+
+/// Asks Tailscale, and remembers. Not on the main thread.
+fn look() -> Result<Net, Trouble> {
+    let new = look_now();
+    let is_new = {
+        let mut net = NET.lock();
+        let is_new = net.as_ref() != Some(&new);
+        *net = Some(new.clone());
+        is_new
+    };
+    if is_new { tell(); }
+    new
+}
+
+fn look_now() -> Result<Net, Trouble> {
+    let mut all: Vec<String> = match INSTEAD.lock().clone() { Some(one) => vec![one], None => PROGRAMS.iter().map(|it| (*it).to_owned()).collect() };
+    all.retain(|it| Path::new(it).is_file());
+    // The one that answered before, so that a broken one isn't tried each time.
+    if let Some(Ok(net)) = NET.lock().as_ref() { all.sort_by_key(|it| *it != net.program); }
+    let mut trouble = Trouble::Missing;
+    for program in all {
+        let state = run(&program, &["status", "--json", "--peers=false"], 10).and_then(|said| json::parse(&said.out).map_err(|_| reason(&said.err)));
+        match state.map_err(Trouble::Failed).and_then(|state| name_in(&state)) {
+            Ok(name) => {
+                let said = run(&program, &["serve", "status", "--json"], 10).map_err(Trouble::Failed)?;
+                if said.code != Some(0) { return Err(Trouble::Failed(reason(&said.err))); }
+                let serve = json::parse(&said.out).map_err(|_| Trouble::Failed(tr("the settings of serve can't be read", "serve 설정을 읽지 못했습니다").to_owned()))?;
+                let ours = ours(&serve, &name, port());
+                let saved = number(&PHONE_HTTPS, USUAL_HTTPS);
+                let https = if ours.contains(&saved) { saved } else if let Some(one) = ours.first() { *one } else {
+                    // Neither another service of `serve`, nor a program of this Mac, which would no longer be reached.
+                    std::iter::once(saved).chain(USUAL_HTTPS..USUAL_HTTPS + PORTS).find(|p| !is_used(&serve, *p) && is_free(*p)).unwrap_or(0)
+                };
+                if https == 0 { return Err(Trouble::Failed(tr("no HTTPS port is free", "비어 있는 HTTPS 포트가 없습니다").to_owned())); }
+                return Ok(Net { program, name, https, serve });
+            }
+            Err(why) => if trouble == Trouble::Missing || matches!(trouble, Trouble::Failed(_)) { trouble = why; },
+        }
+    }
+    Err(trouble)
+}
+
+fn number(kept: &Memory, usual: u16) -> u16 { kept.get().and_then(|it| it.trim().parse().ok()).filter(|it| *it >= 1024).unwrap_or(usual) }
+fn port() -> u16 { number(&PHONE_PORT, USUAL_PORT) }
+
+fn name_in(state: &Value) -> Result<String, Trouble> {
+    match state["BackendState"].as_str() {
+        Some("Running") => {}
+        Some("NeedsLogin" | "NeedsMachineAuth") => return Err(Trouble::NoLogin),
+        Some(_) => return Err(Trouble::Stopped),
+        None => return Err(Trouble::Failed(tr("its state can't be read", "상태를 읽지 못했습니다").to_owned())),
+    }
+    let name = state["Self"]["DNSName"].as_str().unwrap_or("").trim_end_matches('.').to_owned();
+    let certified = state["CertDomains"].as_array().is_some_and(|all| all.iter().any(|it| it.as_str() == Some(name.as_str())));
+    if name.is_empty() || !certified { return Err(Trouble::NoHttps); }
+    Ok(name)
+}
+
+fn entries(value: &Value) -> Vec<(&String, &Value)> { if let Value::Object(all) = value { all.iter().collect() } else { Vec::new() } }
+
+/// The port in `name:443`, or in `443`.
+fn port_of(key: &str) -> Option<u16> { key.rsplit(':').next().and_then(|it| it.parse().ok()) }
+
+/// The settings that stay, and those of each `tailscale serve` that runs in a terminal.
+fn layers(serve: &Value) -> Vec<&Value> {
+    let mut all = vec![serve];
+    if let Some(more) = serve.get("Foreground") { all.extend(entries(more).into_iter().map(|(_, it)| it)); }
+    all
+}
+
+/// Whether anything is set for a port that phones could use.
+fn is_used(serve: &Value, https: u16) -> bool {
+    layers(serve).iter().any(|layer| ["TCP", "Web", "AllowFunnel"].iter()
+        .any(|part| layer.get(part).is_some_and(|part| entries(part).iter().any(|(key, _)| port_of(key) == Some(https)))))
+}
+
+/// Whether a target such as `http://127.0.0.1:7317` is this port of this Mac.
+fn is_here(target: &str, port: u16) -> bool {
+    let rest = target.split_once("://").map_or(target, |(_, rest)| rest);
+    let place = rest.split('/').next().unwrap_or("");
+    let (host, own) = place.rsplit_once(':').unwrap_or(("127.0.0.1", place));
+    matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "0.0.0.0" | "") && own.parse() == Ok(port)
+}
+
+/// The ports whose requests come to `port` of this Mac, by whatever setting.
+fn leading_to(serve: &Value, port: u16) -> Vec<u16> {
+    let mut found = Vec::new();
+    for layer in layers(serve) {
+        for (key, it) in layer.get("Web").map(entries).unwrap_or_default() {
+            let here = it.get("Handlers").map(entries).unwrap_or_default().iter().any(|(_, h)| h["Proxy"].as_str().is_some_and(|to| is_here(to, port)));
+            if here { found.extend(port_of(key)); }
+        }
+        for (key, it) in layer.get("TCP").map(entries).unwrap_or_default() {
+            if it["TCPForward"].as_str().is_some_and(|to| is_here(to, port)) { found.extend(port_of(key)); }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// The ports that are exactly as [`connect`] sets them: with nothing else at them that `off` would take away too.
+fn ours(serve: &Value, name: &str, port: u16) -> Vec<u16> {
+    let target = format!("http://127.0.0.1:{port}");
+    entries(&serve["Web"]).into_iter().filter(|(key, it)| {
+        let paths = entries(&it["Handlers"]);
+        key.rsplit_once(':').is_some_and(|(host, _)| host == name) && paths.len() == 1 && paths[0].0 == "/"
+            && paths[0].1["Proxy"].as_str() == Some(target.as_str())
+    }).filter_map(|(key, _)| port_of(key)).collect()
+}
+
+fn is_funnelled(serve: &Value, https: u16) -> bool {
+    layers(serve).iter().any(|layer| entries(&layer["AllowFunnel"]).iter().any(|(key, on)| port_of(key) == Some(https) && on.as_bool() == Some(true)))
+}
+
+/// All that is set but for one port, to see that nothing else has changed.
+fn others(serve: &Value, https: u16) -> String {
+    let mut left = serve.clone();
+    if let Value::Object(all) = &mut left {
+        for part in ["TCP", "Web", "AllowFunnel"] {
+            if let Some(Value::Object(ports)) = all.get_mut(part) { ports.retain(|key, _| port_of(key) != Some(https)); }
+        }
+        // An empty part is the same as none.
+        all.retain(|_, part| !part.is_null() && !matches!(part, Value::Object(it) if it.is_empty()));
+    }
+    left.to_string()
+}
+
+fn changed_too() -> String {
+    tr("Other serve settings of Tailscale have changed as well. Check them in a terminal: tailscale serve status",
+        "Tailscale의 다른 serve 설정도 그사이 바뀌었습니다. 터미널에서 확인하세요: tailscale serve status").to_owned()
+}
+
+fn why(trouble: &Trouble) -> String {
+    match trouble {
+        Trouble::Missing => tr("Tailscale isn't on this Mac. Get it from tailscale.com for this Mac and the phone, and sign in to the same account on both.", "Tailscale이 없습니다. tailscale.com에서 받아 이 Mac과 폰에 설치하고 같은 계정으로 로그인하세요.").to_owned(),
+        Trouble::Stopped => tr("Tailscale is off. Turn it on in the menu bar.", "Tailscale이 꺼져 있습니다. 메뉴 막대에서 Tailscale을 켜세요.").to_owned(),
+        Trouble::NoLogin => tr("You are not signed in to Tailscale. Sign in with its app.", "Tailscale에 로그인되어 있지 않습니다. Tailscale 앱에서 로그인하세요.").to_owned(),
+        Trouble::NoHttps => tr("HTTPS is off in Tailscale. Turn on MagicDNS and HTTPS Certificates in its admin console, under DNS. The name of this Mac then appears in the public record of certificates.", "Tailscale의 HTTPS가 꺼져 있습니다. 관리 화면의 DNS에서 MagicDNS와 HTTPS Certificates를 켜세요. 그러면 이 Mac의 이름이 공개 인증서 기록에 남습니다.").to_owned(),
+        Trouble::Failed(why) => say!(("Couldn't ask Tailscale: {why}", "Tailscale에 물어보지 못했습니다: {why}")),
+    }
+}
+
+/// Has Tailscale bring the phones here. Only for a press of a button.
+fn connect() -> Result<(), String> {
+    let before = look().map_err(|t| why(&t))?;
+    let (https, port) = (before.https, port());
+    PHONE_HTTPS.set(&https.to_string());
+    if ours(&before.serve, &before.name, port).contains(&https) { return Ok(()); }
+    let said = run(&before.program, &["serve", "--bg", &format!("--https={https}"), &format!("http://127.0.0.1:{port}")], 20);
+    let after = look().map_err(|t| why(&t))?;
+    if others(&before.serve, https) != others(&after.serve, https) { return Err(changed_too()); }
+    if ours(&after.serve, &after.name, port).contains(&https) { return Ok(()); }
+    Err(say!(("Couldn't connect to Tailscale: {}", "Tailscale에 연결하지 못했습니다: {}"), match said { Ok(said) => reason(&said.err), Err(why) => why }))
+}
+
+/// Takes that back, for our port alone. Only for a press of a button.
+fn disconnect() -> Result<(), String> {
+    let port = port();
+    let mut before = look().map_err(|t| say!(("Couldn't disconnect from Tailscale. {}", "Tailscale 연결을 끊지 못했습니다. {}"), why(&t)))?;
+    let own = ours(&before.serve, &before.name, port);
+    if let Some(https) = leading_to(&before.serve, port).into_iter().find(|it| !own.contains(it)) {
+        return Err(say!(("Port {https} has settings that battle didn't make, so nothing was changed. See them in a terminal and turn them off yourself: tailscale serve status", "{https} 포트에는 battle이 하지 않은 설정이 있어 그대로 두었습니다. 터미널에서 보고 직접 끄세요: tailscale serve status")));
+    }
+    for https in own {
+        let said = run(&before.program, &["serve", &format!("--https={https}"), "off"], 20);
+        let after = look().map_err(|t| why(&t))?;
+        if others(&before.serve, https) != others(&after.serve, https) { return Err(changed_too()); }
+        if is_used(&after.serve, https) {
+            let why = match said { Ok(said) => reason(&said.err), Err(why) => why };
+            return Err(say!(("Couldn't disconnect from Tailscale: {why}\nDo it in a terminal: tailscale serve --https={https} off", "Tailscale 연결을 끊지 못했습니다: {why}\n터미널에서 끊으세요: tailscale serve --https={https} off")));
+        }
+        before = after;
+    }
+    Ok(())
+}
+
+// ---- The server ----
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+enum Server {
+    Off,
+    /// With the reason why the last one ended, if one did.
+    Starting(Option<String>),
+    Running,
+    /// Another battle of this person has it.
+    Elsewhere,
+    NoTailscale,
+    /// Another program listens where the phones are brought to. With its name, if it can be known.
+    Taken(String),
+    Failed(String),
+}
+
+#[derive(Drop)]
+struct Keeper { want: bool, runs: bool, again: bool, server: Server }
+
+static KEEPER: Mutex<Keeper> = Mutex::new(Keeper { want: false, runs: false, again: false, server: Server::Off });
+/// Set when phones could be reaching another program, until the window has shown it.
+static ALARM: AtomicBool = AtomicBool::new(false);
+
+const FAILS: u32 = 3;
+
+fn keep() {
+    let mut keeper = KEEPER.lock();
+    keeper.want = true;
+    keeper.again = true;
+    if keeper.runs { return; }
+    keeper.runs = true;
+    std::thread::spawn(watch);
+}
+
+fn say(server: Server) {
+    {
+        let mut keeper = KEEPER.lock();
+        if keeper.server == server { return; }
+        if matches!(server, Server::Taken(_)) { ALARM.store(true, Ordering::Release); }
+        keeper.server = server;
+    }
+    tell();
+}
+
+/// Waits, but not if the server is no longer wanted or is wanted anew. Whether it was wanted anew.
+fn rest(millis: u64) -> bool {
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(millis) {
+        {
+            let mut keeper = KEEPER.lock();
+            if !keeper.want { return false; }
+            if keeper.again { keeper.again = false; return true; }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+/// Keeps the server up for as long as it is wanted. One thread at a time.
+fn watch() {
+    let mut claim: Option<File> = None;
+    let mut fails = 0;
+    let mut last: Option<String> = None;
+    loop {
+        {
+            let mut keeper = KEEPER.lock();
+            if !keeper.want {
+                // Let go of first, for another battle or for the next thread.
+                claim = None;
+                keeper.runs = false;
+                keeper.server = Server::Off;
+                break;
+            }
+        }
+        // Another battle may have turned it off.
+        if !PHONE_ON.is_on() { KEEPER.lock().want = false; continue; }
+        if claim.is_none() { claim = take_claim(); }
+        if claim.is_none() { say(Server::Elsewhere); rest(2000); continue; }
+        let known = NET.lock().clone();
+        let net = match known { Some(Ok(net)) => net, _ => match look() {
+            Ok(net) => net,
+            Err(_) => { say(Server::NoTailscale); rest(10_000); continue; }
+        } };
+        clear_leftover();
+        let port = port();
+        if let Some(who) = listener(port) {
+            // What ended the server before is no longer what is wrong.
+            (fails, last) = (0, None);
+            // What is set may be long out of date here.
+            match look() {
+                Ok(net) if leading_to(&net.serve, port).is_empty() => match free_port(&net.serve) {
+                    Some(other) => PHONE_PORT.set(&other.to_string()),
+                    None => { say(Server::Failed(tr("No port is free", "비어 있는 포트가 없습니다").to_owned())); rest(3000); }
+                },
+                _ => { say(Server::Taken(who)); rest(3000); }
+            }
+            continue;
+        }
+        if fails >= FAILS {
+            say(Server::Failed(last.clone().unwrap_or_default()));
+            // Meanwhile the port is watched: it is free for any program to take.
+            if rest(3000) { fails = 0; last = None; }
+            continue;
+        }
+        say(Server::Starting(last.clone()));
+        let started = Instant::now();
+        if let Some(why) = serve(&net, port) {
+            fails = if started.elapsed() > Duration::from_secs(60) { 1 } else { fails + 1 };
+            eprintln!("battle: the server for phones ended: {why}");
+            last = Some(why);
+            if fails < FAILS { say(Server::Starting(last.clone())); rest(500); }
+        }
+    }
+    drop(claim);
+    tell();
+}
+
+/// Runs the server until it isn't wanted as it is. The reason, if it ended by itself.
+fn serve(net: &Net, port: u16) -> Option<String> {
+    let host = format!("{}:{}", net.name, net.https);
+    let program = match std::env::current_exe() { Ok(it) => it.to_string_lossy().into_owned(), Err(e) => return Some(e.to_string()) };
+    let mut command = Command::new(&program);
+    command.args(&["phone", "--host", &host, "--port", &port.to_string(), "--while-stdin"]);
+    // It ends with this process, however that ends: nothing else holds the other end of its stdin.
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let spawned = {
+        // Under the lock, so that none is started once `stop` has asked for the end.
+        let mut keeper = KEEPER.lock();
+        if !keeper.want { return None; }
+        keeper.again = false;
+        command.spawn()
+    };
+    let mut child = match spawned { Ok(child) => child, Err(e) => return Some(e.to_string()) };
+    remember(child.id() as i32);
+    let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) else { end(&mut child); return Some(tr("Its answer can't be read", "답을 받을 수 없습니다").to_owned()) };
+    let (out, err) = (listen(out, 4096), listen(err, 4096));
+    let started = Instant::now();
+    let mut asked = Instant::now();
+    let mut is_up = false;
+    let why = loop {
+        match child.try_wait() {
+            Ok(None) => {}
+            Ok(Some(status)) => {
+                let said = reason(&String::from_utf8_lossy(&err.lock().bytes));
+                break Some(match status.code() { Some(code) => format!("{said} ({code})"), None => tr("another program ended the server", "다른 프로그램이 서버를 끝냈습니다").to_owned() });
+            }
+            Err(e) => break Some(e.to_string()),
+        }
+        if !KEEPER.lock().want { break None; }
+        if !is_up && !out.lock().bytes.is_empty() { is_up = true; say(Server::Running); }
+        if !is_up && started.elapsed() > Duration::from_secs(10) { break Some(tr("the server didn't start within 10 s", "서버가 10초 안에 켜지지 않았습니다").to_owned()); }
+        // The name or a port has changed.
+        let moved = matches!(NET.lock().as_ref(), Some(Ok(net)) if format!("{}:{}", net.name, net.https) != host);
+        if moved { break None; }
+        if asked.elapsed() > Duration::from_secs(2) {
+            asked = Instant::now();
+            if !PHONE_ON.is_on() || self::port() != port { break None; }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    end(&mut child);
+    if let Some(at) = file(RECORD) { let _ = fs::remove_file(at); }
+    why
+}
+
+/// Held by the battle that has the server, and let go of by the system when that battle dies.
+const CLAIM: &str = "phone-server.lock";
+/// The server's process, for the next battle to end if this one dies before it.
+const RECORD: &str = "phone-server";
+
+fn file(name: &str) -> Option<PathBuf> { Some(settings::folder()?.join(name)) }
+
+fn take_claim() -> Option<File> {
+    let path = file(CLAIM)?;
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(path.parent()?).ok()?;
+    let file = OpenOptions::new().write(true).create(true).mode(0o600).open(&path).ok()?;
+    // SAFETY: a descriptor that is open here. 6 is LOCK_EX | LOCK_NB.
+    if unsafe { flock(file.as_raw_fd(), 6) } == 0 { Some(file) } else { None }
+}
+
+/// When a process was started, which with its number tells it from all others.
+fn birth(process: i32) -> Option<(u64, u64)> {
+    // `struct proc_bsdinfo`: 136 bytes, and the last two numbers are the seconds and microseconds of its start.
+    let mut info = [0u64; 17];
+    // SAFETY: the buffer has the size that is given. 3 is PROC_PIDTBSDINFO.
+    let got = unsafe { proc_pidinfo(process, 3, 0, info.as_mut_ptr(), 136) };
+    if got == 136 { Some((info[15], info[16])) } else { None }
+}
+
+fn remember(process: i32) {
+    if let (Some(at), Some((seconds, micros))) = (file(RECORD), birth(process)) {
+        if let Err(e) = fs::write(&at, format!("{process} {seconds} {micros}\n")) { eprintln!("battle: the server's process is not noted: {e}"); }
+    }
+}
+
+fn read_record(text: &str) -> Option<(i32, (u64, u64))> {
+    let mut parts = text.split_whitespace();
+    let process = parts.next()?.parse().ok().filter(|it| *it > 1)?;
+    let born = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
+    if parts.next().is_some() { None } else { Some((process, born)) }
+}
+
+/// Ends the server of a battle that died. Only with the claim, as else it may be one in use.
+fn clear_leftover() {
+    let Some(at) = file(RECORD) else { return };
+    let Ok(text) = fs::read_to_string(&at) else { return };
+    if let Some((process, born)) = read_record(&text) {
+        for signal in [SIGTERM, SIGKILL] {
+            if birth(process) != Some(born) { break; }
+            // SAFETY: the very process that a battle of this person started for this.
+            unsafe { kill(process, signal); }
+            for _ in 0..100 {
+                if birth(process) != Some(born) { break; }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+    let _ = fs::remove_file(at);
+}
+
+fn is_free(port: u16) -> bool { TcpListener::bind(("127.0.0.1", port)).is_ok() }
+
+fn free_port(serve: &Value) -> Option<u16> { (USUAL_PORT..USUAL_PORT + PORTS).find(|p| leading_to(serve, *p).is_empty() && is_free(*p)) }
+
+/// The program that listens on a port of this Mac, if any does. Empty if its name can't be known.
+fn listener(port: u16) -> Option<String> {
+    if is_free(port) { return None; }
+    let said = run("/usr/sbin/lsof", &["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fc"], 5);
+    let name = said.ok().and_then(|said| said.out.lines().find_map(|line| line.strip_prefix('c').map(|name| name.to_owned())));
+    // One of another user isn't told of. If nobody answers, the port is only not free yet.
+    if name.is_some() { name } else if TcpStream::connect(("127.0.0.1", port)).is_ok() { Some(String::new()) } else { None }
+}
+
+// ---- What the buttons do ----
+
+static BUSY: Mutex<Option<&'static str>> = Mutex::new(None);
+/// What went wrong with the last button.
+static WRONG: Mutex<Option<String>> = Mutex::new(None);
+
+/// Does `f` on another thread, one at a time.
+fn work(what: &'static str, f: fn() -> Result<(), String>) {
+    {
+        let mut busy = BUSY.lock();
+        if busy.is_some() { return; }
+        *busy = Some(what);
+    }
+    *WRONG.lock() = None;
+    tell();
+    std::thread::spawn(move || {
+        let done = f();
+        if let Err(why) = &done { eprintln!("battle: phones: {}", why.lines().next().unwrap_or("")); }
+        *WRONG.lock() = done.err();
+        *BUSY.lock() = None;
+        tell();
+    });
+}
+
+/// The server first: at no time may `serve` lead to a port that isn't ours.
+fn turn_on() -> Result<(), String> {
+    let net = look().map_err(|t| why(&t))?;
+    PHONE_HTTPS.set(&net.https.to_string());
+    PHONE_ON.set(true);
+    if !PHONE_ON.is_on() { return Err(tr("The setting couldn't be saved", "설정을 저장하지 못했습니다").to_owned()); }
+    keep();
+    join()
+}
+
+/// Once the server is up, has the phones brought to it.
+fn join() -> Result<(), String> {
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(20) {
+        // Not in the `match` itself, which would hold the lock to its end.
+        let server = KEEPER.lock().server.clone();
+        match server {
+            Server::Running | Server::Elsewhere => return connect(),
+            // The window says it.
+            Server::Taken(_) | Server::Failed(_) | Server::NoTailscale => return Ok(()),
+            Server::Off | Server::Starting(_) => {}
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Err(tr("The server didn't start", "서버가 켜지지 않았습니다").to_owned())
+}
+
+/// `serve` first, for the same reason. The server ends in any case.
+fn turn_off() -> Result<(), String> {
+    let done = disconnect();
+    PHONE_ON.set(false);
+    stop();
+    let _ = devices::withdraw();
+    done.map_err(|why| say!(("The server is off. {why}", "서버는 껐습니다. {why}")))
+}
+
+fn cut() -> Result<(), String> { disconnect()?; keep_if_on(); Ok(()) }
+fn again() -> Result<(), String> { keep_if_on(); Ok(()) }
+fn look_again() -> Result<(), String> { let _ = look(); keep_if_on(); Ok(()) }
+fn keep_if_on() { if PHONE_ON.is_on() { keep(); } }
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+enum Act { On, Off, Connect, Cut, Again, Look, Admin, Offer, Allow(String), Deny(String), Ask(String), AskAll, Revoke(String), RevokeAll, Never }
+
+// ---- What the window says ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tone { Off, Good, Busy, Bad }
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+struct Status {
+    tone: Tone,
+    title: String,
+    text: String,
+    /// What Tailscale is or would be asked to do.
+    command: Option<String>,
+    more: Option<(&'static str, Act)>,
+    /// Where phones find this Mac. Only when all is well.
+    address: Option<String>,
+}
+
+fn command(https: u16, port: u16) -> String { format!("tailscale serve --bg --https={https} http://127.0.0.1:{port}") }
+
+fn status(on: bool, server: &Server, net: Option<&Result<Net, Trouble>>, port: u16) -> Status {
+    let is = |tone: Tone, title: &str, text: &str| Status { tone, title: title.to_owned(), text: text.to_owned(), command: None, more: None, address: None };
+    let troubled = |tone: Tone, title: &str, trouble: &Trouble| {
+        let more = if *trouble == Trouble::NoHttps { (tr("Open the admin console", "관리 화면 열기"), Act::Admin) } else { (tr("Check again", "다시 확인"), Act::Look) };
+        Status { more: Some(more), ..is(tone, title, &why(trouble)) }
+    };
+    if !on {
+        return match net {
+            None => is(Tone::Off, tr("Off", "꺼짐"), tr("Checking Tailscale.", "Tailscale을 확인하는 중입니다.")),
+            Some(Err(trouble)) => troubled(Tone::Off, tr("Off", "꺼짐"), trouble),
+            Some(Ok(net)) if !leading_to(&net.serve, port).is_empty() => Status {
+                more: Some((tr("Disconnect from Tailscale", "Tailscale 연결 끊기"), Act::Cut)),
+                ..is(Tone::Bad, tr("Off, but Tailscale still leads here", "꺼졌지만 Tailscale 연결이 남아 있습니다"),
+                    &say!(("Any other program that opens port {port} of this Mac would get what phones send.", "다른 프로그램이 이 Mac의 {port} 포트를 열면 폰이 보내는 것을 받게 됩니다.")))
+            },
+            Some(Ok(net)) => Status { command: Some(command(net.https, port)), ..is(Tone::Off, tr("Off", "꺼짐"),
+                tr("Turned on, it opens to your own Tailscale devices only, not to the internet. battle runs this command:",
+                    "켜면 내 Tailscale 기기에서만 열리고 인터넷에는 열리지 않습니다. battle이 이 명령을 실행합니다:")) },
+        };
+    }
+    match server {
+        Server::Taken(who) => {
+            let who = if who.is_empty() { tr("Another program", "다른 프로그램").to_owned() } else { say!(("Another program ({who})", "다른 프로그램({who})")) };
+            return Status { more: Some((tr("Disconnect from Tailscale", "Tailscale 연결 끊기"), Act::Cut)), ..is(Tone::Bad, tr("Don't open battle on a phone", "폰에서 열지 마세요"),
+                &say!(("{who} has battle's port {port}. A phone that opens battle now gives its key to that program.\nDisconnect from Tailscale first. If a phone opened it meanwhile, remove all phones.",
+                    "{who}이 battle의 {port} 포트를 쓰고 있습니다. 지금 폰에서 열면 폰의 열쇠가 그 프로그램으로 갑니다.\n먼저 Tailscale 연결을 끊으세요. 그사이 폰에서 열었다면 폰을 모두 빼세요."))) };
+        }
+        Server::Failed(why) => return Status { more: Some((tr("Start again", "다시 시작"), Act::Again)), ..is(Tone::Bad, tr("The server has stopped", "서버가 멈췄습니다"), &say!(("Why: {why}", "까닭: {why}"))) },
+        Server::Off | Server::Starting(None) => return is(Tone::Busy, tr("Turning on", "켜는 중"), ""),
+        Server::Starting(Some(why)) => return is(Tone::Busy, tr("Turning on again", "다시 켜는 중"), &say!(("The server ended: {why}", "서버가 끝났습니다: {why}"))),
+        Server::NoTailscale | Server::Running | Server::Elsewhere => {}
+    }
+    let net = match net {
+        None => return is(Tone::Busy, tr("Turning on", "켜는 중"), tr("Checking Tailscale.", "Tailscale을 확인하는 중입니다.")),
+        Some(Err(trouble)) => return troubled(Tone::Busy, tr("Waiting for Tailscale", "Tailscale을 기다리는 중"), trouble),
+        Some(Ok(net)) => net,
+    };
+    if !ours(&net.serve, &net.name, port).contains(&net.https) {
+        return Status { command: Some(command(net.https, port)), more: Some((tr("Connect", "연결"), Act::Connect)),
+            ..is(Tone::Busy, tr("Not connected to Tailscale", "Tailscale에 연결되지 않음"), tr("The server is on, but phones can't reach it. To connect, battle runs this command:", "서버는 켜져 있지만 폰에서는 열리지 않습니다. 연결하면 battle이 이 명령을 실행합니다:")) };
+    }
+    if is_funnelled(&net.serve, net.https) {
+        return Status { more: Some((tr("Check again", "다시 확인"), Act::Look)), ..is(Tone::Bad, tr("Open to the internet", "인터넷에 열려 있습니다"),
+            &say!(("Tailscale Funnel is on for this port. battle refuses what comes from the internet, but turn it off in a terminal: tailscale funnel --https={} off",
+                "이 포트에 Tailscale Funnel이 켜져 있습니다. battle은 인터넷에서 온 요청을 거절하지만, 터미널에서 끄세요: tailscale funnel --https={} off"), net.https)) };
+    }
+    let text = if *server == Server::Elsewhere { tr("Another battle runs the server. This one takes over when that one ends.", "다른 battle이 서버를 맡고 있습니다. 그쪽이 끝나면 여기서 이어받습니다.") } else { "" };
+    Status { address: Some(format!("https://{}:{}/", net.name, net.https)), ..is(Tone::Good, tr("On", "켜짐"), text) }
+}
+
+/// `seen` is only written down once an hour.
+fn ago(seconds: u64) -> String {
+    match seconds / 3600 {
+        0 | 1 => tr("used just now", "방금 씀").to_owned(),
+        hours @ 2..=23 => say!(("used {hours} h ago", "{hours}시간 전에 씀")),
+        hours => say!(("used {} d ago", "{}일 전에 씀"), hours / 24),
+    }
+}
+
+/// As long as [`devices::offer`] lets a code live.
+const CODE_LIVES: u64 = 5 * 60;
+
+#[derive(Clone, PartialEq, Eq, Drop)]
+struct Code { text: String, made: SystemTime, before: Vec<String> }
+
+/// Seconds that a code has left. None if the clock was set back, as that ends it.
+fn left(made: SystemTime) -> u64 { made.elapsed().map_or(0, |it| CODE_LIVES.saturating_sub(it.as_secs())) }
+
+/// What came of the last thing.
+#[derive(Clone, PartialEq, Eq, Drop)]
+struct Note { text: String, is_good: bool }
+
+/// All that the window shows. It is made anew when this changes.
+#[derive(Clone, PartialEq, Eq, Drop)]
+struct Page {
+    is_korean: bool,
+    on: bool,
+    busy: Option<&'static str>,
+    wrong: Option<String>,
+    status: Status,
+    code: Option<String>,
+    is_late: bool,
+    note: Option<Note>,
+    waits: Vec<Device>,
+    trouble: Option<String>,
+    /// With when each was used, in words.
+    phones: Vec<(Device, String)>,
+    asked: Option<Act>,
+}
+
+#[derive(Drop)]
+struct Ui {
+    window: usize,
+    timer: usize,
+    page: Option<Page>,
+    /// What each button does, by its tag, and the buttons in the order of Tab.
+    acts: Vec<Act>,
+    buttons: Vec<usize>,
+    /// The label with the time that the code has left, and the list of phones.
+    clock: usize,
+    list: usize,
+    code: Option<Code>,
+    /// One that was let in, until it has its key.
+    allowed: Option<Device>,
+    note: Option<Note>,
+    asked: Option<Act>,
+    looked: Instant,
+}
+
+static UI: Mutex<Option<Ui>> = Mutex::new(None);
+static HELPER: AtomicUsize = AtomicUsize::new(0);
+static LOOKING: AtomicBool = AtomicBool::new(false);
+
+/// `f` must not call AppKit.
+fn with<R>(f: impl FnOnce(&mut Ui) -> R + Drop) -> Option<R> { UI.lock().as_mut().map(f) }
+
+/// From any thread: something has changed.
+fn tell() {
+    let to = HELPER.load(Ordering::Acquire);
+    if to != 0 { later(to as Id, "battlePhones:\0"); }
+}
+
+fn look_later() {
+    if LOOKING.swap(true, Ordering::AcqRel) { return; }
+    std::thread::spawn(|| { let _ = look(); LOOKING.store(false, Ordering::Release); });
+}
+
+fn page() -> Option<Page> {
+    let (waits, all, trouble) = (devices::waiting(), devices::all(), devices::trouble());
+    let on = PHONE_ON.is_on();
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let server = KEEPER.lock().server.clone();
+    let status = status(on, &server, NET.lock().as_ref(), port());
+    let (busy, wrong) = (*BUSY.lock(), WRONG.lock().clone());
+    let phones: Vec<(Device, String)> = all.into_iter().map(|d| { let when = ago(now.saturating_sub(d.seen)); (d, when) }).collect();
+    with(|ui| {
+        // A phone has used the code up.
+        if ui.code.as_ref().is_some_and(|code| waits.iter().any(|w| !code.before.contains(&w.id))) { ui.code = None; }
+        if let Some(it) = &ui.allowed && phones.iter().any(|(d, _)| d.id == it.id) {
+            ui.note = Some(Note { text: say!(("“{}” is added.", "‘{}’ 등록을 마쳤습니다."), it.name), is_good: true });
+            ui.allowed = None;
+        }
+        if let Some(Act::Revoke(id)) = &ui.asked && !phones.iter().any(|(d, _)| d.id == *id) { ui.asked = None; }
+        Page {
+            is_korean: is_korean(), on, busy, wrong, status, waits, trouble, phones,
+            code: ui.code.as_ref().map(|code| code.text.clone()),
+            is_late: ui.code.as_ref().is_some_and(|code| left(code.made) == 0),
+            note: ui.note.clone(), asked: ui.asked.clone(),
+        }
+    })
+}
+
+/// Does what a button is for, on the main thread.
+fn act(what: Act) {
+    let failed = |ui: &mut Ui, what: &str, done: Result<(), String>| ui.note = done.err().map(|why| Note { text: format!("{what}: {why}"), is_good: false });
+    with(|ui| { ui.note = None; ui.asked = None; });
+    match what {
+        Act::On => work(tr("Turning on…", "켜는 중…"), turn_on),
+        Act::Off => { with(|ui| ui.code = None); work(tr("Turning off…", "끄는 중…"), turn_off) }
+        Act::Connect => work(tr("Connecting…", "연결하는 중…"), join),
+        Act::Cut => work(tr("Turning off…", "끄는 중…"), cut),
+        Act::Again => work(tr("Turning on again…", "다시 켜는 중…"), again),
+        Act::Look => work(tr("Checking…", "확인하는 중…"), look_again),
+        Act::Admin => { let done = link::open("https://login.tailscale.com/admin/dns"); with(|ui| failed(ui, tr("Couldn't open it", "열지 못했습니다"), done)); }
+        Act::Offer => {
+            let before = devices::waiting().into_iter().map(|d| d.id.clone()).collect();
+            match devices::offer() {
+                Ok(text) => { with(|ui| { ui.code = Some(Code { text, made: SystemTime::now(), before }); ui.allowed = None; }); }
+                Err(why) => { with(|ui| failed(ui, tr("Couldn't make a code", "코드를 만들지 못했습니다"), Err(why))); }
+            }
+        }
+        Act::Allow(id) => {
+            let it = devices::waiting().into_iter().find(|d| d.id == id);
+            let done = devices::allow(&id, true);
+            with(|ui| { if done.is_ok() { ui.allowed = it; } failed(ui, tr("Couldn't allow it", "허락하지 못했습니다"), done); });
+        }
+        Act::Deny(id) => { let done = devices::allow(&id, false); with(|ui| failed(ui, tr("Couldn't deny it", "거절하지 못했습니다"), done)); }
+        Act::Ask(id) => { with(|ui| ui.asked = Some(Act::Revoke(id))); }
+        Act::AskAll => { with(|ui| ui.asked = Some(Act::RevokeAll)); }
+        Act::Never => {}
+        Act::Revoke(id) => { let done = devices::revoke(&id); with(|ui| failed(ui, tr("Not removed. This phone can still get in", "빼지 못했습니다. 이 폰은 아직 들어올 수 있습니다"), done)); }
+        Act::RevokeAll => {
+            let done = devices::revoke_all();
+            with(|ui| { ui.code = None; failed(ui, tr("Not removed. The phones can still get in", "빼지 못했습니다. 폰은 아직 들어올 수 있습니다"), done); });
+        }
+    }
+    tell();
+}
+
+// ---- The window ----
+
+const WIDTH: f64 = 520.0;
+const INNER: f64 = WIDTH - 2.0 * EDGE;
+/// The width of a button that answers.
+const PRESS: f64 = 72.0;
+/// The least width of a button.
+const LEAST: f64 = 56.0;
+/// Room for the scroller, where there is one.
+const SCROLLER: f64 = 16.0;
+/// So many phones are shown before the list scrolls.
+const ROWS: usize = 4;
+
+#[repr(C)]
+#[derive(Drop)]
+struct Super { object: Id, class: Id }
+
+unsafe extern "C" {
+    fn objc_msgSendSuper(to: *const Super, sel: Sel, a: Id) -> Id;
+    #[link_name = "objc_msgSendSuper"]
+    fn super_flag(to: *const Super, sel: Sel, a: Id) -> bool;
+    fn dlopen(path: *const u8, how: i32) -> *mut u8;
+    fn NSRectFill(area: Rect);
+    /// `buttonWithTitle:target:action:`.
+    #[link_name = "objc_msgSend"]
+    fn new_button(to: Id, sel: Sel, title: Id, target: Id, action: Sel) -> Id;
+    /// `setFrame:display:`.
+    #[link_name = "objc_msgSend"]
+    fn send_rect_flag(to: Id, sel: Sel, frame: Rect, flag: bool) -> Id;
+    /// `frameRectForContentRect:`.
+    #[link_name = "objc_msgSend"]
+    fn frame_for(to: Id, sel: Sel, content: Rect) -> Rect;
+    #[link_name = "objc_msgSend"]
+    fn get_code(to: Id, sel: Sel) -> u16;
+    /// `scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:`.
+    #[link_name = "objc_msgSend"]
+    fn new_timer(to: Id, sel: Sel, seconds: f64, target: Id, what: Sel, info: Id, again: bool) -> Id;
+    /// `addObserver:selector:name:object:`.
+    #[link_name = "objc_msgSend"]
+    fn send_observer(to: Id, sel: Sel, who: Id, what: Sel, name: Id, of: Id) -> Id;
+    /// `colorAtX:y:`.
+    #[link_name = "objc_msgSend"]
+    fn color_at(to: Id, sel: Sel, x: isize, y: isize) -> Id;
+    /// `dataWithBytes:length:`.
+    #[link_name = "objc_msgSend"]
+    fn data_of(to: Id, sel: Sel, bytes: *const u8, count: usize) -> Id;
+}
+
+fn helper() -> Id {
+    let before = HELPER.load(Ordering::Acquire);
+    if before != 0 { return before as Id; }
+    // SAFETY: each function has the shape that AppKit's headers give the method.
+    unsafe {
+        let it = subclass("NSObject\0", "BattlePhones\0");
+        let mut ok = true;
+        let actions: [(&str, extern "C" fn(Id, Sel, Id)); 5] = [
+            ("battlePhones:\0", changed), ("battlePhoneTick:\0", tick), ("battlePhonePress:\0", pressed),
+            ("windowWillClose:\0", closes), ("battlePhoneAbove:\0", above_closes),
+        ];
+        for (name, f) in actions { ok &= add_one(it, sel(name), f, types::ONE.as_ptr()); }
+        objc_registerClassPair(it);
+        let body = subclass("NSView\0", "BattlePhoneBody\0");
+        ok &= add_flag(body, sel("isFlipped\0"), yes, types::FLAG.as_ptr());
+        objc_registerClassPair(body);
+        let code = subclass("NSView\0", "BattlePhoneCode\0");
+        ok &= add_flag(code, sel("isFlipped\0"), yes, types::FLAG.as_ptr());
+        ok &= add_draw(code, sel("drawRect:\0"), draw_code, types::DRAW.as_ptr());
+        objc_registerClassPair(code);
+        let panel = subclass("NSPanel\0", "BattlePhonePanel\0");
+        ok &= add_one(panel, sel("sendEvent:\0"), panel_event, types::ONE.as_ptr());
+        ok &= add_flag_one(panel, sel("performKeyEquivalent:\0"), panel_equivalent, types::FLAG_ONE.as_ptr());
+        objc_registerClassPair(panel);
+        let button = subclass("NSButton\0", "BattlePhoneButton\0");
+        ok &= add_flag(button, sel("canBecomeKeyView\0"), reachable, types::FLAG.as_ptr());
+        ok &= add_flag(button, sel("acceptsFirstResponder\0"), reachable, types::FLAG.as_ptr());
+        objc_registerClassPair(button);
+        assert!(ok, "a method was not added");
+        let made = send(send(it, sel("alloc\0")), sel("init\0"));
+        HELPER.store(made as usize, Ordering::Release);
+        made
+    }
+}
+
+extern "C" fn yes(_: Id, _: Sel) -> bool { true }
+
+extern "C" fn reachable(control: Id, _: Sel) -> bool {
+    // SAFETY: one of our buttons.
+    unsafe { get_flag(control, sel("isEnabled\0")) }
+}
+
+fn show_window(above: Id, in_front: bool) {
+    let help = helper();
+    if let Some(window) = window() {
+        // SAFETY: the window that is open.
+        unsafe { send_id(window, sel("makeKeyAndOrderFront:\0"), NIL); }
+        return;
+    }
+    // SAFETY: calls as AppKit's headers have them, on the main thread.
+    unsafe {
+        // Titled and closable. A panel, so that it isn't what keeps the app open.
+        let window = new_window(send(class("BattlePhonePanel\0"), sel("alloc\0")),
+            sel("initWithContentRect:styleMask:backing:defer:\0"), rect(0.0, 0.0, WIDTH, WIDTH), 3, 2, false);
+        send_flag(window, sel("setReleasedWhenClosed:\0"), false);
+        send_flag(window, sel("setHidesOnDeactivate:\0"), false);
+        send_id(window, sel("setTitle:\0"), string(tr("Phones", "폰")));
+        theme::float(window);
+        send_id(window, sel("setDelegate:\0"), help);
+        let body = made("BattlePhoneBody\0", rect(0.0, 0.0, WIDTH, WIDTH));
+        send_id(window, sel("setContentView:\0"), body);
+        if above.is_null() { send(window, sel("center\0")); } else {
+            let around = get_rect(above, sel("frame\0"));
+            let at = rect(around.origin.x + (around.size.w - WIDTH) / 2.0, around.origin.y + around.size.h - 420.0, WIDTH, 332.0);
+            send_rect_flag(window, sel("setFrame:display:\0"), at, false);
+            send_observer(send(class("NSNotificationCenter\0"), sel("defaultCenter\0")), sel("addObserver:selector:name:object:\0"),
+                help, sel("battlePhoneAbove:\0"), string("NSWindowWillCloseNotification"), above);
+        }
+        let timer = new_timer(class("NSTimer\0"), sel("scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:\0"),
+            0.5, help, sel("battlePhoneTick:\0"), NIL, true);
+        *UI.lock() = Some(Ui {
+            window: window as usize, timer: timer as usize, page: None, acts: Vec::new(), buttons: Vec::new(), clock: 0, list: 0,
+            code: None, allowed: None, note: None, asked: None, looked: Instant::now(),
+        });
+        look_later();
+        refresh();
+        send_id(window, sel(if in_front { "makeKeyAndOrderFront:\0" } else { "orderFront:\0" }), NIL);
+    }
+}
+
+extern "C" fn changed(_: Id, _: Sel, _: Id) {
+    // It is said even if the window was closed: nobody else would.
+    if ALARM.swap(false, Ordering::AcqRel) && window().is_none() { show_window(NIL, false); }
+    refresh();
+}
+
+extern "C" fn tick(_: Id, _: Sel, _: Id) {
+    let is_due = with(|ui| if ui.looked.elapsed() > Duration::from_secs(10) { ui.looked = Instant::now(); true } else { false });
+    if is_due == Some(true) { look_later(); }
+    refresh();
+}
+
+extern "C" fn above_closes(_: Id, _: Sel, _: Id) {
+    // SAFETY: the window that is open.
+    if let Some(window) = window() { unsafe { send(window, sel("close\0")); } }
+}
+
+extern "C" fn closes(help: Id, _: Sel, _: Id) {
+    let Some(ui) = UI.lock().take() else { return };
+    // Whoever was asked for a code may still have it.
+    if let Err(why) = devices::withdraw() { eprintln!("battle: the code for a phone still counts: {why}"); }
+    // SAFETY: the window goes with the pool of the event under way, and nothing calls it any more.
+    unsafe {
+        send(ui.timer as Id, sel("invalidate\0"));
+        send_ids3(send(class("NSNotificationCenter\0"), sel("defaultCenter\0")), sel("removeObserver:name:object:\0"),
+            help, string("NSWindowWillCloseNotification"), NIL);
+        send_id(ui.window as Id, sel("setDelegate:\0"), NIL);
+        send(ui.window as Id, sel("autorelease\0"));
+    }
+}
+
+extern "C" fn pressed(_: Id, _: Sel, button: Id) {
+    // SAFETY: one of our buttons.
+    let tag = unsafe { get_int(button, sel("tag\0")) };
+    if let Some(what) = with(|ui| ui.acts.get(tag as usize).cloned()).flatten() { act(what); }
+}
+
+extern "C" fn panel_event(panel: Id, me: Sel, event: Id) {
+    // SAFETY: the event goes on to NSPanel's own method, if it isn't a key of ours.
+    unsafe {
+        if get_int(event, sel("type\0")) == 10 {
+            if panel_key(panel, get_code(event, sel("keyCode\0")), get_int(event, sel("modifierFlags\0")) as usize) { return; }
+        }
+        let above = Super { object: panel, class: class("NSPanel\0") };
+        objc_msgSendSuper(&above, me, event);
+    }
+}
+
+/// AppKit asks this for keys with ⌘, which then don't come to `sendEvent:`.
+extern "C" fn panel_equivalent(panel: Id, me: Sel, event: Id) -> bool {
+    // SAFETY: as in `panel_event`.
+    unsafe {
+        let text = text_of(send(event, sel("charactersIgnoringModifiers\0")));
+        // Command, and none of Shift, Control and Option. By its place too, as the letter there is another one in Hangul.
+        let is_close = (get_int(event, sel("modifierFlags\0")) >> 17) & 15 == 8 && (text == "w" || get_code(event, sel("keyCode\0")) == 13);
+        if is_close { send(panel, sel("close\0")); return true; }
+        let above = Super { object: panel, class: class("NSPanel\0") };
+        super_flag(&above, me, event)
+    }
+}
+
+fn panel_key(panel: Id, code: u16, flags: usize) -> bool {
+    // Shift, Control, Option, Command.
+    let held = (flags >> 17) & 15;
+    let Some((buttons, asked)) = with(|ui| (ui.buttons.clone(), ui.asked.is_some())) else { return false };
+    // SAFETY: the open window and its buttons.
+    unsafe {
+        let at = send(panel, sel("firstResponder\0")) as usize;
+        let at = buttons.iter().position(|b| *b == at);
+        match (code, held) {
+            (53, 0) if asked => act(Act::Never),
+            (53, 0) => { send(panel, sel("close\0")); }
+            (48, 0 | 1) => {
+                let usable: Vec<usize> = buttons.iter().copied().filter(|b| reachable(*b as Id, NIL)).collect();
+                if usable.is_empty() { return true; }
+                let now = at.and_then(|at| usable.iter().position(|b| *b == buttons[at]));
+                let to = match (now, held) {
+                    (None, 0) => 0,
+                    (None, _) => usable.len() - 1,
+                    (Some(now), 0) => (now + 1) % usable.len(),
+                    (Some(now), _) => (now + usable.len() - 1) % usable.len(),
+                };
+                focus(panel, usable[to]);
+            }
+            (36 | 76 | 49, 0) => match at { Some(at) => { send_id(buttons[at] as Id, sel("performClick:\0"), NIL); } None => return false },
+            _ => return false,
+        }
+    }
+    true
+}
+
+unsafe fn focus(window: Id, button: usize) {
+    // SAFETY: a button of the open window.
+    unsafe {
+        send_id(window, sel("makeFirstResponder:\0"), button as Id);
+        send_rect(button as Id, sel("scrollRectToVisible:\0"), get_rect(button as Id, sel("bounds\0")));
+    }
+}
+
+/// Says it all again, for when the language has changed. What went wrong before stays as it was said.
+pub fn speak() {
+    let Some(window) = window() else { return };
+    // SAFETY: the window that is open.
+    unsafe { send_id(window, sel("setTitle:\0"), string(tr("Phones", "폰"))); }
+    refresh();
+}
+
+/// Makes the window anew if what it shows has changed.
+fn refresh() {
+    let Some(page) = page() else { return };
+    let Some((is_new, clock, code)) = with(|ui| (ui.page.as_ref() != Some(&page), ui.clock, ui.code.clone())) else { return };
+    if is_new { build(&page); } else if clock != 0 && let Some(code) = code {
+        // SAFETY: the label of the window as it is.
+        unsafe { send_id(clock as Id, sel("setStringValue:\0"), string(&time_left(left(code.made)))); }
+    }
+}
+
+fn time_left(seconds: u64) -> String { say!(("Type this code on the phone. {}:{:02} left", "폰에 이 코드를 치세요. {}:{:02} 남음"), seconds / 60, seconds % 60) }
+
+unsafe fn made(of: &str, frame: Rect) -> Id {
+    // SAFETY: any view.
+    unsafe { send(send_rect(send(class(of), sel("alloc\0")), sel("initWithFrame:\0"), frame), sel("autorelease\0")) }
+}
+
+/// Puts views into the window from the top down.
+#[derive(Drop)]
+struct Builder { acts: Vec<Act>, buttons: Vec<usize>, busy: bool }
+
+impl Builder {
+    /// Text that takes as many lines as it needs. Gives the label and its height.
+    fn text(&self, on: Id, words: &str, (x, y, wide): (f64, f64, f64), face: Face, role: Role) -> (Id, f64) {
+        let it = theme::paragraph(words, face, role);
+        let high = theme::lay(it, x, y, wide);
+        // SAFETY: a label for `on` to keep.
+        unsafe { send_id(on, sel("addSubview:\0"), it); }
+        (it, high)
+    }
+
+    /// One line on a baseline, cut at its end.
+    fn line(&self, on: Id, words: &str, (x, base, wide): (f64, f64, f64), face: Face, role: Role) -> Id {
+        let it = theme::label(words, face, role);
+        theme::put(it, x, base, wide, None);
+        // SAFETY: the label just made.
+        unsafe {
+            send_id(it, sel("setToolTip:\0"), string(words));
+            send_id(on, sel("addSubview:\0"), it);
+        }
+        it
+    }
+
+    /// A button at `x`, or that ends there. Gives its width.
+    fn button(&mut self, on: Id, title: &str, what: Act, x: f64, to_left: bool, y: f64) -> f64 {
+        // SAFETY: a button for `on` to keep.
+        unsafe {
+            let it = new_button(class("BattlePhoneButton\0"), sel("buttonWithTitle:target:action:\0"), string(title), helper(), sel("battlePhonePress:\0"));
+            send(it, sel("sizeToFit\0"));
+            let wide = get_rect(it, sel("frame\0")).size.w.max(LEAST);
+            send_rect(it, sel("setFrame:\0"), rect(if to_left { x - wide } else { x }, y, wide, BUTTON));
+            send_int(it, sel("setTag:\0"), self.acts.len() as isize);
+            send_flag(it, sel("setEnabled:\0"), !self.busy);
+            if matches!(what, Act::Allow(_) | Act::Deny(_)) { theme::stand_on_ask(it); }
+            if matches!(what, Act::Revoke(_) | Act::RevokeAll) { send_flag(it, sel("setHasDestructiveAction:\0"), true); }
+            send_id(on, sel("addSubview:\0"), it);
+            self.acts.push(what);
+            self.buttons.push(it as usize);
+            wide
+        }
+    }
+
+    /// Names a button for those who don't see what is beside it.
+    fn name_last(&self, name: &str) {
+        // SAFETY: the button that was made last.
+        if let Some(it) = self.buttons.last() { unsafe { send_id(*it as Id, sel("setAccessibilityLabel:\0"), string(name)); } }
+    }
+
+    fn line_across(&self, on: Id, y: f64, pixel: f64) { theme::area(on, Role::Line, rect(EDGE, y, INNER, pixel), 0.0); }
+}
+
+fn build(page: &Page) {
+    let Some((window, before, acts, list)) = with(|ui| (ui.window as Id, ui.buttons.clone(), ui.acts.clone(), ui.list)) else { return };
+    let pixel = theme::pixel(window);
+    // SAFETY: views of the open window, on the main thread.
+    unsafe {
+        let body = made("BattlePhoneBody\0", rect(0.0, 0.0, WIDTH, WIDTH));
+        // What had the keyboard, and how far the list was scrolled.
+        let at = send(window, sel("firstResponder\0")) as usize;
+        let focused = before.iter().position(|b| *b == at).and_then(|at| acts.get(at).cloned());
+        let scrolled = if list == 0 { 0.0 } else { get_rect(list as Id, sel("documentVisibleRect\0")).origin.y };
+        let mut b = Builder { acts: Vec::new(), buttons: Vec::new(), busy: page.busy.is_some() };
+        let (mut clock, mut list) = (0usize, 0usize);
+        let mut y = APART;
+
+        // How it is.
+        let status = &page.status;
+        let is_bad = status.tone == Tone::Bad;
+        let ground = if is_bad { Some(theme::area(body, Role::Hover, Rect::default(), ROUND)) } else { None };
+        let (top, inset) = (y, if is_bad { APART } else { 0.0 });
+        y += if is_bad { NEAR } else { 0.0 };
+        // Only what is wrong has a colour; the words beside it say the rest.
+        let (mark, role) = match status.tone { Tone::Off => ("○", Role::Faint), Tone::Good => ("●", Role::Quiet), Tone::Busy => ("◐", Role::Quiet), Tone::Bad => ("⚠", Role::Fail) };
+        let base = theme::base(y, BUTTON, Face::Strong);
+        let dot = b.line(body, mark, (EDGE + inset, base, EDGE), Face::Name, role);
+        send_flag(dot, sel("setAccessibilityElement:\0"), false);
+        send_id(dot, sel("setToolTip:\0"), NIL);
+        let title = page.busy.map_or(status.title.clone(), |busy| busy.trim_end_matches('…').to_owned());
+        let title = b.line(body, &title, (EDGE * 2.0 + inset, base, INNER - PRESS - EDGE - inset * 2.0), Face::Strong, if is_bad { Role::Fail } else { Role::Name });
+        send_id(title, sel("setAccessibilityLabel:\0"), string(tr("Phone access", "폰 연결 상태")));
+        let is_ready = page.on || (status.command.is_some());
+        if is_ready { b.button(body, if page.on { tr("Turn off", "끄기") } else { tr("Turn on", "켜기") }, if page.on { Act::Off } else { Act::On }, WIDTH - EDGE - inset, true, y); }
+        y += BUTTON + TIGHT;
+        let wide = INNER - 2.0 * inset;
+        if !status.text.is_empty() {
+            y += b.text(body, &status.text, (EDGE + inset, y, wide), Face::Name, if is_bad { Role::Name } else { Role::Quiet }).1 + NEAR;
+        }
+        if let Some(command) = &status.command {
+            let (it, high) = b.text(body, command, (EDGE + inset, y, wide), Face::Command, Role::Name);
+            send_flag(it, sel("setSelectable:\0"), true);
+            y += high + NEAR;
+        }
+        if let Some((title, what)) = &status.more { b.button(body, title, what.clone(), EDGE + inset, false, y); y += BUTTON + TIGHT; }
+        if let Some(ground) = ground { y += TIGHT; send_rect(ground, sel("setFrame:\0"), rect(EDGE, top, INNER, y - top)); y += NEAR; }
+        if let Some(wrong) = &page.wrong { y += b.text(body, wrong, (EDGE, y, INNER), Face::Name, Role::Fail).1 + NEAR; }
+        y += b.text(body, tr("A phone that you add can run any command on this Mac. Add only your own.", "등록한 폰은 이 Mac에서 아무 명령이나 실행할 수 있습니다. 내 폰만 등록하세요."), (EDGE, y, INNER), Face::Strong, Role::Name).1 + APART;
+
+        // Where a phone finds it, and the code.
+        if let Some(address) = &status.address {
+            b.line_across(body, y, pixel);
+            y += APART;
+            // The picture is the address with the code in it, so it is only there with one. Behind the # it is sent to no server.
+            let mut side = 0.0;
+            if let Some(code) = page.code.as_ref().filter(|_| !page.is_late) {
+                side = matrix(&format!("{address}#/pair/{code}"));
+                let it = made("BattlePhoneCode\0", rect(EDGE, y, side, side));
+                send_flag(it, sel("setAccessibilityElement:\0"), true);
+                send_id(it, sel("setAccessibilityRole:\0"), string("AXImage"));
+                send_id(it, sel("setAccessibilityLabel:\0"), string(tr("QR code of the address and the code", "주소와 코드가 든 QR 코드")));
+                send_id(body, sel("addSubview:\0"), it);
+            }
+            let x = if side > 0.0 { EDGE + side + EDGE } else { EDGE };
+            let wide = WIDTH - EDGE - x;
+            let mut at = y;
+            let (it, _) = b.text(body, address, (x, at, wide), Face::Strong, Role::Name);
+            send_flag(it, sel("setSelectable:\0"), true);
+            // An address has no spaces to end a line at.
+            send_int(it, sel("setLineBreakMode:\0"), 1);
+            let high = theme::lay(it, x, at, wide);
+            send_id(it, sel("setAccessibilityLabel:\0"), string(tr("Address to open on the phone", "폰에서 열 주소")));
+            at += high + TIGHT;
+            at += b.text(body, if side > 0.0 { tr("Turn Tailscale on on the phone and point its camera at this picture. Or open the address and type the code.", "폰에서 Tailscale을 켜고 카메라로 이 그림을 비추세요. 주소를 열고 코드를 쳐도 됩니다.") }
+                else { tr("Phones that are added find battle here.", "추가한 폰은 이 주소로 battle을 엽니다.") }, (x, at, wide), Face::Small, Role::Quiet).1 + NEAR;
+            match &page.code {
+                Some(code) if !page.is_late => {
+                    let spaced = format!("{} {}", &code[..4], &code[4..]);
+                    let (it, high) = b.text(body, &spaced, (x, at, wide), Face::Code, Role::Name);
+                    send_id(it, sel("setAccessibilityLabel:\0"), string(tr("Code", "등록 코드")));
+                    at += high + HAIR;
+                    let (it, high) = b.text(body, &time_left(CODE_LIVES), (x, at, wide), Face::Small, Role::Quiet);
+                    let now = with(|ui| ui.code.as_ref().map(|code| left(code.made))).flatten().unwrap_or(0);
+                    send_id(it, sel("setStringValue:\0"), string(&time_left(now)));
+                    clock = it as usize;
+                    at += high;
+                }
+                late => {
+                    if late.is_some() { at += b.text(body, tr("The code has run out.", "코드의 시간이 다 됐습니다."), (x, at, wide), Face::Small, Role::Quiet).1 + TIGHT; }
+                    b.button(body, if late.is_some() { tr("New code", "새 코드") } else { tr("Add a phone", "폰 추가") }, Act::Offer, x, false, at);
+                    at += BUTTON;
+                }
+            }
+            y = at.max(y + side) + APART;
+        }
+        let (first, second) = theme::bases();
+        for it in &page.waits {
+            // Two lines and a button, with room around them.
+            let high = TALL + NEAR;
+            theme::area(body, Role::Ask, rect(EDGE, y, INNER, high), ROUND);
+            let x = WIDTH - EDGE - APART;
+            let on = y + (high - BUTTON) / 2.0;
+            // The no comes first for the keyboard.
+            let no = b.button(body, tr("Deny", "거절"), Act::Deny(it.id.clone()), x - PRESS - NEAR, true, on);
+            b.name_last(&say!(("Deny {}", "{} 거절"), it.name));
+            b.button(body, tr("Allow", "허락"), Act::Allow(it.id.clone()), x - PRESS, false, on);
+            b.name_last(&say!(("Allow {}", "{} 허락"), it.name));
+            let wide = INNER - PRESS - no - NEAR * 2.0 - APART * 2.0;
+            b.line(body, &say!(("Add “{}”?", "‘{}’ 등록을 허락할까요?"), it.name), (EDGE + APART, y + TIGHT + first, wide), Face::Strong, Role::OnAsk);
+            b.line(body, &it.login, (EDGE + APART, y + TIGHT + second, wide), Face::Small, Role::OnAsk);
+            y += high + NEAR;
+        }
+        if let Some(note) = &page.note {
+            y += b.text(body, &note.text, (EDGE, y, INNER), Face::Name, if note.is_good { Role::Quiet } else { Role::Fail }).1 + NEAR;
+        }
+
+        // Who may come in.
+        b.line_across(body, y, pixel);
+        y += NEAR;
+        let title = match page.phones.len() { 0 | 1 => tr("Your phones", "등록한 폰").to_owned(), count => say!(("Your {count} phones", "등록한 폰 {count}대")) };
+        b.line(body, &title, (EDGE, theme::base(y, BUTTON, Face::Strong), INNER / 2.0), Face::Strong, Role::Name);
+        let is_asked = page.asked == Some(Act::RevokeAll);
+        if page.trouble.is_none() && !page.phones.is_empty() && !is_asked { b.button(body, tr("Remove all…", "모두 빼기…"), Act::AskAll, WIDTH - EDGE, true, y); }
+        y += BUTTON + TIGHT;
+        if let Some(why) = &page.trouble {
+            y += b.text(body, &say!(("The list of phones can't be trusted, so none gets in: {why}", "폰의 목록을 믿을 수 없어 아무 폰도 들어오지 못합니다: {why}")), (EDGE, y, INNER), Face::Name, Role::Fail).1 + NEAR;
+            if !is_asked { b.button(body, tr("Remove all and start over…", "모두 빼고 새로 시작…"), Act::AskAll, EDGE, false, y); y += BUTTON + NEAR; }
+        }
+        if is_asked {
+            let wide = b.button(body, tr("Remove all", "모두 빼기"), Act::RevokeAll, WIDTH - EDGE, true, y);
+            let never = b.button(body, tr("Cancel", "취소"), Act::Never, WIDTH - EDGE - wide - NEAR, true, y);
+            let high = b.text(body, tr("Remove all phones? To use one again, you have to add it anew.", "폰을 모두 뺄까요? 다시 쓰려면 하나씩 새로 추가해야 합니다."), (EDGE, y + TIGHT, INNER - wide - never - NEAR - APART), Face::Name, Role::Name).1;
+            y += (high + TIGHT).max(BUTTON) + NEAR;
+        }
+        if page.phones.is_empty() {
+            if page.trouble.is_none() { y += b.text(body, tr("None yet.", "아직 없습니다."), (EDGE, y, INNER), Face::Name, Role::Quiet).1; }
+        } else {
+            // Half of one more, to show that there are more.
+            let high = if page.phones.len() > ROWS { TALL * (ROWS as f64 + 0.5) } else { TALL * page.phones.len() as f64 };
+            let scroll = made("NSScrollView\0", rect(EDGE, y, INNER, high));
+            send_flag(scroll, sel("setHasVerticalScroller:\0"), true);
+            send_flag(scroll, sel("setAutohidesScrollers:\0"), true);
+            send_flag(scroll, sel("setDrawsBackground:\0"), false);
+            let rows = made("BattlePhoneBody\0", rect(0.0, 0.0, INNER, TALL * page.phones.len() as f64));
+            let right = if page.phones.len() > ROWS { INNER - SCROLLER } else { INNER };
+            for (at, (it, when)) in page.phones.iter().enumerate() {
+                let top = TALL * at as f64;
+                let on = top + (TALL - BUTTON) / 2.0;
+                let taken = if page.asked == Some(Act::Revoke(it.id.clone())) {
+                    let wide = b.button(rows, tr("Remove", "빼기"), Act::Revoke(it.id.clone()), right, true, on);
+                    b.name_last(&say!(("Remove {}", "{} 빼기"), it.name));
+                    wide + NEAR + b.button(rows, tr("Cancel", "취소"), Act::Never, right - wide - NEAR, true, on)
+                } else {
+                    let wide = b.button(rows, tr("Remove…", "빼기…"), Act::Ask(it.id.clone()), right, true, on);
+                    b.name_last(&say!(("Remove {}…", "{} 빼기…"), it.name));
+                    wide
+                };
+                b.line(rows, &it.name, (0.0, top + first, right - taken - NEAR), Face::Name, Role::Name);
+                b.line(rows, &format!("{when} · {}", it.login), (0.0, top + second, right - taken - NEAR), Face::Small, Role::Quiet);
+            }
+            send_id(scroll, sel("setDocumentView:\0"), rows);
+            send_id(body, sel("addSubview:\0"), scroll);
+            send_point(rows, sel("scrollPoint:\0"), Point { x: 0.0, y: scrolled });
+            list = scroll as usize;
+            y += high;
+        }
+        y += APART;
+
+        // The one that had the keyboard; or the way back, if what was pressed asks again.
+        let next = match (&focused, &page.asked) {
+            (Some(Act::Ask(_) | Act::AskAll), Some(_)) => Some(Act::Never),
+            _ => focused,
+        };
+        let next = next.and_then(|act| b.acts.iter().position(|it| *it == act)).map(|at| b.buttons[at]);
+        send_id(window, sel("setContentView:\0"), body);
+        with(|ui| { ui.page = Some(page.clone()); ui.acts = b.acts.clone(); ui.buttons = b.buttons.clone(); ui.clock = clock; ui.list = list; });
+        let old = get_rect(window, sel("frame\0"));
+        let new = frame_for(window, sel("frameRectForContentRect:\0"), rect(0.0, 0.0, WIDTH, y));
+        // Its upper edge stays.
+        send_rect_flag(window, sel("setFrame:display:\0"), rect(old.origin.x, old.origin.y + old.size.h - new.size.h, new.size.w, new.size.h), true);
+        if let Some(button) = next { focus(window, button); }
+    }
+}
+
+// ---- The QR code ----
+
+/// The text, how many squares a side has, and which of them are dark.
+#[derive(Drop)]
+struct Matrix { text: String, side: usize, dark: Vec<bool> }
+static MATRIX: Mutex<Matrix> = Mutex::new(Matrix { text: String::new(), side: 0, dark: Vec::new() });
+
+/// The white edge that a reader needs, in squares.
+const QUIET: usize = 4;
+
+/// Makes the code for `text`, if it isn't there yet, and gives the length of its side with the edge.
+fn matrix(text: &str) -> f64 {
+    if MATRIX.lock().text != text {
+        let (side, dark) = squares(text);
+        *MATRIX.lock() = Matrix { text: text.to_owned(), side, dark };
+    }
+    let all = (MATRIX.lock().side + 2 * QUIET) as f64;
+    // Whole points to a square, for edges that are sharp.
+    all * (168.0 / all).floor().max(1.0)
+}
+
+fn squares(text: &str) -> (usize, Vec<bool>) {
+    // SAFETY: calls as the headers of CoreImage and AppKit have them.
+    unsafe {
+        dlopen("/System/Library/Frameworks/CoreImage.framework/CoreImage\0".as_ptr(), 1);
+        let filter = send_id(class("CIFilter\0"), sel("filterWithName:\0"), string("CIQRCodeGenerator"));
+        if filter.is_null() { return (0, Vec::new()); }
+        let data = data_of(class("NSData\0"), sel("dataWithBytes:length:\0"), text.as_ptr(), text.len());
+        send_ids(filter, sel("setValue:forKey:\0"), data, string("inputMessage"));
+        send_ids(filter, sel("setValue:forKey:\0"), string("M"), string("inputCorrectionLevel"));
+        let image = send(filter, sel("outputImage\0"));
+        if image.is_null() { return (0, Vec::new()); }
+        let bits = send(send_id(send(class("NSBitmapImageRep\0"), sel("alloc\0")), sel("initWithCIImage:\0"), image), sel("autorelease\0"));
+        let count = get_int(bits, sel("pixelsWide\0"));
+        let space = send(class("NSColorSpace\0"), sel("sRGBColorSpace\0"));
+        let dark = |x: isize, y: isize| {
+            let color = send_id(color_at(bits, sel("colorAtX:y:\0"), x, y), sel("colorUsingColorSpace:\0"), space);
+            !color.is_null() && get_real(color, sel("redComponent\0")) < 0.5
+        };
+        // The image has a white edge of its own; a corner of the code is always dark.
+        let Some(edge) = (0..count).find(|at| dark(*at, *at)) else { return (0, Vec::new()) };
+        let side = (count - 2 * edge).max(0);
+        let mut all = Vec::new();
+        for y in 0..side { for x in 0..side { all.push(dark(x + edge, y + edge)); } }
+        (side as usize, all)
+    }
+}
+
+extern "C" fn draw_code(view: Id, _: Sel, _: Rect) {
+    let (side, dark) = { let it = MATRIX.lock(); (it.side, it.dark.clone()) };
+    // SAFETY: draws into the view that AppKit has set up for it.
+    unsafe {
+        let bounds = get_rect(view, sel("bounds\0"));
+        theme::for_cameras(false);
+        NSRectFill(bounds);
+        theme::for_cameras(true);
+        let one = bounds.size.w / (side + 2 * QUIET) as f64;
+        for (at, _) in dark.iter().enumerate().filter(|(_, dark)| **dark) {
+            NSRectFill(rect((at % side + QUIET) as f64 * one, (at / side + QUIET) as f64 * one, one, one));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NAME: &str = "mac.example.test";
+    /// Two services of somebody else.
+    const THEIRS: &str = r#"{"TCP":{"443":{"HTTPS":true},"8443":{"HTTPS":true}},"Web":{"mac.example.test:443":{"Handlers":{"/a":{"Proxy":"http://127.0.0.1:3000"},"/b":{"Path":"/x"}}},"mac.example.test:8443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:4000"}}}}}"#;
+    const BOTH: &str = r#"{"TCP":{"443":{"HTTPS":true},"7443":{"HTTPS":true},"8443":{"HTTPS":true}},"Web":{"mac.example.test:443":{"Handlers":{"/a":{"Proxy":"http://127.0.0.1:3000"},"/b":{"Path":"/x"}}},"mac.example.test:7443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:7317"}}},"mac.example.test:8443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:4000"}}}}}"#;
+
+    fn value(text: &str) -> Value { json::parse(text).unwrap() }
+    fn net(serve: &str) -> Result<Net, Trouble> {
+        Ok(Net { program: "x".to_owned(), name: NAME.to_owned(), https: 7443, serve: value(serve) })
+    }
+
+    #[test]
+    fn phones_know_their_own_serve() {
+        let both = value(BOTH);
+        assert!(ours(&both, NAME, 7317) == vec![7443] && ours(&both, NAME, 7318).is_empty() && ours(&both, "other.example.test", 7317).is_empty());
+        assert!(ours(&value("{}"), NAME, 7317).is_empty());
+        // `off` would take the second path away too.
+        let shared = value(r#"{"Web":{"mac.example.test:7443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:7317"},"/x":{"Path":"/x"}}}}}"#);
+        assert!(ours(&shared, NAME, 7317).is_empty() && leading_to(&shared, 7317) == vec![7443]);
+    }
+
+    #[test]
+    fn phones_see_what_is_used() {
+        let theirs = value(THEIRS);
+        assert!(is_used(&theirs, 443) && is_used(&theirs, 8443) && !is_used(&theirs, 7443));
+        assert!(!is_used(&value("{}"), 443));
+        let front = value(r#"{"Foreground":{"abc":{"TCP":{"7443":{"HTTPS":true}},"Web":{"mac.example.test:7443":{"Handlers":{"/":{"Proxy":"http://localhost:7317"}}}}}}}"#);
+        assert!(is_used(&front, 7443) && leading_to(&front, 7317) == vec![7443] && ours(&front, NAME, 7317).is_empty());
+        let raw = value(r#"{"TCP":{"9000":{"TCPForward":"127.0.0.1:7317"}}}"#);
+        assert!(leading_to(&raw, 7317) == vec![9000]);
+    }
+
+    #[test]
+    fn phones_know_a_target() {
+        for good in ["http://127.0.0.1:7317", "http://localhost:7317/", "127.0.0.1:7317", "https+insecure://localhost:7317/x", "7317"] { assert!(is_here(good, 7317), "{good}"); }
+        for bad in ["http://127.0.0.1:73170", "http://127.0.0.1:731", "http://10.example.test:7317", "http://127.0.0.1", "", "/x/7317"] { assert!(!is_here(bad, 7317), "{bad}"); }
+    }
+
+    #[test]
+    fn phones_compare_all_but_one_port() {
+        let (theirs, both) = (value(THEIRS), value(BOTH));
+        assert_eq!(others(&theirs, 7443), others(&both, 7443));
+        assert!(others(&theirs, 8443) != others(&both, 8443));
+        assert_eq!(others(&value(r#"{"TCP":{"7443":{"HTTPS":true}}}"#), 7443), others(&value("{}"), 7443));
+        let moved = value(&BOTH.replace("3000", "3001"));
+        assert!(others(&theirs, 7443) != others(&moved, 7443));
+    }
+
+    #[test]
+    fn phones_read_the_state_of_tailscale() {
+        let state = |state: &str, domains: &str| name_in(&value(&format!(r#"{{"BackendState":"{state}","Self":{{"DNSName":"mac.example.test."}},"CertDomains":{domains}}}"#)));
+        assert_eq!(state("Running", r#"["mac.example.test"]"#), Ok(NAME.to_owned()));
+        assert_eq!(state("Running", "null"), Err(Trouble::NoHttps));
+        assert_eq!(state("Stopped", "null"), Err(Trouble::Stopped));
+        assert_eq!(state("NeedsLogin", "null"), Err(Trouble::NoLogin));
+        assert!(matches!(name_in(&value("{}")), Err(Trouble::Failed(_))));
+    }
+
+    #[test]
+    fn phones_show_an_address_only_when_all_is_well() {
+        let is = |on: bool, server: Server, serve: &str| status(on, &server, Some(&net(serve)), 7317);
+        let good = is(true, Server::Running, BOTH);
+        assert!(good.tone == Tone::Good && good.address.as_deref() == Some("https://mac.example.test:7443/"));
+        let taken = is(true, Server::Taken("node".to_owned()), BOTH);
+        assert!(taken.tone == Tone::Bad && taken.address.is_none() && taken.text.contains("node") && matches!(taken.more, Some((_, Act::Cut))));
+        assert!(matches!(is(true, Server::Running, THEIRS).more, Some((_, Act::Connect))));
+        assert!(matches!(is(true, Server::Failed("x".to_owned()), BOTH).more, Some((_, Act::Again))));
+        let open = is(true, Server::Running, &BOTH.replace(r#"{"TCP""#, r#"{"AllowFunnel":{"mac.example.test:7443":true},"TCP""#));
+        assert!(open.tone == Tone::Bad && open.address.is_none());
+        // Off, but the way in is still there.
+        assert!(is(false, Server::Off, BOTH).tone == Tone::Bad && is(false, Server::Off, THEIRS).tone == Tone::Off);
+        assert!(status(true, &Server::NoTailscale, Some(&Err(Trouble::Stopped)), 7317).address.is_none());
+    }
+
+    #[test]
+    fn phones_give_the_reason_not_the_warning() {
+        assert_eq!(reason("Warning: client version differs\n\nerror: no\n"), "error: no");
+        assert_eq!(reason("Warning: client version differs\n"), "it gave no reason");
+    }
+
+    #[test]
+    fn phones_know_a_process_by_its_birth() {
+        let me = std::process::id() as i32;
+        let born = birth(me).unwrap();
+        assert!(born.0 > 1_700_000_000 && born.1 < 1_000_000 && birth(me) == Some(born));
+        assert!(read_record("12 3 4\n") == Some((12, (3, 4))));
+        for bad in ["", "12", "12 3", "1 3 4", "-5 3 4", "x 3 4", "12 3 4 5"] { assert!(read_record(bad).is_none(), "{bad}"); }
+    }
+
+    #[test]
+    fn phones_run_a_program_for_a_while() {
+        let said = run("/bin/sh", &["-c", "echo out; echo err >&2; exit 3"], 5).unwrap();
+        assert!(said.code == Some(3) && said.out == "out\n" && said.err == "err\n");
+        assert!(run("/bin/sh", &["-c", "sleep 20"], 1).is_err());
+        assert!(run("/no/such/program", &[], 1).is_err());
+    }
+
+    #[test]
+    fn phones_know_a_listener() {
+        let held = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        assert!(listener(port).is_some());
+        drop(held);
+        assert!(listener(port).is_none());
+    }
+
+    #[test]
+    fn phones_were_used_a_while_ago() {
+        assert_eq!(format!("{} {} {}", ago(60), ago(3 * 3600), ago(50 * 3600)), "used just now used 3 h ago used 2 d ago");
+    }
+}

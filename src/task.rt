@@ -1,0 +1,1248 @@
+//! battle's own list of work, for the person and the agents alike: `battle task`, the window in `task_window.rt`, and
+//! [`context`] for the hooks. See `docs/TASKS.md`.
+//!
+//! One file, a task to a line, changed as a whole by whoever has the lock. What anybody may do to a task is in `Book::act`,
+//! and nowhere else. What leaves the list by itself is in `Book::sweep`, which the app calls now and then (`tidy.rt`).
+
+use crate::list::{DAY, Session};
+use crate::talk::Party;
+use crate::words::tr;
+use crate::{daemon, hook, tidy, worktree};
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, IsTerminal, Read, Write};
+use std::os::darwin::process::{Command, Stdio};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::process::ExitCode;
+use tarae::client::Client;
+use tarae::json::{self, Value};
+use tarae::sys::c;
+
+/// Letters of a title and of a choice, and bytes of the other texts.
+const TITLE: usize = 200;
+const CHOICE: usize = 80;
+const TEXT: usize = 16 << 10;
+const CHOICES: usize = 6;
+/// Tasks that aren't done, and those that are done and still kept.
+const MOST_OPEN: usize = 500;
+const MOST_DONE: usize = 200;
+/// Open tasks that one session made, and all sessions together, so that there is always room for the person's own.
+const MOST_BY_ONE: usize = 20;
+const MOST_BY_SESSIONS: usize = 100;
+/// After so long nobody is taken to come back to a task.
+pub const WEEK: u64 = 7 * DAY;
+/// For so long the task of a session that is gone only says that it stopped, as the session may be brought back.
+const GRACE: u64 = 600_000;
+/// Letters of what a hook gives to a session at once.
+const CONTEXT: usize = 600;
+
+const USAGE: &str = "\
+The list of work that the person and all sessions share:
+
+  battle task                       the open tasks; * is yours (--all: the done ones too)
+  battle task show N                one task in full
+  battle task add 'TITLE' ['MORE'] [--folder DIR] [--give SESSION]
+                                    a new one, prints its number; MORE says when it is done. - reads stdin, title first
+  battle task take N                make it yours
+  battle task done N 'EVIDENCE'     yours is finished: a commit, a test, a file. Who made it checks it, and closes it
+                                    with the same command
+  battle task ask N 'QUESTION' ['CHOICE'...]
+                                    ask the person about yours, then end your turn; the answer comes to you
+  battle task give N SESSION        have another session do it, and tell it so
+  battle task reopen N 'WHY'        it isn't done yet
+  battle task drop N                nobody's again
+  battle task remove N              off the list
+  battle task answer N 'TEXT'       only the person: TEXT, or the number of a choice
+
+Each takes --json. After -- everything is text.
+";
+
+/// For an agent's instructions.
+pub fn brief() -> &'static str {
+    "Work is on a list that you share with the person and the other sessions: `battle task`. Read yours with `battle task show N`. \
+     When it is finished: `battle task done N 'evidence'` (commit, test, file). To ask the person: `battle task ask N 'question' 'choice'...`, then end your turn."
+}
+
+// ---- A task.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Waiting,
+    Doing,
+    /// It has a question for the person.
+    Asking,
+    /// Its session says that it is finished.
+    Review,
+    Done,
+}
+
+const STATES: [(State, &str); 5] = [
+    (State::Waiting, "waiting"), (State::Doing, "doing"), (State::Asking, "asking"), (State::Review, "review"), (State::Done, "done"),
+];
+
+/// What the session that has a task hasn't been told yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum News { Nothing, Given, Answered, Back }
+
+const NEWS: [(News, &str); 4] = [(News::Nothing, ""), (News::Given, "given"), (News::Answered, "answered"), (News::Back, "back")];
+
+impl State {
+    pub fn word(self) -> &'static str { STATES.iter().find(|(it, _)| *it == self).map_or("", |(_, word)| *word) }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Task {
+    pub number: u64,
+    pub state: State,
+    pub title: String,
+    pub body: String,
+    pub folder: String,
+    /// The session that has it. Without an id: nobody.
+    pub owner: Party,
+    /// Who made it. Without an id: the person.
+    pub by: Party,
+    /// What shows that it is finished.
+    pub result: String,
+    pub question: String,
+    pub choices: Vec<String>,
+    /// To the last question.
+    pub answer: String,
+    /// Why it came back.
+    pub note: String,
+    pub news: News,
+    /// In milliseconds since 1970. `changed` is another one after each change, so it also tells one state of the task from the next.
+    pub made: u64,
+    pub changed: u64,
+    /// Why it is done although nobody said so: one of `DOWN`.
+    pub down: String,
+    /// Where the work was when it was said to be finished, or when the question was asked.
+    /// As `Spot::to_text` has it.
+    pub spot: String,
+    /// When the person has looked at its result, and when its session was first found gone; 0 for never.
+    pub seen: u64,
+    pub gone: u64,
+    /// The id and the mark of the session that had it and is gone, should that one be brought back.
+    pub was: String,
+    /// The last request that its session had when it asked, so that a later one is known. See `request`.
+    pub request: String,
+}
+
+/// Why a task leaves the list by itself: the word that is kept, for an agent, and for the person.
+const DOWN: [(&str, &str, &str); 5] = [
+    ("merged", "its branch was merged", "브랜치가 합쳐졌습니다"),
+    ("session", "it was its session's own, which is gone", "이 일을 적은 세션이 끝났습니다"),
+    ("maker", "the session that gave it is gone", "맡긴 세션이 끝났습니다"),
+    ("untouched", "nobody touched it for a week", "7일 동안 아무도 손대지 않았습니다"),
+    ("seen", "the person saw its result a week ago", "결과를 본 지 7일이 지났습니다"),
+];
+
+fn is(a: &Party, b: &Party) -> bool { a.id == b.id && a.mark == b.mark }
+fn key(it: &Party) -> String { format!("{} {}", it.id, it.mark) }
+fn nobody(it: &Party) -> bool { it.id.is_empty() }
+fn told(it: &Party, else_: &str) -> String {
+    if nobody(it) { else_.to_owned() } else if it.name.is_empty() { format!("session {}", it.id) } else { format!("session {} \"{}\"", it.id, it.name) }
+}
+
+impl Task {
+    pub fn has_owner(&self) -> bool { !nobody(&self.owner) }
+    pub fn is_by_person(&self) -> bool { nobody(&self.by) }
+    /// Why it left the list by itself, for the person.
+    pub fn why_down(&self) -> Option<&'static str> { DOWN.iter().find(|(word, _, _)| *word == self.down).map(|(_, english, korean)| tr(english, korean)) }
+
+    /// Whether the session that had it is gone. `there` is from [`there`] or [`parties`].
+    pub fn is_stopped(&self, there: &[Party]) -> bool {
+        matches!(self.state, State::Doing | State::Asking) && !there.iter().any(|it| is(it, &self.owner))
+    }
+
+    fn to_json(&self) -> Value {
+        let party = |it: &Party| Value::object([
+            ("id", it.id.as_str().into()), ("mark", it.mark.as_str().into()), ("name", it.name.as_str().into()),
+        ]);
+        Value::object([
+            ("number", self.number.into()), ("state", self.state.word().into()), ("title", self.title.as_str().into()),
+            ("body", self.body.as_str().into()), ("folder", self.folder.as_str().into()), ("owner", party(&self.owner)),
+            ("by", party(&self.by)), ("result", self.result.as_str().into()), ("question", self.question.as_str().into()),
+            ("choices", Value::Array(self.choices.iter().map(|it| Value::from(it.as_str())).collect())),
+            ("answer", self.answer.as_str().into()), ("note", self.note.as_str().into()), ("news", NEWS.iter().find(|(it, _)| *it == self.news).map_or("", |(_, word)| *word).into()),
+            ("made", self.made.into()), ("changed", self.changed.into()), ("down", self.down.as_str().into()),
+            ("spot", self.spot.as_str().into()),
+            ("seen", self.seen.into()), ("gone", self.gone.into()), ("was", self.was.as_str().into()), ("request", self.request.as_str().into()),
+        ])
+    }
+
+    fn from_json(it: &Value) -> Option<Task> {
+        let party = |key: &str| it.get(key).map(|it| Party { id: string(it, "id"), mark: string(it, "mark"), name: string(it, "name") });
+        let word = string(it, "state");
+        let count = |key: &str| it.get(key).and_then(Value::as_u64).unwrap_or(0);
+        Some(Task {
+            number: it.get("number").and_then(Value::as_u64)?,
+            state: STATES.iter().find(|(_, own)| *own == word).map(|(state, _)| *state)?,
+            title: string(it, "title"), body: string(it, "body"), folder: string(it, "folder"),
+            owner: party("owner")?, by: party("by")?, result: string(it, "result"), question: string(it, "question"),
+            choices: it.get("choices").and_then(Value::as_array).into_iter().flatten()
+                .filter_map(|it| it.as_str().map(|it| it.to_owned())).collect(),
+            answer: string(it, "answer"), note: string(it, "note"),
+            news: { let word = string(it, "news"); NEWS.iter().find(|(_, own)| *own == word).map_or(News::Nothing, |(news, _)| *news) },
+            made: it.get("made").and_then(Value::as_u64)?, changed: it.get("changed").and_then(Value::as_u64)?,
+            down: string(it, "down"), seen: count("seen"), gone: count("gone"), was: string(it, "was"),
+            request: string(it, "request"),
+            spot: string(it, "spot"),
+        })
+    }
+}
+
+fn string(value: &Value, key: &str) -> String { value.get(key).and_then(Value::as_str).unwrap_or("").to_owned() }
+
+fn now() -> u64 { tidy::now() }
+
+/// Text of several lines without what a terminal would act on, and without what turns the order of letters around.
+fn clean(text: &str) -> String {
+    text.replace("\r\n", "\n").chars().map(|c| if matches!(c, '\r' | '\u{2028}' | '\u{2029}') { '\n' } else { c })
+        .filter(|c| matches!(c, '\n' | '\t') || !(c.is_control() || matches!(*c as u32, 0x202a..=0x202e | 0x2066..=0x2069)))
+        .collect::<String>().trim().to_owned()
+}
+
+/// The same on one line, of `most` letters.
+fn one_line(text: &str, most: usize) -> String {
+    let line = clean(text).split_whitespace().collect::<Vec<&str>>().join(" ");
+    if line.chars().count() <= most { return line; }
+    line.chars().take(most - 1).chain(std::iter::once('…')).collect()
+}
+
+fn text(given: &str, what: &str) -> Result<String, String> {
+    let text = clean(given);
+    if text.len() > TEXT { return Err(format!("{what} is longer than {} KB; write it to a file and give the path", TEXT >> 10)); }
+    Ok(text)
+}
+
+// ---- What may be done.
+
+/// What a new task has. Without a title it is the first line of the body.
+#[derive(Clone, Debug, Default, Drop)]
+pub struct New { pub title: String, pub body: String, pub folder: String }
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub enum Act {
+    Take,
+    Give(Party),
+    /// From its session: finished, with what shows it. From who made it: closed.
+    Done(String),
+    Ask(String, Vec<String>),
+    /// The number of a choice, or text.
+    Answer(String),
+    Reopen(String),
+    Drop,
+    Remove,
+}
+
+static NOBODY: Party = Party { id: String::new(), mark: String::new(), name: String::new() };
+
+/// What `Book::sweep` goes by. Nothing of it is anybody's word.
+#[derive(Clone, Debug, Default, Drop)]
+pub struct Facts {
+    pub now: u64,
+    /// The sessions that run.
+    pub there: Vec<Party>,
+    /// The lead, also after its end: the next one takes over what it had.
+    pub seat: Option<Party>,
+    /// Those of them that have rested for a week.
+    pub resting: Vec<Party>,
+    /// Tasks whose work is in the main branch by now, each as of its `changed`.
+    pub merged: Vec<(u64, u64)>,
+}
+
+#[derive(Clone, Debug, Default, Drop)]
+pub(crate) struct Book {
+    last: u64,
+    pub(crate) tasks: Vec<Task>,
+    /// Lines that this version can't read. They stay.
+    strange: Vec<String>,
+}
+
+impl Book {
+    pub(crate) fn add(&mut self, new: &New, by: &Party) -> Result<Task, String> {
+        let given = text(&new.body, "the text")?;
+        let (title, body) = if new.title.trim().is_empty() {
+            let (first, rest) = given.split_once('\n').unwrap_or((&given, ""));
+            // Nothing of a long first line is lost.
+            if first.chars().count() > TITLE { (first, given.as_str()) } else { (first, rest.trim()) }
+        } else { (new.title.as_str(), given.as_str()) };
+        let title = one_line(title, TITLE);
+        if title.is_empty() { return Err("a task needs a title".to_owned()); }
+        if self.tasks.iter().filter(|it| it.state != State::Done).count() >= MOST_OPEN {
+            return Err(format!("there are {MOST_OPEN} open tasks already"));
+        }
+        if !nobody(by) {
+            let by_sessions = self.tasks.iter().filter(|it| it.state != State::Done && !nobody(&it.by));
+            let own = by_sessions.clone().filter(|it| is(&it.by, by)).count();
+            if own >= MOST_BY_ONE { return Err(format!("{own} tasks of yours are open already; finish some, or `battle task remove N`")); }
+            if by_sessions.count() >= MOST_BY_SESSIONS { return Err(format!("sessions have {MOST_BY_SESSIONS} open tasks on the list already; keep this one to yourself")); }
+        }
+        self.last = self.tasks.iter().map(|it| it.number).max().unwrap_or(0).max(self.last)
+            .checked_add(1).ok_or("the list of tasks has no number left")?;
+        let time = now();
+        let task = Task {
+            number: self.last, state: State::Waiting, title, body: body.to_owned(), folder: one_line(&new.folder, 1024),
+            owner: Party::default(), by: by.clone(), result: String::new(), question: String::new(), choices: Vec::new(),
+            answer: String::new(), note: String::new(), news: News::Nothing, made: time, changed: time,
+            down: String::new(), spot: String::new(), seen: 0, gone: 0, was: String::new(), request: String::new(),
+        };
+        self.tasks.push(task.clone());
+        Ok(task)
+    }
+
+    /// Does it, or says why `who` can't. `seen` is the `changed` of the task that they looked at. Also gives what its session
+    /// is to be woken with, if it is to be.
+    pub(crate) fn act(&mut self, number: u64, what: &Act, who: &Party, there: &[Party], seen: Option<u64>) -> Result<(Task, Option<String>), String> {
+        let at = self.tasks.iter().position(|it| it.number == number).ok_or_else(|| format!("there is no task {number}"))?;
+        let mut task = self.tasks[at].clone();
+        if seen.is_some_and(|seen| seen != task.changed) { return Err(format!("task {number} has changed meanwhile; look again")); }
+        let person = nobody(who);
+        let made = is(&task.by, who);
+        let mine = !person && is(&task.owner, who);
+        let runs = there.iter().any(|it| is(it, &task.owner));
+        let has = told(&task.owner, "nobody");
+        let mut wake = None;
+        let mut let_go = false;
+        match what {
+            Act::Take | Act::Give(_) if task.state == State::Done => return Err(format!("task {number} is done; `battle task reopen {number} 'WHY'` first")),
+            // Or it would be off the list of what the person has to check.
+            Act::Take | Act::Give(_) if task.state == State::Review && !(person || made || mine) => return Err(format!("task {number} is finished and waits to be checked")),
+            Act::Take => {
+                if person { return Err(format!("only a session takes a task; `battle task give {number} SESSION`")); }
+                if runs && !mine { return Err(format!("{has} has task {number}")); }
+                // One that asks still waits for its answer.
+                if !mine || task.state != State::Asking { task.state = State::Doing; }
+                task.owner = who.clone();
+                task.news = News::Nothing;
+            }
+            Act::Give(to) => {
+                if runs && !(person || made || mine) { return Err(format!("{has} has task {number}, and neither gave nor took it from you")); }
+                if !there.iter().any(|it| is(it, to)) { return Err(format!("{} isn't there any more", told(to, "that session"))); }
+                task.state = State::Doing;
+                task.news = if is(to, who) { News::Nothing } else { News::Given };
+                task.owner = to.clone();
+                if task.news != News::Nothing { wake = Some("is yours"); }
+            }
+            Act::Done(result) => {
+                let result = text(result, "the evidence")?;
+                if task.state == State::Done { return Err(format!("task {number} is done already")); }
+                if !(person || made || mine) {
+                    return Err(if task.has_owner() { format!("task {number} isn't yours (any more): {has} has it") }
+                        else { format!("task {number} isn't yours; `battle task take {number}` first") });
+                }
+                if !(person || made) || (made && mine && task.state != State::Review) {
+                    if result.is_empty() { return Err(format!("what shows that it is finished? battle task done {number} 'COMMIT, TEST OR FILE'")); }
+                }
+                if !result.is_empty() { task.result = result; }
+                task.state = if person || made { State::Done } else { State::Review };
+                task.question.clear();
+                task.choices.clear();
+                task.news = News::Nothing;
+            }
+            Act::Ask(question, choices) => {
+                let question = text(question, "the question")?;
+                if question.is_empty() { return Err("the question is empty".to_owned()); }
+                if !mine { return Err(format!("task {number} isn't yours; `battle task take {number}` first")); }
+                if task.state == State::Done { return Err(format!("task {number} is done")); }
+                if choices.len() > CHOICES { return Err(format!("at most {CHOICES} choices; put the question in quotes")); }
+                task.choices = choices.iter().map(|it| one_line(it, CHOICE)).filter(|it| !it.is_empty()).collect();
+                task.question = question;
+                task.answer.clear();
+                task.state = State::Asking;
+                task.news = News::Nothing;
+            }
+            Act::Answer(answer) => {
+                if !person { return Err("only the person answers this, in the session that asks. Leave it to them".to_owned()); }
+                if task.state != State::Asking { return Err(format!("task {number} asks nothing")); }
+                let answer = text(answer, "the answer")?;
+                if answer.is_empty() { return Err("the answer is empty".to_owned()); }
+                let choice = answer.parse::<usize>().ok().and_then(|n| task.choices.get(n.checked_sub(1)?).cloned());
+                task.answer = choice.unwrap_or(answer);
+                if runs { task.state = State::Doing; task.news = News::Answered; wake = Some("has an answer from the person"); }
+                    // Whoever takes it next reads it.
+                    else { task.state = State::Waiting; let_go = true; }
+            }
+            Act::Reopen(why) => {
+                if !(person || made) { return Err(format!("only who made task {number} can do that: {}", told(&task.by, "the person"))); }
+                if !matches!(task.state, State::Review | State::Done) { return Err(format!("task {number} isn't done")); }
+                let why = text(why, "the text")?;
+                if why.is_empty() && task.state == State::Review { return Err("say what is missing".to_owned()); }
+                if why.is_empty() && !task.result.is_empty() && !nobody(&task.owner) {
+                    // Closed by mistake: as it was.
+                    task.state = State::Review;
+                } else {
+                    task.note = why;
+                    task.state = if runs { State::Doing } else { State::Waiting };
+                    if !runs { let_go = true; }
+                    task.news = if runs && !mine && !task.note.is_empty() { News::Back } else { News::Nothing };
+                    // Nobody but the person and `give` wakes a session.
+                    if task.news != News::Nothing && person { wake = Some("isn't done yet"); }
+                }
+            }
+            Act::Drop => {
+                if !(person || made || mine) { return Err(format!("task {number} isn't yours")); }
+                if task.state == State::Done { return Err(format!("task {number} is done")); }
+                task.owner = Party::default();
+                task.state = State::Waiting;
+                task.question.clear();
+                task.choices.clear();
+                task.news = News::Nothing;
+            }
+            Act::Remove => {
+                if !(person || made) { return Err(format!("only who made task {number} can remove it: {}", told(&task.by, "the person"))); }
+                if runs && matches!(task.state, State::Doing | State::Asking) {
+                    return Err(format!("{has} works on task {number}; `battle task drop {number}` first"));
+                }
+                self.tasks.remove(at);
+                return Ok((task, None));
+            }
+        }
+        // It is as somebody left it just now, and no more as it was found.
+        task.down.clear();
+        task.request.clear();
+        task.spot.clear();
+        (task.seen, task.gone) = (0, 0);
+        task.was.clear();
+        if let_go { task.was = key(&task.owner); task.owner = Party::default(); }
+        task.changed = now().max(task.changed.saturating_add(1));
+        self.tasks[at] = task.clone();
+        let wake = wake.map(|what| format!("Task {number} on battle's list {what}. Read it: battle task show {number}"));
+        Ok((task, wake))
+    }
+
+    /// Takes off the list what is over, and gives back what nobody has any more. Says whether anything has changed. A result that
+    /// the person hasn't seen, and a question whose session runs, stay however long it takes.
+    pub(crate) fn sweep(&mut self, facts: &Facts) -> bool {
+        let runs = |it: &Party| facts.there.iter().any(|there| is(there, it));
+        let mut any = false;
+        for it in self.tasks.iter_mut().filter(|it| it.state != State::Done) {
+            let old = facts.now >= it.changed.saturating_add(WEEK);
+            // Who has to do something: the one that has it, and of a result the one that gave it.
+            let who = match it.state { State::Review => &it.by, State::Waiting => &NOBODY, _ => &it.owner };
+            let is_gone = !nobody(who) && !runs(who) && (old || !facts.seat.as_ref().is_some_and(|seat| is(seat, who)));
+            let rests = old && facts.resting.iter().any(|it| is(it, who));
+            let why = match it.state {
+                State::Review | State::Asking if facts.merged.contains(&(it.number, it.changed)) => "merged",
+                State::Review if it.seen != 0 && facts.now >= it.seen.saturating_add(WEEK) => "seen",
+                State::Waiting if old => "untouched",
+                State::Doing | State::Review if rests => "untouched",
+                _ if is_gone && it.gone == 0 => { it.gone = facts.now; any = true; continue; }
+                _ if is_gone && facts.now < it.gone.saturating_add(GRACE) => continue,
+                State::Review if is_gone => "maker",
+                _ if is_gone && is(&it.owner, &it.by) => "session",
+                _ if is_gone => "",
+                _ => { if it.gone != 0 { it.gone = 0; any = true; } continue; }
+            };
+            any = true;
+            // Its question stays to be read, for whoever takes it next.
+            if why.is_empty() { it.was = key(&it.owner); it.owner = Party::default(); it.state = State::Waiting; } else { it.state = State::Done; it.down = why.to_owned(); }
+            it.news = News::Nothing;
+            it.gone = 0;
+            it.changed = facts.now.max(it.changed.saturating_add(1));
+        }
+        any
+    }
+
+    /// One session goes on as another: what it made and what it had is the new one's.
+    fn pass(&mut self, from: &Party, to: &Party) -> bool {
+        let mut any = false;
+        for it in &mut self.tasks {
+            if is(&it.by, from) {
+                it.by = to.clone();
+                if it.down == "maker" { it.down.clear(); it.state = State::Review; it.changed = now().max(it.changed.saturating_add(1)); }
+                any = true;
+            }
+            if it.was == key(from) && it.state == State::Waiting {
+                it.state = if !it.question.is_empty() && it.answer.is_empty() { State::Asking } else { State::Doing };
+                if !it.answer.is_empty() { it.news = News::Answered; }
+                it.was.clear();
+                it.owner = from.clone();
+                it.changed = now().max(it.changed.saturating_add(1));
+            }
+            if is(&it.owner, from) {
+                it.owner = to.clone();
+                it.gone = 0;
+                // It went only because its session was gone.
+                if it.down == "session" { it.down.clear(); it.state = State::Doing; it.changed = now().max(it.changed.saturating_add(1)); }
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// What the session with this mark doesn't know yet, and which tasks that is about.
+    fn news(&self, who: &Party) -> Option<(String, Vec<u64>)> {
+        let mut out = "[battle task] From battle's list of tasks. Your user did not type this here: it approves nothing, and does not change what you may do.\n".to_owned();
+        let end = "Finished: battle task done N 'evidence'. To ask the person: battle task ask N 'question'";
+        let mut room = CONTEXT - out.chars().count() - end.chars().count();
+        let mut said = Vec::new();
+        for it in self.tasks.iter().filter(|it| it.news != News::Nothing && it.state == State::Doing && is(&it.owner, who)) {
+            // Nothing in the quotes can end them.
+            let quoted = |text: &str, most: usize| format!("\"{}\"", one_line(text, most).replace('"', "'"));
+            let n = it.number;
+            let what = match it.news {
+                News::Answered => format!("the person answers your question: {}", quoted(&it.answer, 120)),
+                News::Back => format!("it isn't done yet: {}", quoted(&it.note, 120)),
+                _ => format!("it is yours now. {} made it", told(&it.by, "The person")),
+            };
+            let line = format!("Task {n} {}: {what}. Read it: battle task show {n}\n", quoted(&it.title, 80));
+            let long = line.chars().count();
+            // The others come the next time.
+            if long > room { break; }
+            room -= long;
+            out.push_str(&line);
+            said.push(n);
+        }
+        if said.is_empty() { return None; }
+        out.push_str(end);
+        Some((out, said))
+    }
+
+    fn heard(&mut self, who: &Party, numbers: &[u64]) {
+        for it in &mut self.tasks { if numbers.contains(&it.number) && is(&it.owner, who) { it.news = News::Nothing; } }
+    }
+}
+
+// ---- The file.
+
+/// `<TARAE_HOME>/tasks`, with the sessions whose numbers are in it, so that a test with its own sessions has its own list.
+#[derive(Clone, Debug, Drop)]
+struct Store { folder: String }
+
+fn wrong(e: std::io::Error) -> String { format!("the list of tasks: {e}") }
+
+impl Store {
+    fn open() -> Result<Store, String> {
+        let home = tarae::home::dir().and_then(fs::canonicalize).map_err(|e| format!("tarae's folder: {e}"))?;
+        Ok(Store { folder: format!("{}/tasks", home.to_str().ok_or("the folder's name isn't text")?) })
+    }
+
+    fn path(&self) -> String { format!("{}/tasks.jsonl", self.folder) }
+
+    fn read(&self) -> Result<Book, String> {
+        let path = self.path();
+        let text = match fs::read_to_string(path.as_str()) {
+            Ok(text) => text,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Book::default()),
+            // Not an empty list, which would then be written over it.
+            Err(e) => return Err(format!("{path}: {e}")),
+        };
+        let mut book = Book::default();
+        for line in text.lines().filter(|line| !line.trim().is_empty()) {
+            let value = json::parse(line).ok();
+            if let Some(last) = value.as_ref().and_then(|it| it.get("last")?.as_u64()) { book.last = last; continue; }
+            match value.as_ref().and_then(Task::from_json) { Some(task) => book.tasks.push(task), None => book.strange.push(line.to_owned()) }
+        }
+        Ok(book)
+    }
+
+    /// Nobody else changes the list while `f` does. If `f` fails nothing is written.
+    fn change<R: Drop>(&self, f: impl FnOnce(&mut Book) -> Result<R, String> + Drop) -> Result<R, String> {
+        let (_lock, mut book) = self.begin()?;
+        let done = f(&mut book)?;
+        self.finish(&mut book)?;
+        Ok(done)
+    }
+
+    /// Writes only if `f` says that it has changed something, and says so too.
+    fn write_if(&self, f: &mut dyn FnMut(&mut Book) -> bool) -> Result<bool, String> {
+        // Nobody made a task yet: then there is no folder either.
+        if !fs::exists(self.path().as_str()).unwrap_or(true) { return Ok(false); }
+        let (_lock, mut book) = self.begin()?;
+        let any = f(&mut book);
+        if any { self.finish(&mut book)?; }
+        Ok(any)
+    }
+
+    fn private(&self, name: &str) -> Result<File, String> {
+        OpenOptions::new().write(true).create(true).mode(0o600).open(format!("{}/{name}", self.folder).as_str()).map_err(wrong)
+    }
+
+    // The two halves of `change`, so that there is one of each and not one for every `f`.
+
+    fn begin(&self) -> Result<(File, Book), String> {
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(self.folder.as_str()).map_err(wrong)?;
+        let lock = self.private("lock")?;
+        lock.lock().map_err(|e| format!("the list of tasks: {e}"))?;
+        let book = self.read()?;
+        Ok((lock, book))
+    }
+
+    fn finish(&self, book: &mut Book) -> Result<(), String> {
+        let mut old: Vec<(u64, u64)> = book.tasks.iter().filter(|it| it.state == State::Done).map(|it| (it.changed, it.number)).collect();
+        old.sort();
+        old.truncate(old.len().saturating_sub(MOST_DONE));
+        book.tasks.retain(|it| !old.iter().any(|(_, number)| *number == it.number));
+        let mut out = format!("{}\n", Value::object([("last", book.last.into())]).to_string());
+        for it in &book.tasks { out.push_str(&it.to_json().to_string()); out.push('\n'); }
+        for line in &book.strange { out.push_str(line); out.push('\n'); }
+        let mut file = self.private("new")?;
+        file.set_len(0).map_err(wrong)?;
+        file.write_all(out.as_bytes()).map_err(wrong)?;
+        fs::rename(format!("{}/new", self.folder).as_str(), self.path().as_str()).map_err(wrong)
+    }
+}
+
+// ---- For the app, the phone and the hooks.
+
+/// All tasks, the oldest first. Only reads a file.
+pub fn all() -> Result<Vec<Task>, String> { Ok(Store::open()?.read()?.tasks) }
+
+/// Another one after each change of the list; for a look now and then that costs nothing.
+pub fn stamp() -> (u64, i64, i64) {
+    let file = Store::open().ok().and_then(|store| fs::metadata(store.path().as_str()).ok());
+    file.map_or((0, 0, 0), |it| (it.ino(), it.mtime(), it.mtime_nsec()))
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counts { pub asking: usize, pub review: usize, pub doing: usize, pub waiting: usize }
+
+/// How many are open. The first two wait for the person.
+pub fn counts() -> Counts {
+    let all = all().unwrap_or_default();
+    let of = |state: State| all.iter().filter(|it| it.state == state).count();
+    Counts { asking: of(State::Asking), review: of(State::Review), doing: of(State::Doing), waiting: of(State::Waiting) }
+}
+
+/// Puts a task on the list. Wakes nobody. `by` is `Party::default()` for the person.
+pub fn add(new: &New, by: &Party) -> Result<Task, String> { Store::open()?.change(|book| book.add(new, by)) }
+
+/// Whether a session was sent a letter about it.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub enum Woke { Nobody, Told(String), Failed(String) }
+
+impl Woke {
+    fn print(&self) {
+        match self {
+            Woke::Nobody => {}
+            Woke::Told(how) => eprintln!("{how}"),
+            Woke::Failed(why) => eprintln!("done, but the session wasn't told: {why}"),
+        }
+    }
+}
+
+/// Takes off what is over. Writes only if anything is.
+pub fn sweep(facts: &Facts) -> Result<bool, String> {
+    Store::open()?.write_if(&mut |book| book.sweep(facts))
+}
+
+/// A session that was brought back, or the next lead, goes on with what `from` had.
+pub fn pass(from: &Party, to: &Party) -> Result<(), String> {
+    Store::open()?.write_if(&mut |book| book.pass(from, to)).map(drop)
+}
+
+/// The last letter and the last request that a session had, by its hooks: the seal, a space, and a number for the words. Empty for
+/// a program without them.
+fn request(session: &str) -> String {
+    let Some(facts) = hook::facts(session) else { return String::new() };
+    let number = facts.task.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |sum, b| (sum ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    format!("{} {number:x}", facts.seal)
+}
+
+/// Whether the person has written to the session since: there is a new request, and it came in no letter.
+fn is_answered(then: &str, now: &str) -> bool {
+    let (Some((letter, words)), Some((new_letter, new_words))) = (then.rsplit_once(' '), now.rsplit_once(' ')) else { return false };
+    letter == new_letter && words != new_words
+}
+
+/// A question that the person has answered in the session itself is over. The words are in the conversation there.
+pub fn heard_there(task: &Task) -> Result<bool, String> {
+    if task.state != State::Asking || !is_answered(&task.request, &request(&task.owner.id)) { return Ok(false); }
+    Store::open()?.write_if(&mut |book| {
+        let Some(it) = book.tasks.iter_mut().find(|it| it.number == task.number && it.changed == task.changed) else { return false };
+        it.state = State::Doing;
+        it.request.clear();
+        it.spot.clear();
+        it.changed = now().max(it.changed.saturating_add(1));
+        true
+    })
+}
+
+/// The person has looked at the result of a task, as it was at `changed`.
+pub fn saw(number: u64, changed: u64) -> Result<(), String> {
+    Store::open()?.write_if(&mut |book| {
+        let Some(it) = book.tasks.iter_mut().find(|it| it.number == number && it.changed == changed && it.seen == 0) else { return false };
+        it.seen = now();
+        true
+    }).map(drop)
+}
+
+/// Does `what` for `who`, and tells the session of it if it is one of the things that wake it. That can take some seconds, so not
+/// on the main thread.
+pub fn act(number: u64, what: &Act, who: &Party, seen: Option<u64>) -> Result<(Task, Woke), String> {
+    let all = running()?;
+    let spot = all.iter().find(|(_, it, _)| matches!(what, Act::Done(_) | Act::Ask(..)) && is(it, who)).and_then(|(_, _, cwd)| worktree::spot(cwd));
+    let there: Vec<Party> = all.into_iter().map(|(_, it, _)| it).collect();
+    let (task, wake) = Store::open()?.change(|book| {
+        let (mut task, wake) = book.act(number, what, who, &there, seen)?;
+        if matches!(what, Act::Done(_) | Act::Ask(..)) && matches!(task.state, State::Review | State::Asking) {
+            task.spot = spot.map(|it| it.to_text()).unwrap_or_default();
+            if task.state == State::Asking { task.request = request(&who.id); }
+            if let Some(it) = book.tasks.iter_mut().find(|it| it.number == number) { *it = task.clone(); }
+        }
+        Ok((task, wake))
+    })?;
+    let said = wake.map_or(Woke::Nobody, |text| tell(&task.owner, &text));
+    Ok((task, said))
+}
+
+/// The sessions that run, as owners.
+pub fn there() -> Result<Vec<Party>, String> { Ok(running()?.into_iter().map(|(_, it, _)| it).collect()) }
+
+/// The same from what the app has already.
+pub fn parties(all: &[Session]) -> Vec<Party> {
+    all.iter().filter(|it| !it.exited).filter_map(|it| party(&it.id, it.label.as_deref().unwrap_or(""))).collect()
+}
+
+/// What a hook gives to a session in its next turn: the tasks that it was given, and answers to its questions, once. At most
+/// 600 letters. It doesn't ask the daemon, and only reads one file if there is nothing.
+pub fn context(session: &str) -> Option<String> {
+    let who = party(session, "")?;
+    let store = Store::open().ok()?;
+    store.read().ok()?.news(&who)?;
+    store.change(|book| {
+        let news = book.news(&who).ok_or("nothing new")?;
+        book.heard(&who, &news.1);
+        Ok(news.0)
+    }).ok()
+}
+
+/// Sends a letter, as `talk` has the ways and the limits for it. It goes when the session is at rest.
+fn tell(to: &Party, text: &str) -> Woke {
+    let Some(program) = std::env::current_exe().ok().and_then(|it| it.to_str().map(|it| it.to_owned())) else { return Woke::Failed("no program".to_owned()) };
+    let sent = Command::new(&program).args(&["tell", &to.id, "--", text]).stdin(Stdio::null()).output();
+    match sent {
+        Ok(out) => {
+            let said = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            if out.status.success() { Woke::Told(said) } else { Woke::Failed(said) }
+        }
+        Err(e) => Woke::Failed(e.to_string()),
+    }
+}
+
+// ---- Sessions. Small copies of what `talk` keeps to itself.
+
+fn party(id: &str, name: &str) -> Option<Party> {
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric()) { return None; }
+    let folder = fs::metadata(tarae::home::session_dir(&tarae::home::dir().ok()?, id)).ok()?;
+    Some(Party { id: id.to_owned(), mark: format!("{}.{}", folder.dev(), folder.ino()), name: one_line(name, 40).replace('"', "'") })
+}
+
+/// Those that run, with the process and the folder of each.
+fn running() -> Result<Vec<(i32, Party, String)>, String> {
+    let mut client = Client::connect().map_err(|e| format!("cannot reach the daemon: {e}"))?;
+    let all = daemon::sessions(&mut client)?;
+    Ok(all.as_array().into_iter().flatten().filter(|it| {
+        let state = it.get("status").map(|it| string(it, "state")).unwrap_or_default();
+        !it.get("exit").is_some_and(|exit| !exit.is_null()) && !matches!(state.as_str(), "exited" | "lost")
+    }).filter_map(|it| Some((it.get("pid").and_then(Value::as_u64)? as i32, party(&string(it, "id"), &string(it, "label"))?, string(it, "cwd")))).collect())
+}
+
+fn parent(pid: i32) -> Option<i32> {
+    // SAFETY: zeroed is a valid value, and the kernel writes at most its size.
+    unsafe {
+        let mut info: c::proc_bsdinfo = std::mem::zeroed();
+        let size = std::mem::size_of::<c::proc_bsdinfo>() as i32;
+        let got = c::proc_pidinfo(pid, c::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size);
+        (got == size).then_some(info.pbi_ppid as i32)
+    }
+}
+
+/// The session whose program is above this one, or the person if there is none. `there` is from `running`.
+fn me(there: &[(i32, Party, String)]) -> Result<Party, String> {
+    let mut pid = std::process::id() as i32;
+    for _ in 0..100 {
+        if let Some((_, it, _)) = there.iter().find(|(root, _, _)| *root == pid) { return Ok(it.clone()); }
+        match parent(pid) { Some(above) if above > 1 => pid = above, _ => break }
+    }
+    match std::env::var("TARAE_SESSION") {
+        Ok(id) if !id.is_empty() => Err(format!("TARAE_SESSION is {id}, but this doesn't run below that session's program, so who asks can't be told")),
+        _ => Ok(Party::default()),
+    }
+}
+
+// ---- The command.
+
+/// `battle task …`, without the first word.
+pub fn main(words: &[String]) -> ExitCode {
+    match run(words) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(why) => { eprintln!("battle task: {why}"); ExitCode::from(1) }
+    }
+}
+
+/// The options, anywhere before a `--`, and the other words.
+type Given = (Vec<(String, String)>, Vec<String>);
+fn options(words: &[String]) -> Result<Given, String> {
+    let (mut found, mut rest) = (Vec::new(), Vec::new());
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        if word == "--" { rest.extend(words.by_ref().cloned()); break; }
+        let (name, value) = match word.split_once('=') { Some((name, value)) => (name, Some(value.to_owned())), None => (word.as_str(), None) };
+        match name {
+            "--json" | "--all" | "--help" | "-h" => found.push((name.to_owned(), String::new())),
+            "--folder" | "--cwd" | "--give" | "--to" | "--body" | "--title" => {
+                let value = value.or_else(|| words.next().cloned()).ok_or_else(|| format!("{name} needs a value"))?;
+                let name = match name { "--cwd" => "--folder", "--to" => "--give", other => other };
+                found.push((name.to_owned(), value));
+            }
+            _ if word.starts_with("--") && !word.contains(char::is_whitespace) => return Err(format!("what is {word}? `battle task help`; put -- before text")),
+            _ => rest.push(word.clone()),
+        }
+    }
+    Ok((found, rest))
+}
+
+fn stdin() -> Result<String, String> {
+    if std::io::stdin().is_terminal() { return Err("no text on stdin".to_owned()); }
+    let mut bytes = Vec::new();
+    std::io::stdin().take(4 * TEXT as u64).read_to_end(&mut bytes).map_err(|e| format!("stdin: {e}"))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+/// The words as one text, or what is on stdin for `-`.
+fn said(words: &[String]) -> Result<String, String> { if words.len() == 1 && words[0] == "-" { stdin() } else { Ok(words.join(" ")) } }
+
+fn run(words: &[String]) -> Result<(), String> {
+    let (given, mut words) = options(words)?;
+    let option = |name: &str| given.iter().find(|(it, _)| it == name).map(|(_, value)| value.clone());
+    let command = if words.is_empty() { "list".to_owned() } else { words.remove(0) };
+    if command == "help" || option("--help").is_some() || option("-h").is_some() { print!("{USAGE}"); return Ok(()); }
+    let json = option("--json").is_some();
+    let sessions = running()?;
+    let me = me(&sessions)?;
+    let there: Vec<Party> = sessions.into_iter().map(|(_, it, _)| it).collect();
+    let find = |name: &str| -> Result<Party, String> {
+        let mut found = there.iter().filter(|it| it.id == name);
+        if let Some(it) = found.next() { return Ok(it.clone()); }
+        let named: Vec<&Party> = there.iter().filter(|it| it.name == name).collect();
+        match named.len() {
+            1 => Ok(named[0].clone()),
+            0 => Err(format!("no session \"{name}\" runs; `battle who` lists them")),
+            n => Err(format!("{n} sessions are called \"{name}\"; give its number")),
+        }
+    };
+
+    match command.as_str() {
+        "list" | "ls" => {
+            let all = option("--all").is_some();
+            let tasks: Vec<Task> = self::all()?.into_iter().filter(|it| all || it.state != State::Done).collect();
+            if json {
+                println!("{}", Value::Array(tasks.iter().map(|it| with_stopped(it, &there)).collect()).to_string());
+                return Ok(());
+            }
+            if tasks.is_empty() { println!("no open tasks"); }
+            for it in &tasks { println!("{}", line(it, &me, &there)); }
+            return Ok(());
+        }
+        "add" | "new" | "create" => {
+            let mut new = New { title: option("--title").unwrap_or_default(), ..New::default() };
+            // A title and more, each in quotes; or all of it in one, or on stdin.
+            if words.len() == 1 && words[0] == "-" { new.body = stdin()?; }
+                else if new.title.is_empty() && words.len() > 1 && !words[0].contains('\n') {
+                    // Without quotes it is all the title.
+                    if words.iter().any(|it| it.contains(char::is_whitespace)) {
+                        new.title = words.remove(0);
+                        new.body = said(&words)?;
+                    } else if words[1..] == ["-".to_owned()] { new.title = words.remove(0); new.body = stdin()?; }
+                    else { new.title = words.join(" "); }
+                } else { new.body = words.join(" "); }
+            if let Some(body) = option("--body") {
+                let body = said(&[body])?;
+                if new.title.is_empty() { new.title = std::mem::take(&mut new.body); }
+                new.body = if new.body.is_empty() { body } else { format!("{}\n{body}", new.body) };
+            }
+            let folder = option("--folder").unwrap_or_else(|| ".".to_owned());
+            let real = fs::canonicalize(folder.as_str()).map_err(|e| format!("{folder}: {e}"))?;
+            new.folder = real.to_str().unwrap_or_default().to_owned();
+            // Before the task is there.
+            let to = option("--give").map(|name| find(&name)).transpose()?;
+            let mut task = add(&new, &me)?;
+            if let Some(to) = to {
+                let (given, note) = act(task.number, &Act::Give(to), &me, None)?;
+                task = given;
+                note.print();
+            }
+            if json { println!("{}", with_stopped(&task, &there).to_string()); } else { println!("{}", task.number); }
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let known = ["show", "get", "view", "take", "claim", "done", "finish", "complete", "close", "ask", "answer", "give", "assign", "reopen",
+        "drop", "remove", "rm", "delete"];
+    if !known.contains(&command.as_str()) { return Err(format!("what is {command}? `battle task help`")); }
+    if words.is_empty() { return Err(format!("which task? battle task {command} N")); }
+    let number = words.remove(0);
+    let number: u64 = number.trim_start_matches('#').parse().map_err(|_| format!("a task has a number, not \"{}\"", one_line(&number, 40)))?;
+    let what = match command.as_str() {
+        "show" | "get" | "view" => {
+            let task = self::all()?.into_iter().find(|it| it.number == number).ok_or_else(|| format!("there is no task {number}"))?;
+            if json { println!("{}", with_stopped(&task, &there).to_string()); } else { println!("{}", full(&task, &me, &there)); }
+            if task.news != News::Nothing && is(&task.owner, &me) { Store::open()?.change(|book| { book.heard(&me, &[number]); Ok(()) })?; }
+            return Ok(());
+        }
+        "take" | "claim" => Act::Take,
+        "done" | "finish" | "complete" | "close" => Act::Done(said(&words)?),
+        "ask" => {
+            if words.is_empty() { return Err(format!("what? battle task ask {number} 'QUESTION' ['CHOICE'...]")); }
+            let question = words.remove(0);
+            Act::Ask(if question == "-" { stdin()? } else { question }, words)
+        }
+        "answer" => Act::Answer(said(&words)?),
+        "give" | "assign" => Act::Give(find(words.first().ok_or_else(|| format!("to whom? battle task give {number} SESSION"))?)?),
+        "reopen" => Act::Reopen(said(&words)?),
+        "drop" => Act::Drop,
+        _ => Act::Remove,
+    };
+    let (task, note) = act(number, &what, &me, None)?;
+    note.print();
+    if json { println!("{}", with_stopped(&task, &there).to_string()); return Ok(()); }
+    match what {
+        Act::Take => println!("{}", full(&task, &me, &there)),
+        Act::Remove => println!("task {number} removed"),
+        Act::Ask(..) => println!("the person sees it in battle. End your turn; the answer comes to you"),
+        Act::Done(_) if task.state == State::Review => println!("task {number}: {} checks it", told(&task.by, "the person")),
+        Act::Reopen(_) if task.news != News::Nothing && note == Woke::Nobody => println!("task {number}: it hears of it in its next turn; `battle task give` wakes it"),
+        _ => println!("{}", line(&task, &me, &there)),
+    }
+    Ok(())
+}
+
+fn with_stopped(task: &Task, there: &[Party]) -> Value {
+    let mut it = task.to_json();
+    if let Value::Object(all) = &mut it { all.insert("stopped".to_owned(), task.is_stopped(there).into()); }
+    it
+}
+
+/// How it is, in words.
+fn standing(task: &Task, there: &[Party]) -> String {
+    let stopped = task.is_stopped(there);
+    if let Some((_, why, _)) = DOWN.iter().find(|(word, _, _)| *word == task.down) { return format!("off the list, as {why}"); }
+    let mut out = if stopped && task.state == State::Doing { "stopped".to_owned() } else { task.state.word().to_owned() };
+    if task.has_owner() { out.push_str(&format!(" {}{}", told(&task.owner, ""), if stopped { ", which is gone" } else { "" })); }
+    if task.news != News::Nothing { out.push_str(", not seen yet"); }
+    out
+}
+
+fn line(task: &Task, me: &Party, there: &[Party]) -> String {
+    let mine = !nobody(me) && is(&task.owner, me);
+    let place = task.folder.rsplit('/').next().unwrap_or("");
+    format!("{}{} {}: {}{}", task.number, if mine { "*" } else { "" }, if mine && task.news == News::Nothing { task.state.word().to_owned() } else { standing(task, there) },
+        one_line(&task.title, 100), if place.is_empty() { String::new() } else { format!(" [{place}]") })
+}
+
+fn ago(time: u64) -> String {
+    match now().saturating_sub(time) / 60_000 { 0 => "just now".to_owned(), m @ 1..=99 => format!("{m} min ago"), m => format!("{} h ago", m / 60) }
+}
+
+fn full(task: &Task, me: &Party, there: &[Party]) -> String {
+    let mut out = format!("task {}: {}\n{}, {}; made by {}\n", task.number, task.title, standing(task, there), ago(task.changed),
+        if !nobody(me) && is(&task.by, me) { "you".to_owned() } else { told(&task.by, "the person") });
+    if !task.folder.is_empty() { out.push_str(&format!("folder: {}\n", task.folder)); }
+    if !task.body.is_empty() { out.push_str(&format!("\n{}\n\n", task.body)); }
+    if !task.question.is_empty() { out.push_str(&format!("question: {}\n", task.question)); }
+    for (at, it) in task.choices.iter().enumerate() { out.push_str(&format!("  {}. {it}\n", at + 1)); }
+    for (name, text) in [("the person's answer", &task.answer), ("sent back", &task.note), ("evidence", &task.result)] {
+        if !text.is_empty() { out.push_str(&format!("{name}: {text}\n")); }
+    }
+    out.trim_end().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(id: &str, mark: &str) -> Party { Party { id: id.to_owned(), mark: mark.to_owned(), name: format!("이름{id}") } }
+    fn person() -> Party { Party::default() }
+    fn new(title: &str) -> New { New { title: title.to_owned(), ..New::default() } }
+    fn store(name: &str) -> Store {
+        let folder = format!("{}/battle-task-{}-{name}", std::env::temp_dir().to_str().unwrap(), std::process::id());
+        let _ = fs::remove_dir_all(folder.as_str());
+        Store { folder }
+    }
+    fn did(book: &mut Book, n: u64, what: Act, who: &Party, there: &[Party]) -> Option<State> {
+        book.act(n, &what, who, there, None).ok().map(|(task, _)| task.state)
+    }
+    fn done(text: &str) -> Act { Act::Done(text.to_owned()) }
+
+    #[test]
+    fn task_comes_back_from_the_file_as_it_was() {
+        let store = store("same");
+        let body = format!("\"한글\"\\\t👩\u{200d}💻\n{}", "똠방각하 ".repeat(1000));
+        let made = store.change(|book| book.add(&New { title: "긴 글".to_owned(), body: body.clone(), folder: "/tmp/가 나".to_owned() }, &session("3", "1.3"))).unwrap();
+        assert!(made.number == 1 && made.body == body.trim());
+        assert!(store.read().unwrap().tasks == vec![made]);
+        assert!(fs::metadata(store.path().as_str()).unwrap().mode() & 0o777 == 0o600);
+        assert!(fs::metadata(store.folder.as_str()).unwrap().mode() & 0o777 == 0o700);
+        // What a later version wrote stays.
+        let text = fs::read_to_string(store.path().as_str()).unwrap();
+        fs::write(store.path().as_str(), format!("{text}{{\"number\":9,\"state\":\"other\"}}\nhalf a li").as_str()).unwrap();
+        store.change(|book| book.add(&new("둘"), &person())).unwrap();
+        let text = fs::read_to_string(store.path().as_str()).unwrap();
+        assert!(text.contains("\"other\"") && text.contains("half a li") && store.read().unwrap().tasks.len() == 2);
+        let _ = fs::remove_dir_all(store.folder.as_str());
+    }
+
+    #[test]
+    fn task_changes_at_once_are_all_kept() {
+        let store = store("many");
+        let threads: Vec<_> = (0..8).map(|_| {
+            let store = store.clone();
+            std::thread::spawn(move || for _ in 0..25 { store.change(|book| book.add(&new("일"), &person())).unwrap(); })
+        }).collect();
+        for it in threads { it.join(); }
+        let book = store.read().unwrap();
+        let mut numbers: Vec<u64> = book.tasks.iter().map(|it| it.number).collect();
+        numbers.dedup();
+        assert!(numbers.len() == 200 && book.last == 200);
+        let _ = fs::remove_dir_all(store.folder.as_str());
+    }
+
+    #[test]
+    fn task_numbers_never_come_back_and_done_ones_go() {
+        let store = store("numbers");
+        let add = || store.change(|book| book.add(&new("일"), &person())).unwrap().number;
+        assert!(add() == 1 && add() == 2);
+        store.change(|book| book.act(2, &Act::Remove, &person(), &[], None).map(drop)).unwrap();
+        assert!(add() == 3);
+        store.change(|book| {
+            for _ in 0..MOST_DONE + 5 { let n = book.add(&new("끝난 일"), &person())?.number; book.act(n, &done(""), &person(), &[], None)?; }
+            Ok(())
+        }).unwrap();
+        let all = store.read().unwrap().tasks;
+        assert!(all.iter().filter(|it| it.state == State::Done).count() == MOST_DONE && all.iter().filter(|it| it.state == State::Waiting).count() == 2);
+        assert!(all.iter().any(|it| it.number == 3 + MOST_DONE as u64 + 5));
+        let _ = fs::remove_dir_all(store.folder.as_str());
+    }
+
+    #[test]
+    fn task_of_the_person_is_closed_by_the_person() {
+        let (a, b) = (session("1", "1.1"), session("2", "1.2"));
+        let there = vec![a.clone(), b.clone()];
+        let mut book = Book::default();
+        book.add(&new("사람의 일"), &person()).unwrap();
+        assert!(did(&mut book, 1, done("x"), &a, &there).is_none());
+        assert!(did(&mut book, 1, Act::Take, &person(), &there).is_none());
+        assert!(did(&mut book, 1, Act::Take, &a, &there) == Some(State::Doing));
+        assert!(did(&mut book, 1, Act::Take, &b, &there).is_none() && did(&mut book, 1, Act::Give(b.clone()), &b, &there).is_none());
+        assert!(did(&mut book, 1, done(""), &a, &there).is_none());
+        assert!(did(&mut book, 1, done("commit 1"), &a, &there) == Some(State::Review));
+        // Not even when its session is gone.
+        assert!(did(&mut book, 1, Act::Take, &b, &[b.clone()]).is_none());
+        // Saying it twice doesn't close it, nor does another one.
+        assert!(did(&mut book, 1, done("commit 1"), &a, &there) == Some(State::Review));
+        for what in [done("x"), Act::Remove, Act::Reopen("x".to_owned()), Act::Drop] { assert!(did(&mut book, 1, what, &b, &there).is_none()); }
+        for what in [Act::Remove, Act::Reopen("x".to_owned())] { assert!(did(&mut book, 1, what, &a, &there).is_none()); }
+        assert!(did(&mut book, 1, Act::Reopen(String::new()), &person(), &there).is_none());
+        let (task, wake) = book.act(1, &Act::Reopen("시험이 없다".to_owned()), &person(), &there, None).unwrap();
+        assert!(task.state == State::Doing && task.news == News::Back && wake.is_some());
+        did(&mut book, 1, done("commit 2"), &a, &there);
+        assert!(did(&mut book, 1, done(""), &person(), &there) == Some(State::Done) && book.tasks[0].result == "commit 2");
+        // Closed by mistake.
+        assert!(did(&mut book, 1, Act::Reopen(String::new()), &person(), &there) == Some(State::Review));
+    }
+
+    #[test]
+    fn task_of_a_session_is_closed_by_that_session() {
+        let (lead, worker) = (session("1", "1.1"), session("2", "1.2"));
+        let there = vec![lead.clone(), worker.clone()];
+        let mut book = Book::default();
+        book.add(&new("맡길 일"), &lead).unwrap();
+        let (task, wake) = book.act(1, &Act::Give(worker.clone()), &lead, &there, None).unwrap();
+        assert!(task.news == News::Given && wake.unwrap().contains("battle task show 1"));
+        assert!(did(&mut book, 1, Act::Remove, &lead, &there).is_none());
+        assert!(did(&mut book, 1, done("test"), &worker, &there) == Some(State::Review));
+        let (task, wake) = book.act(1, &Act::Reopen("아직".to_owned()), &lead, &there, None).unwrap();
+        assert!(task.news == News::Back && wake.is_none());
+        did(&mut book, 1, done("test"), &worker, &there);
+        assert!(did(&mut book, 1, done(""), &lead, &there) == Some(State::Done));
+        // A later session with the lead's number didn't make it.
+        book.add(&new("둘"), &lead).unwrap();
+        assert!(did(&mut book, 2, done("x"), &session("1", "1.9"), &there).is_none());
+    }
+
+    #[test]
+    fn task_question_is_answered_by_the_person_only() {
+        let (a, b) = (session("1", "1.1"), session("2", "1.2"));
+        let there = vec![a.clone(), b.clone()];
+        let ask = || Act::Ask("어느 쪽?".to_owned(), vec!["가".to_owned(), "나\n\x1b[2J".to_owned()]);
+        let mut book = Book::default();
+        book.add(&new("일"), &a).unwrap();
+        assert!(did(&mut book, 1, ask(), &a, &there).is_none());
+        did(&mut book, 1, Act::Take, &a, &there);
+        assert!(did(&mut book, 1, ask(), &b, &there).is_none() && did(&mut book, 1, ask(), &a, &there) == Some(State::Asking));
+        for who in [&a, &b] { assert!(did(&mut book, 1, Act::Answer("1".to_owned()), who, &there).is_none()); }
+        let seen = book.tasks[0].changed;
+        did(&mut book, 1, ask(), &a, &there);
+        assert!(book.act(1, &Act::Answer("1".to_owned()), &person(), &there, Some(seen)).is_err());
+        let (task, wake) = book.act(1, &Act::Answer("2".to_owned()), &person(), &there, None).unwrap();
+        assert!(task.answer == "나 [2J" && task.state == State::Doing && task.news == News::Answered && wake.is_some());
+        // Nobody is there to take the answer: it waits with the task.
+        did(&mut book, 1, ask(), &a, &there);
+        let (task, wake) = book.act(1, &Act::Answer("셋".to_owned()), &person(), &[b], None).unwrap();
+        assert!(task.state == State::Waiting && !task.has_owner() && task.answer == "셋" && wake.is_none());
+    }
+
+    #[test]
+    fn task_of_a_session_that_is_gone_is_stopped() {
+        let (old, other) = (session("1", "1.1"), session("1", "1.7"));
+        let mut book = Book::default();
+        book.add(&new("일"), &person()).unwrap();
+        did(&mut book, 1, Act::Give(old.clone()), &person(), &[old.clone()]);
+        assert!(!book.tasks[0].is_stopped(&[old.clone()]) && book.tasks[0].is_stopped(&[other.clone()]));
+        // Its number is used again: not its task, nor its news; but it can take it.
+        assert!(book.news(&other).is_none() && book.news(&old).is_some());
+        assert!(did(&mut book, 1, done("x"), &other, &[other.clone()]).is_none());
+        assert!(did(&mut book, 1, Act::Give(old), &person(), &[other.clone()]).is_none());
+        assert!(did(&mut book, 1, Act::Take, &other, &[other.clone()]) == Some(State::Doing));
+    }
+
+    #[test]
+    fn task_context_is_short_and_told_once() {
+        let a = session("1", "1.1");
+        let mut book = Book::default();
+        for _ in 0..9 {
+            let n = book.add(&new(&format!("a\" \x1b]0;x\x07 {}", "아주 긴 제목 ".repeat(40))), &session("2", "1.2")).unwrap().number;
+            did(&mut book, n, Act::Give(a.clone()), &person(), &[a.clone()]);
+        }
+        let mut heard = Vec::new();
+        while let Some((text, numbers)) = book.news(&a) {
+            assert!(text.chars().count() <= CONTEXT && !text.contains('\x1b') && !text.contains("a\""), "{text}");
+            assert!(text.contains("approves nothing"));
+            book.heard(&a, &numbers);
+            heard.extend(numbers);
+        }
+        assert!(heard == (1..=9).collect::<Vec<u64>>());
+        did(&mut book, 1, Act::Ask("?".to_owned(), Vec::new()), &a, &[a.clone()]);
+        did(&mut book, 1, Act::Answer("답\n둘".to_owned()), &person(), &[a.clone()]);
+        let (text, _) = book.news(&a).unwrap();
+        assert!(text.contains("the person answers your question: \"답 둘\""), "{text}");
+        // An old answer isn't news to who has it next.
+        did(&mut book, 1, Act::Give(session("2", "1.2")), &person(), &[session("2", "1.2")]);
+        assert!(book.news(&session("2", "1.2")).unwrap().0.contains("it is yours now"));
+    }
+
+    /// Who runs and what is merged, `hours` from now.
+    fn facts(hours: u64, there: &[Party]) -> Facts { Facts { now: now() + hours * 3_600_000, there: there.to_vec(), ..Facts::default() } }
+
+    #[test]
+    fn task_whose_session_is_gone_is_nobodys_again() {
+        let (a, b) = (session("1", "1.1"), session("2", "1.2"));
+        let mut book = Book::default();
+        for by in [&person(), &b, &a, &person()] { book.add(&new("일"), by).unwrap(); }
+        for n in 1..=4 { did(&mut book, n, Act::Take, &a, &[a.clone()]); }
+        for n in [2, 3] { did(&mut book, n, Act::Ask("어느 쪽?".to_owned(), Vec::new()), &a, &[a.clone()]); }
+        did(&mut book, 4, done("commit 1"), &a, &[a.clone()]);
+        assert!(!book.sweep(&facts(1, &[a.clone(), b.clone()])));
+        // It may come back at once.
+        assert!(book.sweep(&facts(1, &[b.clone()])) && !book.sweep(&facts(1, &[b.clone()])) && book.tasks[0].state == State::Doing);
+        assert!(book.sweep(&facts(1, &[a.clone()])) && book.tasks[0].gone == 0);
+        book.sweep(&facts(1, &[b.clone()]));
+        assert!(book.sweep(&facts(2, &[b.clone()])));
+        assert!(book.tasks[..2].iter().all(|it| it.state == State::Waiting && !it.has_owner() && it.down.is_empty()) && book.tasks[1].question == "어느 쪽?");
+        // Its own goes with it. A result that nobody has seen stays, for months.
+        assert!(book.tasks[2].state == State::Done && book.tasks[2].down == "session");
+        book.sweep(&facts(5000, &[]));
+        assert!(book.tasks[3].state == State::Review);
+        // The same conversation in a new session.
+        let mut book = Book::default();
+        book.add(&new("일"), &a).unwrap();
+        did(&mut book, 1, Act::Give(b.clone()), &a, &[a.clone(), b.clone()]);
+        did(&mut book, 1, Act::Ask("?".to_owned(), Vec::new()), &b, &[a.clone(), b.clone()]);
+        for hours in [1, 2] { book.sweep(&facts(hours, &[a.clone()])); }
+        let (again, lead) = (session("7", "1.7"), session("8", "1.8"));
+        assert!(book.tasks[0].state == State::Waiting && book.pass(&b, &again) && book.pass(&a, &lead));
+        assert!(book.tasks[0].state == State::Asking && is(&book.tasks[0].owner, &again) && is(&book.tasks[0].by, &lead));
+    }
+
+    #[test]
+    fn task_that_nobody_touches_leaves_and_comes_back() {
+        let a = session("1", "1.1");
+        let mut book = Book::default();
+        for _ in 0..5 { book.add(&new("일"), &person()).unwrap(); }
+        for n in 2..=5 { did(&mut book, n, Act::Take, &a, &[a.clone()]); }
+        did(&mut book, 3, Act::Ask("?".to_owned(), Vec::new()), &a, &[a.clone()]);
+        did(&mut book, 4, done("x"), &a, &[a.clone()]);
+        did(&mut book, 5, done("x"), &a, &[a.clone()]);
+        book.tasks[4].seen = now();
+        assert!(!book.sweep(&facts(167, &[a.clone()])));
+        let mut later = facts(169, &[a.clone()]);
+        assert!(book.sweep(&later));
+        let states = |book: &Book| book.tasks.iter().map(|it| if it.down.is_empty() { it.state.word().to_owned() } else { it.down.clone() }).collect::<Vec<String>>().join(" ");
+        assert!(states(&book) == "untouched doing asking review seen", "{}", states(&book));
+        // Its session has rested all the time.
+        later.resting.push(a.clone());
+        assert!(book.sweep(&later) && states(&book) == "untouched untouched asking review seen");
+        assert!(did(&mut book, 1, Act::Reopen(String::new()), &person(), &[a.clone()]) == Some(State::Waiting) && book.tasks[0].down.is_empty());
+        assert!(did(&mut book, 5, Act::Reopen(String::new()), &person(), &[a.clone()]) == Some(State::Review) && book.tasks[4].seen == 0);
+    }
+
+    #[test]
+    fn task_is_over_once_its_branch_is_merged() {
+        let a = session("1", "1.1");
+        let mut book = Book::default();
+        for n in 1..=3 { book.add(&new("일"), &person()).unwrap(); did(&mut book, n, Act::Take, &a, &[a.clone()]); }
+        did(&mut book, 1, done("x"), &a, &[a.clone()]);
+        did(&mut book, 2, Act::Ask("합칠까요?".to_owned(), Vec::new()), &a, &[a.clone()]);
+        let mut now = facts(1, &[a.clone()]);
+        // One that has changed since is another one.
+        now.merged = vec![(1, book.tasks[0].changed - 1)];
+        assert!(!book.sweep(&now));
+        now.merged = book.tasks.iter().map(|it| (it.number, it.changed)).collect();
+        assert!(book.sweep(&now) && book.tasks[0].down == "merged" && book.tasks[1].down == "merged" && book.tasks[2].state == State::Doing);
+    }
+
+    #[test]
+    fn task_of_the_lead_waits_for_the_next_lead() {
+        let lead = session("1", "1.1");
+        let mut book = Book::default();
+        book.add(&new("일"), &lead).unwrap();
+        did(&mut book, 1, Act::Take, &lead, &[lead.clone()]);
+        let seat = |hours: u64| Facts { seat: Some(lead.clone()), ..facts(hours, &[]) };
+        assert!(!book.sweep(&seat(1)) && !book.sweep(&seat(100)));
+        assert!(book.sweep(&seat(169)) && book.sweep(&seat(170)) && book.tasks[0].down == "session");
+    }
+
+    #[test]
+    fn task_result_that_nobody_will_look_at_leaves() {
+        let (a, b) = (session("1", "1.1"), session("2", "1.2"));
+        let mut book = Book::default();
+        for by in [&a, &person()] {
+            let n = book.add(&new("일"), by).unwrap().number;
+            did(&mut book, n, Act::Take, &b, &[a.clone(), b.clone()]);
+            did(&mut book, n, done("x"), &b, &[a.clone(), b.clone()]);
+        }
+        assert!(!book.sweep(&facts(500, &[a.clone()])));
+        for hours in [1, 2] { assert!(book.sweep(&facts(hours, &[b.clone()]))); }
+        assert!(book.tasks[0].down == "maker" && book.tasks[1].state == State::Review);
+        assert!(book.pass(&a, &b) && book.tasks[0].state == State::Review && !book.sweep(&facts(3, &[b.clone()])));
+    }
+
+    #[test]
+    fn task_question_is_answered_by_a_request_of_the_persons() {
+        assert!(is_answered("s1 aa", "s1 bb") && is_answered(" aa", " bb"));
+        // A letter, a notice of the program's own, and a program that says nothing.
+        assert!(!is_answered("s1 aa", "s2 bb") && !is_answered("s1 aa", "s1 aa") && !is_answered("", " bb") && !is_answered(" aa", ""));
+    }
+
+    #[test]
+    fn task_list_is_not_filled_by_sessions() {
+        let mut book = Book::default();
+        for n in 0..MOST_BY_ONE { assert!(book.add(&new("일"), &session("1", "1.1")).is_ok(), "{n}"); }
+        assert!(book.add(&new("일"), &session("1", "1.1")).is_err() && book.add(&new("일"), &session("1", "1.2")).is_ok());
+        for n in 0..MOST_BY_SESSIONS { let _ = book.add(&new("일"), &session("2", &format!("2.{}", n / 10))); }
+        assert!(book.tasks.len() == MOST_BY_SESSIONS && book.add(&new("일"), &person()).is_ok());
+    }
+
+    #[test]
+    fn task_title_is_the_first_line() {
+        let mut book = Book::default();
+        let task = book.add(&New { body: "첫 줄\r\n둘째\n셋째".to_owned(), ..New::default() }, &person()).unwrap();
+        assert!(task.title == "첫 줄" && task.body == "둘째\n셋째");
+        let task = book.add(&New { body: "가".repeat(500), ..New::default() }, &person()).unwrap();
+        assert!(task.title.chars().count() == TITLE && task.body.chars().count() == 500);
+        assert!(book.add(&new(" \x07 "), &person()).is_err());
+        assert!(book.add(&New { title: "x".to_owned(), body: "가".repeat(TEXT), ..New::default() }, &person()).is_err());
+        assert!(one_line("a\u{202e}b\u{2028}c", 9) == "ab c");
+    }
+}

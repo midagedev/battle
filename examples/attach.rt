@@ -1,0 +1,252 @@
+//! Being attached to a session, through what goes wrong: `tools/drive.sh attach [rejoin|lost|history|fifty|paste|flood|window]...`
+//! (all of them without a name). `flood` and `window` each have a program write 100 MB.
+#![dialect(Rust)]
+use battle::attach::{self, Attached, Link};
+use battle::drive::{self, Driver};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+use tarae::client::Client;
+use tarae::json::Value;
+
+unsafe extern "C" { fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut u8, size: i32) -> i32; }
+
+static WAKES: AtomicUsize = AtomicUsize::new(0);
+fn wake() { WAKES.fetch_add(1, Ordering::Relaxed); }
+
+fn main() -> ExitCode { drive::main(body) }
+
+fn body(words: &[String]) -> bool {
+    let mut good = true;
+    let parts: [(&str, fn() -> bool); 7] = [("rejoin", rejoin), ("lost", lost), ("history", history), ("fifty", fifty),
+        ("paste", paste), ("flood", flood), ("window", window)];
+    for (name, part) in parts {
+        if !words.is_empty() && !words.iter().any(|w| w == name) { continue; }
+        let fine = part();
+        println!("{} {name}", if fine { "ok    " } else { "FAILED" });
+        good &= fine;
+    }
+    good
+}
+
+fn pause(ms: u64) { std::thread::sleep(Duration::from_millis(ms)); }
+
+fn until(seconds: u64, done: impl Fn() -> bool + Drop) -> bool {
+    let end = Instant::now() + Duration::from_secs(seconds);
+    while Instant::now() < end {
+        if done() { return true; }
+        pause(5);
+    }
+    done()
+}
+
+fn line(it: &Attached, line: isize) -> String {
+    let text: String = it.term().row(line).map(|row| row.cells().map(|cell| cell.ch).collect()).unwrap_or_default();
+    text.trim_end().to_owned()
+}
+
+/// All that the terminal has, oldest first.
+fn lines(it: &Attached) -> Vec<String> {
+    let (above, rows) = { let term = it.term(); (term.grid().history_len() as isize, term.rows() as isize) };
+    (-above..rows).map(|n| line(it, n)).collect()
+}
+
+fn shows(it: &Attached, what: &str) -> bool { lines(it).iter().any(|l| l == what) }
+
+fn daemon() -> i32 {
+    let info = Client::connect().and_then(|mut c| c.call("daemon.info", Value::object([])));
+    info.ok().and_then(|answer| answer.ok()).and_then(|info| info["pid"].as_u64()).expect("no daemon") as i32
+}
+
+fn kill_daemon() {
+    // SAFETY: the daemon of this program's own TARAE_HOME.
+    unsafe { tarae::sys::c::kill(daemon(), 9); }
+}
+
+/// Threads, open files and resident MB of a process.
+fn cost(pid: i32) -> (i32, i32, u64) {
+    let mut task = [0u64; 12];
+    let mut files = vec![0u8; 8 * 4096];
+    // SAFETY: `proc_taskinfo` is 96 bytes, and a file is 8.
+    let open = unsafe {
+        proc_pidinfo(pid, 4, 0, task.as_mut_ptr().cast(), 96);
+        proc_pidinfo(pid, 1, 0, files.as_mut_ptr(), files.len() as i32) / 8
+    };
+    // Six numbers of 64 bits, and the tenth of 32 after them.
+    ((task[10] >> 32) as i32, open, task[1] >> 20)
+}
+
+fn rejoin() -> bool {
+    let id = drive::session(&["/bin/sh", "-c", "stty -echo; echo up; while read l; do echo \"got $l\"; done"], "rejoin");
+    let it = attach::open(&id, 80, 24, (8, 16), wake).expect("open");
+    let mut good = until(5, || shows(&it, "up"));
+    // Typed all the time, while the daemon is killed four times.
+    let count = 400;
+    for n in 0..count {
+        if n % 100 == 50 { kill_daemon(); }
+        it.send(format!("{n}\n").as_bytes());
+        pause(5);
+    }
+    good &= until(10, || it.link() == Link::Live);
+    it.send(b"last\n");
+    good &= until(5, || shows(&it, "got last"));
+    let got: Vec<usize> = lines(&it).iter().filter_map(|l| l.strip_prefix("got ")?.parse().ok()).collect();
+    let once = got.windows(2).all(|two| two[0] < two[1]);
+    println!("       4 daemons killed: {} of {count} lines arrived, none twice and all in order: {once}", got.len());
+    good &= once && got.len() > count * 9 / 10 && !it.is_ended();
+
+    // A program that ends says so, and that isn't the same as a daemon that is gone.
+    it.send(b"\x04");
+    good &= until(5, || it.is_ended());
+    good
+}
+
+/// A session that the next daemon doesn't know is given up on, and that isn't called its end.
+fn lost() -> bool {
+    let id = drive::session(&["/bin/sh", "-c", "echo $$; sleep 100"], "lost");
+    let it = attach::open(&id, 80, 24, (8, 16), wake).expect("open");
+    if !until(5, || it.link() == Link::Live && !line(&it, 0).is_empty()) { return false; }
+    let program: i32 = line(&it, 0).parse().expect("a pid");
+    let home = std::env::var("TARAE_HOME").expect("drive.sh sets it");
+    std::fs::remove_dir_all(format!("{home}/sessions/{id}")).expect("its folder");
+    kill_daemon();
+    let good = until(10, || matches!(it.link(), Link::Lost(_)));
+    println!("       {:?}", it.link());
+    it.send(b"nobody");
+    let refused = it.take_dropped() == 6;
+    // SAFETY: the program that this started. Its keeper goes with it.
+    unsafe { tarae::sys::c::kill(-program, 9); }
+    let again = attach::open(&id, 80, 24, (8, 16), wake).expect("open");
+    good && refused && !it.is_ended() && until(5, || matches!(again.link(), Link::Lost(_)))
+}
+
+fn paste() -> bool {
+    const SIZE: usize = 3_000_000;
+    let text: Vec<u8> = b"0123456789abcde\n".iter().copied().cycle().take(SIZE).collect();
+    // The same text made there, and `cmp` says at which byte they part.
+    let script = format!("stty raw -echo; echo ready; head -c {SIZE} > $TARAE_HOME/got; yes 0123456789abcde | head -c {SIZE} | \
+        cmp - $TARAE_HOME/got && echo same; sleep 100");
+    let id = drive::session(&["/bin/sh", "-c", &script], "paste");
+    let it = attach::open(&id, 80, 24, (8, 16), wake).expect("open");
+    if !until(5, || shows(&it, "ready")) { return false; }
+    let began = Instant::now();
+    it.send(&text);
+    let took = began.elapsed();
+    let good = until(20, || lines(&it).iter().any(|l| l.trim() == "same"));
+    println!("       3 MB arrived in {:.2}s; `send` took {:.2}ms", began.elapsed().as_secs_f64(), took.as_secs_f64() * 1e3);
+    good && it.take_dropped() == 0
+}
+
+fn history() -> bool {
+    let id = drive::session(&["/bin/sh", "-c", "seq 1 2000; read l; seq 1 3; sleep 100"], "history");
+    let mut good = true;
+    let check = |it: &Attached, last: isize| {
+        // The cursor is on an empty line below the last number.
+        let found = until(5, || {
+            let at = it.term().cursor().row as isize;
+            line(it, at - 1) == last.to_string()
+        });
+        let at = it.term().cursor().row as isize;
+        let far = line(it, -500);
+        println!("       row(-500) is {far:?}, with {} lines above", it.term().grid().history_len());
+        found && far == (last - at + 1 - 500).to_string()
+    };
+    let first = attach::open(&id, 80, 24, (8, 16), wake).expect("open");
+    good &= check(&first, 2000);
+    drop(first);
+    let again = attach::open(&id, 80, 24, (8, 16), wake).expect("open");
+    good &= check(&again, 2000);
+    let above = again.term().grid().history_len();
+    kill_daemon();
+    good &= until(5, || again.link() != Link::Live) && until(10, || again.link() == Link::Live);
+    good &= check(&again, 2000);
+    // Not one line twice.
+    good && again.term().grid().history_len() == above
+}
+
+fn fifty() -> bool {
+    let id = drive::session(&["/bin/sh", "-c", "seq 1 5000; sleep 100"], "fifty");
+    let me = std::process::id() as i32;
+    let round = |n: usize| {
+        for _ in 0..n {
+            let it = attach::open(&id, 100, 30, (8, 16), wake).expect("open");
+            if !until(5, || it.link() == Link::Live) { return false; }
+        }
+        pause(1200);
+        true
+    };
+    let mut good = round(5);
+    let (ours, daemons) = (cost(me), cost(daemon()));
+    good &= round(50);
+    // A daemon's threads for a connection end a moment after it does, and asking for its pid takes one too.
+    let host = daemon();
+    until(5, || cost(host).1 <= daemons.1);
+    let (ours_after, daemons_after) = (cost(me), cost(host));
+    println!("       (threads, files, MB) here {ours:?} -> {ours_after:?}, in the daemon {daemons:?} -> {daemons_after:?}");
+    good && (ours_after.0, ours_after.1) == (ours.0, ours.1) && daemons_after.0 <= daemons.0 && daemons_after.1 <= daemons.1
+}
+
+const FLOOD: &str = "read l; yes 'the quick brown fox jumps over the lazy dog, and then it does it all again' | head -c 100000000; \
+    echo; echo over; sleep 100";
+
+/// The main thread takes the terminal 120 times a second, as a window that draws would. The longest wait is that of the
+/// whole machine too: with a load above the number of cores it says little.
+fn flood() -> bool {
+    let id = drive::session(&["/bin/sh", "-c", FLOOD], "flood");
+    let it = attach::open(&id, 120, 40, (8, 16), wake).expect("open");
+    let me = std::process::id() as i32;
+    if !until(5, || it.link() == Link::Live) { return false; }
+    let (before, began) = (cost(me).2, Instant::now());
+    WAKES.store(0, Ordering::Relaxed);
+    it.send(b"\n");
+    let (mut worst, mut most, mut looks) = (Duration::ZERO, 0, 0);
+    let host = daemon();
+    let mut theirs = cost(host).2;
+    let mut done = false;
+    while !done && began.elapsed() < Duration::from_secs(40) {
+        let asked = Instant::now();
+        let term = it.term();
+        worst = worst.max(asked.elapsed());
+        drop(term);
+        it.take_changed();
+        looks += 1;
+        if looks % 10 == 0 {
+            most = most.max(cost(me).2);
+            theirs = theirs.max(cost(host).2);
+            done = (0..40).any(|n| line(&it, n) == "over");
+        }
+        pause(8);
+    }
+    println!("       100 MB in {:.1}s; longest wait for the terminal {:.1}ms in {looks} looks, {} wakes; {before} MB before, {most} MB at most, the daemon {theirs} MB",
+        began.elapsed().as_secs_f64(), worst.as_secs_f64() * 1e3, WAKES.load(Ordering::Relaxed));
+    done && worst < Duration::from_millis(16) && most < before + 100
+}
+
+/// The same with the app and its window, which draws what it can.
+fn window() -> bool {
+    let id = drive::session(&["/bin/sh", "-c", FLOOD], "window");
+    let driver = Driver::open();
+    driver.wait(0.5);
+    battle::app::show(&id);
+    driver.wait(0.5);
+    let me = std::process::id() as i32;
+    let before = cost(me).2;
+    let began = Instant::now();
+    driver.write("\n");
+    let (mut worst, mut most, mut turns) = (Duration::ZERO, 0, 0);
+    let mut done = false;
+    while !done && began.elapsed() < Duration::from_secs(40) {
+        let turn = Instant::now();
+        driver.wait(0.001);
+        worst = worst.max(turn.elapsed());
+        turns += 1;
+        most = most.max(cost(me).2);
+        if turns % 200 == 0 {
+            let screen = Client::connect().and_then(|mut c| c.call("read", Value::object([("session", id.as_str().into())])));
+            done = screen.is_ok_and(|s| s.is_ok_and(|s| s["text"].as_str().is_some_and(|t| t.contains("\nover"))));
+        }
+    }
+    println!("       100 MB in {:.1}s; longest turn of the main thread {:.1}ms of {turns}; {before} MB before, {most} MB at most",
+        began.elapsed().as_secs_f64(), worst.as_secs_f64() * 1e3);
+    done && worst < Duration::from_millis(100) && most < before + 100
+}

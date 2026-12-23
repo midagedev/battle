@@ -1,0 +1,1425 @@
+//! The view that shows a terminal and takes keys and the mouse. Each view has a [`Pane`]; they are found by the view's
+//! address.
+//!
+//! AppKit calls back into this file while a call to it is under way, so `PANES` is never locked across one.
+
+pub(crate) mod place;
+
+use crate::attach::Attached;
+use crate::ime::Composer;
+use crate::keys::{self, Encoded, Kind, Mods, Mouse, MouseForm, Press};
+use crate::mac::objc::*;
+use crate::paint::{self, Frame, Look};
+use crate::surface::{Stale, Surfaces};
+use crate::motion::{self, Motion};
+use crate::options::COPY_TIDY;
+use crate::{back_view, clipboard, daemon, image, link, look, select, sidebar, theme};
+use crate::select::Selection;
+use place::{Grain, Hold, Pick, Spot, Wheel};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::lang::rust::native::sync::{Arc, Mutex};
+use std::time::Instant;
+use yeoul::{Modes, Term};
+
+/// How long the size has to stay before the program is told. Each time it draws all of its screen anew.
+const SETTLED: f64 = 0.15;
+/// Between two steps of the scrolling that a drag out of the view does.
+const STEP: f64 = 0.05;
+/// How long a cursor that blinks is there, and then isn't.
+const BLINK: f64 = 0.6;
+/// So often, and then it stays: some ten seconds after the last key or output, so that nothing wakes the Mac from then on.
+const BLINKS: u32 = 16;
+/// A click that moves further is a drag.
+const SLACK: f64 = 4.0;
+/// How long nothing changes before the memory for drawing the next picture is given back.
+const REST: f64 = 2.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pointer { Text, Arrow, Hand }
+
+/// What the button that is down does.
+#[derive(Clone, Debug, Drop)]
+enum Button {
+    None,
+    /// The program was told, so it is told of the rest too.
+    Told { button: u32, at: (usize, usize) },
+    Select,
+    /// A link, and where the click was. It opens when the button is up.
+    Link(Goal, (f64, f64)),
+}
+
+#[derive(Clone, Debug, Drop)]
+enum Goal {
+    Address(String),
+    /// What may be the name of a file. Only the disk knows.
+    File(Vec<link::Name>),
+}
+
+/// What was just copied, lit for a moment: only those cells, so that it is seen what was left out.
+#[derive(Drop)]
+struct Glint { since: Instant, top: u64, cells: Vec<(isize, std::ops::Range<usize>)> }
+
+/// Files that were clicked and are there, for the main thread to open.
+static FOUND: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+#[derive(Drop)]
+struct Pane {
+    view: usize,
+    attached: Option<Arc<Attached>>,
+    ime: Composer,
+    look: Look,
+    /// What is drawn, and the number of its screen's top line. None if it has to be copied from the terminal anew.
+    shown: Option<(Arc<Frame>, u64)>,
+    /// What the layer shows, and what of it is no longer so.
+    surfaces: Surfaces,
+    stale: Stale,
+    /// The cursor blinks, and whether this is the half without it.
+    blinking: bool,
+    dark: bool,
+    /// How often since something changed.
+    blinks: u32,
+    hold: Hold,
+    pick: Option<Pick>,
+    glint: Option<Glint>,
+    focused: bool,
+    /// What the program was told of that last, whether or not it listens.
+    told: bool,
+    /// Something lies over the view: see [`cover`].
+    covered: bool,
+    /// When the click was that brought the focus, which is about to come here too.
+    focusing: f64,
+    /// Keys whose press the program got, for it to get their release.
+    down: Vec<u16>,
+    mouse: Button,
+    /// Where the mouse was last, from the corner of the first cell.
+    at: (f64, f64),
+    /// The cell that the program was last told of, while no button is down.
+    hover: Option<(usize, usize)>,
+    /// The link under the mouse that a click would open, which has a line below it.
+    link: Option<link::Found>,
+    /// The left button went down alone on a link, there. It opens if the button comes up at the same place.
+    press: Option<(link::Found, (f64, f64))>,
+    pulling: bool,
+    wheel: Wheel,
+    pointer: Pointer,
+    /// The terminal has this size and the program doesn't know yet.
+    due: Option<(u16, u16)>,
+}
+
+static PANES: Mutex<Vec<Pane>> = Mutex::new(Vec::new());
+static LEFT_ALT: AtomicBool = AtomicBool::new(false);
+static RIGHT_ALT: AtomicBool = AtomicBool::new(false);
+/// Is asked about each key before the program gets it, and says whether it was for battle.
+static FIRST: Mutex<Option<fn(Id, u16, Mods) -> bool>> = Mutex::new(None);
+
+unsafe extern "C" {
+    #[link_name = "objc_msgSend"]
+    fn perform_in(to: Id, sel: Sel, what: Sel, with: Id, delay: f64, modes: Id);
+    #[link_name = "objc_msgSend"]
+    fn responds(to: Id, sel: Sel, what: Sel) -> bool;
+    #[link_name = "objc_msgSend"]
+    fn cancel(to: Id, sel: Sel, target: Id, what: Sel, with: Id);
+    /// `addObserver:selector:name:object:`.
+    #[link_name = "objc_msgSend"]
+    fn observe(to: Id, sel: Sel, who: Id, what: Sel, name: Id, object: Id);
+    /// `initWithRect:options:owner:userInfo:`.
+    #[link_name = "objc_msgSend"]
+    fn new_area(to: Id, sel: Sel, area: Rect, options: usize, owner: Id, info: Id) -> Id;
+    /// `setFrameSize:` of the class above.
+    #[link_name = "objc_msgSendSuper"]
+    fn above_size(to: *const [Id; 2], sel: Sel, size: Size);
+}
+
+/// `f` must not call AppKit.
+fn with<R>(view: Id, f: impl FnOnce(&mut Pane) -> R + Drop) -> Option<R> {
+    let mut panes = PANES.lock();
+    panes.iter_mut().find(|pane| pane.view == view as usize).map(f)
+}
+
+/// The same with the terminal, if there is one.
+fn with_term<R>(view: Id, f: impl FnOnce(&mut Pane, &Attached, &Term) -> R + Drop) -> Option<R> {
+    let mut panes = PANES.lock();
+    let pane = panes.iter_mut().find(|pane| pane.view == view as usize)?;
+    let attached = pane.attached.clone()?;
+    let term = attached.term();
+    Some(f(pane, &attached, &term))
+}
+
+/// Copies the terminal anew: after a change of the scrolling, the size or the session.
+fn renew(view: Id) {
+    with(view, |pane| pane.shown = None);
+    redraw(view);
+}
+
+/// All of what was copied: after a change of the selection or the focus, which no frame has.
+fn redraw(view: Id) {
+    with(view, |pane| pane.stale = Stale::everything());
+    // SAFETY: one of our views, on the main thread.
+    unsafe { send_flag(view, sel("setNeedsDisplay:\0"), true); }
+}
+
+fn redraw_areas(view: Id, areas: &[Rect]) {
+    if areas.is_empty() { return; }
+    with(view, |pane| for area in areas { pane.stale.add(*area); });
+    // SAFETY: as above. AppKit only has to know that there is something: `updateLayer` isn't told what.
+    unsafe { send_flag(view, sel("setNeedsDisplay:\0"), true); }
+}
+
+/// The row that has what the input method is composing, after a change of it. Every key comes by here, so not all rows.
+fn redraw_draft(view: Id) {
+    // SAFETY: one of our views.
+    let bounds = unsafe { get_rect(view, sel("bounds\0")) };
+    let row = with(view, |pane| pane.shown.as_ref().map(|(frame, _)| frame.caret_row().map(|row| {
+        rect(0.0, pane.look.at(0, row).1, bounds.size.w, pane.look.cell.h)
+    }))).flatten();
+    match row {
+        Some(Some(area)) => redraw_areas(view, &[area]),
+        // It isn't on screen.
+        Some(None) => {}
+        None => redraw(view),
+    }
+}
+
+/// Once, before `create`.
+pub fn register() {
+    // SAFETY: each function has the shape that AppKit's headers give the method.
+    unsafe {
+        // Or a key that is held shows accents to choose from and doesn't repeat. Only a default: nothing is written.
+        let no = send_flag(class("NSNumber\0"), sel("numberWithBool:\0"), false);
+        let ours = send_ids(class("NSDictionary\0"), sel("dictionaryWithObject:forKey:\0"), no, string("ApplePressAndHoldEnabled"));
+        send_id(send(class("NSUserDefaults\0"), sel("standardUserDefaults\0")), sel("registerDefaults:\0"), ours);
+
+        let it = subclass("NSView\0", "BattleTerminal\0");
+        conform(it, "NSTextInputClient\0");
+        let mut ok = add_draw(it, sel("drawRect:\0"), draw, types::DRAW.as_ptr());
+        ok &= add_flag(it, sel("acceptsFirstResponder\0"), takes_keys, types::FLAG.as_ptr());
+        for name in ["isFlipped\0", "isOpaque\0", "wantsUpdateLayer\0"] {
+            ok &= add_flag(it, sel(name), yes, types::FLAG.as_ptr());
+        }
+        ok &= add_flag(it, sel("becomeFirstResponder\0"), focus_comes, types::FLAG.as_ptr());
+        ok &= add_flag(it, sel("resignFirstResponder\0"), focus_goes, types::FLAG.as_ptr());
+        ok &= add_size(it, sel("setFrameSize:\0"), resized, types::SIZE.as_ptr());
+        let none: [(&str, extern "C" fn(Id, Sel)); 13] = [
+            ("updateLayer\0", update_layer),
+            ("battleRest\0", rests),
+            ("viewDidChangeBackingProperties\0", other_screen),
+            ("battleBlink\0", blink),
+            ("battleGlint\0", glint_goes_on),
+            ("viewDidChangeEffectiveAppearance\0", turned),
+            ("battleFound\0", found),
+            ("unmarkText\0", unmark),
+            ("viewDidMoveToWindow\0", moved),
+            ("viewDidEndLiveResize\0", settled),
+            ("resetCursorRects\0", pointers),
+            ("battleSettled\0", settled),
+            ("battlePull\0", pulled),
+        ];
+        for (name, f) in none { ok &= add_none(it, sel(name), f, types::NONE.as_ptr()); }
+        let one: [(&str, extern "C" fn(Id, Sel, Id)); 22] = [
+            ("keyDown:\0", key_down),
+            ("keyUp:\0", key_up),
+            ("flagsChanged:\0", flags_changed),
+            ("mouseDown:\0", mouse_down),
+            ("rightMouseDown:\0", mouse_down),
+            ("otherMouseDown:\0", mouse_down),
+            ("mouseUp:\0", mouse_up),
+            ("rightMouseUp:\0", mouse_up),
+            ("otherMouseUp:\0", mouse_up),
+            ("mouseDragged:\0", mouse_moved),
+            ("rightMouseDragged:\0", mouse_moved),
+            ("otherMouseDragged:\0", mouse_moved),
+            ("mouseMoved:\0", mouse_moved),
+            ("mouseEntered:\0", mouse_moved),
+            ("mouseExited:\0", mouse_left),
+            ("scrollWheel:\0", wheel),
+            ("copy:\0", copy),
+            ("copyAsItLooks:\0", copy_as_it_looks),
+            ("paste:\0", paste),
+            ("selectAll:\0", select_all),
+            ("battleFocus:\0", focus_changed),
+            ("battleColours:\0", colours_changed),
+        ];
+        for (name, f) in one { ok &= add_one(it, sel(name), f, types::ONE.as_ptr()); }
+        ok &= add_insert(it, sel("insertText:replacementRange:\0"), insert, types::INSERT.as_ptr());
+        ok &= add_command(it, sel("doCommandBySelector:\0"), command, types::COMMAND.as_ptr());
+        ok &= add_mark(it, sel("setMarkedText:selectedRange:replacementRange:\0"), mark, types::MARK.as_ptr());
+        ok &= add_flag(it, sel("hasMarkedText\0"), has_mark, types::FLAG.as_ptr());
+        ok &= add_range(it, sel("selectedRange\0"), selected, types::RANGE.as_ptr());
+        ok &= add_range(it, sel("markedRange\0"), marked, types::RANGE.as_ptr());
+        ok &= add_rect(it, sel("firstRectForCharacterRange:actualRange:\0"), first_rect, types::RECT.as_ptr());
+        ok &= add_get(it, sel("validAttributesForMarkedText\0"), no_attributes, types::GET.as_ptr());
+        ok &= add_part(it, sel("attributedSubstringForProposedRange:actualRange:\0"), part, types::PART.as_ptr());
+        ok &= add_index(it, sel("characterIndexForPoint:\0"), no_index, types::INDEX.as_ptr());
+        ok &= add_count(it, sel("draggingEntered:\0"), dragging, types::COUNT.as_ptr());
+        ok &= add_count(it, sel("draggingUpdated:\0"), dragging, types::COUNT.as_ptr());
+        ok &= add_flag_one(it, sel("prepareForDragOperation:\0"), yes_one, types::FLAG_ONE.as_ptr());
+        ok &= add_flag_one(it, sel("performDragOperation:\0"), dropped, types::FLAG_ONE.as_ptr());
+        objc_registerClassPair(it);
+        assert!(ok, "a method was not added");
+    }
+}
+
+pub fn create(frame: Rect, mut look: Look) -> Id {
+    // SAFETY: the app, which the view will look like.
+    look::dress(&mut look, theme::in_dark(unsafe { send(class("NSApplication\0"), sel("sharedApplication\0")) }));
+    image::expect_cell(image::cell_pixels(&look));
+    // SAFETY: `register` was called.
+    unsafe {
+        let view = send_rect(send(class("BattleTerminal\0"), sel("alloc\0")), sel("initWithFrame:\0"), frame);
+        // Without this the area to draw reaches beyond the view, over its neighbours.
+        send_flag(view, sel("setClipsToBounds:\0"), true);
+        send_flag(view, sel("setWantsLayer:\0"), true);
+        // NSViewLayerContentsPlacementTopLeft: what is shown never stretches while the size changes.
+        send_int(view, sel("setLayerContentsPlacement:\0"), 11);
+        // The mouse where it is over the view while the window has the keys, whatever the size: NSTrackingMouseMoved,
+        // MouseEnteredAndExited, ActiveInKeyWindow and InVisibleRect.
+        let area = new_area(send(class("NSTrackingArea\0"), sel("alloc\0")), sel("initWithRect:options:owner:userInfo:\0"),
+            Rect::default(), 0x2 | 0x1 | 0x20 | 0x200, view, NIL);
+        send_id(view, sel("addTrackingArea:\0"), area);
+        let kinds = send_id(class("NSArray\0"), sel("arrayWithObject:\0"), string("public.file-url"));
+        let kinds = send_id(kinds, sel("arrayByAddingObject:\0"), string("public.utf8-plain-text"));
+        let kinds = send_id(kinds, sel("arrayByAddingObject:\0"), string("public.png"));
+        let kinds = send_id(kinds, sel("arrayByAddingObject:\0"), string("public.tiff"));
+        send_id(view, sel("registerForDraggedTypes:\0"), kinds);
+        PANES.lock().push(Pane {
+            view: view as usize, attached: None, ime: Composer::default(), look, shown: None,
+            surfaces: Surfaces::default(), stale: Stale::everything(), blinking: false, dark: false, blinks: 0, hold: Hold::default(), pick: None, glint: None,
+            focused: false, told: false, covered: false, focusing: -1.0, down: Vec::new(), mouse: Button::None, at: (0.0, 0.0), hover: None, link: None, press: None,
+            pulling: false, wheel: Wheel::default(), pointer: Pointer::Text, due: None,
+        });
+        view
+    }
+}
+
+/// Takes a view away for good, with all that it has. The caller has no use for it any more.
+pub fn destroy(view: Id) {
+    // SAFETY: one of our views. What was to be called later would keep it until then.
+    unsafe {
+        send_id(class("NSObject\0"), sel("cancelPreviousPerformRequestsWithTarget:\0"), view);
+        send(view, sel("removeFromSuperview\0"));
+    }
+    let pane = {
+        let mut panes = PANES.lock();
+        panes.iter().position(|pane| pane.view == view as usize).map(|at| panes.remove(at))
+    };
+    drop(pane);
+    // SAFETY: from `create`, which nobody has let go of. Not at once, as this can be a key of its own.
+    unsafe { send(view, sel("autorelease\0")); }
+}
+
+/// Something is put over the view. Until [`uncover`] its program hears of nothing: no key, no mouse, and not that the focus is
+/// elsewhere, which many programs draw for.
+pub fn cover(view: Id) {
+    with(view, |pane| {
+        pane.covered = true;
+        pane.hover = None;
+    });
+    point_again(view);
+}
+
+/// Has the window ask for the shape of the pointer here.
+fn point_again(view: Id) {
+    // SAFETY: a view of ours; a window or nil.
+    unsafe { send_id(send(view, sel("window\0")), sel("invalidateCursorRectsForView:\0"), view); }
+}
+
+/// Nothing is over it any more. `keys` gives it the keyboard; the program only hears of it if the window has lost the focus
+/// meanwhile, or got it.
+pub fn uncover(view: Id, keys: bool) {
+    if keys {
+        with(view, |pane| pane.covered = false);
+        // SAFETY: a window or nil.
+        unsafe { send_id(send(view, sel("window\0")), sel("makeFirstResponder:\0"), view); }
+    }
+    with(view, |pane| {
+        pane.covered = false;
+        tell_focus(pane);
+    });
+    point_again(view);
+}
+
+/// `f` gets each key that is pressed in any of these views before its program: the view, the key's place on the keyboard,
+/// which is the same whatever language is typed, and what is held with it. A key that it takes goes no further.
+pub fn keys_first(f: fn(Id, u16, Mods) -> bool) { *FIRST.lock() = Some(f); }
+
+/// The size a session shown here has to have.
+pub fn size(view: Id) -> (u16, u16) {
+    // SAFETY: one of our views.
+    let bounds = unsafe { get_rect(view, sel("bounds\0")) };
+    with(view, |pane| pane.look.fit(bounds.size.w, bounds.size.h)).unwrap_or((80, 24))
+}
+
+/// The size it would have if the view were this large.
+pub fn size_in(view: Id, room: Size) -> (u16, u16) { with(view, |pane| pane.look.fit(room.w, room.h)).unwrap_or((80, 24)) }
+
+/// A cell in the screen's pixels.
+pub fn cell(view: Id) -> (u16, u16) { with(view, |pane| image::cell_pixels(&pane.look)).unwrap_or((8, 16)) }
+
+/// Shows another session, or none.
+pub fn show(view: Id, attached: Option<Arc<Attached>>) {
+    let same = with(view, |pane| match (&pane.attached, &attached) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        _ => false,
+    });
+    if same == Some(true) { return; }
+    crate::slow::forget();
+    // What was typed and dragged belongs to the session that it began in.
+    finish_composing(view);
+    tell_size(view);
+    let ((cols, rows), cell) = (size(view), cell(view));
+    if let Some(attached) = &attached {
+        let other = {
+            let term = attached.term();
+            (term.cols(), term.rows()) != (usize::from(cols), usize::from(rows))
+        };
+        if other || attached.cell() != cell { attached.resize(cols, rows, cell); }
+    }
+    with(view, |pane| {
+        if pane.told { report_focus(pane.attached.as_deref(), false); }
+        pane.told = false;
+        pane.attached = attached;
+        tell_focus(pane);
+        pane.hold = Hold::default();
+        (pane.pick, pane.glint) = (None, None);
+        pane.down.clear();
+        pane.mouse = Button::None;
+        pane.hover = None;
+        (pane.link, pane.press) = (None, None);
+        pane.wheel.stop();
+        pane.shown = None;
+    });
+    // One that is hidden isn't drawn, and would keep its last picture.
+    if with(view, |pane| pane.attached.is_none()) == Some(true) { empty(view); }
+    redraw(view);
+}
+
+/// The session has something new.
+pub fn changed(view: Id) {
+    // SAFETY: one of our views.
+    let bounds = unsafe { get_rect(view, sel("bounds\0")) };
+    let news = with(view, |pane| {
+        let attached = pane.attached.clone()?;
+        if !attached.take_changed() { return None; }
+        crate::slow::answered();
+        let term = attached.term();
+        pane.hold.settle(&term);
+        let had = pane.pick.is_some();
+        // Between two parts of a picture a row can be empty for a moment.
+        if !term.modes().synchronized_output {
+            if matches!(pane.mouse, Button::Select) {
+                if let Some(pick) = &mut pane.pick { pick.keep(&term); }
+            } else if pane.pick.as_mut().is_some_and(|pick| !pick.holds(&term)) {
+                pane.pick = None;
+            }
+        }
+        let (frame, top) = (Arc::new(paint::copy(&term, pane.hold.scroll(&term))), select::top(&term));
+        drop(term);
+        let areas = match &pane.shown {
+            // A selection moves with its text, also over rows that look the same.
+            Some((old, before)) if had == pane.pick.is_some() && (!had || *before == top) && !pane.dark =>
+                paint::changed_areas(old, &frame, &pane.look, bounds),
+            _ => vec![bounds],
+        };
+        pane.shown = Some((frame, top));
+        (pane.dark, pane.blinks) = (false, 0);
+        Some(areas)
+    }).flatten();
+    let Some(areas) = news else { return };
+    redraw_areas(view, &areas);
+}
+
+/// Another font or size, or other colours.
+pub fn set_look(view: Id, mut look: Look) {
+    look::dress(&mut look, theme::in_dark(view));
+    image::expect_cell(image::cell_pixels(&look));
+    with(view, |pane| pane.look = look);
+    fit(view);
+    renew(view);
+}
+
+/// Puts on what the settings have for the colours, the padding and the cursor, in the light or the dark as the view is.
+pub fn recolor(view: Id) {
+    let Some(look) = with(view, |pane| pane.look.clone()) else { return };
+    set_look(view, look);
+}
+
+/// The view went from light to dark or back, as the Mac or the app did. The app has other sessions to tell.
+extern "C" fn turned(view: Id, _: Sel) {
+    recolor(view);
+    // SAFETY: the app's delegate, or nil, which answers no.
+    unsafe {
+        let delegate = send(send(class("NSApplication\0"), sel("sharedApplication\0")), sel("delegate\0"));
+        let turned = sel("battleTurned:\0");
+        if responds(delegate, sel("respondsToSelector:\0"), turned) { send_id(delegate, turned, view); }
+    }
+}
+
+/// Whether the left and the right Option key are Alt for the program. Otherwise they type characters of their own.
+pub fn option_is_alt(left: bool, right: bool) {
+    LEFT_ALT.store(left, Ordering::Relaxed);
+    RIGHT_ALT.store(right, Ordering::Relaxed);
+}
+
+/// Puts text in as a paste, after what is being composed.
+pub fn paste_text(view: Id, text: &str) {
+    finish_composing(view);
+    let Some(bracketed) = with_term(view, |_, _, term| term.modes().bracketed_paste) else { return };
+    type_bytes(view, &keys::encode_paste(text, bracketed));
+}
+
+/// The text that is selected, if any is.
+pub fn selected_text(view: Id) -> Option<String> {
+    with_term(view, |pane, _, term| {
+        let it = pane.pick.as_ref()?.selection(term)?;
+        Some(select::text(term, &it))
+    }).flatten().filter(|text| !text.is_empty())
+}
+
+pub fn has_selection(view: Id) -> bool {
+    with_term(view, |pane, _, term| pane.pick.as_ref().is_some_and(|pick| pick.selection(term).is_some())) == Some(true)
+}
+
+/// Whether a cursor that blinks isn't there right now.
+pub fn cursor_is_dark(view: Id) -> bool { with(view, |pane| pane.dark) == Some(true) }
+
+/// Whether the last picture has all that the session has said. Only a wake makes the next one.
+pub fn is_up_to_date(view: Id) -> bool {
+    // SAFETY: one of our views.
+    let bounds = unsafe { get_rect(view, sel("bounds\0")) };
+    with_term(view, |pane, _, term| pane.shown.as_ref().is_some_and(|(frame, _)| paint::changed_areas(frame, &paint::copy(term, pane.hold.scroll(term)), &pane.look, bounds).is_empty())) == Some(true)
+}
+
+/// The text of the first row that is shown.
+pub fn top_line(view: Id) -> String {
+    with_term(view, |pane, _, term| term.row(-(pane.hold.scroll(term) as isize)).map(|row| row.text())).flatten().unwrap_or_default()
+}
+
+// The size.
+
+/// Gives the terminal the size of the view now, and the program when the size has settled.
+fn fit(view: Id) {
+    let (cols, rows) = size(view);
+    let due = with(view, |pane| {
+        let Some(attached) = &pane.attached else { return false };
+        let same_cell = attached.cell() == image::cell_pixels(&pane.look);
+        let mut term = attached.term();
+        if (term.cols(), term.rows()) == (usize::from(cols), usize::from(rows)) {
+            // As when the window goes to a screen with other pixels.
+            if !same_cell { pane.due = Some((cols, rows)); }
+            return !same_cell;
+        }
+        let (scroll, wide) = (pane.hold.scroll(&term), term.cols() != usize::from(cols));
+        term.resize(cols.into(), rows.into());
+        if wide {
+            pane.hold.set(&term, scroll);
+            pane.pick = None;
+        } else if let Some(pick) = &mut pane.pick {
+            pick.keep(&term);
+        }
+        pane.due = Some((cols, rows));
+        true
+    });
+    if due == Some(true) { after(view, "battleSettled\0", SETTLED); }
+}
+
+fn tell_size(view: Id) {
+    with(view, |pane| {
+        if let (Some((cols, rows)), Some(attached)) = (pane.due.take(), &pane.attached) { attached.resize(cols, rows, image::cell_pixels(&pane.look)); }
+    });
+}
+
+extern "C" fn settled(view: Id, _: Sel) {
+    tell_size(view);
+    crate::app::even_out(view);
+}
+
+/// Has `what` called after `seconds`, and not at the time that was set before.
+fn after(view: Id, what: &str, seconds: f64) {
+    // SAFETY: a method of ours without arguments. The run loop keeps the view until then.
+    unsafe {
+        cancel(class("NSObject\0"), sel("cancelPreviousPerformRequestsWithTarget:selector:object:\0"), view, sel(what), NIL);
+        // Also while the edge of the window is dragged.
+        let modes = send_id(class("NSArray\0"), sel("arrayWithObject:\0"), string("kCFRunLoopCommonModes"));
+        perform_in(view, sel("performSelector:withObject:afterDelay:inModes:\0"), sel(what), NIL, seconds, modes);
+    }
+}
+
+extern "C" fn resized(view: Id, it: Sel, to: Size) {
+    // SAFETY: `objc_super` is the object and the class to begin at.
+    unsafe { above_size(&[view, class("NSView\0")], it, to); }
+    fit(view);
+    renew(view);
+}
+
+/// The window is on a screen with another number of pixels for each point.
+extern "C" fn other_screen(view: Id, _: Sel) {
+    // SAFETY: a window or nil, which answers 0.
+    let scale = unsafe { get_real(send(view, sel("window\0")), sel("backingScaleFactor\0")) };
+    let Some(look) = with(view, |pane| pane.look.clone()) else { return };
+    if scale > 0.0 && scale != look.scale { set_look(view, look.on(scale)); }
+}
+
+/// The surfaces are in the colours of the window, which `update_layer` compares.
+extern "C" fn colours_changed(view: Id, _: Sel, _: Id) { redraw(view); }
+
+// What goes to the program.
+
+fn send_bytes(view: Id, bytes: &[u8]) {
+    if bytes.is_empty() { return; }
+    with(view, |pane| if let Some(attached) = &pane.attached { attached.send(bytes); });
+}
+
+/// Something that a person typed: they want to see where it goes.
+fn type_bytes(view: Id, bytes: &[u8]) {
+    if bytes.is_empty() { return; }
+    back_view::typed(view, bytes);
+    to_newest(view);
+    send_bytes(view, bytes);
+}
+
+/// Text from the input method. As typed, so a line ends with what Enter sends.
+fn type_text(view: Id, text: &str) {
+    type_bytes(view, text.replace("\r\n", "\r").replace('\n', "\r").as_bytes());
+}
+
+fn to_newest(view: Id) {
+    let moved = with(view, |pane| pane.pick.take().is_some() | (std::mem::take(&mut pane.hold) != Hold::default()));
+    if moved == Some(true) { renew(view); }
+}
+
+/// Sends what is being composed and has the input method forget it.
+pub fn finish_composing(view: Id) {
+    let text = with(view, |pane| {
+        let text = pane.ime.take();
+        pane.ime.ignore(!text.is_empty());
+        text
+    }).unwrap_or_default();
+    if text.is_empty() { return; }
+    type_text(view, &text);
+    // SAFETY: one of our views.
+    unsafe { send(send(view, sel("inputContext\0")), sel("discardMarkedText\0")); }
+    with(view, |pane| pane.ime.ignore(false));
+    redraw_draft(view);
+}
+
+/// Everything that decides what a view looks like, copied, so that nothing is locked while it is drawn.
+#[derive(Drop)]
+struct Scene {
+    /// None without a session.
+    frame: Option<Arc<Frame>>,
+    selection: Option<Selection>,
+    look: Look,
+    marked: String,
+    focused: bool,
+    /// The cells of the link under the mouse, in rows of the screen.
+    link: Vec<(isize, std::ops::Range<usize>)>,
+    /// Those that are lit, and how much of that is left.
+    lit: Vec<(usize, std::ops::Range<usize>)>,
+    much: f64,
+}
+
+impl Scene {
+    fn draw(&self, context: Id, dirty: Rect) {
+        match &self.frame {
+            Some(frame) => paint::paint(context, frame, &self.look, dirty, self.selection, &self.marked, self.focused),
+            None => crate::mac::text::fill(context, self.look.back, dirty),
+        }
+        paint::light(context, &self.look, &self.lit, self.much);
+        for (row, columns) in &self.link {
+            let Ok(row) = usize::try_from(*row) else { continue };
+            let (cell, (x, y)) = (self.look.cell, self.look.at(columns.start, row));
+            let top = (y + cell.base + 2.0).min(y + cell.h - 1.0);
+            crate::mac::text::fill(context, self.look.fore, rect(x, top, columns.len() as f64 * cell.w, 1.0));
+        }
+    }
+}
+
+fn scene(view: Id) -> Option<Scene> {
+    let (look, focused, marked) = with(view, |pane| (pane.look.clone(), pane.focused, pane.ime.marked().to_owned()))?;
+    let shown = with_term(view, |pane, _, term| {
+        let (scroll, now) = (pane.hold.scroll(term), select::top(term));
+        let (frame, then) = match &pane.shown {
+            Some((frame, then)) => (Arc::clone(frame), *then),
+            None => (Arc::new(paint::copy(term, scroll)), now),
+        };
+        pane.shown = Some((Arc::clone(&frame), then));
+        // The frame can be older than the terminal by now, and its lines have the numbers of its time.
+        let later = (now as i64 - then as i64) as isize;
+        let selection = pane.pick.as_ref().and_then(|pick| pick.selection(term)).map(|it| Selection {
+            first: (it.first.0 + later, it.first.1), last: (it.last.0 + later, it.last.1),
+        });
+        let begins = focused && frame.blinks() && !pane.blinking && pane.blinks < BLINKS;
+        pane.blinking |= begins;
+        // What is being composed is where the cursor is.
+        let dark = pane.dark && marked.is_empty();
+        // What was under the mouse may have gone on.
+        let is_there = pane.link.as_ref().is_none_or(|it| {
+            it.cells.first().is_some_and(|(line, columns)| link::find(term, *line, columns.start).as_ref() == Some(it))
+        });
+        if !is_there { (pane.link, pane.stale) = (None, Stale::everything()); }
+        let link: Vec<_> = pane.link.iter().flat_map(|it| it.cells.iter().map(|(line, columns)| (line + scroll as isize, columns.clone()))).collect();
+        let much = pane.glint.as_ref().map_or(0.0, |it| much_of(it));
+        let lit = match &pane.glint { Some(it) if much > 0.0 && selection.is_some() => rows_of(it, term, then, scroll), _ => Vec::new() };
+        (frame, selection, begins, dark, link, (lit, much))
+    });
+    let Some((mut frame, selection, begins, dark, link, (lit, much))) = shown else {
+        return Some(Scene { frame: None, selection: None, look, marked, focused, link: Vec::new(), lit: Vec::new(), much: 0.0 });
+    };
+    if dark {
+        let mut without = (*frame).clone();
+        without.hide_cursor();
+        frame = Arc::new(without);
+    }
+    if begins { after(view, "battleBlink\0", BLINK); }
+    Some(Scene { frame: Some(frame), selection, look, marked, focused, link, lit, much })
+}
+
+/// How lit the cells of a copy still are.
+fn much_of(it: &Glint) -> f64 {
+    let since = motion::now().saturating_duration_since(it.since).as_secs_f64() - motion::COPIED;
+    if since < 0.0 { 1.0 } else { 1.0 - Motion::Copied.at(since) }
+}
+
+/// The rows of the screen that they are in, when its top line had the number `then`.
+fn rows_of(it: &Glint, term: &Term, then: u64, scroll: usize) -> Vec<(usize, std::ops::Range<usize>)> {
+    let up = then as i64 as isize - it.top as i64 as isize - scroll as isize;
+    // They go down in order, and there can be ten thousand.
+    let from = it.cells.partition_point(|cell| cell.0 < up);
+    it.cells[from..].iter().map(|(line, columns)| ((line - up) as usize, columns.clone())).take_while(|cell| cell.0 < term.rows()).collect()
+}
+
+/// Lights the cells that were copied. That has happened by now: nothing waits for this.
+fn light(view: Id, glint: Glint) {
+    with(view, |pane| pane.glint = Some(glint));
+    glint_goes_on(view, sel("battleGlint\0"));
+}
+
+/// Draws the rows that are lit as they are now, and goes on until none is.
+extern "C" fn glint_goes_on(view: Id, _: Sel) {
+    let has_motion = sidebar::has_motion();
+    // SAFETY: one of our views, on the main thread.
+    let bounds = unsafe { get_rect(view, sel("bounds\0")) };
+    let found = with_term(view, |pane, _, term| {
+        let it = pane.glint.as_ref()?;
+        let since = motion::now().saturating_duration_since(it.since).as_secs_f64();
+        let then = pane.shown.as_ref().map_or_else(|| select::top(term), |it| it.1);
+        let rows = rows_of(it, term, then, pane.hold.scroll(term));
+        // Without motion the colour is there, and then it isn't.
+        let is_over = since >= motion::COPIED && (!has_motion || Motion::Copied.is_over(since - motion::COPIED)) || pane.pick.is_none();
+        if is_over { pane.glint = None; }
+        let area = rows.first().zip(rows.last()).map(|(first, last)| rect(0.0, pane.look.at(0, first.0).1, bounds.size.w, (last.0 + 1 - first.0) as f64 * pane.look.cell.h));
+        Some((area, is_over, motion::COPIED - since))
+    }).flatten();
+    let Some((area, is_over, rest)) = found else { return };
+    if let Some(area) = area { redraw_areas(view, &[area]); }
+    if !is_over { after(view, "battleGlint\0", if rest > 0.0 { rest } else { motion::STEP }); }
+}
+
+
+/// Nothing but the background, for which no surface is needed.
+fn empty(view: Id) {
+    let Some((r, g, b)) = with(view, |pane| {
+        pane.surfaces.clear();
+        pane.stale = Stale::everything();
+        pane.look.back
+    }) else { return };
+    // SAFETY: the layer that AppKit made for the view.
+    unsafe {
+        let part = |it: u8| f64::from(it) / 255.0;
+        let color = send_color(class("NSColor\0"), sel("colorWithSRGBRed:green:blue:alpha:\0"), part(r), part(g), part(b), 1.0);
+        let layer = send(view, sel("layer\0"));
+        send_id(layer, sel("setBackgroundColor:\0"), send(color, sel("CGColor\0")));
+        send_id(layer, sel("setContents:\0"), NIL);
+    }
+}
+
+/// Draws what is new into the next surface and gives it to the layer.
+extern "C" fn update_layer(view: Id, _: Sel) {
+    let Some(scene) = scene(view) else { return };
+    // SAFETY: a view of ours and its window, or nil, which answers nil.
+    let (bounds, space) = unsafe {
+        (get_rect(view, sel("bounds\0")), send(send(send(view, sel("window\0")), sel("colorSpace\0")), sel("CGColorSpace\0")))
+    };
+    if scene.frame.is_none() { return empty(view); }
+    let Some((mut surfaces, stale)) = with(view, |pane| (std::mem::take(&mut pane.surfaces), std::mem::take(&mut pane.stale))) else { return };
+    let scale = scene.look.scale;
+    let next = surfaces.update(bounds.size, scale, space, &stale, |context, area| scene.draw(context, area));
+    let spare = surfaces.count() > 1;
+    with(view, |pane| {
+        pane.surfaces = surfaces;
+        if next.is_none() { pane.stale = Stale::everything(); }
+    });
+    let Some(next) = next else { return };
+    // SAFETY: the layer that AppKit made for the view. It keeps the surface.
+    unsafe {
+        let layer = send(view, sel("layer\0"));
+        send_real(layer, sel("setContentsScale:\0"), scale);
+        send_flag(layer, sel("setOpaque:\0"), true);
+        send_id(layer, sel("setContents:\0"), next);
+    }
+    if spare { after(view, "battleRest\0", REST); }
+}
+
+/// Nothing has changed for a while.
+extern "C" fn rests(view: Id, _: Sel) { with(view, |pane| pane.surfaces.rest()); }
+
+/// AppKit only asks for this to make a picture of the window without the screen. It gets what the layer shows.
+extern "C" fn draw(view: Id, it: Sel, dirty: Rect) {
+    update_layer(view, it);
+    // SAFETY: AppKit calls this on the main thread with a context set up.
+    let context = unsafe { send(send(class("NSGraphicsContext\0"), sel("currentContext\0")), sel("CGContext\0")) };
+    with(view, |pane| {
+        if pane.surfaces.count() == 0 { crate::mac::text::fill(context, pane.look.back, dirty); }
+        pane.surfaces.draw_front(context);
+    });
+}
+
+/// Draws a view into another context without its surfaces, for a test to compare them with.
+pub fn draw_anew(view: Id, context: Id, dirty: Rect) { if let Some(scene) = scene(view) { scene.draw(context, dirty); } }
+
+/// Goes on only while there is a cursor that blinks in the view that has the keys.
+extern "C" fn blink(view: Id, _: Sel) {
+    let row = with_term(view, |pane, _, term| {
+        pane.blinks = pane.blinks.saturating_add(1);
+        // It ends in the half that has the cursor.
+        pane.blinking = pane.focused && pane.blinks < BLINKS && pane.shown.as_ref().is_some_and(|(frame, _)| frame.blinks());
+        pane.dark = pane.blinking && !pane.dark;
+        let (_, y) = pane.look.at(0, term.cursor().row + pane.hold.scroll(term));
+        (y, pane.look.cell.h, pane.blinking)
+    });
+    let Some((y, h, goes_on)) = row else {
+        with(view, |pane| (pane.blinking, pane.dark) = (false, false));
+        return;
+    };
+    // SAFETY: one of our views, on the main thread.
+    let bounds = unsafe { get_rect(view, sel("bounds\0")) };
+    redraw_areas(view, &[rect(0.0, y, bounds.size.w, h)]);
+    if goes_on { after(view, "battleBlink\0", BLINK); }
+}
+
+extern "C" fn yes(_: Id, _: Sel) -> bool { true }
+extern "C" fn yes_one(_: Id, _: Sel, _: Id) -> bool { true }
+extern "C" fn nothing(_: Id, _: Sel, _: Id) {}
+
+// The focus.
+
+fn report_focus(attached: Option<&Attached>, focused: bool) {
+    let Some(attached) = attached else { return };
+    if attached.term().modes().focus_reporting { attached.send(if focused { b"\x1b[I" } else { b"\x1b[O" }); }
+}
+
+fn tell_focus(pane: &mut Pane) {
+    if pane.covered || pane.told == pane.focused { return; }
+    pane.told = pane.focused;
+    report_focus(pane.attached.as_deref(), pane.told);
+}
+
+/// The view has the keys now, or no longer.
+pub fn set_focus(view: Id, focused: bool) {
+    if with(view, |pane| pane.focused) != Some(!focused) { return; }
+    if !focused { finish_composing(view); }
+    with(view, |pane| {
+        pane.focused = focused;
+        pane.blinks = 0;
+        // Their release goes to another window.
+        pane.down.clear();
+        tell_focus(pane);
+    });
+    redraw(view);
+}
+
+fn is_key(view: Id) -> bool {
+    // SAFETY: a window or nil.
+    unsafe { get_flag(send(view, sel("window\0")), sel("isKeyWindow\0")) }
+}
+
+extern "C" fn takes_keys(view: Id, _: Sel) -> bool { !is_covered(view) }
+
+fn is_covered(view: Id) -> bool { with(view, |pane| pane.covered) == Some(true) }
+
+extern "C" fn focus_comes(view: Id, _: Sel) -> bool {
+    // SAFETY: the event being handled, or nil.
+    let click = unsafe {
+        let event = send(send(class("NSApplication\0"), sel("sharedApplication\0")), sel("currentEvent\0"));
+        if !event.is_null() && get_int(event, sel("type\0")) == 1 { get_real(event, sel("timestamp\0")) } else { -1.0 }
+    };
+    // Not just any click: one in the list of sessions can bring the focus here and stay there.
+    with(view, |pane| pane.focusing = click);
+    set_focus(view, is_key(view));
+    true
+}
+
+extern "C" fn focus_goes(view: Id, _: Sel) -> bool {
+    // Also in a window without the keys, where there is no focus to lose.
+    finish_composing(view);
+    set_focus(view, false);
+    true
+}
+
+/// The window got the keys or lost them.
+extern "C" fn focus_changed(view: Id, _: Sel, _: Id) {
+    // SAFETY: a window or nil.
+    let first = unsafe { send(send(view, sel("window\0")), sel("firstResponder\0")) } == view;
+    if first && !is_key(view) { finish_composing(view); }
+    set_focus(view, first && is_key(view));
+}
+
+extern "C" fn moved(view: Id, _: Sel) {
+    // SAFETY: calls as AppKit's headers have them. An observer that is gone needs no removal since macOS 10.11.
+    unsafe {
+        let center = send(class("NSNotificationCenter\0"), sel("defaultCenter\0"));
+        send_id(center, sel("removeObserver:\0"), view);
+        let window = send(view, sel("window\0"));
+        if window.is_null() { return; }
+        for name in ["NSWindowDidBecomeKeyNotification", "NSWindowDidResignKeyNotification"] {
+            observe(center, sel("addObserver:selector:name:object:\0"), view, sel("battleFocus:\0"), string(name), window);
+        }
+        // A window can get other colours without other pixels.
+        for name in ["NSWindowDidChangeBackingPropertiesNotification", "NSWindowDidChangeScreenProfileNotification"] {
+            observe(center, sel("addObserver:selector:name:object:\0"), view, sel("battleColours:\0"), string(name), window);
+        }
+    }
+}
+
+// Keys.
+
+fn mods_of(event: Id) -> (Mods, bool) {
+    // SAFETY: an event from AppKit.
+    let flags = unsafe { send(event, sel("modifierFlags\0")) as usize };
+    let has = |bit: u32| flags & 1 << bit != 0;
+    let mods = Mods { shift: has(17), ctrl: has(18), alt: has(19), cmd: has(20) };
+    // Which of the two it is comes from the keyboard, below the bits that AppKit names. The left one if it isn't said.
+    let right = has(6) && !has(5);
+    let alt = if right { &RIGHT_ALT } else { &LEFT_ALT };
+    (mods, mods.alt && alt.load(Ordering::Relaxed))
+}
+
+/// What the key itself sends. Only for an event of a key.
+fn encode(view: Id, event: Id, kind: Kind) -> Option<(u16, Mods, Encoded)> {
+    let (mods, option_is_alt) = mods_of(event);
+    // SAFETY: an event of a key.
+    let (code, text) = unsafe {
+        let name = if mods.ctrl || option_is_alt { "charactersIgnoringModifiers\0" } else { "characters\0" };
+        (send(event, sel("keyCode\0")) as usize as u16, text_of(send(event, sel(name))))
+    };
+    let press = Press { kind, code, text: &text, mods, option_is_alt };
+    let encoded = with_term(view, |_, _, term| keys::encode(&press, term.modes(), term.grid().kitty_keyboard()))?;
+    Some((code, mods, encoded))
+}
+
+extern "C" fn key_down(view: Id, _: Sel, event: Id) {
+    crate::slow::came(event);
+    let first = *FIRST.lock();
+    if let Some(first) = first {
+        // SAFETY: an event of a key, from AppKit.
+        let code = unsafe { get_int(event, sel("keyCode\0")) } as u16;
+        if first(view, code, mods_of(event).0) { return; }
+    }
+    // SAFETY: an event of a key, from AppKit.
+    let kind = if unsafe { get_flag(event, sel("isARepeat\0")) } { Kind::Repeat } else { Kind::Down };
+    let Some((code, mods, encoded)) = encode(view, event, kind) else { return };
+    // The menu had those first. What it doesn't have does nothing.
+    if mods.cmd {
+        scroll_key(view, code, mods);
+        return;
+    }
+    let composing = with(view, |pane| pane.ime.is_composing()) == Some(true);
+    if composing && mods.ctrl {
+        finish_composing(view);
+    } else if composing || encoded == Encoded::Text {
+        with(view, |pane| pane.ime.begin());
+        // SAFETY: an array of the event that AppKit just gave.
+        unsafe { send_id(view, sel("interpretKeyEvents:\0"), send_id(class("NSArray\0"), sel("arrayWithObject:\0"), event)); }
+        let Some(press) = with(view, |pane| pane.ime.end()) else { return };
+        if !press.text.is_empty() { crate::slow::typed(); }
+        type_text(view, &press.text);
+        redraw_draft(view);
+        if encoded == Encoded::Text && !composing && !press.text.is_empty() { is_down(view, code); }
+        if !press.sends_key(code == 51) { return; }
+    }
+    if scroll_key(view, code, mods) { return; }
+    if let Encoded::Send(bytes) = encoded {
+        is_down(view, code);
+        crate::slow::typed();
+        type_bytes(view, &bytes);
+    }
+}
+
+fn is_down(view: Id, code: u16) {
+    with(view, |pane| if !pane.down.contains(&code) { pane.down.push(code); });
+}
+
+extern "C" fn key_up(view: Id, _: Sel, event: Id) {
+    let Some((code, _, encoded)) = encode(view, event, Kind::Up) else { return };
+    let known = with(view, |pane| {
+        let before = pane.down.len();
+        pane.down.retain(|one| *one != code);
+        pane.down.len() != before
+    });
+    if let (Some(true), Encoded::Send(bytes)) = (known, encoded) { send_bytes(view, &bytes); }
+}
+
+/// Shift with Page Up and Page Down, and Cmd with Home and End, unless a program has the whole screen.
+fn scroll_key(view: Id, code: u16, mods: Mods) -> bool {
+    let only_shift = mods.shift && !mods.ctrl && !mods.alt && !mods.cmd;
+    let done = with_term(view, |pane, _, term| {
+        if term.modes().alt_screen { return false; }
+        let page = term.rows() as isize - 1;
+        match code {
+            116 if only_shift => pane.hold.by(term, page.max(1)),
+            121 if only_shift => pane.hold.by(term, -page.max(1)),
+            115 if mods.cmd => pane.hold.by(term, isize::MAX),
+            119 if mods.cmd => pane.hold.by(term, isize::MIN),
+            _ => return false,
+        };
+        true
+    }) == Some(true);
+    if done { renew(view); }
+    done
+}
+
+// The input method. It calls these while `interpretKeyEvents:` runs, or at any time for text that has no key.
+
+extern "C" fn insert(view: Id, _: Sel, text: Id, _: Range) {
+    let text = text_of(text);
+    if let Some(text) = with(view, |pane| pane.ime.insert(&text)).flatten() { type_text(view, &text); }
+    redraw_draft(view);
+}
+extern "C" fn command(view: Id, _: Sel, _: Sel) { with(view, |pane| pane.ime.command()); }
+extern "C" fn mark(view: Id, _: Sel, text: Id, selected: Range, _: Range) {
+    let text = text_of(text);
+    if !text.is_empty() { to_newest(view); }
+    with(view, |pane| pane.ime.mark(&text, (selected.location, selected.length)));
+    redraw_draft(view);
+}
+extern "C" fn unmark(view: Id, _: Sel) {
+    let text = with(view, |pane| {
+        let text = pane.ime.take();
+        if text.is_empty() { None } else { pane.ime.insert(&text) }
+    }).flatten();
+    if let Some(text) = text { type_text(view, &text); }
+    redraw_draft(view);
+}
+extern "C" fn has_mark(view: Id, _: Sel) -> bool { with(view, |pane| pane.ime.is_composing()) == Some(true) }
+/// Never "not found": the palette of characters and dictation need a place to put text.
+extern "C" fn selected(view: Id, _: Sel) -> Range {
+    let (location, length) = with(view, |pane| if pane.ime.is_composing() { pane.ime.selected() } else { (0, 0) }).unwrap_or_default();
+    Range { location, length }
+}
+extern "C" fn marked(view: Id, _: Sel) -> Range {
+    match with(view, |pane| pane.ime.marked().encode_utf16().count()) {
+        Some(length) if length > 0 => Range { location: 0, length },
+        _ => NOT_FOUND,
+    }
+}
+/// Where the list of candidates goes: at the character that `range` begins with.
+extern "C" fn first_rect(view: Id, _: Sel, range: Range, actual: *mut Range) -> Rect {
+    let area = with_term(view, |pane, _, term| {
+        let cursor = term.cursor();
+        let col = (cursor.col + pane.ime.width_before(range.location)).min(term.cols() - 1);
+        let (x, y) = pane.look.at(col, cursor.row);
+        rect(x, y, pane.look.cell.w, pane.look.cell.h)
+    });
+    let Some(area) = area else { return Rect::default() };
+    // SAFETY: `actual` is nil or a place for a range. From the view to the window to the screen.
+    unsafe {
+        if !actual.is_null() { *actual = range; }
+        let area = convert_rect(view, sel("convertRect:toView:\0"), area, NIL);
+        rect_of_rect(send(view, sel("window\0")), sel("convertRectToScreen:\0"), area)
+    }
+}
+extern "C" fn no_attributes(_: Id, _: Sel) -> Id {
+    // SAFETY: an empty array.
+    unsafe { send(class("NSArray\0"), sel("array\0")) }
+}
+/// Only what is being composed can be asked for. The input method has no business with the rest of the screen.
+extern "C" fn part(view: Id, _: Sel, range: Range, actual: *mut Range) -> Id {
+    let units: Vec<u16> = with(view, |pane| pane.ime.marked().encode_utf16().collect()).unwrap_or_default();
+    let start = range.location.min(units.len());
+    let end = range.location.saturating_add(range.length).min(units.len());
+    if start >= end { return NIL; }
+    let text = String::from_utf16_lossy(&units[start..end]);
+    // SAFETY: `actual` is nil or a place for a range.
+    unsafe {
+        if !actual.is_null() { *actual = Range { location: start, length: end - start }; }
+        let made = send_id(send(class("NSAttributedString\0"), sel("alloc\0")), sel("initWithString:\0"), string(&text));
+        send(made, sel("autorelease\0"))
+    }
+}
+extern "C" fn no_index(_: Id, _: Sel, _: Point) -> usize { NOT_FOUND.location }
+
+// The mouse.
+
+fn wants_mouse(modes: &Modes) -> bool { modes.mouse_click || modes.mouse_drag || modes.mouse_motion }
+
+fn mouse_form(modes: &Modes) -> MouseForm {
+    if modes.mouse_sgr { MouseForm::Sgr } else if modes.mouse_utf8 { MouseForm::Utf8 } else { MouseForm::Old }
+}
+
+/// Whether the mouse is the program's: it asked, Shift doesn't say otherwise, and what is shown is its screen.
+fn is_programs(pane: &Pane, term: &Term, mods: Mods) -> bool {
+    wants_mouse(term.modes()) && !mods.shift && !mods.cmd && pane.hold.scroll(term) == 0
+}
+
+/// The place of an event, from the corner of the first cell.
+fn place_of(view: Id, event: Id) -> (f64, f64) {
+    // SAFETY: an event of the mouse in the view's window.
+    let at = unsafe {
+        convert_point(view, sel("convertPoint:fromView:\0"), get_point(event, sel("locationInWindow\0")), NIL)
+    };
+    let (x, y) = with(view, |pane| pane.look.at(0, 0)).unwrap_or_default();
+    (at.x - x, at.y - y)
+}
+
+fn spot(pane: &Pane, term: &Term) -> Spot {
+    place::spot(pane.at, (pane.look.cell.w, pane.look.cell.h), (term.cols(), term.rows()))
+}
+
+/// 0 for the left button, 1 for the middle one, 2 for the right one.
+fn button_of(event: Id) -> u32 {
+    // SAFETY: an event of a button.
+    match unsafe { get_int(event, sel("buttonNumber\0")) } { 1 => 2, 2 => 1, n => n as u32 }
+}
+
+extern "C" fn mouse_down(view: Id, _: Sel, event: Id) {
+    if is_covered(view) { return; }
+    let (at, (mods, _), button) = (place_of(view, event), mods_of(event), button_of(event));
+    // SAFETY: an event of a button.
+    let (clicks, time) = unsafe { (get_int(event, sel("clickCount\0")), get_real(event, sel("timestamp\0"))) };
+    finish_composing(view);
+    let focusing = with(view, |pane| {
+        pane.at = at;
+        // The same button again means that its release went elsewhere.
+        let again = match &pane.mouse { Button::None => false, Button::Told { button: told, .. } => *told == button, _ => button == 0 };
+        if again { pane.mouse = Button::None; }
+        pane.focusing == time
+    });
+    with_term(view, |pane, attached, term| {
+        let at = spot(pane, term);
+        let line = at.row as isize - pane.hold.scroll(term) as isize;
+        pane.press = None;
+        if !matches!(pane.mouse, Button::None) || button > 2 { return; }
+        // A click that brought the focus was for that.
+        if button == 0 && clicks <= 1 && focusing != Some(true) {
+            pane.press = clickable(pane, term, mods).map(|found| (found, pane.at));
+        }
+        if button == 0 && mods.cmd {
+            let goal = match link::find(term, line, at.col) {
+                Some(found) => Goal::Address(found.url.clone()),
+                None => Goal::File(link::names(term, line, at.col)),
+            };
+            if !matches!(&goal, Goal::File(names) if names.is_empty()) {
+                pane.mouse = Button::Link(goal, pane.at);
+                return;
+            }
+        }
+        if is_programs(pane, term, mods) {
+            // A click that brought the focus isn't meant for what happens to be under it.
+            if focusing == Some(true) { return; }
+            pane.pick = None;
+            pane.mouse = Button::Told { button, at: (at.col, at.row) };
+            attached.send(&keys::encode_mouse(Mouse::Down, button, (at.col, at.row), mods, mouse_form(term.modes())));
+        } else if button == 0 {
+            pane.mouse = Button::Select;
+            match &mut pane.pick {
+                Some(pick) if mods.shift && pick.selection(term).is_some() => pick.extend(term, line, at),
+                _ => {
+                    let grain = match clicks { ..=1 => Grain::Cell, 2 => Grain::Word, _ => Grain::Line };
+                    pane.pick = Some(Pick::new(term, grain, line, at));
+                }
+            }
+        }
+    });
+    redraw(view);
+}
+
+extern "C" fn mouse_up(view: Id, _: Sel, event: Id) {
+    let (at, (mods, _), button) = (place_of(view, event), mods_of(event), button_of(event));
+    let goal = with_term(view, |pane, attached, term| {
+        pane.at = at;
+        let at = spot(pane, term);
+        // The program has its click as well: it may be about more than the link.
+        let pressed = if button == 0 { pane.press.take() } else { None }
+            .filter(|(found, from)| !mods.cmd && (pane.at.0 - from.0).hypot(pane.at.1 - from.1) <= SLACK && clickable(pane, term, mods).as_ref() == Some(found));
+        match pane.mouse.clone() {
+            Button::Told { button: told, .. } if told == button => {
+                pane.mouse = Button::None;
+                if wants_mouse(term.modes()) {
+                    attached.send(&keys::encode_mouse(Mouse::Up, button, (at.col, at.row), mods, mouse_form(term.modes())));
+                }
+            }
+            Button::Select if button == 0 => {
+                pane.mouse = Button::None;
+                if pane.pick.as_ref().is_some_and(|pick| pick.selection(term).is_none()) { pane.pick = None; }
+                if let Some(pick) = &mut pane.pick { pick.keep(term); }
+            }
+            Button::Link(goal, from) if button == 0 => {
+                pane.mouse = Button::None;
+                if (pane.at.0 - from.0).hypot(pane.at.1 - from.1) <= SLACK { return Some((goal, attached.session().to_owned())); }
+            }
+            _ => {}
+        }
+        pressed.map(|(found, _)| (Goal::Address(found.url.clone()), String::new()))
+    }).flatten();
+    match goal {
+        Some((Goal::Address(url), _)) => if let Err(why) = link::open(&url) { refuse("link not opened", &why); },
+        Some((Goal::File(names), session)) => open_file(view, names, session),
+        None => {}
+    }
+    redraw(view);
+}
+
+/// Looks for the file on another thread, as a disk can be slow, and opens it on this one.
+fn open_file(view: Id, names: Vec<link::Name>, session: String) {
+    let view = view as usize;
+    std::thread::spawn(move || {
+        let Some(cwd) = daemon::folder(&session) else { return };
+        let Some(found) = link::existing(&names, &cwd) else { return };
+        FOUND.lock().push(found.name.clone());
+        later(view as Id, "battleFound\0");
+    });
+}
+
+extern "C" fn found(_: Id, _: Sel) {
+    let paths = std::mem::take(&mut *FOUND.lock());
+    for path in paths {
+        // What isn't safe to open is shown in the Finder.
+        if link::open_path(&path).is_err() {
+            if let Err(why) = link::reveal(&path) { refuse("file not shown", &why); }
+        }
+    }
+}
+
+fn refuse(what: &str, why: &str) {
+    eprintln!("battle: {what}: {why}");
+    // SAFETY: a sound.
+    unsafe { NSBeep(); }
+}
+
+unsafe extern "C" {
+    fn NSBeep();
+}
+
+/// With a button down or without one.
+extern "C" fn mouse_moved(view: Id, _: Sel, event: Id) {
+    // The system tells of it wherever the mouse is over the view, also through what lies on it.
+    if is_covered(view) { return; }
+    let (at, (mods, _)) = (place_of(view, event), mods_of(event));
+    let selecting = with_term(view, |pane, attached, term| {
+        pane.at = at;
+        let modes = term.modes();
+        let cell = { let at = spot(pane, term); (at.col, at.row) };
+        match pane.mouse.clone() {
+            Button::Told { button, at } => {
+                if at != cell && (modes.mouse_drag || modes.mouse_motion) {
+                    pane.mouse = Button::Told { button, at: cell };
+                    attached.send(&keys::encode_mouse(Mouse::Move, button, cell, mods, mouse_form(modes)));
+                }
+            }
+            Button::None => {
+                if modes.mouse_motion && is_programs(pane, term, mods) && pane.hover != Some(cell) {
+                    pane.hover = Some(cell);
+                    attached.send(&keys::encode_mouse(Mouse::Move, 3, cell, mods, mouse_form(modes)));
+                }
+            }
+            Button::Select => {
+                extend(pane, term);
+                return true;
+            }
+            Button::Link(..) => {}
+        }
+        false
+    }) == Some(true);
+    if selecting {
+        redraw(view);
+        pull(view);
+    }
+    choose_pointer(view, mods);
+}
+
+fn extend(pane: &mut Pane, term: &Term) {
+    let at = spot(pane, term);
+    let line = at.row as isize - pane.hold.scroll(term) as isize;
+    if let Some(pick) = &mut pane.pick { pick.extend(term, line, at); }
+}
+
+fn pull_of(pane: &Pane, term: &Term) -> isize {
+    if !matches!(pane.mouse, Button::Select) { return 0; }
+    place::pull(pane.at.1, term.rows() as f64 * pane.look.cell.h, pane.look.cell.h)
+}
+
+/// Goes on scrolling while the mouse is held outside.
+fn pull(view: Id) {
+    let begins = with_term(view, |pane, _, term| {
+        let begins = !pane.pulling && pull_of(pane, term) != 0;
+        pane.pulling |= begins;
+        begins
+    });
+    if begins == Some(true) { after(view, "battlePull\0", STEP); }
+}
+
+extern "C" fn pulled(view: Id, _: Sel) {
+    with(view, |pane| pane.pulling = false);
+    with_term(view, |pane, _, term| {
+        let lines = pull_of(pane, term);
+        if lines != 0 && pane.hold.by(term, lines) { extend(pane, term); }
+    });
+    renew(view);
+    pull(view);
+}
+
+extern "C" fn wheel(view: Id, _: Sel, event: Id) {
+    crate::slow::came(event);
+    if is_covered(view) { return; }
+    let (at, (mods, _)) = (place_of(view, event), mods_of(event));
+    // SAFETY: an event of a wheel or a trackpad.
+    let (precise, up, across, begins) = unsafe {
+        (get_flag(event, sel("hasPreciseScrollingDeltas\0")), get_real(event, sel("scrollingDeltaY\0")),
+            get_real(event, sel("scrollingDeltaX\0")), get_int(event, sel("phase\0")) == 1)
+    };
+    // The system turns a wheel with Shift sideways.
+    let delta = if mods.shift && up == 0.0 { across } else { up };
+    let done = with_term(view, |pane, attached, term| {
+        pane.at = at;
+        if begins { pane.wheel.stop(); }
+        let lines = pane.wheel.lines(delta, precise, pane.look.cell.h);
+        if lines == 0 { return false; }
+        let modes = term.modes();
+        let times = lines.unsigned_abs().min(term.rows());
+        if is_programs(pane, term, mods) {
+            let at = spot(pane, term);
+            let button = if lines > 0 { 64 } else { 65 };
+            attached.send(&keys::encode_mouse(Mouse::Down, button, (at.col, at.row), mods, mouse_form(modes)).repeat(times));
+        } else if modes.alt_screen {
+            if !modes.alternate_scroll { return false; }
+            let arrow: &[u8] = match (lines > 0, modes.application_cursor) {
+                (true, false) => b"\x1b[A",
+                (true, true) => b"\x1bOA",
+                (false, false) => b"\x1b[B",
+                (false, true) => b"\x1bOB",
+            };
+            attached.send(&arrow.repeat(times));
+        } else if pane.hold.by(term, lines) {
+            if matches!(pane.mouse, Button::Select) { extend(pane, term); }
+            return true;
+        }
+        false
+    });
+    if done == Some(true) { renew(view); }
+}
+
+/// The link under the mouse, if a click opens it: with Cmd any, and alone those that lead to the web, and to files where no program
+/// has a use for the click, as Claude Code shows a file beside the conversation.
+fn clickable(pane: &Pane, term: &Term, mods: Mods) -> Option<link::Found> {
+    if mods.shift || mods.ctrl || mods.alt { return None; }
+    let at = spot(pane, term);
+    let found = link::find(term, at.row as isize - pane.hold.scroll(term) as isize, at.col)?;
+    if mods.cmd || link::is_web(&found.url) || !is_programs(pane, term, mods) { Some(found) } else { None }
+}
+
+/// The shape of the mouse, and the line below what a click would open.
+fn choose_pointer(view: Id, mods: Mods) {
+    let other = with_term(view, |pane, _, term| {
+        let found = if matches!(pane.mouse, Button::None | Button::Link(..)) { clickable(pane, term, mods) } else { None };
+        let now = if found.is_some() { Pointer::Hand }
+            else if is_programs(pane, term, mods) { Pointer::Arrow }
+            else { Pointer::Text };
+        // Where it leads, if the words don't say so.
+        let tip = found.as_ref().and_then(|it| {
+            let (line, columns) = it.cells.first()?;
+            if link::is_plain(term, *line, columns.start, &it.url) { None } else { Some(it.url.clone()) }
+        });
+        let is_other = pane.link != found;
+        pane.link = found;
+        (std::mem::replace(&mut pane.pointer, now) != now, is_other, tip)
+    });
+    let Some((shape, link, tip)) = other else { return };
+    if shape { point_again(view); }
+    if link { mark_link(view, tip.as_deref()); }
+}
+
+fn mark_link(view: Id, tip: Option<&str>) {
+    // SAFETY: one of our views.
+    unsafe { send_id(view, sel("setToolTip:\0"), tip.map_or(NIL, |tip| string(tip))); }
+    redraw(view);
+}
+
+extern "C" fn mouse_left(view: Id, _: Sel, _: Id) {
+    if with(view, |pane| pane.link.take().is_some()) == Some(true) { mark_link(view, None); }
+}
+
+extern "C" fn pointers(view: Id, _: Sel) {
+    // Whoever covers it says what a click does there.
+    if is_covered(view) { return; }
+    let name = match with(view, |pane| pane.pointer) {
+        Some(Pointer::Hand) => "pointingHandCursor\0",
+        Some(Pointer::Arrow) => "arrowCursor\0",
+        _ => "IBeamCursor\0",
+    };
+    // SAFETY: one of our views.
+    unsafe { send_rect_id(view, sel("addCursorRect:cursor:\0"), get_rect(view, sel("bounds\0")), send(class("NSCursor\0"), sel(name))); }
+}
+
+/// Cmd shows what is a link without a move of the mouse.
+extern "C" fn flags_changed(view: Id, _: Sel, event: Id) { if !is_covered(view) { choose_pointer(view, mods_of(event).0); } }
+
+// The clipboard, and files dropped here.
+
+extern "C" fn copy(view: Id, _: Sel, _: Id) { take(view, COPY_TIDY.is_on()); }
+extern "C" fn copy_as_it_looks(view: Id, _: Sel, _: Id) { take(view, false); }
+
+/// Copies what is selected, as it was written if it is to be `tidy`, and shows which cells that were.
+fn take(view: Id, tidy: bool) {
+    let made = with_term(view, |pane, _, term| {
+        let it = pane.pick.as_ref()?.selection(term)?;
+        Some((select::copied(term, &it, tidy), select::top(term)))
+    }).flatten();
+    let Some((copied, top)) = made else { return };
+    if copied.text.is_empty() { return; }
+    clipboard::copy(&copied.text);
+    light(view, Glint { since: motion::now(), top, cells: copied.cells });
+}
+
+extern "C" fn paste(view: Id, _: Sel, _: Id) {
+    // First, since a picture takes a moment to become a file.
+    finish_composing(view);
+    match clipboard::taken() {
+        Ok(Some(text)) => paste_text(view, &text),
+        Ok(None) => {}
+        Err(why) => refuse("not pasted", &why),
+    }
+}
+
+extern "C" fn select_all(view: Id, _: Sel, _: Id) {
+    with_term(view, |pane, _, term| pane.pick = Some(Pick::all(term)));
+    redraw(view);
+}
+
+extern "C" fn dragging(view: Id, _: Sel, _: Id) -> isize {
+    // `NSDragOperationCopy`, or none.
+    if with(view, |pane| pane.attached.is_some() && !pane.covered) == Some(true) { 1 } else { 0 }
+}
+
+extern "C" fn dropped(view: Id, _: Sel, info: Id) -> bool {
+    // SAFETY: what is dragged, from AppKit.
+    let (board, plain) = unsafe {
+        let board = send(info, sel("draggingPasteboard\0"));
+        let has = |kind| !send_id(board, sel("availableTypeFromArray:\0"), send_id(class("NSArray\0"), sel("arrayWithObject:\0"), string(kind))).is_null();
+        (board, has("public.utf8-plain-text") && !has("public.file-url"))
+    };
+    match clipboard::taken_from(board) {
+        Ok(Some(text)) => {
+            paste_text(view, &text);
+            // Outside of the paste, so that an agent sees nothing but a path in it, and the next file isn't joined to it.
+            if !plain { type_bytes(view, b" "); }
+        }
+        Ok(None) => return false,
+        Err(why) => {
+            refuse("not dropped", &why);
+            return false;
+        }
+    }
+    // SAFETY: a window or nil.
+    unsafe { send_id(send(view, sel("window\0")), sel("makeFirstResponder:\0"), view); }
+    true
+}

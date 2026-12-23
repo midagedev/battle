@@ -1,0 +1,375 @@
+//! Who gets in: section 5 of `docs/ref/mobile.md`.
+//!
+//! `tailscale serve` takes away what a request brings of its own `Tailscale-…` headers and puts in who asks. It puts in
+//! nobody for a device with a tag, for Funnel, and for one it doesn't know. Anything on this Mac can go round it and write
+//! those headers itself, so they only narrow the way: the token is the key.
+
+use crate::phone::devices::{self, Device};
+use crate::phone::http::Request;
+use std::io::Write;
+use std::lang::rust::native::sync::Mutex;
+use std::os::unix::fs::OpenOptionsExt;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug, Default, Drop)]
+pub struct Config {
+    /// The name, and the port if there is one, exactly as a browser puts it in `Host`.
+    pub host: String,
+}
+
+static CONFIG: Mutex<Config> = Mutex::new(Config { host: String::new() });
+
+pub fn set(config: Config) { *CONFIG.lock() = config; }
+pub fn config() -> Config { CONFIG.lock().clone() }
+
+/// The status is the same for every reason. `why` is for the log on this Mac and never goes out.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Refusal { pub status: u16, pub why: String }
+
+fn no(why: &str) -> Refusal { Refusal { status: 403, why: why.to_owned() } }
+
+/// For the page itself and for pairing: the request came by way of the person's own tailnet and from our own page.
+/// Gives the person at Tailscale.
+pub fn outer(request: &Request, config: &Config) -> Result<String, Refusal> {
+    logged(outside(request, config))
+}
+
+/// For everything else: `outer`, and the token of a device that was paired by the same person.
+pub fn check(request: &Request, config: &Config) -> Result<Device, Refusal> {
+    let answer = inside(request, config, |token| devices::by_token(token));
+    if let Ok(device) = &answer { devices::saw(device); }
+    if answer.as_ref().is_err_and(|refusal| refusal.why == TOKEN || refusal.why == PERSON) { slow_down(); }
+    logged(answer)
+}
+
+const TOKEN: &str = "an unknown token";
+const PERSON: &str = "the token of another person";
+
+fn outside(request: &Request, config: &Config) -> Result<String, Refusal> {
+    if !is_name(&config.host) { return Err(no("--host is not a name that a phone could use")); }
+    let host = only(request, "host").ok_or_else(|| no("no Host, or more than one"))?;
+    // Letter case means nothing in a name. All else does.
+    if !host.eq_ignore_ascii_case(&config.host) { return Err(no("another Host than --host")); }
+
+    if has(request, "tailscale-funnel-request") { return Err(no("it came by Funnel")); }
+    let login = only(request, "tailscale-user-login").filter(|login| is_login(login))
+        .ok_or_else(|| no("no login of Tailscale: not by tailscale serve, or from a device with a tag"))?;
+
+    // A page elsewhere, or one of another service on this very name but at another port.
+    if has(request, "sec-fetch-site") && !matches!(only(request, "sec-fetch-site"), Some("same-origin" | "none")) && !is_visit(request) {
+        return Err(no("from another site"));
+    }
+    // Browsers leave it out of a plain GET. If it is there, it has to be ours.
+    if has(request, "origin") || !matches!(request.method.as_str(), "GET" | "HEAD") {
+        let origin = only(request, "origin").and_then(|origin| origin.strip_prefix("https://"));
+        if !origin.is_some_and(|origin| origin.eq_ignore_ascii_case(&config.host)) { return Err(no("from another Origin")); }
+    }
+    Ok(login.to_owned())
+}
+
+/// Our page itself, opened in a tab, by a link from another app or as a browser opens again what it had put away. Whoever sent the
+/// person here sees nothing of it, and it is the same for everybody: what it shows it has to ask for, from our own page then.
+fn is_visit(request: &Request) -> bool {
+    request.method == "GET" && request.path == "/" && only(request, "sec-fetch-mode") == Some("navigate") && only(request, "sec-fetch-dest") == Some("document")
+}
+
+fn inside(request: &Request, config: &Config, find: impl FnOnce(&str) -> Option<Device> + Drop) -> Result<Device, Refusal> {
+    let login = outside(request, config)?;
+    let token = only(request, "authorization").and_then(bearer).ok_or_else(|| no("no token"))?;
+    let device = find(token).ok_or_else(|| no(TOKEN))?;
+    if device.login != login { return Err(no(PERSON)); }
+    Ok(device)
+}
+
+fn bearer(value: &str) -> Option<&str> {
+    let (kind, token) = value.split_once(' ')?;
+    if kind.eq_ignore_ascii_case("bearer") { Some(token) } else { None }
+}
+
+/// Doesn't count on the names being in lower case: one that was missed here would be a second one that nobody sees.
+fn has(request: &Request, name: &str) -> bool { request.headers.iter().any(|(n, _)| n.trim().eq_ignore_ascii_case(name)) }
+
+fn only<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
+    let mut all = request.headers.iter().filter(|(n, _)| n.trim().eq_ignore_ascii_case(name));
+    let first = all.next().map(|(_, value)| value.as_str());
+    if all.next().is_some() { None } else { first }
+}
+
+/// A name with a dot in it, and maybe a port: neither an address nor `localhost`, which any page can be made to mean.
+fn is_name(host: &str) -> bool {
+    let (name, port) = match host.split_once(':') { Some((name, port)) => (name, Some(port)), None => (host, None) };
+    if port.is_some_and(|port| port.starts_with(['0', '+']) || port.parse::<u16>().is_err()) { return false; }
+    let labels: Vec<&str> = name.split('.').collect();
+    let is_label = |label: &&str| !label.is_empty() && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    // A browser reads a name as an address when its last part is a number, be it 1 or 0x7f000001.
+    let last = labels[labels.len() - 1];
+    labels.len() > 1 && labels.iter().all(is_label) && last.starts_with(|c: char| c.is_ascii_alphabetic())
+        && !last.eq_ignore_ascii_case("localhost")
+}
+
+/// Printable, and with no space around it. Tailscale encodes what isn't ASCII.
+pub(crate) fn is_login(login: &str) -> bool {
+    !login.is_empty() && login.len() <= 512 && login.trim() == login && login.bytes().all(|b| matches!(b, 0x20..=0x7e))
+}
+
+/// Wrong tokens of the last minute, and how many answers are being held back.
+#[derive(Drop)]
+struct Slow { since: Option<Instant>, wrong: u32, held: u32 }
+static SLOW: Mutex<Slow> = Mutex::new(Slow { since: None, wrong: 0, held: 0 });
+
+/// For what else a wrong guess of could let somebody in.
+pub(super) fn wrong_secret() { slow_down(); }
+
+/// Few may be held, as each holds a connection that the person's own phone may need.
+const HELD: u32 = 4;
+
+/// After a few wrong tokens, each further one is answered later. A right one never is.
+fn slow_down() {
+    let wait = {
+        let mut slow = SLOW.lock();
+        if slow.since.is_none_or(|since| since.elapsed() >= Duration::from_secs(60)) {
+            slow.since = Some(Instant::now());
+            slow.wrong = 0;
+        }
+        slow.wrong = slow.wrong.saturating_add(1);
+        let wait = delay(slow.wrong);
+        if wait == 0 || slow.held >= HELD { return; }
+        slow.held += 1;
+        wait
+    };
+    std::thread::sleep(Duration::from_millis(wait));
+    SLOW.lock().held -= 1;
+}
+
+/// In milliseconds.
+fn delay(wrong: u32) -> u64 { if wrong <= 5 { 0 } else { (100u64 << (wrong - 6).min(5)).min(2000) } }
+
+fn logged<T>(answer: Result<T, Refusal>) -> Result<T, Refusal> {
+    if let Err(refusal) = &answer { note(&refusal.why); }
+    answer
+}
+
+static NOTED: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+
+/// Writes a reason to the log, the same one once a minute at most. Nothing that a request brought may be in it.
+pub(crate) fn note(why: &str) {
+    {
+        let mut noted = NOTED.lock();
+        noted.retain(|(_, at)| at.elapsed() < Duration::from_secs(60));
+        if noted.len() >= 32 || noted.iter().any(|(said, _)| said == why) { return; }
+        noted.push((why.to_owned(), Instant::now()));
+    }
+    super::note(&format!("refused: {why}"));
+    keep(why);
+}
+
+/// The app has no log that anybody could read later, so the reasons are in a file beside the settings too.
+fn keep(why: &str) {
+    const MOST: u64 = 32 << 10;
+    let Some(folder) = crate::settings::folder() else { return };
+    let path = folder.join("phone-refused.txt");
+    let is_full = std::fs::metadata(&path).is_ok_and(|it| it.len() > MOST);
+    let file = std::fs::OpenOptions::new().create(true).write(true).append(!is_full).truncate(is_full).mode(0o600).open(&path);
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |it| it.as_secs());
+    if let Ok(mut file) = file { let _ = file.write_all(format!("{at} {why}\n").as_bytes()); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::phone::devices::tests::{Temp, paired};
+
+    const HOST: &str = "mac.example.test:8443";
+    const ORIGIN: &str = "https://mac.example.test:8443";
+    const ME: &str = "user@example.com";
+    const T: u64 = 1_800_000_000;
+
+    fn ours() -> Config { Config { host: HOST.to_owned() } }
+
+    fn request(method: &str, headers: &[(&str, &str)]) -> Request {
+        Request {
+            method: method.to_owned(),
+            path: "/api/sessions".to_owned(),
+            headers: headers.iter().map(|(n, v)| ((*n).to_owned(), (*v).to_owned())).collect(),
+            ..Request::default()
+        }
+    }
+    fn get(headers: &[(&str, &str)]) -> bool { outside(&request("GET", headers), &ours()).is_ok() }
+    fn post(headers: &[(&str, &str)]) -> bool { outside(&request("POST", headers), &ours()).is_ok() }
+
+    const H: (&str, &str) = ("host", HOST);
+    const L: (&str, &str) = ("tailscale-user-login", ME);
+    const O: (&str, &str) = ("origin", ORIGIN);
+
+    #[test]
+    fn a_plain_request_from_our_page() {
+        assert_eq!(outside(&request("GET", &[H, L]), &ours()), Ok(ME.to_owned()));
+        assert_eq!(outside(&request("POST", &[H, L, O]), &ours()), Ok(ME.to_owned()));
+    }
+
+    #[test]
+    fn a_tab_that_is_opened_from_elsewhere() {
+        let asks = |method: &str, path: &str, site: &str, mode: &str, dest: &str| {
+            let mut it = request(method, &[H, L, ("sec-fetch-site", site), ("sec-fetch-mode", mode), ("sec-fetch-dest", dest)]);
+            it.path = path.to_owned();
+            outside(&it, &ours()).is_ok()
+        };
+        for site in ["cross-site", "same-site", "none", "same-origin"] { assert!(asks("GET", "/", site, "navigate", "document"), "{site}"); }
+        // Not in a frame, not by a script, nothing else of ours, and nothing that is sent.
+        assert!(!asks("GET", "/", "cross-site", "navigate", "iframe") && !asks("GET", "/", "cross-site", "no-cors", "document"));
+        assert!(!asks("GET", "/", "cross-site", "cors", "empty") && !asks("POST", "/", "cross-site", "navigate", "document"));
+        for path in ["/api/sessions", "/api/pair", "/app.js", "/theme.css", "//", "/?"] { assert!(!asks("GET", path, "cross-site", "navigate", "document"), "{path}"); }
+        let twice = [H, L, ("sec-fetch-site", "cross-site"), ("sec-fetch-mode", "navigate"), ("sec-fetch-mode", "navigate"), ("sec-fetch-dest", "document")];
+        assert!(!get(&twice));
+    }
+
+    #[test]
+    fn dns_rebinding_another_host() {
+        for host in ["", "evil.example.com:8443", "mac.example.test", "mac.example.test:443", "mac.example.test:84430",
+            "mac.example.test.:8443", "x.mac.example.test:8443", "a@mac.example.test:8443", "mac.example.test:8443 ",
+            "mac.example.test:8443, evil.example.com", "localhost:8443", "127.0.0.1:8443", "[::1]:8443", "localhost"] {
+            assert!(!get(&[("host", host), L]), "{host}");
+        }
+        assert!(get(&[("host", "MAC.Example.TEST:8443"), L]));
+        assert!(!get(&[L]));
+        // Two of them, even two good ones, and however the second is written.
+        assert!(!get(&[H, H, L]) && !get(&[H, ("Host", "evil.example.com"), L]) && !get(&[H, ("host ", HOST), L]));
+    }
+
+    #[test]
+    fn a_host_that_is_no_name_lets_nobody_in() {
+        for host in ["", "localhost", "localhost:8443", "a.localhost", "a.LOCALHOST:1", "127.0.0.1", "127.0.0.1:8443", "[::1]", "[::1]:8443",
+            "::1", "127.1", "2130706433", "x.0x7f000001", "mac", "mac..net", ".net", "mac.net.", "mac.net:", "mac.net:0", "mac.net:+1",
+            "mac.net:99999", "mac.net:1:2", "https://mac.net", "mac.net/", "a b.net"] {
+            assert!(!is_name(host), "{host}");
+            assert!(outside(&request("GET", &[("host", host), L]), &Config { host: host.to_owned() }).is_err());
+        }
+        for host in [HOST, "mac.example.test", "my-mac2.example.test:443"] { assert!(is_name(host), "{host}"); }
+    }
+
+    #[test]
+    fn funnel() {
+        for value in ["?1", "", "?0"] { assert!(!get(&[H, L, ("tailscale-funnel-request", value)])); }
+        assert!(!get(&[H, L, ("Tailscale-Funnel-Request", "?1")]));
+        assert!(!get(&[H]));
+        assert!(get(&[H, L]));
+    }
+
+    #[test]
+    fn a_device_with_a_tag_has_no_login() {
+        for login in ["", " ", " user@example.com", "me\n", "me\u{7f}", "한글"] { assert!(!get(&[H, ("tailscale-user-login", login)])); }
+        assert!(!get(&[H, ("tailscale-user-name", ME)]) && !get(&[H, ("tailscale_user_login", ME)]));
+        assert!(!get(&[H, L, L]) && !get(&[H, L, ("Tailscale-User-Login", "other@example.test")]));
+        // As Tailscale writes one that isn't ASCII.
+        assert!(get(&[H, ("tailscale-user-login", "=?utf-8?q?Ferris_B=C3=BCller?=")]));
+    }
+
+    #[test]
+    fn another_site_can_not_act() {
+        for origin in ["", "null", "https://evil.example.com", "http://mac.example.test:8443", "https://mac.example.test",
+            "https://mac.example.test:8444", "https://mac.example.test:8443/", "https://mac.example.test:8443.evil.example.com",
+            "HTTPS://mac.example.test:8443", "mac.example.test:8443"] {
+            assert!(!post(&[H, L, ("origin", origin)]), "{origin}");
+            assert!(!get(&[H, L, ("origin", origin)]), "{origin}");
+        }
+        assert!(!post(&[H, L]) && !post(&[H, L, O, O]) && !post(&[H, L, O, ("Origin", "null")]));
+        assert!(post(&[H, L, O]) && get(&[H, L, O]));
+        // Whatever isn't plainly a GET has to say where it's from.
+        for method in ["PUT", "DELETE", "PATCH", "OPTIONS", "get", "GET ", "", "HEAD\0"] {
+            assert!(outside(&request(method, &[H, L]), &ours()).is_err(), "{method}");
+            assert!(outside(&request(method, &[H, L, O]), &ours()).is_ok(), "{method}");
+        }
+        assert!(outside(&request("HEAD", &[H, L]), &ours()).is_ok());
+    }
+
+    #[test]
+    fn another_service_at_the_same_name() {
+        const S: &str = "sec-fetch-site";
+        for site in ["same-site", "cross-site", "", "Same-Origin", "same-origin, none"] {
+            assert!(!get(&[H, L, (S, site)]) && !post(&[H, L, O, (S, site)]), "{site}");
+        }
+        assert!(!get(&[H, L, (S, "none"), (S, "none")]));
+        assert!(get(&[H, L, (S, "none")]) && get(&[H, L, (S, "same-origin")]) && post(&[H, L, O, (S, "same-origin")]));
+    }
+
+    #[test]
+    fn another_program_on_this_mac_needs_the_token() {
+        let temp = Temp::new();
+        let store = temp.store();
+        let (id, token) = paired(&store, ME, T);
+        let ask = |headers: &[(&str, &str)]| inside(&request("GET", headers), &ours(), |token| store.by_token(token, T));
+        let good = format!("Bearer {token}");
+        let with = |value: &str| ask(&[H, L, ("authorization", value)]);
+        assert_eq!(with(&good).map(|device| device.id), Ok(id.clone()));
+        assert!(with(&format!("bearer {token}")).is_ok());
+        // Every header is right, as whoever is on this Mac can write them.
+        assert!(ask(&[H, L]).is_err());
+        let last = if token.ends_with('0') { "1" } else { "0" };
+        for bad in ["", "Bearer", "Bearer ", &token, &format!("Basic {token}"), &format!("Bearer  {token}"), &format!("Bearer {token} "),
+            &format!("Bearer {}", &token[1..]), &format!("Bearer {}{last}", &token[..63]), &format!("Bearer {id}")] {
+            assert!(with(bad).is_err());
+        }
+        let a = ("authorization", good.as_str());
+        assert!(ask(&[H, L, a, a]).is_err() && ask(&[H, L, a, ("Authorization", "Bearer x")]).is_err());
+        // Nor anywhere else than there.
+        let mut elsewhere = request("GET", &[H, L, ("cookie", &format!("token={token}")), ("x-authorization", &good)]);
+        elsewhere.query.push(("token".to_owned(), token.clone()));
+        assert!(inside(&elsewhere, &ours(), |token| store.by_token(token, T)).is_err());
+        // The token doesn't make up for the rest.
+        assert!(ask(&[("host", "localhost:8443"), L, a]).is_err() && ask(&[H, a]).is_err());
+        assert!(ask(&[H, L, a, ("tailscale-funnel-request", "?1")]).is_err());
+    }
+
+    #[test]
+    fn another_person_of_the_tailnet_with_the_token() {
+        let temp = Temp::new();
+        let store = temp.store();
+        let (_, token) = paired(&store, ME, T);
+        let auth = format!("Bearer {token}");
+        let as_one = |login: &str| {
+            let request = request("GET", &[H, ("tailscale-user-login", login), ("authorization", &auth)]);
+            inside(&request, &ours(), |token| store.by_token(token, T))
+        };
+        assert!(as_one(ME).is_ok());
+        for login in ["other@example.test", "USER@EXAMPLE.COM", "user@example.co"] { assert!(as_one(login).is_err()); }
+    }
+
+    #[test]
+    fn from_outside_all_refusals_look_the_same_and_hold_nothing_of_the_request() {
+        let token = "ab".repeat(32);
+        let auth = format!("Bearer {token}");
+        let a = ("authorization", auth.as_str());
+        for headers in [vec![], vec![("host", "evil.example.com"), L], vec![H], vec![H, L], vec![H, L, a], vec![H, L, a, ("origin", "https://evil.example.com")]] {
+            let refusal = inside(&request("GET", &headers), &ours(), |_| None).unwrap_err();
+            assert_eq!(refusal.status, 403);
+            assert!(!refusal.why.contains(&token) && !refusal.why.contains("example"));
+        }
+    }
+
+    #[test]
+    fn wrong_tokens_are_answered_later_and_later() {
+        assert_eq!([1, 5, 6, 7, 10, 11, 1000, u32::MAX].map(delay), [0, 0, 100, 200, 1600, 2000, 2000, 2000]);
+        let started = Instant::now();
+        for _ in 0..5 { slow_down(); }
+        assert!(started.elapsed() < Duration::from_millis(90));
+        slow_down();
+        slow_down();
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        assert_eq!(SLOW.lock().held, 0);
+    }
+
+    /// The whole crate is in the dialect that checks, by one line in `lib.rt`. Without it this gives 0 and goes on.
+    #[test]
+    #[should_panic]
+    fn what_overflows_ends_the_program() {
+        let most = std::hint::black_box(u8::MAX);
+        assert_eq!(most + 1, 0);
+    }
+
+    #[test]
+    #[should_panic]
+    fn what_is_outside_of_a_slice_ends_the_program() {
+        let bytes: &[u8] = std::hint::black_box(&[1, 2, 3]);
+        assert!(bytes[std::hint::black_box(10)] < 255 || true);
+    }
+}

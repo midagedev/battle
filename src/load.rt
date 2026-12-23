@@ -1,0 +1,1958 @@
+//! What the sessions and the whole Mac use, and holding back what a session has started.
+//!
+//! For a window (all of it may be called from any thread):
+//! - [`watch`] once, with a function that gets a [`Report`] every five seconds, on a thread of its own, while [`visible`] was
+//!   last told `true` and there are sessions; call [`stir`] whenever the daemon tells of a change. [`latest`] has the last report.
+//!   What it finds goes to [`crate::flow`] always, also while nobody sees it.
+//! - `report.mac`: cores in use of `cores`, memory, swap, and `short_cpu`/`short_memory`, whether that is too little *now*.
+//!   `report.sessions[n]`: [`Use`], with `heavy` for a session that is to stand out. `report.outside_*` is what is left.
+//! - [`slow`], [`normal`], [`pause`], [`resume`], [`end_commands`] take a session's id and say how many processes it was about.
+//!   They ask the daemon, and the last one waits for up to five seconds: not on the main thread.
+//! - [`tender`] keeps up what was asked for, in the daemon's process and in the app's; only one of them does it at a time.
+//!
+//! Only what a session's program *started as a command* is ever held back: see [`Role`]. Before each signal the process is
+//! looked up again, by its number and the time that it started at. Arguments of processes are never read, as there can be
+//! secrets in them, only the names of the programs.
+//!
+//! What is held is written to `load/held` in tarae's folder *before* it is done, so that no process stays stopped and
+//! forgotten when battle goes away. Nothing in here may panic, as it runs in the daemon.
+
+use crate::talk::{self, Party, write_private};
+use crate::options::LOAD_SLOW;
+use crate::{brief, charge, daemon, flow};
+use std::ffi::{c_char, c_int, c_void};
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::lang::rust::native::sync::Mutex;
+use std::time::{Duration, Instant};
+use tarae::client::Client;
+use tarae::json::Value;
+use tarae::sys::c;
+
+
+// ---- The clock. Not a setting: only a test goes faster.
+
+static TICK: AtomicU64 = AtomicU64::new(5_000);
+/// What an agent starts this soon after itself is a helper of it. Its first command takes a request and an answer.
+static GRACE: AtomicU64 = AtomicU64::new(10_000);
+
+pub fn hurry(tick: u64, grace: u64) { TICK.store(tick, Ordering::Relaxed); GRACE.store(grace, Ordering::Relaxed); }
+
+// ---- What the system says.
+
+#[repr(C)]
+#[derive(Drop)]
+struct Rusage {
+    uuid: [u64; 2], user: u64, system: u64, wakeups: [u64; 2], pageins: u64, wired: u64, resident: u64, footprint: u64,
+    started: u64, exited: u64, child_user: u64, child_system: u64, child_more: [u64; 4],
+    io: [u64; 2], qos: [u64; 9], written: u64, peak: u64, more: [u64; 6],
+}
+#[repr(C)]
+#[derive(Drop)]
+struct Unique { uuid: [u64; 2], own: u64, parent: u64, more: [u64; 3] }
+/// Up to where `HOST_VM_INFO64` went in its first revision.
+#[repr(C)]
+#[derive(Drop)]
+struct Pages {
+    free: u32, active: u32, inactive: u32, wired: u32, events: [u64; 9], purgeable: u32, speculative: u32,
+    decompressions: u64, compressions: u64, swapins: u64, swapouts: u64, compressor: u32, throttled: u32, external: u32,
+    internal: u32, in_compressor: u64,
+}
+#[repr(C)]
+#[derive(Drop)]
+struct Swap { total: u64, free: u64, used: u64, page: u32, encrypted: u32 }
+
+unsafe extern "C" {
+    fn proc_pid_rusage(pid: c_int, flavor: c_int, out: *mut Rusage) -> c_int;
+    fn proc_pidpath(pid: c_int, out: *mut u8, size: u32) -> c_int;
+    fn getsid(pid: c_int) -> c_int;
+    fn setpriority(which: c_int, who: u32, value: c_int) -> c_int;
+    fn sysctlbyname(name: *const c_char, out: *mut c_void, size: *mut usize, new: *const c_void, new_size: usize) -> c_int;
+    fn statfs(path: *const c_char, out: *mut c_void) -> c_int;
+    fn mach_host_self() -> u32;
+    fn host_statistics(host: u32, flavor: c_int, out: *mut u32, count: *mut u32) -> c_int;
+    fn host_statistics64(host: u32, flavor: c_int, out: *mut Pages, count: *mut u32) -> c_int;
+}
+
+const UNIQUE: c_int = 17;
+const TASK: c_int = 4;
+const DARWIN_PROCESS: c_int = 4;
+const BACKGROUND: c_int = 0x1000;
+/// In `pbi_flags`: somebody else, such as this, has put it in the background. Its children have it, too.
+const SLOWED: u32 = 0x10000;
+const STOPPED: u32 = 4;
+const SIGSTOP: c_int = 17;
+const SIGCONT: c_int = 19;
+const NO_TERMINAL: u32 = u32::MAX;
+
+// A few hundred processes belong to sessions at most, so what is known of them is in plain lists. With the maps and sorts of the
+// library, made anew for each type, this file took three times the room in the program.
+
+type Pairs<V> = Vec<(Key, V)>;
+
+fn get<V>(all: &[(Key, V)], key: Key) -> Option<&V> {
+    for (own, it) in all { if *own == key { return Some(it); } }
+    None
+}
+
+/// The same for a list in the order of the numbers.
+fn find<V>(all: &[(Key, V)], key: Key) -> Option<&V> {
+    all.get(all.binary_search_by_key(&key.0, |it| it.0.0).ok()?).filter(|it| it.0 == key).map(|it| &it.1)
+}
+
+pub(crate) fn sort<T>(all: &mut [T], is_before: fn(&T, &T) -> bool) {
+    for n in 1..all.len() {
+        let mut at = n;
+        while at > 0 && is_before(&all[at], &all[at - 1]) { all.swap(at, at - 1); at -= 1; }
+    }
+}
+
+fn is_older(a: &Key, b: &Key) -> bool { a.1 < b.1 }
+
+/// A process: its number, and when it started in microseconds, as numbers are used again.
+type Key = (i32, u64);
+
+#[derive(Clone, Copy, Debug)]
+struct Proc {
+    key: Key,
+    parent: i32,
+    group: i32,
+    flags: u32,
+    status: u32,
+    terminal: u32,
+    /// The group that its terminal listens to.
+    front: i32,
+    /// It is a known agent by its program.
+    agent: bool,
+    name: [u8; 32],
+}
+
+impl Proc {
+    fn name(&self) -> String {
+        let end = self.name.iter().position(|b| *b == 0).unwrap_or(self.name.len());
+        String::from_utf8_lossy(self.name.get(..end).unwrap_or(&[])).into_owned()
+    }
+    fn is(&self, name: &str) -> bool {
+        let name = name.as_bytes().get(..name.len().min(31)).unwrap_or(&[]);
+        !name.is_empty() && self.name.starts_with(name) && self.name.get(name.len()) == Some(&0)
+    }
+    fn is_shell(&self) -> bool { ["zsh", "bash", "sh", "fish", "dash", "ksh", "tcsh"].iter().any(|it| self.is(it)) }
+}
+
+/// Only of this person's processes: the system says nothing about others, and they can't be touched either.
+fn read(pid: i32) -> Option<Proc> {
+    // SAFETY: zeroed is a valid value, and the kernel writes at most its size.
+    let info = unsafe {
+        let mut info: c::proc_bsdinfo = std::mem::zeroed();
+        let size = size_of::<c::proc_bsdinfo>() as c_int;
+        if c::proc_pidinfo(pid, c::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) != size { return None; }
+        info
+    };
+    // SAFETY: no conditions.
+    if info.ids[0] != unsafe { c::getuid() } { return None; }
+    let mut name = [0u8; 32];
+    for (to, from) in name.iter_mut().zip(info.pbi_name.iter()) { *to = *from as u8; }
+    if name[0] == 0 { for (to, from) in name.iter_mut().zip(info.pbi_comm.iter()) { *to = *from as u8; } }
+    let mut it = Proc {
+        key: (pid, info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec), parent: info.pbi_ppid as i32,
+        group: info.pbi_pgid as i32, flags: info.pbi_flags, status: info.pbi_status, terminal: info.e_tdev,
+        front: info.e_tpgid as i32, agent: false, name,
+    };
+    // Claude Code's program is called after its version.
+    it.agent = it.is("claude") || it.is("codex") || (it.name[0].is_ascii_digit() && path(pid).contains("/claude/"));
+    Some(it)
+}
+
+fn path(pid: i32) -> String {
+    let mut out = vec![0u8; 4096];
+    // SAFETY: the size is the buffer's.
+    let got = unsafe { proc_pidpath(pid, out.as_mut_ptr(), out.len() as u32) };
+    String::from_utf8_lossy(out.get(..got.max(0) as usize).unwrap_or(&[])).into_owned()
+}
+
+/// By their numbers.
+fn table() -> Vec<Proc> {
+    // SAFETY: a null buffer asks for the count, and the second call gets the size of its buffer.
+    unsafe {
+        let count = c::proc_listallpids(std::ptr::null_mut(), 0).max(0) as usize;
+        let mut pids = vec![0i32; count + 64];
+        let filled = c::proc_listallpids(pids.as_mut_ptr().cast(), (pids.len() * 4) as c_int).max(0) as usize;
+        pids.truncate(filled);
+        // The system begins with the newest, so this is nearly in order.
+        pids.reverse();
+        sort(&mut pids, |a, b| a < b);
+        let mut out = Vec::with_capacity(filled);
+        for pid in pids { if pid > 1 && let Some(it) = read(pid) { out.push(it); } }
+        out
+    }
+}
+
+/// The number that is never used again, its own and that of the process that started it. The second stays when that one ends.
+fn unique(pid: i32) -> Option<(u64, u64)> {
+    // SAFETY: as in `read`.
+    unsafe {
+        let mut it: Unique = std::mem::zeroed();
+        let size = size_of::<Unique>() as c_int;
+        (c::proc_pidinfo(pid, UNIQUE, 0, (&raw mut it).cast(), size) == size).then_some((it.own, it.parent))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Used {
+    /// Seconds of CPU: its own, and with those of its children that have ended.
+    own: f64,
+    total: f64,
+    memory: u64,
+    /// The most that it ever had.
+    peak: u64,
+    /// `memory` is what the Activity Monitor shows, and not only what is resident.
+    exact: bool,
+}
+
+fn used(pid: i32) -> Option<Used> {
+    // SAFETY: as in `read`; flavor 4 is as long as the struct.
+    unsafe {
+        let mut it: Rusage = std::mem::zeroed();
+        if proc_pid_rusage(pid, 4, &mut it) == 0 {
+            let own = seconds(it.user + it.system);
+            return Some(Used { own, total: own + seconds(it.child_user + it.child_system), memory: it.footprint, peak: it.peak, exact: true });
+        }
+        let mut task = [0u64; 12];
+        if c::proc_pidinfo(pid, TASK, 0, task.as_mut_ptr().cast(), 96) != 96 { return None; }
+        let own = seconds(task[2] + task[3]);
+        Some(Used { own, total: own, memory: task[1], peak: task[1], exact: false })
+    }
+}
+
+/// The clock of every Mac with Apple silicon has 24 million ticks a second, and battle is only for those.
+fn seconds(ticks: u64) -> f64 { ticks as f64 / 24e6 }
+
+/// `name` ends with a NUL.
+fn sysctl<T>(name: &str, out: &mut T) -> bool {
+    let mut size = size_of::<T>();
+    // SAFETY: every caller has a plain struct or number, and the size is its own.
+    unsafe { sysctlbyname(name.as_ptr().cast(), (out as *mut T).cast(), &mut size, std::ptr::null(), 0) == 0 }
+}
+
+/// Counters of the whole Mac since it started.
+#[derive(Clone, Copy, Debug, Default)]
+struct Ticks { cpu: [u32; 4], swapouts: u64 }
+
+#[derive(Clone, Debug, Default, PartialEq, Drop)]
+pub struct Mac {
+    pub cores: u32,
+    /// How many of them are at work.
+    pub cpu: f64,
+    /// In bytes. Used is as in the Activity Monitor: without what is only kept for files.
+    pub memory: u64,
+    pub memory_used: u64,
+    pub swap: u64,
+    pub swap_used: u64,
+    /// Written to the swap, in bytes a second.
+    pub swapping: f64,
+    /// The system's own word: 1 is normal, 2 a warning, 4 critical.
+    pub pressure: u32,
+    pub short_cpu: bool,
+    pub short_memory: bool,
+    /// Of the volume with the home folder, in bytes. Free is what can be written now.
+    pub disk: u64,
+    pub disk_free: u64,
+    pub short_disk: bool,
+}
+
+/// All of the home folder's volume, and what is free of it. Read once a minute, as it changes slowly.
+///
+/// The Finder also counts what the system could clear away: 62 GB where 57 can be written. The smaller one is said.
+fn disk() -> (u64, u64) {
+    static LAST: Mutex<Option<(Instant, (u64, u64))>> = Mutex::new(None);
+    let mut last = LAST.lock();
+    if let Some((_, it)) = last.filter(|(then, _)| then.elapsed() < Duration::from_secs(60)) { return it; }
+    let mut home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+    home.push('\0');
+    // A `struct statfs`, 2168 bytes: the size of a block in the first four, then at 8, 16 and 24 all, free, and free to us.
+    let mut out = [0u64; 271];
+    // SAFETY: the path ends with a zero, and `out` is as large as what is filled.
+    let is_read = unsafe { statfs(home.as_ptr().cast(), out.as_mut_ptr().cast()) } == 0;
+    let block = out[0] & 0xffff_ffff;
+    let it = if is_read { (out[1].saturating_mul(block), out[3].saturating_mul(block)) } else { (0, 0) };
+    *last = Some((Instant::now(), it));
+    it
+}
+
+/// Less than a tenth, or than 20 GB as the Finder counts them.
+fn is_short_of_disk(all: u64, free: u64) -> bool { all > 0 && (free < all / 10 || free < 20_000_000_000) }
+
+/// The part of all cores that was at work between two looks.
+fn busy(then: &Ticks, now: &Ticks) -> f64 {
+    let part = |n: usize| f64::from(now.cpu[n].wrapping_sub(then.cpu[n]));
+    // User, system, idle, nice.
+    let busy = part(0) + part(1) + part(3);
+    if busy + part(2) > 0.0 { busy / (busy + part(2)) } else { 0.0 }
+}
+
+fn mac(before: Option<(Ticks, f64)>) -> (Mac, Ticks) {
+    static HOST: AtomicU32 = AtomicU32::new(0);
+    let mut now = Ticks::default();
+    let mut it = Mac::default();
+    let mut page = 0u64;
+    // SAFETY: each call gets the size of what it fills, in numbers of four bytes.
+    unsafe {
+        let mut host = HOST.load(Ordering::Relaxed);
+        // Each call gives a right that would have to be given back.
+        if host == 0 { host = mach_host_self(); HOST.store(host, Ordering::Relaxed); }
+        let mut count = 4;
+        host_statistics(host, 3, now.cpu.as_mut_ptr(), &mut count);
+        let mut pages: Pages = std::mem::zeroed();
+        let mut count = (size_of::<Pages>() / 4) as u32;
+        host_statistics64(host, 4, &mut pages, &mut count);
+        sysctl("hw.pagesize\0", &mut page);
+        now.swapouts = pages.swapouts;
+        let own = u64::from(pages.internal).saturating_sub(u64::from(pages.purgeable));
+        it.memory_used = (own + u64::from(pages.wired) + u64::from(pages.compressor)) * page;
+    }
+    let mut swap = Swap { total: 0, free: 0, used: 0, page: 0, encrypted: 0 };
+    sysctl("vm.swapusage\0", &mut swap);
+    (it.swap, it.swap_used) = (swap.total, swap.used);
+    sysctl("hw.logicalcpu\0", &mut it.cores);
+    sysctl("hw.memsize\0", &mut it.memory);
+    sysctl("kern.memorystatus_vm_pressure_level\0", &mut it.pressure);
+    if let Some((then, passed)) = before {
+        it.cpu = busy(&then, &now) * f64::from(it.cores);
+        it.swapping = (now.swapouts.saturating_sub(then.swapouts) * page) as f64 / passed.max(0.001);
+    }
+    it.short_cpu = it.cpu >= f64::from(it.cores) * BUSY;
+    it.short_memory = it.pressure >= 2 || it.swapping >= SWAPPING;
+    (it.disk, it.disk_free) = disk();
+    it.short_disk = is_short_of_disk(it.disk, it.disk_free);
+    (it, now)
+}
+
+// ---- Which process belongs to which session, and as what.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Role {
+    /// An agent, or the shell of a session. Never touched.
+    Program,
+    /// What belongs to one: its servers for tools and languages, and battle's own hooks. Never touched.
+    ///
+    /// An agent starts these in its own process group, and its commands in new ones, to be able to end them. That was so for all
+    /// that 25 running `claude` had started. Others put servers in groups of their own, but start them along with themselves.
+    Helper,
+    /// Something that it runs, with all that is below.
+    Command,
+}
+
+#[derive(Clone, Debug, Default, Drop)]
+struct Root {
+    party: Party,
+    who: Who,
+    pid: i32,
+    /// It was started with something to run, so that a shell in it is no place where a person types.
+    script: bool,
+    /// What is at the front there takes pastes as an agent or an editor does.
+    modal: bool,
+}
+
+/// Those that run. An error if there is no daemon; none is started for this.
+fn roots() -> Result<Vec<Root>, String> {
+    let mut client = Client::connect_existing().map_err(|e| format!("cannot reach the daemon: {e}"))?;
+    let all = daemon::sessions(&mut client)?;
+    let mut out = Vec::new();
+    for it in all.as_array().into_iter().flatten() {
+        let (Some(id), Some(pid)) = (it.get("id").and_then(Value::as_str), it.get("pid").and_then(Value::as_u64)) else { continue };
+        if talk::has_ended(it) || pid <= 1 { continue; }
+        let Some(mark) = talk::mark(id) else { continue };
+        let mut script = false;
+        for word in it.get("argv").and_then(Value::as_array).into_iter().flatten().skip(1) { script |= word.as_str().is_some_and(|it| !it.starts_with('-')); }
+        let party = Party { id: id.to_owned(), mark, name: brief::one_line(it.get("label").and_then(Value::as_str).unwrap_or(""), 40) };
+        out.push(Root {
+            who: small(&party), party,
+            pid: pid as i32, script,
+            modal: it.get("status").and_then(|it| it.get("bracketed_paste")).and_then(Value::as_bool) == Some(true),
+        });
+    }
+    Ok(out)
+}
+
+/// A session's number and mark, as [`Party`] has them, in one number: each process and each hold has it.
+type Who = u64;
+
+fn small(who: &Party) -> Who {
+    let mut all = who.id.clone();
+    all.push(' ');
+    all.push_str(&who.mark);
+    hash(all.as_bytes())
+}
+
+/// What is remembered of a process from one look to the next, for when its parent is gone.
+#[derive(Clone, Copy, Debug)]
+struct Known { who: Who, role: Role, unique: u64, session: i32, orphan: bool }
+
+#[derive(Clone, Copy, Debug)]
+struct Member { proc: Proc, root: usize, role: Role, orphan: bool, /** A shell with a person at it watches over it. */ job: bool }
+
+fn role(child: &Proc, parent: &Proc, above: Role, root: &Root, own: &str) -> Role {
+    if child.is(own) || child.is("battle") { return Role::Helper; }
+    match above {
+        Role::Helper => Role::Helper,
+        _ if child.agent => Role::Program,
+        Role::Command => Role::Command,
+        Role::Program if parent.is_shell() => {
+            if root.script && parent.key.0 == root.pid { Role::Command }
+            // Without job control, so it is from the shell's own start.
+            else if child.group == parent.group { Role::Helper }
+            else if root.modal && child.front == child.group { Role::Program }
+            else { Role::Command }
+        }
+        Role::Program => {
+            let soon = parent.key.1 + GRACE.load(Ordering::Relaxed) * 1000;
+            if child.group == parent.group || child.key.1 < soon { Role::Helper } else { Role::Command }
+        }
+    }
+}
+
+/// `unique` and `session` ask the system about a process. `foreign` has those that belong to no session, so that they are asked
+/// about once. `table` is in the order of the numbers.
+fn gather(
+    table: &[Proc], roots: &[Root], known: &[(Key, Known)], foreign: &mut Vec<Key>, own: &str,
+    unique: fn(i32) -> Option<(u64, u64)>, session: fn(i32) -> i32,
+) -> Vec<Member> {
+    const NONE: usize = usize::MAX;
+    let at = |pid: i32| table.binary_search_by_key(&pid, |it| it.key.0).ok();
+    // The first child of each, and the next of the same parent.
+    let (mut first, mut next) = (vec![NONE; table.len()], vec![NONE; table.len()]);
+    let mut orphans: Vec<(u64, usize)> = Vec::new();
+    for (n, it) in table.iter().enumerate() {
+        match at(it.parent) {
+            Some(parent) => { next[n] = first[parent]; first[parent] = n; }
+            None => orphans.push((it.key.1, n)),
+        }
+    }
+    let mut taken = vec![false; table.len()];
+    let mut out: Vec<Member> = Vec::new();
+    let mut open: Vec<Member> = Vec::new();
+    for (n, root) in roots.iter().enumerate() {
+        let Some(place) = at(root.pid) else { continue };
+        taken[place] = true;
+        open.push(Member { proc: table[place], root: n, role: Role::Program, orphan: false, job: false });
+    }
+    let grow = |open: &mut Vec<Member>, taken: &mut Vec<bool>, out: &mut Vec<Member>| {
+        while let Some(it) = open.pop() {
+            // Below one of battle's own there can be the daemon, and with it all the others.
+            let is_own = it.proc.is(own) || it.proc.is("battle");
+            if !is_own || it.role == Role::Program {
+                let mut following = at(it.proc.key.0).map_or(NONE, |n| first[n]);
+                while following != NONE {
+                    let n = following;
+                    following = next[n];
+                    if taken[n] { continue; }
+                    taken[n] = true;
+                    let child = table[n];
+                    let Some(root) = roots.get(it.root) else { continue };
+                    let job = it.proc.is_shell() && child.terminal != NO_TERMINAL && child.group != it.proc.group;
+                    open.push(Member { proc: child, root: it.root, role: role(&child, &it.proc, it.role, root, own), orphan: it.orphan, job });
+                }
+            }
+            out.push(it);
+        }
+    };
+    grow(&mut open, &mut taken, &mut out);
+
+    // Those whose parent has ended. A parent is older than its children, so in this order it is found first.
+    sort(&mut orphans, |a, b| a.0 < b.0);
+    for (_, n) in orphans {
+        let it = table[n];
+        if taken[n] || foreign.contains(&it.key) { continue; }
+        let place = |who: Who| roots.iter().position(|root| root.who == who);
+        let mut found = get(known, it.key).and_then(|old| Some((place(old.who)?, old.role)));
+        if found.is_none() && !it.is(own) && !it.is("battle") {
+            // The session of its terminal, or one that a command had for itself; the kernel gives no number away that one still has.
+            let number = session(it.key.0);
+            found = roots.iter().position(|root| root.pid == number)
+                .map(|n| (n, if it.group == number && !roots[n].script { Role::Helper } else { Role::Command }));
+            if found.is_none() && at(number).is_none() {
+                found = known.iter().find(|(_, old)| old.session == number && old.role != Role::Program)
+                    .and_then(|(_, old)| Some((place(old.who)?, old.role)));
+            }
+            if found.is_none() {
+                found = unique(it.key.0).and_then(|(_, parent)| known.iter().find(|(_, old)| parent != 0 && old.unique == parent))
+                    .and_then(|(_, old)| Some((place(old.who)?, if old.role == Role::Program { Role::Command } else { old.role })));
+            }
+        }
+        let Some((root, role)) = found else { foreign.push(it.key); continue };
+        taken[n] = true;
+        open.push(Member { proc: it, root, role: if it.agent { Role::Program } else { role }, orphan: true, job: false });
+        grow(&mut open, &mut taken, &mut out);
+    }
+    out
+}
+
+// ---- How much each has used since the last look.
+
+#[derive(Clone, Copy, Debug)]
+struct Spent { used: Used, parent: i32, /** Seconds of ended children that it hasn't been given yet. */ owed: f64 }
+
+/// Seconds of CPU for each process of `now`. What a child used until it ended is added to its parent by the system, so the many
+/// short ones of a build aren't lost, and what was already counted for one of them is not counted again. Both are in the order of
+/// the numbers.
+fn spent(before: &[(Key, Spent)], now: &mut [(Key, Spent)], since: u64) -> Pairs<f64> {
+    let mut out: Pairs<f64> = now.iter().map(|(key, _)| (*key, 0.0)).collect();
+    // First what the ended ones had used, below zero.
+    for (key, it) in before {
+        if find(now, *key).is_some() { continue; }
+        let mut above = it.parent;
+        for _ in 0..100 {
+            let at = |all: Result<usize, usize>| all.ok();
+            if let Some((key, sum)) = at(out.binary_search_by_key(&above, |it| it.0.0)).and_then(|n| out.get_mut(n)) && find(before, *key).is_some() {
+                *sum -= it.used.total;
+                break;
+            }
+            let Some((_, next)) = at(before.binary_search_by_key(&above, |it| it.0.0)).and_then(|n| before.get(n)) else { break };
+            above = next.parent;
+        }
+    }
+    for ((key, it), (_, sum)) in now.iter_mut().zip(out.iter_mut()) {
+        let Some(old) = find(before, *key) else {
+            // One that is only now seen to belong here has used what it has long ago.
+            *sum = if key.1 >= since { it.used.total } else { 0.0 };
+            continue;
+        };
+        let own = (it.used.own - old.used.own).max(0.0);
+        let all = it.used.total - old.used.total + *sum - old.owed;
+        it.owed = (own - all).max(0.0);
+        *sum = all.max(own);
+    }
+    out
+}
+
+// ---- A report.
+
+#[derive(Clone, Debug, Default, PartialEq, Drop)]
+pub struct Top { pub name: String, pub cpu: f64, pub memory: u64, pub count: usize, weight: f64 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Heavy { Cpu, Memory }
+
+/// What a session uses: its program, and all that this has started.
+#[derive(Clone, Debug, Default, PartialEq, Drop)]
+pub struct Use {
+    pub id: String,
+    pub name: String,
+    /// In cores.
+    pub cpu: f64,
+    /// In bytes.
+    pub memory: u64,
+    /// `memory` is all as the Activity Monitor has it. If not, some of it is only what is resident.
+    pub exact: bool,
+    pub processes: usize,
+    /// The part of its commands, which is what can be held back.
+    pub commands: usize,
+    pub commands_cpu: f64,
+    pub commands_memory: u64,
+    /// The commands that use the most, by name, at most three.
+    pub top: Vec<Top>,
+    /// It has used much for a while, and the Mac is short of it. Only in reports of [`watch`].
+    pub heavy: Option<Heavy>,
+    pub slowed: bool,
+    /// battle did that by itself.
+    pub by_itself: bool,
+    /// How many processes are stopped.
+    pub paused: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Drop)]
+pub struct Report {
+    pub mac: Mac,
+    /// In the order of the daemon.
+    pub sessions: Vec<Use>,
+    pub outside_cpu: f64,
+    /// About: what is compressed or swapped counts in full for a session, and not for the Mac.
+    pub outside_memory: u64,
+    /// How long the look took, in microseconds, and over how many seconds the CPU was counted.
+    pub took: u64,
+    pub over: f64,
+}
+
+#[derive(Drop)]
+struct Watcher {
+    own: String,
+    known: Pairs<Known>,
+    foreign: Vec<Key>,
+    spent: Pairs<Spent>,
+    /// When the last look was, by both clocks.
+    last: Option<(Instant, u64, Ticks)>,
+    judges: Vec<(String, Judge)>,
+    /// For [`flow`], if there is any: it wants to know of all processes, also of those outside.
+    wide: Option<Wide>,
+}
+
+fn session_of(pid: i32) -> i32 {
+    // SAFETY: no conditions.
+    unsafe { getsid(pid) }
+}
+
+impl Watcher {
+    fn new() -> Watcher {
+        let own = std::env::current_exe().ok().and_then(|it| Some(it.file_name()?.to_str()?.to_owned())).unwrap_or_default();
+        Watcher { own, known: load_strays(), foreign: Vec::new(), spent: Vec::new(), last: None, judges: Vec::new(), wide: None }
+    }
+
+    fn members(&mut self, roots: &[Root]) -> Vec<Member> { self.members_and_all(roots).0 }
+
+    fn members_and_all(&mut self, roots: &[Root]) -> (Vec<Member>, Vec<Proc>) {
+        let table = table();
+        let all = gather(&table, roots, &self.known, &mut self.foreign, &self.own, unique, session_of);
+        let mut known = Vec::with_capacity(all.len());
+        for it in &all {
+            let Some(root) = roots.get(it.root) else { continue };
+            let old = get(&self.known, it.proc.key).filter(|old| old.unique != 0);
+            let (unique, session) = match old {
+                Some(old) => (old.unique, old.session),
+                None => (unique(it.proc.key.0).map_or(0, |it| it.0), 0),
+            };
+            // It can start one of its own a moment after it was made.
+            let session = if session == it.proc.key.0 { session } else { session_of(it.proc.key.0) };
+            known.push((it.proc.key, Known { who: root.who, role: it.role, unique, session, orphan: it.orphan }));
+        }
+        self.known = known;
+        self.foreign.retain(|key| table.binary_search_by_key(&key.0, |it| it.key.0).is_ok_and(|n| table[n].key == *key));
+        save_strays(&self.known, roots);
+        (all, table)
+    }
+
+    /// The CPU is what was used since the last look: none at the first.
+    fn look(&mut self, roots: &[Root], book: &Book) -> Report {
+        let passed = self.last.as_ref().map_or(0.0, |it| it.0.elapsed().as_secs_f64());
+        let (mac, ticks) = mac(self.last.as_ref().map(|it| (it.2, passed)));
+        self.look_at(roots, book, mac, ticks, None)
+    }
+
+    /// `tick` is for one that is `wide`.
+    fn look_at(&mut self, roots: &[Root], book: &Book, mac: Mac, ticks: Ticks, tick: Option<&Tick>) -> Report {
+        let began = Instant::now();
+        let clock = talk::now() * 1000;
+        let passed = self.last.as_ref().map_or(0.0, |it| began.duration_since(it.0).as_secs_f64());
+        let whole = self.last.as_ref().map_or(0.0, |it| busy(&it.2, &ticks) * f64::from(mac.cores)) * passed;
+        let since = self.last.as_ref().map_or(u64::MAX, |it| it.1);
+        let (all, table) = self.members_and_all(roots);
+        // Of each process, whose it is, from one on.
+        let mut owners = vec![0usize; table.len()];
+        for it in &all { if let Ok(at) = table.binary_search_by_key(&it.proc.key.0, |it| it.key.0) { owners[at] = it.root + 1; } }
+        let mut now: Pairs<Spent> = Vec::with_capacity(if tick.is_some() { table.len() } else { all.len() });
+        let mut whose: Vec<(usize, usize)> = Vec::new();
+        for (n, it) in table.iter().enumerate() {
+            if owners[n] == 0 && tick.is_none() { continue; }
+            let Some(used) = used(it.key.0) else { continue };
+            now.push((it.key, Spent { used, parent: it.parent, owed: 0.0 }));
+            whose.push((n, owners[n]));
+        }
+        let cpu = spent(&self.spent, &mut now, since);
+        self.last = Some((began, clock, ticks));
+
+        let mut report = Report { mac, over: passed, ..Report::default() };
+        for (n, root) in roots.iter().enumerate() {
+            let mut one = Use { id: root.party.id.clone(), name: root.party.name.clone(), exact: true, ..Use::default() };
+            let mut top: Vec<Top> = Vec::new();
+            for it in all.iter().filter(|it| it.root == n) {
+                let used = find(&now, it.proc.key).map(|it| it.used).unwrap_or_default();
+                let cores = if passed > 0.0 { find(&cpu, it.proc.key).copied().unwrap_or(0.0) / passed } else { 0.0 };
+                one.processes += 1;
+                one.cpu += cores;
+                one.memory += used.memory;
+                one.exact &= used.exact;
+                if it.role != Role::Command { continue; }
+                one.commands += 1;
+                one.commands_cpu += cores;
+                one.commands_memory += used.memory;
+                let name = brief::one_line(&it.proc.name(), 32);
+                let at = top.iter().position(|it| it.name == name).unwrap_or_else(|| {
+                    top.push(Top { name, ..Top::default() });
+                    top.len() - 1
+                });
+                if let Some(top) = top.get_mut(at) {
+                    top.cpu += cores;
+                    top.memory += used.memory;
+                    top.count += 1;
+                }
+            }
+            // Two cores of fourteen weigh as much as 7 GB of 48.
+            let share = (report.mac.memory / u64::from(report.mac.cores.max(1))).max(1);
+            for it in top.iter_mut() { it.weight = it.cpu + it.memory as f64 / share as f64; }
+            sort(&mut top, |a, b| a.weight > b.weight);
+            top.truncate(3);
+            one.top = top;
+            for hold in book.holds.iter().filter(|it| it.who == root.who) {
+                match hold.how {
+                    How::Slow => { one.slowed = true; one.by_itself = hold.auto; }
+                    How::Paused => one.paused = all.iter().filter(|it| it.proc.status == STOPPED && hold.procs.contains(&it.proc.key)).count(),
+                    _ => {}
+                }
+            }
+            report.sessions.push(one);
+        }
+        let before = std::mem::replace(&mut self.spent, now);
+        let mut told = match (tick, self.wide.as_mut()) {
+            (Some(tick), Some(wide)) => Some(wide.sum_up(&mut report, roots, &table, &whose, &before, &self.spent, &cpu, since, whole, passed, tick)),
+            _ => None,
+        };
+        report.outside_cpu = (report.mac.cpu - report.sessions.iter().map(|it| it.cpu).sum::<f64>()).max(0.0);
+        let inside: u64 = report.sessions.iter().map(|it| it.memory).sum();
+        report.outside_memory = (report.mac.memory_used + report.mac.swap_used).saturating_sub(inside);
+        if let (Some(told), Some(tick)) = (told.as_mut(), tick) {
+            finish(told, &report, whole / passed.max(0.001));
+            // The first look has nothing to compare with, and after hours nobody knows when it was.
+            if passed > 0.0 && passed < tick.seconds.max(5.0) * 60.0 { flow::looked(told); }
+        }
+        report.took = began.elapsed().as_micros() as u64;
+        report
+    }
+
+    /// Also says of each session whether it is heavy.
+    fn judge(&mut self, report: &mut Report) {
+        let judges = std::mem::take(&mut self.judges);
+        for it in report.sessions.iter_mut() {
+            let mut judge = judges.iter().find(|(id, _)| *id == it.id).map(|(_, judge)| *judge).unwrap_or_default();
+            it.heavy = judge.step(report.over, it.cpu, it.memory, &report.mac);
+            self.judges.push((it.id.clone(), judge));
+        }
+    }
+}
+
+// ---- For `flow`: who uses what, also outside of the sessions.
+
+/// The last few seconds of the whole Mac.
+#[derive(Clone, Copy, Debug)]
+struct Tick { from: u64, to: u64, seconds: f64, /** In cores. */ cpu: f64, /** It was much different before. */ sudden: bool }
+
+#[derive(Clone, Copy, Debug)]
+struct Kept { place: u64, name: [u8; 32], /** Cores of its own at the last look. */ rate: f64, hold: flow::Hold }
+
+/// What the processes of one name did in one place since the last look.
+#[derive(Clone, Copy, Debug)]
+struct Part { place: u64, owner: usize, name: [u8; 32], count: usize, own: f64, grown: f64, extra: f64, grew: usize }
+
+/// Places that are no session and no program: what ended before it was seen, and what other users' processes had.
+const UNSEEN: u64 = 1;
+const OTHERS: u64 = 2;
+/// Cores that nothing of this person explains, from which it is asked whose they are.
+const UNEXPLAINED: f64 = 4.0;
+/// Changes of memory that count.
+const LARGE: f64 = 16.0 * 1048576.0;
+
+#[derive(Default, Drop)]
+struct Wide {
+    /// Of the same processes as `Watcher::spent`.
+    kept: Pairs<Kept>,
+    /// How many cores each place had at the last look.
+    rates: Vec<(u64, f64)>,
+    before: u64,
+    /// When `ps` was asked last, until when its answer was good, and the answer.
+    asked: Option<(Instant, u64, String)>,
+}
+
+/// Its name, with nothing behind the end, where the system leaves what was there before. Claude Code's program is called after its
+/// version.
+fn label(it: &Proc) -> [u8; 32] {
+    let mut name = [0; 32];
+    let own: &[u8] = if it.agent && it.name[0].is_ascii_digit() { b"claude" } else { &it.name };
+    for (to, from) in name.iter_mut().zip(own) { if *from == 0 { break; } *to = *from; }
+    name
+}
+
+fn hash(all: &[u8]) -> u64 {
+    // FNV-1a.
+    let mut out = 0xcbf2_9ce4_8422_2325u64;
+    for byte in all { out = (out ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3); }
+    out
+}
+
+/// A name without a folder.
+fn plain(name: &str) -> String { brief::one_line(name.rsplit('/').next().unwrap_or(""), 32) }
+
+fn as_name(name: &[u8; 32]) -> String {
+    let end = name.iter().position(|b| *b == 0).unwrap_or(name.len());
+    plain(&String::from_utf8_lossy(&name[..end]))
+}
+
+/// When the `passed` seconds until `to` began, by the clock that stops when the Mac sleeps. That is `last` if there was no sleep:
+/// the two clocks are never quite the same, and there would be small gaps.
+fn began(to: u64, passed: f64, last: u64) -> u64 {
+    let from = to.saturating_sub((passed * 1000.0) as u64);
+    if last.abs_diff(from) < 1000 && last < to { last } else { from }
+}
+
+fn part_of_place(all: &mut Vec<Part>, place: u64, owner: usize, name: [u8; 32]) -> Option<&mut Part> {
+    let at = all.iter().position(|it| it.place == place && it.name == name).unwrap_or_else(|| {
+        all.push(Part { place, owner, name, count: 0, own: 0.0, grown: 0.0, extra: 0.0, grew: 0 });
+        all.len() - 1
+    });
+    all.get_mut(at)
+}
+
+impl Wide {
+    /// Also sets what the sessions in `report` use to the last few seconds.
+    fn sum_up(
+        &mut self, report: &mut Report, roots: &[Root], table: &[Proc], whose: &[(usize, usize)], before: &[(Key, Spent)], now: &[(Key, Spent)],
+        cpu: &[(Key, f64)], since: u64, whole: f64, passed: f64, tick: &Tick,
+    ) -> flow::Look {
+        let mut out = flow::Look { from: tick.from, before: began(tick.to, passed, self.before), to: tick.to, ..flow::Look::default() };
+        let mut parts: Vec<Part> = Vec::new();
+        // The first is all that is outside.
+        let mut sums = vec![(0.0f64, 0.0f64); roots.len() + 1];
+        let mut kept: Pairs<Kept> = Vec::with_capacity(now.len());
+        let mut mine = 0.0;
+        for (((key, it), (at, owner)), (_, all)) in now.iter().zip(whose).zip(cpu) {
+            let (Some(proc), Some(sum)) = (table.get(*at), sums.get_mut(*owner)) else { continue };
+            let is_new = key.1 >= since;
+            let (used, old) = (&it.used, find(before, *key).map(|it| it.used));
+            let had = if is_new { Some(Used::default()) } else { old };
+            let own = had.map_or(0.0, |had| (used.own - had.own).max(0.0));
+            let grown = had.map_or(0.0, |had| used.memory as f64 - had.memory as f64);
+            let extra = had.map_or(0.0, |had| if used.peak > had.peak { used.peak.saturating_sub(used.memory) as f64 } else { 0.0 });
+            mine += *all;
+            *sum = (sum.0 + *all, sum.1 + (*all - own).max(0.0));
+            let name = label(proc);
+            let place = if *owner > 0 { roots.get(*owner - 1).map_or(0, |it| it.who) } else { hash(&name) };
+            let mut hold = find(&self.kept, *key).map(|it| it.hold).unwrap_or_default();
+            hold.step(tick.to, passed, own);
+            kept.push((*key, Kept { place, name, rate: if passed > 0.0 { own / passed } else { 0.0 }, hold }));
+            if let Some((from, cores)) = hold.told() {
+                let program = as_name(&name);
+                let session = roots.get(owner.wrapping_sub(1)).map(|it| it.party.id.clone());
+                match out.held.iter_mut().find(|it| it.place == place && it.program == program) {
+                    Some(it) => { it.count += 1; it.cores += cores; it.from = it.from.min(from); }
+                    None => out.held.push(flow::Held { place, session, program, count: 1, from, cores }),
+                }
+            }
+            if own < 0.02 && grown.abs() < LARGE && extra < LARGE { continue; }
+            let Some(part) = part_of_place(&mut parts, place, *owner, name) else { continue };
+            if own >= 0.02 { part.count += 1; part.own += own; }
+            if grown.abs() >= LARGE { part.grown += grown; }
+            if grown + extra >= LARGE { part.grew += 1; }
+            part.extra = part.extra.max(extra);
+        }
+        // What has ended has given back what it had.
+        let mut lost: Vec<(u64, f64)> = Vec::new();
+        for (key, it) in &self.kept {
+            if find(now, *key).is_some() { continue; }
+            // Its parent has got what it used at the end. One that was at work is taken to have gone on until then.
+            let owner = roots.iter().position(|root| root.who == it.place).map_or(0, |n| n + 1);
+            if it.rate >= 0.1 && let Some(sum) = sums.get_mut(owner) && let Some(part) = part_of_place(&mut parts, it.place, owner, it.name) {
+                let last = sum.1.min(passed * it.rate.max(1.0));
+                sum.1 -= last;
+                part.own += last;
+                part.count += 1;
+            }
+            let had = find(before, *key).map_or(0.0, |it| it.used.memory as f64);
+            if had < LARGE { continue; }
+            match lost.iter_mut().find(|(place, _)| *place == it.place) { Some((_, sum)) => *sum += had, None => lost.push((it.place, had)) }
+        }
+
+        let mut rates: Vec<(u64, f64)> = Vec::new();
+        let old = &self.rates;
+        let mut lately = |place: u64, used: f64| {
+            let rate = old.iter().find(|it| it.0 == place).map_or(0.0, |it| it.1);
+            let cores = flow::lately(used, passed, tick.seconds, rate, tick.sudden, tick.cpu);
+            if cores >= 0.05 { rates.push((place, cores)); }
+            cores
+        };
+        for (n, root) in roots.iter().enumerate() {
+            let (all, unseen) = sums[n + 1];
+            let mut one = flow::Source { place: root.who, session: Some(root.party.id.clone()), cores: lately(root.who, all), ..flow::Source::default() };
+            let (mut most, mut large) = (unseen, 0.0);
+            for part in parts.iter().filter(|it| it.owner == n + 1) {
+                if part.own > most { most = part.own; one.program = as_name(&part.name); one.count = part.count; }
+                if part.grown + part.extra > large { large = part.grown + part.extra; one.large = as_name(&part.name); one.large_count = part.grew; }
+                one.grown += part.grown;
+                one.extra = one.extra.max(part.extra);
+            }
+            if let Some(it) = report.sessions.get_mut(n) {
+                let mean = it.cpu;
+                if all > 0.0 {
+                    let more = one.cores * passed / all;
+                    it.cpu *= more;
+                    it.commands_cpu *= more;
+                    for it in it.top.iter_mut() { it.cpu *= more; }
+                }
+                out.all.push(flow::Now { place: root.who, id: Some(it.id.clone()), name: it.name.clone(), cpu: it.cpu, memory: it.memory, mean });
+            }
+            out.sources.push(one);
+        }
+        for part in parts.iter().filter(|it| it.owner == 0) {
+            let name = as_name(&part.name);
+            out.sources.push(flow::Source {
+                place: part.place, session: None, cores: lately(part.place, part.own), program: name.clone(), count: part.count,
+                grown: part.grown, extra: part.extra, large: name, large_count: part.grew,
+            });
+        }
+        let mut unknown = lately(UNSEEN, sums[0].1);
+        let others = lately(OTHERS, (whole - mine).max(0.0));
+        self.rates = rates;
+        for (place, had) in lost {
+            match out.sources.iter_mut().find(|it| it.place == place) {
+                Some(it) => it.grown -= had,
+                None => out.sources.push(flow::Source { place, grown: -had, ..flow::Source::default() }),
+            }
+        }
+        let name = if others > UNEXPLAINED { self.ask(table, tick, others) } else { String::new() };
+        if name.is_empty() { unknown += others; } else {
+            out.sources.push(flow::Source { place: OTHERS, cores: others, program: name, count: 1, ..flow::Source::default() });
+        }
+        out.sources.push(flow::Source { place: UNSEEN, cores: unknown, ..flow::Source::default() });
+        self.kept = kept;
+        self.before = tick.to;
+        out
+    }
+
+    /// Which program of another user takes so many cores. Empty if it can't be told. The system says nothing of those to a program
+    /// like this one, but it does to `ps`, which is asked once a minute at most.
+    fn ask(&mut self, table: &[Proc], tick: &Tick, cores: f64) -> String {
+        if let Some((then, until, name)) = self.asked.as_mut() && then.elapsed() < Duration::from_secs(60) {
+            // Still the same one if it went on since.
+            if tick.from > until.saturating_add(1000) { name.clear(); }
+            *until = tick.to;
+            return name.clone();
+        }
+        let name = busiest(&processes(), |pid| table.binary_search_by_key(&pid, |it| it.key.0).is_ok(), cores / 4.0);
+        self.asked = Some((Instant::now(), tick.to, name.clone()));
+        name
+    }
+}
+
+/// Number, percent of a core, and program of every process. Never the arguments.
+fn processes() -> String {
+    let mut command = std::os::darwin::process::Command::new("/bin/ps");
+    command.args(&["-Axo", "pid=,pcpu=,comm="]).env_clear().env("LC_ALL", "C");
+    command.output().map(|it| String::from_utf8_lossy(&it.stdout).into_owned()).unwrap_or_default()
+}
+
+/// The one with the most cores that isn't `known`, if that is `least` or more. What `ps` says of them lags behind by some seconds.
+fn busiest(all: &str, known: impl Fn(i32) -> bool + Drop, least: f64) -> String {
+    let (mut most, mut name) = (least, String::new());
+    for line in all.lines() {
+        let Some((pid, rest)) = line.trim_start().split_once(' ') else { continue };
+        let Some((percent, program)) = rest.trim_start().split_once(' ') else { continue };
+        let (Ok(pid), Ok(percent)) = (pid.parse::<i32>(), percent.parse::<f64>()) else { continue };
+        if percent / 100.0 >= most && !known(pid) { most = percent / 100.0; name = plain(program.trim()); }
+    }
+    name
+}
+
+/// Puts what is outside to the sessions, and those that use the most first.
+fn finish(told: &mut flow::Look, report: &Report, whole: f64) {
+    let inside: f64 = told.all.iter().map(|it| it.mean).sum();
+    told.all.push(flow::Now { place: 0, id: None, name: String::new(), cpu: report.outside_cpu, memory: report.outside_memory, mean: (whole - inside).max(0.0) });
+    let share = (report.mac.memory / u64::from(report.mac.cores.max(1))).max(1) as f64;
+    let mut order: Vec<(f64, usize)> = Vec::new();
+    for (n, it) in told.all.iter().enumerate() { order.push((it.cpu + it.memory as f64 / share, n)); }
+    sort(&mut order, |a, b| a.0 > b.0);
+    told.all = order.iter().map(|(_, n)| told.all[*n].clone()).collect();
+}
+
+// ---- When a session is heavy.
+//
+// Both have to be so for a minute: the session takes a large part, and the Mac has too little. A long build on a Mac that has
+// cores to spare bothers nobody, and neither does one of half a minute. How full the swap is doesn't count: on 2026-12-23 it was
+// at 89% with the pressure at "normal" and nothing written to it, as macOS makes it larger when it needs to.
+
+/// The part of the cores from which the Mac is short of them.
+const BUSY: f64 = 0.9;
+/// And below which it is not any more.
+const FREE: f64 = 0.75;
+/// Bytes a second to the swap.
+const SWAPPING: f64 = 32.0 * 1048576.0;
+/// The part of the cores, or of the memory, from which a session is heavy, and below which it is not any more.
+const CPU: (f64, f64) = (0.25, 0.15);
+const MEMORY: (f64, f64) = (0.125, 0.09);
+/// Seconds until it is said, and until it is taken back.
+const LONG: f64 = 60.0;
+const OVER: f64 = 30.0;
+
+/// Goes up with the time over the line and down with that below it, so that a pause between two parts of a build doesn't start
+/// it all over.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Gauge { level: f64, on: bool }
+
+impl Gauge {
+    fn step(&mut self, passed: f64, over: bool) {
+        // After a sleep of the Mac one look stands for no more than two.
+        let passed = passed.min(TICK.load(Ordering::Relaxed) as f64 / 500.0);
+        self.level = (self.level + if over { passed / LONG } else { -passed / OVER }).clamp(0.0, 1.0);
+        if self.level >= 1.0 { self.on = true; } else if self.level <= 0.0 { self.on = false; }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Judge { cpu: Gauge, memory: Gauge }
+
+impl Judge {
+    /// What the session uses, in cores and bytes, for the last `passed` seconds.
+    fn step(&mut self, passed: f64, cpu: f64, memory: u64, mac: &Mac) -> Option<Heavy> {
+        let (cores, all) = (f64::from(mac.cores.max(1)), mac.memory.max(1) as f64);
+        let line = |on: bool, lines: (f64, f64)| if on { lines.1 } else { lines.0 };
+        let is_short = mac.cpu >= cores * if self.cpu.on { FREE } else { BUSY };
+        self.cpu.step(passed, is_short && cpu >= cores * line(self.cpu.on, CPU));
+        self.memory.step(passed, mac.short_memory && memory as f64 >= all * line(self.memory.on, MEMORY));
+        // There is no way back from too little memory, but from too few cores there is.
+        if self.memory.on { Some(Heavy::Memory) } else if self.cpu.on { Some(Heavy::Cpu) } else { None }
+    }
+}
+
+// ---- What is held.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum How {
+    Slow,
+    Paused,
+    /// The person took back what battle did by itself, so it isn't done again for a while.
+    Left,
+    /// Orphans, in a file of their own. One that has only now begun to look, as the command line, couldn't tell whose they are.
+    Commands,
+    Helpers,
+}
+
+const HOWS: [(How, &str); 5] =
+    [(How::Slow, "slow"), (How::Paused, "paused"), (How::Left, "left"), (How::Commands, "commands"), (How::Helpers, "helpers")];
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+struct Hold { who: Who, how: How, /** Not by a person. */ auto: bool, since: u64, procs: Vec<Key> }
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+struct Book { holds: Vec<Hold> }
+
+fn about(path: &str, e: std::io::Error) -> String { format!("{path}: {e}") }
+
+fn folder() -> Result<String, String> {
+    let home = tarae::home::dir().map_err(|e| e.to_string())?;
+    Ok(home.to_str().ok_or("the folder's name isn't text")?.to_owned() + "/load")
+}
+
+/// Whoever has it may change what is held. It ends with the process at the latest.
+fn hold(name: &str) -> Result<File, String> {
+    let folder = folder()?;
+    let path = format!("{folder}/{name}");
+    let open = || {
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(folder.as_str())?;
+        let file = OpenOptions::new().write(true).create(true).mode(0o600).open(path.as_str())?;
+        file.lock()?;
+        Ok(file)
+    };
+    open().map_err(|e| about(&path, e))
+}
+
+const HELD: &str = "held";
+const STRAYS: &str = "strays";
+
+impl Book {
+    /// One that is there and can't be read is an error: there could be stopped processes in it.
+    fn load(name: &str) -> Result<Book, String> {
+        let path = format!("{}/{name}", folder()?);
+        match fs::read_to_string(path.as_str()) {
+            Ok(text) => Book::from_text(&text).ok_or_else(|| format!("{path} can't be read")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Book::default()),
+            Err(e) => Err(about(&path, e)),
+        }
+    }
+
+    fn from_text(text: &str) -> Option<Book> {
+        let mut book = Book::default();
+        for line in text.lines() {
+            let mut words = line.split([' ', ':']);
+            let (how, by) = (words.next()?, words.next()?);
+            let mut pairs: Vec<(u64, u64)> = Vec::new();
+            while let Some(word) = words.next() { pairs.push((word.parse().ok()?, words.next()?.parse().ok()?)); }
+            let first = pairs.first()?;
+            let how = HOWS.iter().find(|(_, word)| *word == how)?.0;
+            let mut hold = Hold { who: first.0, how, auto: by == "auto", since: first.1, procs: Vec::new() };
+            for it in pairs.iter().skip(1) { hold.procs.push((it.0 as i32, it.1)); }
+            book.holds.push(hold);
+        }
+        Some(book)
+    }
+
+    /// A line for each: how, by whom, the session, since when, and the processes with their starts.
+    fn to_text(&self) -> String {
+        let mut out = String::new();
+        for it in &self.holds {
+            let how = HOWS.iter().find(|(how, _)| *how == it.how).map_or("", |(_, word)| *word);
+            for word in [how, if it.auto { " auto " } else { " person " }, &it.who.to_string(), ":", &it.since.to_string()] { out.push_str(word); }
+            for (pid, start) in &it.procs { for word in [" ", &pid.to_string(), ":", &start.to_string()] { out.push_str(word); } }
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Only while the file's lock is held.
+    fn save(&self, name: &str) -> Result<(), String> {
+        let path = format!("{}/{name}", folder()?);
+        if !self.holds.is_empty() { return write_private(&path, &self.to_text()); }
+        match fs::remove_file(path.as_str()) { Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(about(&path, e)), _ => Ok(()) }
+    }
+
+    fn find(&self, who: Who, how: How) -> Option<usize> { self.holds.iter().position(|it| it.how == how && it.who == who) }
+
+    /// Its place, for `who` as `how`, which is made if it isn't there.
+    fn enter(&mut self, who: Who, how: How, auto: bool) -> usize {
+        if let Some(at) = self.find(who, how) { return at; }
+        self.holds.push(Hold { who, how, auto, since: talk::now(), procs: Vec::new() });
+        self.holds.len() - 1
+    }
+
+    fn take(&mut self, who: Who, how: How) -> Option<Hold> { self.find(who, how).map(|at| self.holds.remove(at)) }
+}
+
+fn load_strays() -> Pairs<Known> {
+    let mut out = Vec::new();
+    for it in Book::load(STRAYS).unwrap_or_default().holds {
+        let role = if it.how == How::Commands { Role::Command } else { Role::Helper };
+        for key in &it.procs { out.push((*key, Known { who: it.who, role, unique: 0, session: 0, orphan: true })); }
+    }
+    out
+}
+
+fn save_strays(known: &[(Key, Known)], roots: &[Root]) {
+    if !known.iter().any(|(_, it)| it.orphan) { return; }
+    let old = load_strays();
+    let is_new = |it: &(Key, Known)| it.1.orphan && it.1.role != Role::Program && get(&old, it.0).is_none();
+    if !known.iter().any(|it| is_new(it)) { return; }
+    let mut book = Book::default();
+    for it in old.iter().filter(|it| check(it.0).is_some()).chain(known.iter().filter(|it| is_new(it))) {
+        if !roots.iter().any(|root| root.who == it.1.who) { continue; }
+        let at = book.enter(it.1.who, if it.1.role == Role::Command { How::Commands } else { How::Helpers }, true);
+        if let Some(hold) = book.holds.get_mut(at) { hold.procs.push(it.0); }
+    }
+    // Two that write at once would share the file that is renamed.
+    if let Ok(_held) = hold("strays.lock") { let _ = book.save(STRAYS); }
+}
+
+// ---- Holding back.
+
+/// The process as it is now, if it is still the same one.
+fn check(it: Key) -> Option<Proc> { read(it.0).filter(|now| now.key == it && it.0 > 1 && it.0 != std::process::id() as i32) }
+
+fn signal(it: Key, signal: c_int) -> bool {
+    // SAFETY: a process of this person that was just looked at.
+    check(it).is_some() && unsafe { c::kill(it.0, signal) } == 0
+}
+
+fn background(it: Key, on: bool) -> bool {
+    // SAFETY: as above.
+    check(it).is_some() && unsafe { setpriority(DARWIN_PROCESS, it.0 as u32, if on { BACKGROUND } else { 0 }) } == 0
+}
+
+/// How often it is looked for what was started meanwhile.
+const ROUNDS: usize = 5;
+
+/// What somebody needs to hold something back. While it is there nobody else does.
+#[derive(Drop)]
+struct Desk { _held: File, roots: Vec<Root>, book: Book }
+
+impl Desk {
+    fn open() -> Result<Desk, String> { Ok(Desk { _held: hold("lock")?, roots: roots()?, book: Book::load(HELD)? }) }
+
+    fn who(&self, id: &str) -> Result<Who, String> {
+        for it in &self.roots { if it.party.id == id { return Ok(it.who); } }
+        Err(format!("no program runs in session {id}"))
+    }
+
+    /// The commands of a session, parents first.
+    fn commands(&self, watcher: &mut Watcher, who: Who) -> Vec<Member> {
+        let mut all = watcher.members(&self.roots);
+        all.retain(|it| it.role == Role::Command && self.roots.get(it.root).is_some_and(|it| it.who == who));
+        sort(&mut all, |a, b| is_older(&a.proc.key, &b.proc.key));
+        all
+    }
+
+    /// Slows what a session runs, as far as it isn't yet. Children have it from their parent, but an agent's next command hasn't.
+    fn slow_down(&mut self, watcher: &mut Watcher, who: Who) -> Result<usize, String> {
+        let mut count = 0;
+        for _ in 0..ROUNDS {
+            let all = self.commands(watcher, who);
+            let Some(at) = self.book.find(who, How::Slow) else { break };
+            let Some(hold) = self.book.holds.get_mut(at) else { break };
+            let mut is_new = hold.procs.len() != all.len();
+            for it in &all { is_new |= !hold.procs.contains(&it.proc.key); }
+            if is_new {
+                hold.procs.clear();
+                for it in &all { hold.procs.push(it.proc.key); }
+                self.book.save(HELD)?;
+            }
+            let mut done = 0;
+            for it in &all { if it.proc.flags & SLOWED == 0 && background(it.proc.key, true) { done += 1; } }
+            count += done;
+            if done == 0 { break; }
+        }
+        Ok(count)
+    }
+
+    /// Takes back what is held, also of a session that has ended. That it is so is still in the book.
+    fn let_go(&self, watcher: &mut Watcher, it: &Hold) -> usize {
+        let mut count = 0;
+        if it.how == How::Paused {
+            // Children first: a shell that wakes up to a stopped child could take that for Ctrl-Z.
+            for key in it.procs.iter().rev() { if signal(*key, SIGCONT) { count += 1; } }
+        }
+        if it.how != How::Slow { return count; }
+        for _ in 0..ROUNDS {
+            let mut done = 0;
+            // What was started meanwhile has it from its parent.
+            for one in self.commands(watcher, it.who) { if one.proc.flags & SLOWED != 0 && background(one.proc.key, false) { done += 1; } }
+            for key in &it.procs { if check(*key).is_some_and(|it| it.flags & SLOWED != 0) && background(*key, false) { done += 1; } }
+            count += done;
+            if done == 0 { break; }
+        }
+        count
+    }
+}
+
+/// Has the commands of a session run in the background, as macOS calls it: on the efficiency cores, and last at the disk. For
+/// three seconds in four, see [`Breath`]. Those that it starts later, too. Gives how many it changed.
+pub fn slow(id: &str) -> Result<usize, String> { slow_as(&mut Watcher::new(), id, false) }
+
+fn slow_as(watcher: &mut Watcher, id: &str, auto: bool) -> Result<usize, String> {
+    let mut desk = Desk::open()?;
+    let who = desk.who(id)?;
+    if auto && (desk.book.find(who, How::Slow).is_some() || desk.book.find(who, How::Left).is_some()) { return Ok(0); }
+    desk.book.take(who, How::Left);
+    let at = desk.book.enter(who, How::Slow, auto);
+    if let Some(it) = desk.book.holds.get_mut(at) { it.auto &= auto; }
+    desk.book.save(HELD)?;
+    desk.slow_down(watcher, who)
+}
+
+/// Takes `slow` back.
+pub fn normal(id: &str) -> Result<usize, String> { take_back(id, How::Slow) }
+
+/// Has go on what `pause` stopped.
+pub fn resume(id: &str) -> Result<usize, String> { take_back(id, How::Paused) }
+
+fn take_back(id: &str, how: How) -> Result<usize, String> {
+    let mut desk = Desk::open()?;
+    let who = desk.who(id)?;
+    let Some(it) = desk.book.take(who, how) else { return Ok(0) };
+    let count = desk.let_go(&mut Watcher::new(), &it);
+    if it.how == How::Slow && it.auto { desk.book.enter(who, How::Left, true); }
+    desk.book.save(HELD)?;
+    Ok(count)
+}
+
+/// Stops the commands that a session runs now, until `resume`. What it starts later runs. A command that a person's shell
+/// watches over is not stopped itself, only what is below it: the shell would take it for Ctrl-Z and put it aside.
+pub fn pause(id: &str) -> Result<usize, String> {
+    let mut desk = Desk::open()?;
+    let who = desk.who(id)?;
+    let mut watcher = Watcher::new();
+    let (mut count, mut jobs) = (0, 0);
+    for _ in 0..ROUNDS {
+        let all = desk.commands(&mut watcher, who);
+        let mut new: Vec<Key> = Vec::new();
+        jobs = 0;
+        for it in &all {
+            if it.proc.status == STOPPED { continue; }
+            if it.job { jobs += 1; } else { new.push(it.proc.key); }
+        }
+        if new.is_empty() { break; }
+        let at = desk.book.enter(who, How::Paused, false);
+        if let Some(hold) = desk.book.holds.get_mut(at) { for key in &new { if !hold.procs.contains(key) { hold.procs.push(*key); } } }
+        desk.book.save(HELD)?;
+        // Parents first, so that none sees its child stop.
+        for key in new { if signal(key, SIGSTOP) { count += 1; } }
+    }
+    if count == 0 && jobs > 0 { return Err("a shell with a person at it would take that for Ctrl-Z; slow it instead".to_owned()); }
+    Ok(count)
+}
+
+/// Ends the commands that a session runs, and not its program: asks them to, and after five seconds makes them.
+pub fn end_commands(id: &str) -> Result<usize, String> {
+    let mut desk = Desk::open()?;
+    let who = desk.who(id)?;
+    let mut all = desk.commands(&mut Watcher::new(), who);
+    all.retain(|it| signal(it.proc.key, c::SIGTERM));
+    // A stopped one doesn't hear it.
+    if let Some(it) = desk.book.take(who, How::Paused) { desk.let_go(&mut Watcher::new(), &it); desk.book.save(HELD)?; }
+    drop(desk);
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(5) && all.iter().any(|it| check(it.proc.key).is_some()) { std::thread::sleep(Duration::from_millis(50)); }
+    for it in &all { signal(it.proc.key, c::SIGKILL); }
+    Ok(all.len())
+}
+
+// ---- Keeping it up.
+
+/// How long what a person took back stays so.
+const LEFT: u64 = 30 * 60_000;
+
+/// Starts the thread that slows what a slowed session starts later, has go on what is left of a session that ended, and does what
+/// [`LOAD_SLOW`] says. For the process that is about to become the daemon, and for the app, as a daemon of another version may run.
+/// While there is nothing of that it only looks for a file.
+pub fn tender() { std::thread::spawn(|| tend_forever()); }
+
+fn tend_forever() {
+    // Whoever is second waits here for as long as the first one lives.
+    let _tender = loop {
+        match hold("tender") { Ok(file) => break file, Err(_) => std::thread::sleep(Duration::from_secs(60)) }
+    };
+    let mut watcher = Watcher::new();
+    let mut own = Auto::default();
+    let mut breath = Breath::None;
+    loop {
+        let tick = TICK.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(match breath { Breath::None => tick, Breath::Out => tick * 3 / 5, Breath::In => tick / 5 }));
+        let auto = LOAD_SLOW.is_on();
+        if auto { own.step(&mut watcher); }
+        match tend(&mut watcher, auto && own.calm < LONG, breath) {
+            Ok(next) => breath = next,
+            Err(why) => { breath = Breath::None; eprintln!("battle: what is held back: {why}"); }
+        }
+    }
+}
+
+/// What is slowed is let go for one second in four. In the background alone, a process gets next to nothing while others want all
+/// cores: it did a three hundredth of its work on 2026-12-23, and half of it with less going on. That is as good as stopped, and
+/// what waits for it gives up. With this it was a tenth to a third. There is nothing milder: the tiers of `taskpolicy` changed nothing that could be measured, and
+/// `nice` can't be taken back without an administrator.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Breath { /** Nothing is slowed. */ None, /** In the background. */ Out, /** Let go. */ In }
+
+/// `auto`: what battle has slowed by itself may stay so. Gives how it goes on.
+fn tend(watcher: &mut Watcher, auto: bool, breath: Breath) -> Result<Breath, String> {
+    if fs::metadata(format!("{}/{HELD}", folder()?).as_str()).is_err() { return Ok(Breath::None); }
+    // Without a daemon it can't be known what has ended, so then nothing changes.
+    let Ok(mut desk) = Desk::open() else { return Ok(Breath::None) };
+    let next = if breath == Breath::Out { Breath::In } else { Breath::Out };
+    let mut is_any = false;
+    for it in desk.book.holds.clone() {
+        let runs = desk.roots.iter().any(|root| root.who == it.who);
+        let is_over = !runs || match it.how {
+            How::Left => talk::now() > it.since.saturating_add(LEFT),
+            How::Slow => it.auto && !auto,
+            // Ended, or somebody else had them go on.
+            _ => !it.procs.iter().any(|it| check(*it).is_some_and(|it| it.status == STOPPED)),
+        };
+        if is_over {
+            desk.let_go(watcher, &it);
+            desk.book.take(it.who, it.how);
+            desk.book.save(HELD)?;
+        } else if it.how == How::Slow {
+            is_any = true;
+            if next == Breath::In { desk.let_go(watcher, &it); } else { desk.slow_down(watcher, it.who)?; }
+        }
+    }
+    Ok(if is_any { next } else { Breath::None })
+}
+
+/// For [`LOAD_SLOW`].
+#[derive(Default, Drop)]
+struct Auto { /** Seconds without a shortage, and since the last one was slowed. */ calm: f64, since: f64 }
+
+impl Auto {
+    fn step(&mut self, watcher: &mut Watcher) {
+        let (Ok(roots), Ok(book)) = (roots(), Book::load(HELD)) else { return };
+        let mut report = watcher.look(&roots, &book);
+        watcher.judge(&mut report);
+        let mac = &report.mac;
+        let is_short = mac.short_memory || mac.cpu >= f64::from(mac.cores) * FREE;
+        let passed = report.over.min(LONG / 4.0);
+        self.calm = if is_short { 0.0 } else { self.calm + passed };
+        self.since += passed;
+        // What was slowed last has to show first what it brings.
+        if is_short && self.since >= LONG && let Some(id) = heaviest(&report) {
+            self.since = 0.0;
+            // It ends meanwhile, or is tried again in a minute.
+            let _ = slow_as(watcher, &id, true);
+        }
+    }
+}
+
+/// Of the heavy sessions that aren't held yet, the one whose commands take the most.
+fn heaviest(report: &Report) -> Option<String> {
+    let part = |it: &Use| {
+        if it.heavy == Some(Heavy::Memory) { it.commands_memory as f64 / report.mac.memory.max(1) as f64 }
+        else { it.commands_cpu / f64::from(report.mac.cores.max(1)) }
+    };
+    let (mut most, mut id) = (CPU.1.min(MEMORY.1), None);
+    for it in &report.sessions {
+        if it.heavy.is_some() && !it.slowed && it.commands > 0 && part(it) >= most { most = part(it); id = Some(it.id.clone()); }
+    }
+    id
+}
+
+// ---- For the window.
+
+#[derive(Drop)]
+struct Eyes { visible: bool, stirred: bool, latest: Option<Report> }
+
+static EYES: Mutex<Eyes> = Mutex::new(Eyes { visible: false, stirred: true, latest: None });
+/// There are no sessions, so the first one is to be seen at once.
+static IS_EMPTY: AtomicBool = AtomicBool::new(true);
+
+unsafe extern "C" {
+    fn dispatch_semaphore_create(value: isize) -> *mut c_void;
+    fn dispatch_semaphore_signal(it: *mut c_void) -> isize;
+    fn dispatch_semaphore_wait(it: *mut c_void, until: u64) -> isize;
+    fn dispatch_time(from: u64, nanoseconds: i64) -> u64;
+}
+
+/// Ends the sleep of `watch`. A `Condvar` can't wait for a time only.
+static BELL: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn wake() {
+    let bell = BELL.load(Ordering::Acquire);
+    // SAFETY: made in `watch`, and never released.
+    if bell != 0 { unsafe { dispatch_semaphore_signal(bell as *mut c_void); } }
+}
+
+/// Until somebody wakes it, or for so long.
+fn doze(time: Duration) {
+    let bell = BELL.load(Ordering::Acquire) as *mut c_void;
+    // SAFETY: as above. Zero is now.
+    unsafe {
+        if dispatch_semaphore_wait(bell, dispatch_time(0, time.as_nanos() as i64)) != 0 { return; }
+        while dispatch_semaphore_wait(bell, 0) == 0 {}
+    }
+}
+
+/// Whether somebody can see the numbers. Nothing is reported while not.
+pub fn visible(on: bool) {
+    let was = std::mem::replace(&mut EYES.lock().visible, on);
+    if on && !was { wake(); }
+}
+
+/// Sessions have come, gone or changed.
+pub fn stir() {
+    let is_seen = { let mut eyes = EYES.lock(); eyes.stirred = true; eyes.visible };
+    if is_seen && IS_EMPTY.load(Ordering::Acquire) { wake(); }
+}
+
+pub fn latest() -> Option<Report> { EYES.lock().latest.clone() }
+
+/// What the whole Mac uses now, for the phone's process, which has no [`watch`] and no thread for this: it is measured when somebody
+/// asks, once in a tick at most. And whether the CPU is known, which takes two looks a second apart. It is that of the last half
+/// minute, unless it runs short.
+pub fn glance() -> (Mac, bool) {
+    static LAST: Mutex<Option<(Instant, Ticks, Mac, bool)>> = Mutex::new(None);
+    let mut last = LAST.lock();
+    if let Some((then, _, mac, knows)) = last.as_ref() {
+        if then.elapsed() < Duration::from_millis(if *knows { TICK.load(Ordering::Relaxed) } else { 1000 }) { return (mac.clone(), *knows); }
+    }
+    // What was used while nobody looked is not what is used now.
+    let before = last.as_ref().filter(|it| it.0.elapsed() < Duration::from_secs(30));
+    let (mut now, ticks) = mac(before.map(|it| (it.1, it.0.elapsed().as_secs_f64())));
+    if let Some((_, _, old, true)) = before && !now.short_cpu { now.cpu = old.cpu + (now.cpu - old.cpu) / 4.0; }
+    let knows = before.is_some();
+    *last = Some((Instant::now(), ticks, now.clone(), knows));
+    (now, knows)
+}
+
+pub fn watch(changed: fn(Report)) {
+    // SAFETY: no conditions.
+    BELL.store(unsafe { dispatch_semaphore_create(0) } as usize, Ordering::Release);
+    std::thread::spawn(move || {
+        let mut eye = Eye::new();
+        let mut was_seen = false;
+        loop {
+            let tick = Duration::from_millis(TICK.load(Ordering::Relaxed));
+            // What the system counts is too coarse for less.
+            if let Some(short) = eye.light.as_ref().and_then(|it| (tick / 10).checked_sub(it.0.elapsed())) { std::thread::sleep(short); }
+            let is_seen = EYES.lock().visible;
+            let comes = is_seen && !was_seen;
+            was_seen = is_seen;
+            // What was used while nobody looked is not what is used now.
+            if comes && eye.watcher.last.as_ref().is_none_or(|it| it.0.elapsed() > tick * 3) {
+                eye.step(true, true);
+                std::thread::sleep(Duration::from_secs(1).min(tick));
+            }
+            let report = eye.step(is_seen, comes);
+            if is_seen {
+                EYES.lock().latest = report.clone();
+                if let Some(report) = report { changed(report); }
+            }
+            doze(tick);
+        }
+    });
+}
+
+/// A core or three more or less than before, and bytes more, are a reason to look who it was.
+const SUDDEN: f64 = 3.0;
+const SUDDEN_MEMORY: u64 = 2 << 30;
+
+/// What the whole Mac uses costs next to nothing to ask, and the processes a thousand times that. So the first is asked at each
+/// tick, and the others when something is up, or else twice a minute, and once while nobody sees it. As the system counts from the
+/// start of each process, a look after the event still tells who it was.
+#[derive(Drop)]
+struct Eye {
+    watcher: Watcher,
+    roots: Vec<Root>,
+    stirred: bool,
+    /// The last tick: when, by both clocks, and what the system had counted.
+    light: Option<(Instant, u64, Ticks)>,
+    /// What it said, and what was said when the processes were looked at.
+    cpu: f64,
+    memory: u64,
+    looked: f64,
+    latest: Report,
+}
+
+impl Eye {
+    fn new() -> Eye {
+        let mut watcher = Watcher::new();
+        watcher.wide = Some(Wide::default());
+        Eye { watcher, roots: Vec::new(), stirred: false, light: None, cpu: 0.0, memory: 0, looked: 0.0, latest: Report::default() }
+    }
+
+    /// Asks for the sessions if there is something new. Says whether there are others now.
+    fn ask(&mut self) -> bool {
+        self.stirred |= std::mem::replace(&mut EYES.lock().stirred, false);
+        // The daemon looks at every process for each session when it is asked, so only when something is new.
+        if !std::mem::replace(&mut self.stirred, false) { return false; }
+        let new = roots().unwrap_or_default();
+        let is_other = new.len() != self.roots.len() || new.iter().zip(&self.roots).any(|(a, b)| a.who != b.who || a.pid != b.pid);
+        self.roots = new;
+        IS_EMPTY.store(self.roots.is_empty(), Ordering::Release);
+        is_other
+    }
+
+    /// One tick. `None` without sessions. What it says of them can be half a minute old while nothing is up.
+    fn step(&mut self, is_seen: bool, must: bool) -> Option<Report> {
+        let tick = TICK.load(Ordering::Relaxed);
+        let at = talk::now();
+        let passed = self.light.as_ref().map_or(0.0, |it| it.0.elapsed().as_secs_f64());
+        let (mac, ticks) = mac(self.light.as_ref().map(|it| (it.2, passed)));
+        let from = began(at, passed, self.light.as_ref().map_or(0, |it| it.1));
+        let is_measured = self.light.is_some() && passed * 1000.0 < (tick * 18) as f64;
+        self.light = Some((Instant::now(), at, ticks));
+        if is_measured { flow::tick(from, at, mac.cpu, mac.memory_used, mac.disk_free); }
+
+        let sudden = (mac.cpu - self.cpu).abs() > SUDDEN;
+        let mut is_due = must || flow::is_watched() || (is_seen && self.ask());
+        is_due |= sudden || (mac.cpu - self.looked).abs() > SUDDEN || mac.cpu > f64::from(mac.cores) / 2.0;
+        is_due |= mac.memory_used > self.memory.saturating_add(SUDDEN_MEMORY) || flow::is_up();
+        // Whether a session is heavy is counted by the second.
+        is_due |= is_seen && (mac.short_memory || self.watcher.judges.iter().any(|(_, it)| it.cpu.level > 0.0 || it.memory.level > 0.0));
+        let rest = Duration::from_millis(tick * if is_seen { 6 } else { 12 } - tick / 2);
+        is_due |= self.watcher.last.as_ref().is_none_or(|it| it.0.elapsed() >= rest);
+        (self.cpu, self.memory) = (mac.cpu, mac.memory_used);
+        if is_due {
+            self.ask();
+            self.looked = mac.cpu;
+            let tick = Tick { from, to: at, seconds: passed, cpu: mac.cpu, sudden };
+            let book = Book::load(HELD).unwrap_or_default();
+            self.latest = self.watcher.look_at(&self.roots, &book, mac, ticks, Some(&tick));
+            self.latest.over = passed;
+            if is_seen { self.watcher.judge(&mut self.latest); }
+        } else {
+            self.latest.outside_cpu = (mac.cpu - self.latest.sessions.iter().map(|it| it.cpu).sum::<f64>()).max(0.0);
+            (self.latest.mac, self.latest.over) = (mac, passed);
+        }
+        (!self.roots.is_empty()).then(|| self.latest.clone())
+    }
+}
+
+// ---- `battle load`
+
+const USAGE: &str = "\
+battle load [--json]               what the Mac and each session use, counted for a second
+battle load slow SESSION           have its commands run in the background, also those that it starts later
+battle load normal SESSION         take that back
+battle load pause SESSION          stop the commands that it runs now
+battle load resume SESSION         have them go on
+
+SESSION is a number or a name. Its program itself, such as claude, and its helpers are left alone.
+From within a session only for sessions that it started.
+";
+
+pub fn main(words: &[String]) -> ExitCode {
+    let words: Vec<&str> = words.iter().map(|it| it.as_str()).collect();
+    let done = match words.as_slice() {
+        ["-h" | "--help" | "help"] => { print!("{USAGE}"); Ok(()) }
+        [] => measure().map(|it| print!("{}", as_text(&it))),
+        ["--json"] => measure().map(|it| println!("{}", as_json(&it))),
+        [verb @ ("slow" | "normal" | "pause" | "resume"), session] => command(verb, session),
+        _ => { eprint!("{USAGE}"); return ExitCode::from(64); }
+    };
+    match done {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(why) => { eprintln!("battle load: {why}"); ExitCode::from(1) }
+    }
+}
+
+fn measure() -> Result<Report, String> {
+    let roots = roots()?;
+    let book = Book::load(HELD)?;
+    let mut watcher = Watcher::new();
+    watcher.look(&roots, &book);
+    std::thread::sleep(Duration::from_secs(1));
+    Ok(watcher.look(&roots, &book))
+}
+
+fn command(verb: &str, session: &str) -> Result<(), String> {
+    let mut client = Client::connect_existing().map_err(|e| format!("cannot reach the daemon: {e}"))?;
+    let it = client.call("get", Value::object([("session", session.into())])).map_err(|e| e.to_string())?.map_err(|it| it.message)?;
+    let id = it.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+    let who = Party { mark: talk::mark(&id).ok_or_else(|| format!("no session {id}"))?, id, name: String::new() };
+    allowed(&who)?;
+    let count = match verb { "slow" => slow(&who.id), "normal" => normal(&who.id), "pause" => pause(&who.id), _ => resume(&who.id) }?;
+    println!("{count} processes");
+    Ok(())
+}
+
+/// As `guard` in `talk.rt`: a session has a say only over those that it started.
+fn allowed(who: &Party) -> Result<(), String> {
+    let roots = roots()?;
+    let mut pid = std::process::id() as i32;
+    for _ in 0..100 {
+        if let Some(me) = roots.iter().find(|it| it.pid == pid) {
+            if charge::load().has_started(&me.party, who) { return Ok(()); }
+            return Err(format!("session {} was not started by this session. Ask your person to do it", who.id));
+        }
+        match read(pid) { Some(it) if it.parent > 1 => pid = it.parent, _ => break }
+    }
+    if std::env::var("TARAE_SESSION").is_ok_and(|it| !it.is_empty()) {
+        return Err("TARAE_SESSION is set, but this doesn't run below that session's program, so who asks can't be told".to_owned());
+    }
+    Ok(())
+}
+
+fn size(bytes: u64) -> String {
+    let mb = bytes >> 20;
+    if mb < 1000 { format!("{mb} MB") } else { tenths(bytes as f64 / 1073741824.0) + " GB" }
+}
+fn tenths(it: f64) -> String { format!("{it:.1}") }
+
+/// Puts `text` into a column.
+fn cell(out: &mut String, text: &str, wide: usize) {
+    out.push_str(text);
+    for _ in text.chars().count()..wide { out.push(' '); }
+    out.push_str("  ");
+}
+
+fn row(out: &mut String, cells: &[&str]) {
+    for (text, wide) in cells.iter().zip([4, 6, 8, 5, 11, 20, 0]) { cell(out, text, wide); }
+    out.truncate(out.trim_end().len());
+    out.push('\n');
+}
+
+/// `1.2 of 14 cores`, and the like.
+fn part_of(out: &mut String, before: &str, used: &str, all: &str) {
+    for word in [before, used, " of ", all] { out.push_str(word); }
+}
+
+fn as_text(it: &Report) -> String {
+    let mac = &it.mac;
+    let mut out = String::new();
+    part_of(&mut out, "mac: ", &tenths(mac.cpu), &mac.cores.to_string());
+    part_of(&mut out, " cores, ", &size(mac.memory_used), &size(mac.memory));
+    part_of(&mut out, ", swap ", &size(mac.swap_used), &size(mac.swap));
+    out.push_str(match mac.pressure { 0 | 1 => ", pressure normal", 2 => ", pressure warning", _ => ", pressure critical" });
+    if mac.short_cpu { out.push_str(", short of cores"); }
+    if mac.short_memory { out.push_str(", short of memory"); }
+    out.push_str("; outside the sessions ");
+    out.push_str(&tenths(it.outside_cpu));
+    out.push_str(" cores\n");
+    if mac.disk > 0 {
+        let gigabytes = |bytes: u64| (bytes / 1_000_000_000).to_string();
+        out.push_str("disk: ");
+        out.push_str(&gigabytes(mac.disk_free));
+        out.push_str(" GB free of ");
+        out.push_str(&gigabytes(mac.disk));
+        out.push_str(if mac.short_disk { " GB, short of space\n" } else { " GB\n" });
+    }
+    if it.sessions.is_empty() { out.push_str("no sessions\n"); return out; }
+    row(&mut out, &["ID", "CORES", "MEMORY", "PROCS", "HELD", "NAME", "COMMANDS"]);
+    for one in &it.sessions {
+        let mut held = one.paused.to_string();
+        held.push_str(" paused");
+        if one.paused == 0 { held.clear(); held.push_str(if one.by_itself { "slow (auto)" } else if one.slowed { "slow" } else { "-" }); }
+        let mut top = String::new();
+        for it in &one.top {
+            cell(&mut top, &it.name, 0);
+            if it.count > 1 { top.push('x'); cell(&mut top, &it.count.to_string(), 0); }
+            cell(&mut top, &tenths(it.cpu), 0);
+            cell(&mut top, &size(it.memory), 2);
+        }
+        let mut memory = size(one.memory);
+        if !one.exact { memory.insert(0, '~'); }
+        row(&mut out, &[&one.id, &tenths(one.cpu), &memory, &one.processes.to_string(), &held, &brief::one_line(&one.name, 19), &top]);
+    }
+    out
+}
+
+// What comes after something else gets a comma.
+fn next(out: &mut String, name: &str) {
+    if !out.ends_with(['{', '[']) { out.push(','); }
+    if name.is_empty() { return; }
+    for word in ["\"", name, "\":"] { out.push_str(word); }
+}
+fn put(out: &mut String, name: &str, value: &str) { next(out, name); out.push_str(value); }
+/// Cores have two decimals; bytes are far below where these numbers lose the last one.
+fn put_numbers(out: &mut String, all: &[(&str, f64)]) { for (name, it) in all { put(out, name, &((it * 100.0).round() / 100.0).to_string()); } }
+fn put_flags(out: &mut String, all: &[(&str, bool)]) { for (name, it) in all { put(out, name, if *it { "true" } else { "false" }); } }
+fn put_text(out: &mut String, name: &str, it: &str) { put(out, name, &Value::from(it).to_string()); }
+
+fn as_json(it: &Report) -> String {
+    let mac = &it.mac;
+    let mut text = String::from("{\"mac\":{");
+    let out = &mut text;
+    put_numbers(out, &[("cores", f64::from(mac.cores)), ("cpu", mac.cpu), ("memory", mac.memory as f64), ("memory_used", mac.memory_used as f64),
+        ("swap", mac.swap as f64), ("swap_used", mac.swap_used as f64), ("swapping", mac.swapping), ("pressure", f64::from(mac.pressure)),
+        ("disk", mac.disk as f64), ("disk_free", mac.disk_free as f64)]);
+    put_flags(out, &[("short_cpu", mac.short_cpu), ("short_memory", mac.short_memory), ("short_disk", mac.short_disk)]);
+    out.push('}');
+    put_numbers(out, &[("outside_cpu", it.outside_cpu), ("outside_memory", it.outside_memory as f64), ("took_us", it.took as f64)]);
+    put(out, "sessions", "[");
+    for one in &it.sessions {
+        put(out, "", "{");
+        put_text(out, "id", &one.id);
+        put_text(out, "name", &one.name);
+        put_numbers(out, &[("cpu", one.cpu), ("memory", one.memory as f64), ("processes", one.processes as f64), ("commands", one.commands as f64),
+            ("commands_cpu", one.commands_cpu), ("commands_memory", one.commands_memory as f64), ("paused", one.paused as f64)]);
+        put_flags(out, &[("exact", one.exact), ("slowed", one.slowed), ("by_itself", one.by_itself)]);
+        put(out, "top", "[");
+        for it in &one.top {
+            put(out, "", "{");
+            put_text(out, "name", &it.name);
+            put_numbers(out, &[("cpu", it.cpu), ("memory", it.memory as f64), ("count", it.count as f64)]);
+            out.push('}');
+        }
+        out.push_str("]}");
+    }
+    out.push_str("]}");
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GB: u64 = 1 << 30;
+
+    fn proc(pid: i32, parent: i32, group: i32, start: u64, name: &str) -> Proc {
+        let mut it = Proc { key: (pid, start * 1_000_000), parent, group, flags: 0, status: 2, terminal: NO_TERMINAL, front: 0,
+            agent: name == "claude", name: [0; 32] };
+        for (to, from) in it.name.iter_mut().zip(name.bytes()) { *to = from; }
+        it
+    }
+    fn party(id: &str) -> Party { Party { id: id.to_owned(), mark: "m".to_owned(), name: String::new() } }
+    fn root(id: &str, pid: i32) -> Root { Root { party: party(id), who: small(&party(id)), pid, script: false, modal: false } }
+
+    /// `pid:role` in order.
+    fn told(all: &[Member]) -> String {
+        let mut all: Vec<(i32, Role)> = all.iter().map(|it| (it.proc.key.0, it.role)).collect();
+        all.sort_by_key(|it| it.0);
+        all.iter().map(|(pid, role)| format!("{pid}{}", match role { Role::Program => "p", Role::Helper => "h", Role::Command => "c" }))
+            .collect::<Vec<String>>().join(" ")
+    }
+    fn told_of(table: &[Proc], roots: &[Root]) -> String {
+        let mut table = table.to_vec();
+        sort(&mut table, |a, b| a.key.0 < b.key.0);
+        told(&gather(&table, roots, &[], &mut Vec::new(), "own", |_| None, |_| 0))
+    }
+
+    #[test]
+    fn only_what_an_agent_runs_is_a_command() {
+        let table = [
+            proc(100, 50, 100, 1000, "claude"),
+            // Servers: from the start in its group, and one that came late.
+            proc(101, 100, 100, 1001, "node"), proc(102, 101, 102, 1500, "chrome"), proc(103, 100, 100, 5000, "node"),
+            // One in a group of its own, but started along with it.
+            proc(104, 100, 104, 1003, "server"),
+            proc(110, 100, 110, 2000, "zsh"), proc(111, 110, 110, 2000, "cargo"), proc(112, 111, 112, 2001, "rustc"),
+            // A hook of battle, and a daemon below it with somebody else's program.
+            proc(120, 100, 120, 2000, "battle"), proc(121, 120, 121, 2000, "other"),
+            // An agent that the agent runs, and its command.
+            proc(130, 110, 110, 2002, "claude"), proc(131, 130, 131, 2100, "make"),
+            proc(200, 1, 200, 10, "somebody"),
+        ];
+        assert_eq!(told_of(&table, &[root("1", 100)]), "100p 101h 102h 103h 104h 110c 111c 112c 120h 130p 131c");
+    }
+
+    #[test]
+    fn an_agent_in_a_persons_shell_is_left_alone() {
+        let mut agent = proc(101, 100, 101, 1500, "node");
+        agent.front = 101;
+        let table = [proc(100, 50, 100, 1000, "zsh"), agent, proc(102, 101, 101, 1501, "node"), proc(103, 101, 103, 1600, "make"),
+            proc(104, 100, 100, 1000, "helper")];
+        let mut it = root("1", 100);
+        it.modal = true;
+        assert_eq!(told_of(&table, &[it.clone()]), "100p 101p 102h 103c 104h");
+        // The same names without the terminal's word for it: a job like any other.
+        it.modal = false;
+        assert_eq!(told_of(&table, &[it]), "100p 101c 102c 103c 104h");
+        // A shell with something to run has no job control.
+        let table = [proc(100, 50, 100, 1000, "sh"), proc(101, 100, 100, 1000, "make")];
+        let mut it = root("1", 100);
+        it.script = true;
+        assert_eq!(told_of(&table, &[it]), "100p 101c");
+    }
+
+    #[test]
+    fn an_orphan_is_known_by_what_was_seen_before() {
+        let known = |key: Key, role: Role, unique: u64, session: i32| (key, Known { who: small(&party("1")), role, unique, session, orphan: false });
+        let before: Pairs<Known> = vec![
+            known((110, 2_000_000_000), Role::Command, 77, 110), known((111, 2_001_000_000), Role::Command, 78, 110),
+            known((101, 1_001_000_000), Role::Helper, 79, 100),
+        ];
+        let mut table = vec![
+            proc(100, 50, 100, 1000, "claude"),
+            proc(111, 1, 110, 2001, "seen"), proc(112, 1, 110, 2002, "same-session"), proc(113, 1, 113, 2003, "child-of-77"),
+            proc(114, 113, 114, 2004, "below-it"), proc(115, 1, 115, 2005, "child-of-79"),
+            // The number of one that was seen, but another start.
+            proc(101, 1, 101, 3000, "again"), proc(116, 1, 116, 2006, "stranger"),
+            // As the daemon is, when a command started it.
+            proc(117, 1, 117, 2007, "battle"),
+        ];
+        sort(&mut table, |a, b| a.key.0 < b.key.0);
+        let mut foreign = Vec::new();
+        let unique = |pid: i32| Some((0, match pid { 113 => 77, 115 => 79, 117 => 77, _ => 1 }));
+        let session = |pid: i32| if pid == 112 { 110 } else { pid };
+        let all = gather(&table, &[root("1", 100)], &before, &mut foreign, "own", unique, session);
+        assert_eq!(told(&all), "100p 111c 112c 113c 114c 115h");
+        sort(&mut foreign, |a, b| a.0 < b.0);
+        assert_eq!(foreign.iter().map(|it| it.0.to_string()).collect::<Vec<String>>().join(" "), "101 116 117");
+        // Another session has the number now.
+        let mut other = root("1", 100);
+        other.party.mark = "n".to_owned();
+        other.who = small(&other.party);
+        assert_eq!(told(&gather(&table, &[other], &before, &mut Vec::new(), "own", unique, session)), "100p");
+    }
+
+    #[test]
+    fn time_goes_from_a_child_to_its_parent_and_is_counted_once() {
+        let one = |own: f64, total: f64, parent: i32| Spent { used: Used { own, total, exact: true, ..Used::default() }, parent, owed: 0.0 };
+        let make = (10, 0u64);
+        let before: Pairs<Spent> = vec![(make, one(1.0, 5.0, 1)), ((11, 0), one(1.0, 1.0, 10)), ((12, 0), one(8.0, 8.0, 11))];
+        // Both ended after two seconds more, and one came and went in between that used three; the new one runs.
+        let mut now: Pairs<Spent> = vec![(make, one(1.5, 1.5 + 4.0 + 1.0 + 8.0 + 2.0 + 3.0, 1)), ((13, 90), one(0.5, 0.5, 10))];
+        let cpu = spent(&before, &mut now, 50);
+        assert!((cpu[0].1 - 5.5).abs() < 1e-9 && (cpu[1].1 - 0.5).abs() < 1e-9);
+
+        // It ended, but its parent hasn't asked for it yet: then what comes later was counted already.
+        let mut now: Pairs<Spent> = vec![(make, one(1.5, 5.5, 1)), ((11, 0), one(1.0, 1.0, 10))];
+        let cpu = spent(&before, &mut now, 50);
+        assert!((cpu[0].1 - 0.5).abs() < 1e-9 && cpu[1].1 == 0.0 && (now[1].1.owed - 8.0).abs() < 1e-9);
+        let mut later: Pairs<Spent> = vec![(make, one(1.5, 5.5, 1)), ((11, 0), one(1.0, 9.5, 10))];
+        assert!((spent(&now, &mut later, 60)[1].1 - 0.5).abs() < 1e-9);
+        // Seen for the first time, though it is old.
+        let mut now: Pairs<Spent> = vec![((20, 10), one(100.0, 100.0, 1))];
+        assert!(spent(&[], &mut now, 50)[0].1 == 0.0);
+    }
+
+    fn a_mac(cpu: f64, pressure: u32) -> Mac {
+        Mac { cores: 10, cpu, memory: 40 * GB, pressure, short_memory: pressure >= 2, short_cpu: cpu >= 9.0, ..Mac::default() }
+    }
+
+    #[test]
+    fn a_session_is_heavy_only_for_long_and_while_the_mac_is_short() {
+        let run = |judge: &mut Judge, seconds: usize, cpu: f64, memory: u64, mac: &Mac| {
+            let mut last = None;
+            for _ in 0..seconds / 5 { last = judge.step(5.0, cpu, memory, mac); }
+            last
+        };
+        let (full, spare) = (a_mac(9.8, 1), a_mac(6.0, 1));
+        let mut judge = Judge::default();
+        // A build of less than a minute, and one that has room.
+        assert_eq!(run(&mut judge, 55, 8.0, GB, &full), None);
+        assert_eq!(run(&mut judge, 600, 6.0, GB, &spare), None);
+        assert_eq!(run(&mut judge, 60, 8.0, GB, &full), Some(Heavy::Cpu));
+        // A little under the line, and a short pause, change nothing; the end does.
+        assert_eq!(run(&mut judge, 300, 2.0, GB, &a_mac(8.0, 1)), Some(Heavy::Cpu));
+        assert_eq!(run(&mut judge, 20, 0.0, GB, &spare), Some(Heavy::Cpu));
+        assert_eq!(run(&mut judge, 30, 0.0, GB, &spare), None);
+        assert_eq!(run(&mut judge, 55, 2.0, GB, &full), None);
+        // Full because of others.
+        assert_eq!(run(&mut Judge::default(), 600, 1.0, GB, &full), None);
+        // Much memory is no trouble while there is enough.
+        assert_eq!(run(&mut Judge::default(), 600, 0.0, 20 * GB, &spare), None);
+        assert_eq!(run(&mut Judge::default(), 60, 0.0, 6 * GB, &a_mac(1.0, 2)), Some(Heavy::Memory));
+        // An hour of sleep is no hour of work.
+        assert_eq!(Judge::default().step(3600.0, 9.0, GB, &full), None);
+    }
+
+    #[test]
+    fn the_one_that_is_slowed_by_itself_is_the_one_whose_commands_take_the_most() {
+        let one = |id: &str, heavy: Option<Heavy>, cpu: f64| Use { id: id.to_owned(), heavy, commands: 1, commands_cpu: cpu, ..Use::default() };
+        let mut report = Report { mac: a_mac(10.0, 1), ..Report::default() };
+        report.sessions = vec![one("1", None, 5.0), one("2", Some(Heavy::Cpu), 3.0), one("3", Some(Heavy::Cpu), 4.0)];
+        assert_eq!(heaviest(&report).as_deref(), Some("3"));
+        report.sessions[2].slowed = true;
+        assert_eq!(heaviest(&report).as_deref(), Some("2"));
+        // It is the agent itself.
+        report.sessions[1].commands_cpu = 0.1;
+        assert_eq!(heaviest(&report), None);
+    }
+
+    #[test]
+    fn what_is_held_comes_back_from_the_file() {
+        let mut book = Book::default();
+        let at = book.enter(small(&party("3")), How::Paused, false);
+        book.holds[at].procs = vec![(4242, 1_790_000_000_123_456)];
+        book.enter(small(&party("4")), How::Slow, true);
+        assert!(Book::from_text(&book.to_text()) == Some(book.clone()));
+        assert!(Book::from_text("else person 1:3").is_none() && Book::from_text("paused person 1:3 42").is_none());
+        let _held = hold("lock").unwrap();
+        book.save(HELD).unwrap();
+        assert!(Book::load(HELD).unwrap() == book);
+        Book::default().save(HELD).unwrap();
+        assert!(Book::load(HELD).unwrap() == Book::default());
+    }
+
+    #[test]
+    fn a_report_is_json_whatever_a_program_is_called() {
+        let top = vec![Top { name: "a\"b\\".to_owned(), count: 2, ..Top::default() }, Top::default()];
+        let one = Use { id: "1".to_owned(), top, paused: 3, ..Use::default() };
+        let report = Report { mac: a_mac(1.0, 1), sessions: vec![one, Use::default()], ..Report::default() };
+        let it = tarae::json::parse(&as_json(&report)).unwrap();
+        let sessions = it.get("sessions").and_then(Value::as_array).unwrap();
+        assert!(sessions.len() == 2 && sessions[0].get("paused").and_then(Value::as_u64) == Some(3));
+        let top = sessions[0].get("top").and_then(Value::as_array).unwrap();
+        assert_eq!(top[0].get("name").and_then(Value::as_str), Some("a\"b\\"));
+    }
+
+    #[test]
+    fn a_sleep_of_the_mac_is_not_measured() {
+        assert!(began(100_000, 5.0, 94_998) == 94_998 && began(100_000, 5.0, 95_003) == 95_003);
+        // An hour in between, the first look, and a clock that was set back.
+        assert!(began(4_000_000, 5.0, 395_000) == 3_995_000 && began(100_000, 5.0, 0) == 95_000 && began(100_000, 0.2, 100_400) == 99_800);
+    }
+
+    #[test]
+    fn the_busiest_of_the_others_has_a_name_and_no_folder() {
+        let all = "    1   0.5 /sbin/launchd\n  311 612.0 /usr/libexec/a folder/mds stores\n  400 900.0 /opt/mine\n  401  x /bin/no\n 77\n";
+        assert_eq!(busiest(all, |pid| pid == 400, 2.0), "mds stores");
+        assert_eq!(busiest(all, |pid| pid == 400, 7.0), "");
+        // The system's own lets us see what belongs to others.
+        assert!(processes().lines().any(|it| it.trim_start().starts_with("1 ") && it.ends_with("launchd")));
+        let mut one = proc(5, 1, 5, 1, "2.0.76");
+        one.agent = true;
+        let (mut dirty, clean) = (proc(5, 1, 5, 1, "make"), proc(6, 1, 6, 1, "make"));
+        dirty.name[9] = b'x';
+        assert!(label(&dirty) == label(&clean));
+        assert!(as_name(&label(&one)) == "claude" && as_name(&proc(5, 1, 5, 1, "2.0.76").name) == "2.0.76");
+    }
+
+    #[test]
+    fn a_process_with_another_start_gets_no_signal() {
+        let me = read(std::process::id() as i32).unwrap();
+        assert!(check(me.key).is_none());
+        let above = read(me.parent).unwrap();
+        assert!(check(above.key).is_some());
+        assert!(!signal((above.key.0, above.key.1 + 1), 0) && !signal((1, 0), 0));
+        assert!(signal(above.key, 0));
+    }
+
+    #[test]
+    fn the_mac_says_something_sensible() {
+        let (first, ticks) = mac(None);
+        std::thread::sleep(Duration::from_millis(300));
+        let (it, _) = mac(Some((ticks, 0.3)));
+        assert!(first.cpu == 0.0 && it.cpu >= 0.0 && it.cpu <= f64::from(it.cores) && it.cores > 0);
+        assert!(it.memory >= 4 * GB && it.memory_used > GB && it.memory_used < it.memory && matches!(it.pressure, 1 | 2 | 4));
+        assert!(it.disk > GB && it.disk_free > 0 && it.disk_free < it.disk);
+        let of = |all: u64, free: u64| is_short_of_disk(all * 1_000_000_000, free * 1_000_000_000);
+        assert!(of(995, 57) && !of(995, 120) && of(150, 19) && !of(150, 21) && !of(0, 0));
+        let used = used(std::process::id() as i32).unwrap();
+        assert!(used.exact && used.memory > 100_000 && used.memory < GB && used.own < 60.0);
+    }
+}

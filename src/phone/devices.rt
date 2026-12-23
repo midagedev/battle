@@ -1,0 +1,1047 @@
+//! The phones that may come in. Only a hash of each one's token is kept.
+//!
+//! The app makes codes, says yes and revokes; `battle phone`, a process of its own, answers the phones. The two meet in
+//! one file, `phone/state` in `$BATTLE_HOME` or in the person's Application Support, that is replaced whole and under a
+//! lock. It is read anew for every question, so a revoked phone is out with the next one. A file that is damaged, or that
+//! anyone else could have written or read, lets nobody in until [`revoke_all`].
+//!
+//! A phone's browser and the app on its home screen share no storage, so each has a token of its own, and an id for its streams and
+//! notices. Here they are one device: one row, and out together. The app gets its token for a secret that the browser was handed.
+
+use crate::phone::guard;
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
+use std::io::{ErrorKind, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Device {
+    pub id: String,
+    pub name: String,
+    /// The person at Tailscale that it was paired as.
+    pub login: String,
+    /// Seconds since 1970.
+    pub seen: u64,
+}
+
+/// How long a code can be typed, and how many wrong ones end it.
+const OFFER: u64 = 5 * 60;
+const TRIES: u32 = 5;
+/// How long a phone waits for a yes, and how many may at once. Each holds a connection.
+const WAIT: u64 = 2 * 60;
+const WAITING: usize = 3;
+/// A phone that wasn't used for this long is out.
+const UNUSED: u64 = 30 * 24 * 60 * 60;
+const HOUR: u64 = 60 * 60;
+const DEVICES: usize = 32;
+const LARGEST: u64 = 64 * 1024;
+/// How long a browser's secret can be taken to the home screen.
+const HANDOVER: u64 = 10 * 60;
+
+/// Without those that are taken for one another: 0 and O, 1, I and L, U and V.
+const LETTERS: &[u8] = b"23456789ABCDEFGHJKMNPQRSTVWXYZ";
+const CODE: usize = 8;
+
+const FIRST: &str = "battle-phone 1";
+const LAST: &str = "end";
+/// In place of the hash of a browser that has left.
+const GONE: &str = "-";
+
+/// All that a phone hears, whatever was wrong. The reason is in the log.
+const REFUSED: &str = "not paired";
+
+/// A code to type at the phone: for a few minutes, and for one use. It replaces the one before.
+pub fn offer() -> Result<String, String> { Store::open()?.offer(now()) }
+
+/// Takes the code back, as when its window closes.
+pub fn withdraw() -> Result<(), String> {
+    Store::open()?.change(now(), |state| { state.offer = None; Ok(()) })
+}
+
+/// Takes a code and asks for this device. The token is only given once a person has said yes at the Mac, so this can take
+/// two minutes. The error is the same whatever was wrong.
+pub fn pair(code: &str, name: &str, login: &str) -> Result<String, String> {
+    let answer = Store::open().and_then(|store| {
+        let id = store.ask(code, name, login, now())?;
+        loop {
+            if let Some(token) = store.collect(&id, now())? { return Ok(token); }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    });
+    answer.map_err(|why| { guard::note(&format!("pairing: {why}")); REFUSED.to_owned() })
+}
+
+/// Those that wait for a yes at the Mac. `seen` is when they asked, and the id stays the same once they are in.
+pub fn waiting() -> Vec<Device> {
+    let state = Store::open().and_then(|store| store.read(now()));
+    state.map(|state| state.asked.into_iter().filter(|a| !a.yes).map(|a| a.device).collect()).unwrap_or_default()
+}
+
+pub fn allow(id: &str, yes: bool) -> Result<(), String> { Store::open()?.allow(id, yes, now()) }
+
+/// What a browser gets that asks for something to take to the home screen.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub enum Handed {
+    /// Good for one use, within [`HANDOVER_LIVES`] seconds. It replaces the one before.
+    Secret(String),
+    /// Its app on the home screen is in already.
+    Already,
+    /// It was let in by a secret itself, or isn't known any more.
+    Never,
+}
+pub const HANDOVER_LIVES: u64 = HANDOVER;
+
+/// `again`: also when an app on the home screen is in, which is out once another takes its place.
+pub fn hand(device: &Device, again: bool) -> Result<Handed, String> { Store::open()?.hand(&device.id, again, now()) }
+
+/// The token of the app on the home screen, for the secret of its browser. `None`, whatever was wrong with that.
+pub fn take(secret: &str, login: &str) -> Result<Option<String>, String> { Store::open()?.take(secret, login, now()) }
+
+/// Whose token it is. Its id and `seen` are those of the token: the app on a home screen has its own. Doesn't count as a use: see [`saw`].
+pub fn by_token(token: &str) -> Option<Device> { Store::open().ok()?.by_token(token, now()) }
+
+/// The device was used. Written down once an hour at most.
+pub fn saw(device: &Device) {
+    if let Ok(store) = Store::open() { store.saw(device, now()); }
+}
+
+/// One for each phone, as the person thinks of them.
+pub fn all() -> Vec<Device> {
+    let state = Store::open().and_then(|store| store.read(now()));
+    state.map(|state| state.devices.iter().map(Paired::whole).collect()).unwrap_or_default()
+}
+
+/// The ids of all that may come in: browsers, and apps on home screens.
+pub fn live() -> Vec<String> {
+    let state = Store::open().and_then(|store| store.read(now()));
+    state.map(|state| state.live()).unwrap_or_default()
+}
+
+/// Whether it may still come in. An open stream asks this at least once a second, and ends when it is not so.
+pub fn is_live(id: &str) -> bool { live().iter().any(|it| it == id) }
+
+/// Why nobody can come in, if the file can't be trusted. [`revoke_all`] starts it anew.
+pub fn trouble() -> Option<String> { Store::open().and_then(|store| store.read(now())).err() }
+
+/// Its token is worth nothing from here on.
+pub fn revoke(id: &str) -> Result<(), String> { Store::open()?.revoke(id, now()) }
+
+/// Only this browser, or only this app on a home screen.
+pub fn leave(id: &str) -> Result<(), String> { Store::open()?.leave(id, now()) }
+
+/// Every device, those that wait, and the code. Works on a damaged file too.
+pub fn revoke_all() -> Result<(), String> { Store::open()?.revoke_all() }
+
+fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
+
+/// Whether `limit` seconds have passed. A clock that was set back ends it too: a code must not live longer for that.
+fn over(since: u64, limit: u64, now: u64) -> bool { now < since || now - since >= limit }
+
+#[derive(Clone, PartialEq, Eq, Drop)]
+struct Offer { hash: String, made: u64, wrong: u32 }
+
+#[derive(Clone, PartialEq, Eq, Drop)]
+struct Asked { yes: bool, device: Device }
+
+#[derive(Clone, PartialEq, Eq, Drop)]
+struct Paired {
+    /// `None` once the browser has left and the app on the home screen has stayed.
+    hash: Option<String>,
+    device: Device,
+    home: Option<Home>,
+    handover: Option<Handover>,
+}
+
+/// The app on its home screen.
+#[derive(Clone, PartialEq, Eq, Drop)]
+struct Home { hash: String, id: String, seen: u64 }
+
+#[derive(Clone, PartialEq, Eq, Drop)]
+struct Handover { hash: String, made: u64 }
+
+impl Paired {
+    fn whole(&self) -> Device {
+        let seen = self.home.as_ref().map_or(0, |home| home.seen).max(self.device.seen);
+        Device { seen, ..self.device.clone() }
+    }
+    fn is_any(&self) -> bool { self.hash.is_some() || self.home.is_some() }
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Drop)]
+struct State { offer: Option<Offer>, asked: Vec<Asked>, devices: Vec<Paired> }
+
+impl State {
+    fn write(&self) -> String {
+        let mut text = format!("{FIRST}\n");
+        if let Some(o) = &self.offer { text.push_str(&format!("offer\t{}\t{}\t{}\n", o.hash, o.made, o.wrong)); }
+        for a in &self.asked {
+            let d = &a.device;
+            let yes = if a.yes { "yes" } else { "no" };
+            text.push_str(&format!("asked\t{yes}\t{}\t{}\t{}\t{}\n", d.id, d.seen, d.login, d.name));
+        }
+        for p in &self.devices {
+            let d = &p.device;
+            text.push_str(&format!("device\t{}\t{}\t{}\t{}\t{}\n", p.hash.as_deref().unwrap_or(GONE), d.id, d.seen, d.login, d.name));
+            // Both belong to the device above. Older versions know neither, and nothing else has changed since them.
+            if let Some(h) = &p.home { text.push_str(&format!("home\t{}\t{}\t{}\n", h.hash, h.id, h.seen)); }
+            if let Some(h) = &p.handover { text.push_str(&format!("handover\t{}\t{}\n", h.hash, h.made)); }
+        }
+        text.push_str(LAST);
+        text.push('\n');
+        text
+    }
+
+    /// `None` for anything that [`State::write`] wouldn't have written.
+    fn parse(text: &str) -> Option<State> {
+        let mut state = State::default();
+        let mut lines = text.strip_suffix('\n')?.split('\n');
+        if lines.next() != Some(FIRST) { return None; }
+        loop {
+            let line = lines.next()?;
+            if line == LAST { break; }
+            let parts: Vec<&str> = line.split('\t').collect();
+            match parts.as_slice() {
+                ["offer", hash, made, wrong] if state.offer.is_none() => {
+                    state.offer = Some(Offer { hash: hash_of(hash)?, made: made.parse().ok()?, wrong: wrong.parse().ok()? });
+                }
+                ["asked", yes, id, seen, login, name] => {
+                    let yes = match *yes { "yes" => true, "no" => false, _ => return None };
+                    state.asked.push(Asked { yes, device: device_of(id, seen, login, name)? });
+                }
+                ["device", hash, id, seen, login, name] => {
+                    let hash = if *hash == GONE { None } else { Some(hash_of(hash)?) };
+                    state.devices.push(Paired { hash, device: device_of(id, seen, login, name)?, home: None, handover: None });
+                }
+                ["home", hash, id, seen] if is_hex(id, 16) => {
+                    let home = Home { hash: hash_of(hash)?, id: (*id).to_owned(), seen: seen.parse().ok()? };
+                    if state.devices.last_mut()?.home.replace(home).is_some() { return None; }
+                }
+                ["handover", hash, made] => {
+                    let handover = Handover { hash: hash_of(hash)?, made: made.parse().ok()? };
+                    if state.devices.last_mut()?.handover.replace(handover).is_some() { return None; }
+                }
+                _ => return None,
+            }
+        }
+        // Nothing after the end, and nothing that reads as something else than it is written.
+        if lines.next().is_some() || state.write() != text { return None; }
+        Some(state)
+    }
+
+    fn prune(&mut self, now: u64) {
+        if self.offer.as_ref().is_some_and(|o| o.wrong >= TRIES || over(o.made, OFFER, now)) { self.offer = None; }
+        self.asked.retain(|a| !over(a.device.seen, WAIT, now));
+        for p in &mut self.devices {
+            if now.saturating_sub(p.device.seen) >= UNUSED { p.hash = None; }
+            if p.home.as_ref().is_some_and(|h| now.saturating_sub(h.seen) >= UNUSED) { p.home = None; }
+            if p.hash.is_none() || p.handover.as_ref().is_some_and(|h| over(h.made, HANDOVER, now)) { p.handover = None; }
+        }
+        self.devices.retain(Paired::is_any);
+    }
+
+    fn live(&self) -> Vec<String> {
+        let mut ids = Vec::new();
+        for p in &self.devices {
+            if p.hash.is_some() { ids.push(p.device.id.clone()); }
+            if let Some(home) = &p.home { ids.push(home.id.clone()); }
+        }
+        ids
+    }
+}
+
+fn is_hex(text: &str, length: usize) -> bool {
+    text.len() == length && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn hash_of(text: &str) -> Option<String> { if is_hex(text, 64) { Some(text.to_owned()) } else { None } }
+
+fn device_of(id: &str, seen: &str, login: &str, name: &str) -> Option<Device> {
+    if !is_hex(id, 16) || !guard::is_login(login) || clean(name) != name { return None; }
+    Some(Device { id: id.to_owned(), name: name.to_owned(), login: login.to_owned(), seen: seen.parse().ok()? })
+}
+
+/// A name as a phone gave it, fit to show and to keep: one short line, without what is invisible or turns text around.
+fn clean(name: &str) -> String {
+    let kept = |c: &char| {
+        !c.is_control()
+            && !matches!(*c as u32, 0xad | 0x61c | 0x180e | 0x200b..=0x200f | 0x2028..=0x202e | 0x2060..=0x206f | 0xfeff
+                | 0xfff9..=0xfffb | 0xe0000..=0xe007f)
+    };
+    let short: String = name.trim().chars().filter(kept).take(40).collect();
+    let short = short.trim();
+    if short.is_empty() { "phone".to_owned() } else { short.to_owned() }
+}
+
+unsafe extern "C" {
+    fn getentropy(bytes: *mut u8, count: usize) -> i32;
+    fn CC_SHA256(bytes: *const u8, count: u32, hash: *mut u8) -> *mut u8;
+    fn flock(file: i32, how: i32) -> i32;
+    fn geteuid() -> u32;
+}
+const LOCK_EX: i32 = 2;
+const LOCK_NB: i32 = 4;
+
+pub(super) fn random<const N: usize>() -> Result<[u8; N], String> {
+    let mut bytes = [0u8; N];
+    // SAFETY: that many bytes are ours. N is at most 256 wherever this is used.
+    if unsafe { getentropy(bytes.as_mut_ptr(), N) } != 0 { return Err("no random bytes".to_owned()); }
+    Ok(bytes)
+}
+
+pub(super) fn hex(bytes: &[u8]) -> String {
+    let digit = |n: u8| (if n < 10 { b'0' + n } else { b'a' + n - 10 }) as char;
+    let mut text = String::new();
+    for b in bytes {
+        text.push(digit(b >> 4));
+        text.push(digit(b & 15));
+    }
+    text
+}
+
+fn sha256(text: &str) -> String {
+    let mut hash = [0u8; 32];
+    // SAFETY: reads that many bytes, and writes 32.
+    unsafe { CC_SHA256(text.as_ptr(), text.len() as u32, hash.as_mut_ptr()); }
+    hex(&hash)
+}
+
+/// Takes the same time wherever the two differ.
+fn same(a: &str, b: &str) -> bool {
+    if a.len() != b.len() { return false; }
+    let mut differs = 0u8;
+    for (x, y) in a.bytes().zip(b.bytes()) { differs = std::hint::black_box(differs | (x ^ y)); }
+    differs == 0
+}
+
+fn new_code() -> Result<String, String> {
+    let mut code = String::new();
+    while code.len() < CODE {
+        for b in random::<16>()? {
+            // The bytes above the last whole round would make some letters likelier.
+            let at = b as usize;
+            if at < 256 / LETTERS.len() * LETTERS.len() && code.len() < CODE {
+                code.push(LETTERS[at % LETTERS.len()] as char);
+            }
+        }
+    }
+    Ok(code)
+}
+
+/// As a person may type it: in small letters, or with a space or a line between.
+fn typed(code: &str) -> Option<String> {
+    if code.len() > 64 { return None; }
+    let code: String = code.chars().filter(|c| !matches!(*c, ' ' | '-')).map(|c| c.to_ascii_uppercase()).collect();
+    if code.len() == CODE && code.bytes().all(|b| LETTERS.contains(&b)) { Some(code) } else { None }
+}
+
+/// The folder that both processes use.
+#[derive(Drop)]
+pub(crate) struct Store { dir: PathBuf }
+
+impl Store {
+    pub(crate) fn at(dir: PathBuf) -> Store { Store { dir } }
+
+    fn open() -> Result<Store, String> {
+        let set = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
+        let base = match set("BATTLE_HOME") {
+            Some(base) => base,
+            None => set("HOME").ok_or("HOME is not set")?.join("Library/Application Support/battle"),
+        };
+        // Else the two processes, each in a folder of its own, would mean different ones.
+        if !base.is_absolute() { return Err("BATTLE_HOME is not a whole path".to_owned()); }
+        Ok(Store::at(base.join("phone")))
+    }
+
+    /// Whether only this user can get at the folder. `false` if there is none yet.
+    fn is_there(&self) -> Result<bool, String> {
+        match fs::symlink_metadata(&self.dir) {
+            Ok(it) if it.is_dir() && is_ours(&it) => Ok(true),
+            Ok(_) => Err("the folder is open to others".to_owned()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(format!("the folder: {e}")),
+        }
+    }
+
+    fn read(&self, now: u64) -> Result<State, String> {
+        if !self.is_there()? { return Ok(State::default()); }
+        let path = self.dir.join("state");
+        // Before it is opened: a link or a pipe isn't followed or waited for. Nobody else can swap it in our folder.
+        match fs::symlink_metadata(&path) {
+            Ok(it) if it.is_file() && is_ours(&it) && it.len() <= LARGEST => {}
+            Ok(_) => return Err("the file is open to others, or not a file of ours".to_owned()),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(State::default()),
+            Err(e) => return Err(format!("the file: {e}")),
+        }
+        let mut text = String::new();
+        let mut file = File::open(&path).map_err(|e| format!("the file: {e}"))?;
+        file.read_to_string(&mut text).map_err(|e| format!("the file: {e}"))?;
+        let mut state = State::parse(&text).ok_or("the file is damaged")?;
+        state.prune(now);
+        Ok(state)
+    }
+
+    /// Held until the file is dropped.
+    fn lock(&self) -> Result<File, String> {
+        if !self.is_there()? {
+            match DirBuilder::new().recursive(true).mode(0o700).create(&self.dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("the folder: {e}")),
+            }
+            if !self.is_there()? { return Err("the folder can't be made".to_owned()); }
+        }
+        let file = OpenOptions::new().write(true).create(true).mode(0o600).open(self.dir.join("lock"))
+            .map_err(|e| format!("the lock: {e}"))?;
+        // Not for ever: the other process may have been stopped while it had it.
+        for _ in 0..200 {
+            // SAFETY: a descriptor that is open here.
+            if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0 { return Ok(file); }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Err("the lock is held".to_owned())
+    }
+
+    /// The whole file at once, on the disk before it counts: a revoked phone must not be back after a power cut.
+    fn save(&self, state: &State) -> Result<(), String> {
+        let new = self.dir.join("state.new");
+        let _ = fs::remove_file(&new);
+        let write = || {
+            let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new)?;
+            file.write_all(state.write().as_bytes())?;
+            file.sync_all()?;
+            fs::rename(&new, self.dir.join("state"))
+        };
+        write().map_err(|e| format!("the file: {e}"))
+    }
+
+    /// Reads, changes and writes under the lock. Written even when `f` refuses, as a wrong code has to be counted.
+    fn change<R: Drop>(&self, now: u64, f: impl FnOnce(&mut State) -> Result<R, String> + Drop) -> Result<R, String> {
+        let _held = self.lock()?;
+        let before = self.read(now)?;
+        let mut state = before.clone();
+        let answer = f(&mut state);
+        if state != before { self.save(&state)?; }
+        answer
+    }
+
+    fn offer(&self, now: u64) -> Result<String, String> {
+        let code = new_code()?;
+        let hash = sha256(&code);
+        self.change(now, |state| { state.offer = Some(Offer { hash, made: now, wrong: 0 }); Ok(()) })?;
+        Ok(code)
+    }
+
+    /// Uses the code up and puts the device among those that wait. Gives its id.
+    fn ask(&self, code: &str, name: &str, login: &str, now: u64) -> Result<String, String> {
+        if !guard::is_login(login) { return Err("no login".to_owned()); }
+        let hash = typed(code).map(|code| sha256(&code)).unwrap_or_default();
+        let id = hex(&random::<8>()?);
+        let device = Device { id: id.clone(), name: clean(name), login: login.to_owned(), seen: now };
+        self.change(now, |state| {
+            let Some(offer) = &mut state.offer else { return Err("no code is out".to_owned()) };
+            if !same(&offer.hash, &hash) {
+                offer.wrong += 1;
+                if offer.wrong >= TRIES { state.offer = None; }
+                return Err("a wrong code".to_owned());
+            }
+            if state.asked.len() >= WAITING { return Err("too many wait".to_owned()); }
+            if state.devices.len() >= DEVICES { return Err("too many devices".to_owned()); }
+            state.offer = None;
+            state.asked.push(Asked { yes: false, device });
+            Ok(())
+        })?;
+        Ok(id)
+    }
+
+    /// The token, once there was a yes. It is made here, for the one that takes it away, and never written down.
+    fn collect(&self, id: &str, now: u64) -> Result<Option<String>, String> {
+        let find = |state: &State| state.asked.iter().find(|a| a.device.id == id).map(|a| a.yes);
+        match find(&self.read(now)?) {
+            None => return Err("a no, or no answer in time".to_owned()),
+            Some(false) => return Ok(None),
+            Some(true) => {}
+        }
+        let token = hex(&random::<32>()?);
+        let hash = sha256(&token);
+        self.change(now, |state| {
+            // It may have been revoked or taken since.
+            let at = state.asked.iter().position(|a| a.yes && a.device.id == id).ok_or("gone")?;
+            let mut device = state.asked.remove(at).device;
+            device.seen = now;
+            state.devices.push(Paired { hash: Some(hash), device, home: None, handover: None });
+            Ok(())
+        })?;
+        Ok(Some(token))
+    }
+
+    fn allow(&self, id: &str, yes: bool, now: u64) -> Result<(), String> {
+        self.change(now, |state| {
+            let at = state.asked.iter().position(|a| a.device.id == id).ok_or("it no longer waits")?;
+            if yes { state.asked[at].yes = true; } else { state.asked.remove(at); }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn by_token(&self, token: &str, now: u64) -> Option<Device> {
+        if !is_hex(token, 64) { return None; }
+        let hash = sha256(token);
+        let mut found = None;
+        // To the end, whichever it is.
+        for paired in self.read(now).ok()?.devices {
+            if let Some(home) = &paired.home {
+                if same(&home.hash, &hash) { found = Some(Device { id: home.id.clone(), seen: home.seen, ..paired.device.clone() }); }
+            }
+            if paired.hash.as_ref().is_some_and(|its| same(its, &hash)) { found = Some(paired.device); }
+        }
+        found
+    }
+
+    fn hand(&self, id: &str, again: bool, now: u64) -> Result<Handed, String> {
+        let secret = hex(&random::<32>()?);
+        let hash = sha256(&secret);
+        self.change(now, |state| {
+            // An app on a home screen has another id than its device, so it is never found here.
+            let Some(paired) = state.devices.iter_mut().find(|p| p.device.id == id && p.hash.is_some()) else { return Ok(Handed::Never) };
+            if paired.home.is_some() && !again { return Ok(Handed::Already); }
+            paired.handover = Some(Handover { hash, made: now });
+            Ok(Handed::Secret(secret))
+        })
+    }
+
+    /// Uses the secret up. One that was shown by another person than the device's is left as it is.
+    fn take(&self, secret: &str, login: &str, now: u64) -> Result<Option<String>, String> {
+        if !is_hex(secret, 64) { return Ok(None); }
+        let (asked, token, id) = (sha256(secret), hex(&random::<32>()?), hex(&random::<8>()?));
+        let hash = sha256(&token);
+        self.change(now, |state| {
+            let mut found = None;
+            // To the end, whichever it is.
+            for (at, paired) in state.devices.iter().enumerate() {
+                if paired.handover.as_ref().is_some_and(|it| same(&it.hash, &asked)) { found = Some(at); }
+            }
+            let Some(at) = found.filter(|at| state.devices[*at].device.login == login) else { return Ok(None) };
+            let paired = &mut state.devices[at];
+            paired.handover = None;
+            paired.home = Some(Home { hash, id, seen: now });
+            Ok(Some(token))
+        })
+    }
+
+    pub(crate) fn saw(&self, device: &Device, now: u64) {
+        if !over(device.seen, HOUR, now) { return; }
+        // If it can't be written the phone is out earlier, which is the safe side.
+        let _ = self.change(now, |state| {
+            for p in &mut state.devices {
+                if p.device.id == device.id { p.device.seen = now; }
+                if let Some(home) = p.home.as_mut().filter(|home| home.id == device.id) { home.seen = now; }
+            }
+            Ok(())
+        });
+    }
+
+    fn revoke(&self, id: &str, now: u64) -> Result<(), String> {
+        self.change(now, |state| {
+            let before = state.devices.len() + state.asked.len();
+            state.devices.retain(|p| p.device.id != id);
+            // One that had its yes but not yet its token.
+            state.asked.retain(|a| a.device.id != id);
+            if state.devices.len() + state.asked.len() == before { Err("no such device".to_owned()) } else { Ok(()) }
+        })
+    }
+
+    fn leave(&self, id: &str, now: u64) -> Result<(), String> {
+        self.change(now, |state| {
+            if !state.live().iter().any(|it| it == id) { return Err("no such device".to_owned()); }
+            for p in &mut state.devices {
+                if p.device.id == id { p.hash = None; p.handover = None; }
+                if p.home.as_ref().is_some_and(|home| home.id == id) { p.home = None; }
+            }
+            state.devices.retain(Paired::is_any);
+            Ok(())
+        })
+    }
+
+    fn revoke_all(&self) -> Result<(), String> {
+        // Whatever others may have put there is thrown away below, so it is enough to shut them out. Not through a link.
+        if fs::symlink_metadata(&self.dir).is_ok_and(|it| it.is_dir()) {
+            fs::set_permissions(&self.dir, Permissions::from_mode(0o700)).map_err(|e| format!("the folder: {e}"))?;
+        }
+        let _held = self.lock()?;
+        self.save(&State::default())
+    }
+}
+
+/// Of this user, and closed to all others.
+fn is_ours(it: &fs::Metadata) -> bool {
+    // SAFETY: only asks.
+    it.uid() == unsafe { geteuid() } && it.mode() & 0o077 == 0
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    const ME: &str = "user@example.com";
+    const T: u64 = 1_800_000_000;
+
+    /// A folder of its own under the system's temporary one, gone at the end.
+    pub(crate) struct Temp { pub(crate) base: PathBuf }
+    impl Temp {
+        pub(crate) fn new() -> Temp { Temp { base: std::env::temp_dir().join(format!("battle-{}", hex(&random::<8>().unwrap()))) } }
+        pub(crate) fn store(&self) -> Store { Store::at(self.base.join("phone")) }
+    }
+    impl Drop for Temp { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.base); } }
+
+    /// Pairs one from start to end.
+    pub(crate) fn paired(store: &Store, login: &str, now: u64) -> (String, String) {
+        let code = store.offer(now).unwrap();
+        let id = store.ask(&code, "iPhone", login, now).unwrap();
+        store.allow(&id, true, now).unwrap();
+        (id.clone(), store.collect(&id, now).unwrap().unwrap())
+    }
+
+    #[test]
+    fn sha256_of_what_is_known() {
+        assert_eq!(sha256(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(sha256("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(sha256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+    }
+
+    #[test]
+    fn a_code_is_eight_plain_letters_and_never_the_same() {
+        let codes: Vec<String> = (0..200).map(|_| new_code().unwrap()).collect();
+        for (at, code) in codes.iter().enumerate() {
+            assert!(code.len() == 8 && code.bytes().all(|b| LETTERS.contains(&b)));
+            assert!(!code.contains(['0', 'O', '1', 'I', 'L', 'U']));
+            assert!(!codes[..at].contains(code));
+        }
+        assert_eq!(typed("abcd-2345"), Some("ABCD2345".to_owned()));
+        assert_eq!(typed("ABCD234"), None);
+        assert_eq!(typed("ABCD234O"), None);
+    }
+
+    #[test]
+    fn a_token_only_after_a_yes() {
+        let temp = Temp::new();
+        let store = temp.store();
+        let code = store.offer(T).unwrap();
+        let id = store.ask(&code, "iPhone", ME, T).unwrap();
+        assert_eq!(store.collect(&id, T + 1).unwrap(), None);
+        assert!(store.read(T).unwrap().devices.is_empty());
+        store.allow(&id, true, T + 2).unwrap();
+        let token = store.collect(&id, T + 3).unwrap().unwrap();
+        assert_eq!(token.len(), 64);
+        let device = store.by_token(&token, T + 4).unwrap();
+        assert_eq!((device.id.as_str(), device.login.as_str(), device.name.as_str()), (id.as_str(), ME, "iPhone"));
+        // Given once.
+        assert!(store.collect(&id, T + 4).is_err());
+        assert_eq!(store.by_token(&"0".repeat(64), T + 4), None);
+        assert_eq!(store.by_token("", T + 4), None);
+        assert_eq!(store.by_token(&token.to_uppercase(), T + 4), None);
+    }
+
+    #[test]
+    fn neither_the_code_nor_the_token_is_written() {
+        let temp = Temp::new();
+        let store = temp.store();
+        let text = || fs::read_to_string(temp.base.join("phone/state")).unwrap();
+        let code = store.offer(T).unwrap();
+        assert!(!text().contains(&code));
+        let id = store.ask(&code, "iPhone", ME, T).unwrap();
+        store.allow(&id, true, T).unwrap();
+        let token = store.collect(&id, T).unwrap().unwrap();
+        assert!(!text().contains(&token) && text().contains(&sha256(&token)));
+        // The hash that is written opens nothing.
+        assert_eq!(store.by_token(&sha256(&token), T), None);
+    }
+
+    #[test]
+    fn a_no_gives_nothing() {
+        let temp = Temp::new();
+        let store = temp.store();
+        let code = store.offer(T).unwrap();
+        let id = store.ask(&code, "iPhone", ME, T).unwrap();
+        store.allow(&id, false, T).unwrap();
+        assert!(store.collect(&id, T).is_err());
+        assert!(store.allow(&id, true, T).is_err());
+        assert!(store.read(T).unwrap().devices.is_empty());
+    }
+
+    #[test]
+    fn a_code_works_once() {
+        let temp = Temp::new();
+        let store = temp.store();
+        let code = store.offer(T).unwrap();
+        assert!(store.ask(&code, "one", ME, T).is_ok());
+        assert!(store.ask(&code, "two", ME, T).is_err());
+        assert_eq!(store.read(T).unwrap().asked.len(), 1);
+    }
+
+    #[test]
+    fn of_many_at_once_with_one_code_one_gets_to_wait() {
+        let temp = Temp::new();
+        let code = temp.store().offer(T).unwrap();
+        let threads: Vec<_> = (0..8).map(|_| {
+            let (store, code) = (temp.store(), code.clone());
+            std::thread::spawn(move || store.ask(&code, "x", ME, T).is_ok())
+        }).collect();
+        let mut good = 0;
+        for it in threads { if it.join().unwrap() { good += 1; } }
+        assert_eq!(good, 1);
+        assert_eq!(temp.store().read(T).unwrap().asked.len(), 1);
+    }
+
+    #[test]
+    fn a_code_ends_after_five_minutes_and_when_the_clock_goes_back() {
+        let temp = Temp::new();
+        let store = temp.store();
+        let code = store.offer(T).unwrap();
+        assert!(store.ask(&code, "x", ME, T + OFFER).is_err());
+        let code = store.offer(T).unwrap();
+        assert!(store.ask(&code, "x", ME, T - 1).is_err());
+        let code = store.offer(T).unwrap();
+        assert!(store.ask(&code, "x", ME, T + OFFER - 1).is_ok());
+    }
+
+    #[test]
+    fn five_wrong_codes_end_it_and_four_do_not() {
+        let temp = Temp::new();
+        let store = temp.store();
+        let wrong = |code: &str| if code == "22222222" { "33333333" } else { "22222222" };
+        let code = store.offer(T).unwrap();
+        for _ in 0..4 { assert!(store.ask(wrong(&code), "x", ME, T).is_err()); }
+        assert!(store.ask(&code, "x", ME, T).is_ok());
+        let code = store.offer(T).unwrap();
+        // One that can't be a code counts too.
+        for it in [wrong(&code), "", "한글", wrong(&code), "ABC"] { assert!(store.ask(it, "x", ME, T).is_err()); }
+        assert!(store.ask(&code, "x", ME, T).is_err());
+    }
+
+    #[test]
+    fn wrong_codes_at_once_are_all_counted() {
+        let temp = Temp::new();
+        temp.store().offer(T).unwrap();
+        let threads: Vec<_> = (0..4).map(|_| {
+            let store = temp.store();
+            std::thread::spawn(move || store.ask("", "x", ME, T).err())
+        }).collect();
+        for it in threads { assert_eq!(it.join().unwrap().as_deref(), Some("a wrong code")); }
+        assert_eq!(temp.store().read(T).unwrap().offer.map(|o| o.wrong), Some(4));
+    }
+
+    #[test]
+    fn few_wait_and_not_for_long() {
+        let temp = Temp::new();
+        let store = temp.store();
+        let mut ids = Vec::new();
+        for _ in 0..WAITING {
+            let code = store.offer(T).unwrap();
+            ids.push(store.ask(&code, "x", ME, T).unwrap());
+        }
+        let code = store.offer(T).unwrap();
+        assert!(store.ask(&code, "x", ME, T).is_err());
+        // Too late for a yes, or to fetch the token after one; and there is room again.
+        store.allow(&ids[1], true, T).unwrap();
+        assert!(store.allow(&ids[0], true, T + WAIT).is_err());
+        assert!(store.collect(&ids[1], T + WAIT).is_err());
+        assert!(store.ask(&code, "x", ME, T + WAIT).is_ok());
+    }
+
+    #[test]
+    fn revoked_is_out_with_the_next_question() {
+        let temp = Temp::new();
+        let (store, app) = (temp.store(), temp.store());
+        let (id, token) = paired(&store, ME, T);
+        let (_, other) = paired(&store, ME, T);
+        let device = store.by_token(&token, T).unwrap();
+        app.revoke(&id, T).unwrap();
+        assert_eq!(store.by_token(&token, T), None);
+        assert!(store.by_token(&other, T).is_some());
+        // A request that was on its way doesn't bring it back.
+        store.saw(&device, T + 2 * HOUR);
+        assert_eq!(store.by_token(&token, T + 2 * HOUR), None);
+        assert!(app.revoke(&id, T).is_err());
+    }
+
+    #[test]
+    fn revoked_between_the_yes_and_the_token() {
+        let temp = Temp::new();
+        let store = temp.store();
+        let code = store.offer(T).unwrap();
+        let id = store.ask(&code, "x", ME, T).unwrap();
+        store.allow(&id, true, T).unwrap();
+        store.revoke(&id, T).unwrap();
+        assert!(store.collect(&id, T).is_err());
+        assert!(store.read(T).unwrap().devices.is_empty());
+    }
+
+    fn handed(store: &Store, id: &str, now: u64) -> String {
+        match store.hand(id, true, now).unwrap() { Handed::Secret(secret) => secret, other => panic!("{other:?}") }
+    }
+
+    #[test]
+    fn the_app_on_the_home_screen_takes_over_without_a_code() {
+        let temp = Temp::new();
+        let store = temp.store();
+        let (id, token) = paired(&store, ME, T);
+        let secret = handed(&store, &id, T);
+        assert_eq!(secret.len(), 64);
+        let text = || fs::read_to_string(temp.base.join("phone/state")).unwrap();
+        assert!(!text().contains(&secret) && text().contains(&sha256(&secret)));
+        // The secret is no token, and what is written opens nothing.
+        assert_eq!(store.by_token(&secret, T), None);
+        assert_eq!(store.take(&sha256(&secret), ME, T), Ok(None));
+        let home = store.take(&secret, ME, T + 5).unwrap().unwrap();
+        assert!(home != token && !text().contains(&home) && !text().contains(&sha256(&secret)));
+        // Two that come in with ids of their own, and one phone.
+        let app = store.by_token(&home, T + 5).unwrap();
+        assert!(app.id != id && app.login == ME && store.by_token(&token, T + 5).unwrap().id == id);
+        let state = store.read(T + 5).unwrap();
+        assert_eq!((state.devices.len(), state.live()), (1, vec![id.clone(), app.id.clone()]));
+        assert_eq!(state.devices[0].whole().seen, T + 5);
+        // Once.
+        assert_eq!(store.take(&secret, ME, T + 6), Ok(None));
+        assert!(store.by_token(&home, T + 6).is_some());
+        assert_eq!(store.hand(&id, false, T + 6), Ok(Handed::Already));
+        // What was handed over hands nothing on.
+        for again in [false, true] { assert_eq!(store.hand(&app.id, again, T + 6), Ok(Handed::Never)); }
+    }
+
+    #[test]
+    fn a_secret_ends_after_ten_minutes_with_a_newer_one_and_with_its_device() {
+        let temp = Temp::new();
+        let store = temp.store();
+        let (id, token) = paired(&store, ME, T);
+        assert_eq!(store.take(&handed(&store, &id, T), ME, T + HANDOVER), Ok(None));
+        assert_eq!(store.take(&handed(&store, &id, T), ME, T - 1), Ok(None));
+        let old = handed(&store, &id, T);
+        let new = handed(&store, &id, T);
+        assert_eq!(store.take(&old, ME, T), Ok(None));
+        for wrong in ["", "x", &new[1..], &new.to_uppercase(), &"0".repeat(64)] { assert_eq!(store.take(wrong, ME, T), Ok(None)); }
+        // Another person gets nothing, and takes nothing away.
+        assert_eq!(store.take(&new, "other@example.test", T), Ok(None));
+        assert!(store.take(&new, ME, T + HANDOVER - 1).unwrap().is_some());
+        let secret = handed(&store, &id, T);
+        store.revoke(&id, T).unwrap();
+        assert_eq!(store.take(&secret, ME, T), Ok(None));
+        assert_eq!((store.by_token(&token, T), store.hand(&id, true, T)), (None, Ok(Handed::Never)));
+        // Nor after the browser that it was given to has left.
+        let (id, _) = paired(&store, ME, T);
+        let secret = handed(&store, &id, T);
+        store.leave(&id, T).unwrap();
+        assert_eq!(store.take(&secret, ME, T), Ok(None));
+    }
+
+    #[test]
+    fn of_many_at_once_with_one_secret_one_gets_a_token() {
+        let temp = Temp::new();
+        let (id, _) = paired(&temp.store(), ME, T);
+        let secret = handed(&temp.store(), &id, T);
+        let threads: Vec<_> = (0..8).map(|_| {
+            let (store, secret) = (temp.store(), secret.clone());
+            std::thread::spawn(move || store.take(&secret, ME, T).unwrap().is_some())
+        }).collect();
+        let mut good = 0;
+        for it in threads { if it.join().unwrap() { good += 1; } }
+        assert_eq!(good, 1);
+    }
+
+    #[test]
+    fn a_phone_has_two_tokens_at_most_and_is_removed_as_one() {
+        let temp = Temp::new();
+        let store = temp.store();
+        let (id, token) = paired(&store, ME, T);
+        let first = store.take(&handed(&store, &id, T), ME, T).unwrap().unwrap();
+        let second = store.take(&handed(&store, &id, T), ME, T).unwrap().unwrap();
+        assert_eq!(store.by_token(&first, T), None);
+        assert!(store.by_token(&second, T).is_some() && store.by_token(&token, T).is_some());
+        store.revoke(&id, T).unwrap();
+        assert!(store.by_token(&second, T).is_none() && store.by_token(&token, T).is_none() && store.read(T).unwrap().live().is_empty());
+    }
+
+    #[test]
+    fn each_leaves_and_runs_out_by_itself() {
+        let temp = Temp::new();
+        let store = temp.store();
+        let both = |now: u64| {
+            let (id, token) = paired(&store, ME, now);
+            let home = store.take(&handed(&store, &id, now), ME, now).unwrap().unwrap();
+            let app = store.by_token(&home, now).unwrap().id;
+            (id, token, app, home)
+        };
+        let (id, token, app, home) = both(T);
+        store.leave(&app, T).unwrap();
+        assert!(store.by_token(&home, T).is_none() && store.by_token(&token, T).is_some());
+        assert!(store.leave(&app, T).is_err());
+        store.revoke(&id, T).unwrap();
+        let (id, token, app, home) = both(T);
+        store.leave(&id, T).unwrap();
+        assert!(store.by_token(&token, T).is_none() && store.by_token(&home, T).is_some());
+        // The Mac has it by the same id as before, and hears of it no more after it has left.
+        assert_eq!((store.read(T).unwrap().devices[0].device.id.clone(), store.read(T).unwrap().live()), (id.clone(), vec![app.clone()]));
+        assert_eq!(store.hand(&id, true, T), Ok(Handed::Never));
+        store.leave(&app, T).unwrap();
+        assert!(store.read(T).unwrap().devices.is_empty());
+        // The browser isn't used any more, the app is.
+        let (id, token, _, home) = both(T);
+        let day = 24 * HOUR;
+        store.saw(&store.by_token(&home, T + 20 * day).unwrap(), T + 20 * day);
+        assert!(store.by_token(&token, T + 31 * day).is_none() && store.by_token(&home, T + 31 * day).is_some());
+        store.revoke(&id, T + 31 * day).unwrap();
+        assert_eq!(store.by_token(&home, T + 31 * day), None);
+    }
+
+    /// Phones that were connected before there was a handover stay connected, and their file stays as it was.
+    #[test]
+    fn the_file_of_an_older_version() {
+        let temp = Temp::new();
+        let store = temp.store();
+        store.offer(T).unwrap();
+        let (token, other) = ("ab".repeat(32), "cd".repeat(32));
+        let old = format!("battle-phone 1\noffer\t{}\t{T}\t2\nasked\tno\t00000000000000aa\t{T}\t{ME}\tiPad\ndevice\t{}\t0123456789abcdef\t{T}\t{ME}\t내 아이폰\n\
+            device\t{}\tfedcba9876543210\t{T}\t{ME}\tMac\nend\n", sha256("ABCD2345"), sha256(&token), sha256(&other));
+        fs::write(temp.base.join("phone/state"), old.as_bytes()).unwrap();
+        assert_eq!(store.read(T).unwrap().write(), old);
+        let device = store.by_token(&token, T).unwrap();
+        assert_eq!((device.id.as_str(), device.name.as_str()), ("0123456789abcdef", "내 아이폰"));
+        store.saw(&device, T + HOUR);
+        assert_eq!(fs::read_to_string(temp.base.join("phone/state")).unwrap().matches("home").count(), 0);
+        assert!(store.take(&handed(&store, &device.id, T), ME, T).unwrap().is_some());
+        assert!(store.by_token(&token, T).is_some() && store.by_token(&other, T).is_some());
+    }
+
+    #[test]
+    fn out_after_thirty_days_without_use() {
+        let temp = Temp::new();
+        let store = temp.store();
+        let (_, token) = paired(&store, ME, T);
+        assert!(store.by_token(&token, T + UNUSED - 1).is_some());
+        assert!(store.by_token(&token, T + UNUSED).is_none());
+        let device = store.by_token(&token, T + UNUSED - 1).unwrap();
+        store.saw(&device, T + UNUSED - 1);
+        assert!(store.by_token(&token, T + UNUSED).is_some());
+    }
+
+    #[test]
+    fn a_use_is_written_once_an_hour() {
+        let temp = Temp::new();
+        let store = temp.store();
+        let (_, token) = paired(&store, ME, T);
+        let use_at = |now: u64| { let d = store.by_token(&token, now).unwrap(); store.saw(&d, now); store.by_token(&token, now).unwrap().seen };
+        assert_eq!(use_at(T + HOUR - 1), T);
+        assert_eq!(use_at(T + HOUR), T + HOUR);
+        assert_eq!(use_at(T + HOUR + 5), T + HOUR);
+    }
+
+    #[test]
+    fn a_damaged_file_lets_nobody_in() {
+        let temp = Temp::new();
+        let store = temp.store();
+        let (_, token) = paired(&store, ME, T);
+        let path = temp.base.join("phone/state");
+        let good = fs::read_to_string(&path).unwrap();
+        let put = |text: &str| fs::write(&path, text.as_bytes()).unwrap();
+        let cut = good.len() - 5;
+        for bad in [
+            String::new(), good[..cut].to_owned(), good.trim_end().to_owned(), format!("{good}x"), good.replace("phone 1", "phone 2"),
+            good.replace("\t18", "\t+18"), good.replace("iPhone", "iPh\tone"), good.replace(ME, ""), good.replace("device", "devise"),
+        ] {
+            assert!(bad != good);
+            put(&bad);
+            assert!(store.read(T).is_err());
+            assert_eq!(store.by_token(&token, T), None);
+            assert!(store.offer(T).is_err());
+        }
+        fs::write(&path, [0xffu8, 0xfe]).unwrap();
+        assert_eq!(store.by_token(&token, T), None);
+        // As it was, it works; and starting anew works on a damaged one.
+        put(&good);
+        assert!(store.by_token(&token, T).is_some());
+        put("x");
+        store.revoke_all().unwrap();
+        assert_eq!(store.by_token(&token, T), None);
+        assert!(store.offer(T).is_ok());
+    }
+
+    #[test]
+    fn a_file_or_folder_open_to_others_lets_nobody_in() {
+        let temp = Temp::new();
+        let store = temp.store();
+        let (_, token) = paired(&store, ME, T);
+        let (dir, path) = (temp.base.join("phone"), temp.base.join("phone/state"));
+        assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+        for name in ["state", "lock"] { assert_eq!(fs::metadata(dir.join(name)).unwrap().mode() & 0o777, 0o600); }
+        let mode = |path: &PathBuf, mode: u32| fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+        for (it, loose, tight) in [(&path, 0o640, 0o600), (&path, 0o602, 0o600), (&dir, 0o750, 0o700), (&dir, 0o707, 0o700)] {
+            mode(it, loose);
+            assert_eq!(store.by_token(&token, T), None);
+            assert!(store.offer(T).is_err());
+            mode(it, tight);
+            assert!(store.by_token(&token, T).is_some());
+        }
+        // Not through a link either, even to a good file.
+        let aside = dir.join("aside");
+        fs::rename(&path, &aside).unwrap();
+        std::os::unix::fs::symlink(&aside, &path).unwrap();
+        assert_eq!(store.by_token(&token, T), None);
+        mode(&dir, 0o755);
+        store.revoke_all().unwrap();
+        assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+        assert!(store.read(T).unwrap().devices.is_empty());
+    }
+
+    #[test]
+    fn a_name_is_one_short_line_and_adds_nothing_to_the_file() {
+        assert_eq!(clean("  내 아이폰 "), "내 아이폰");
+        assert_eq!(clean("a\u{202e}b\u{200b}c\x1b[31m\r\n\t"), "abc[31m");
+        assert_eq!(clean("\n\u{feff} "), "phone");
+        assert_eq!(clean(&"가".repeat(1000)).chars().count(), 40);
+        let temp = Temp::new();
+        let store = temp.store();
+        let code = store.offer(T).unwrap();
+        let evil = format!("x\ndevice\t{}\t0123456789abcdef\t{T}\t{ME}\tx", sha256(&"0".repeat(64)));
+        store.ask(&code, &evil, ME, T).unwrap();
+        assert!(store.read(T).unwrap().devices.is_empty());
+        let code = store.offer(T).unwrap();
+        assert!(store.ask(&code, "x", "me\nend", T).is_err());
+        assert!(store.ask(&code, "x", "", T).is_err());
+        assert!(store.ask(&code, "x", ME, T).is_ok());
+    }
+
+    #[test]
+    fn the_same_only_if_all_is() {
+        assert!(same("abc", "abc") && !same("abc", "abd") && !same("xbc", "abc") && !same("ab", "abc") && !same("", "a"));
+    }
+
+    /// The file with a few bytes changed: it is read as what it says, or not at all.
+    #[test]
+    fn a_damaged_file() {
+        let temp = Temp::new();
+        let store = temp.store();
+        let (id, _) = paired(&store, "user@example.com", 1000);
+        store.take(&handed(&store, &id, 1000), "user@example.com", 1000).unwrap();
+        handed(&store, &id, 1000);
+        store.offer(1000).unwrap();
+        let good = store.read(1000).unwrap().write();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed >> 16) as usize };
+        let mut read = 0;
+        for _ in 0..20_000 {
+            let mut bytes = good.as_bytes().to_vec();
+            for _ in 0..next() % 3 {
+                let at = next() % bytes.len();
+                match next() % 3 { 0 => bytes[at] = b'0' + (next() % 10) as u8, 1 => { bytes.remove(at); } _ => bytes.insert(at, b"\t\n9a"[next() % 4]) }
+            }
+            let Ok(text) = String::from_utf8(bytes) else { continue };
+            for n in 0..text.len() % 7 { typed(text.get(n..n + 9).unwrap_or("")); }
+            let Some(mut state) = State::parse(&text) else { continue };
+            assert_eq!(state.write(), text);
+            for now in [0, 1000, u64::MAX] { state.prune(now); }
+            read += 1;
+        }
+        assert!(read > 1000, "{read}");
+    }
+}

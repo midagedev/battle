@@ -1,0 +1,167 @@
+//! What can be pressed is lighter under the pointer, and lighter still while it is pressed.
+//!
+//! Whoever draws something says how it looks under the pointer, with its words, as a [`Paint`]. That is drawn once, into a view that
+//! lies over it and below what else is in there, and only how much of that view is to be seen moves: the window server does
+//! it, and the app draws no pictures for it. As the words are at the same place in both, only the ground seems to change.
+//!
+//! There is one pointer, so three such views are enough: for where it is, and for the last two that are on their way back. They
+//! are made when the pointer first comes over something. All on the main thread.
+use crate::mac::objc::*;
+use crate::motion::Motion;
+use crate::{hints, sidebar, theme};
+use std::lang::rust::native::sync::Mutex;
+
+/// Draws a part of a view, which has this number there, as it is under the pointer, in the view's own coordinates; and whether it is pressed.
+pub type Paint = fn(Id, usize, bool);
+
+#[derive(Clone, Copy)]
+struct Lit { view: usize, on: usize, key: usize, at: Rect, paint: Option<Paint>, is_pressed: bool }
+
+const NONE: Lit = Lit { view: 0, on: 0, key: 0, at: Rect { origin: Point { x: 0.0, y: 0.0 }, size: Size { w: 0.0, h: 0.0 } }, paint: None, is_pressed: false };
+
+#[derive(Drop)]
+struct All { lit: [Lit; 3], now: Option<usize>, next: usize }
+
+static ALL: Mutex<All> = Mutex::new(All { lit: [NONE; 3], now: None, next: 0 });
+
+unsafe extern "C" {
+    #[link_name = "class_addMethod"]
+    fn add_hit(class: Id, sel: Sel, f: extern "C" fn(Id, Sel, Point) -> Id, types: *const u8) -> bool;
+    #[link_name = "objc_msgSend"]
+    fn new_area(to: Id, sel: Sel, area: Rect, options: usize, owner: Id, more: Id) -> Id;
+    /// `addSubview:positioned:relativeTo:`.
+    #[link_name = "objc_msgSend"]
+    fn send_placed(to: Id, sel: Sel, view: Id, place: isize, other: Id) -> Id;
+}
+
+extern "C" fn yes(_: Id, _: Sel) -> bool { true }
+extern "C" fn hits_nothing(_: Id, _: Sel, _: Point) -> Id { NIL }
+
+fn make() -> usize {
+    // SAFETY: each function has the shape that AppKit's headers give the method, and the view lives as long as the app.
+    unsafe {
+        if class("BattleGlow\0").is_null() {
+            let it = subclass("NSView\0", "BattleGlow\0");
+            let mut ok = add_draw(it, sel("drawRect:\0"), draw, types::DRAW.as_ptr());
+            ok &= add_flag(it, sel("isFlipped\0"), yes, types::FLAG.as_ptr());
+            ok &= add_hit(it, sel("hitTest:\0"), hits_nothing, "@@:{CGPoint=dd}\0".as_ptr());
+            assert!(ok, "a method was not added");
+            objc_registerClassPair(it);
+        }
+        let it = send_rect(send(class("BattleGlow\0"), sel("alloc\0")), sel("initWithFrame:\0"), Rect::default());
+        send_flag(it, sel("setWantsLayer:\0"), true);
+        send_flag(it, sel("setClipsToBounds:\0"), true);
+        it as usize
+    }
+}
+
+extern "C" fn draw(view: Id, _: Sel, _: Rect) {
+    let found = { let all = ALL.lock(); all.lit.iter().find(|it| it.view == view as usize).copied() };
+    let Some(Lit { on, key, at, paint: Some(paint), is_pressed, .. }) = found else { return };
+    theme::moved(Point { x: -at.origin.x, y: -at.origin.y }, || paint(on as Id, key, is_pressed));
+}
+
+/// Has `owner` be told by `mouseMoved:`, `mouseEntered:` and `mouseExited:` where the pointer is in `view`, whatever its size and
+/// whatever app is in front.
+pub fn track(view: Id, owner: Id) {
+    // SAFETY: a view, which keeps the area.
+    unsafe {
+        let area = new_area(send(class("NSTrackingArea\0"), sel("alloc\0")), sel("initWithRect:options:owner:userInfo:\0"), Rect::default(), 1 | 2 | 0x80 | 0x200, owner, NIL);
+        send_id(view, sel("addTrackingArea:\0"), area);
+        send(area, sel("release\0"));
+    }
+}
+
+/// The pointer is over `at` of the view `on`, which counts from the top. Nothing changes if it was there already.
+pub fn enter(on: Id, key: usize, at: Rect, paint: Paint) {
+    let is_there = { let all = ALL.lock(); all.now.is_some_and(|now| { let it = &all.lit[now]; it.on == on as usize && it.key == key && it.at == at }) };
+    if is_there { return; }
+    leave();
+    // The same one if it is still on its way back, or else the one that has been for the longest time.
+    let (slot, made) = {
+        let mut all = ALL.lock();
+        let slot = all.lit.iter().position(|it| it.on == on as usize && it.key == key).unwrap_or(all.next);
+        all.next = (slot + 1) % all.lit.len();
+        (slot, all.lit[slot].view)
+    };
+    let view = if made == 0 { make() } else { made };
+    let is_same = {
+        let mut all = ALL.lock();
+        let is_same = all.lit[slot].on == on as usize && all.lit[slot].key == key;
+        all.lit[slot] = Lit { view, on: on as usize, key, at, paint: Some(paint), is_pressed: false };
+        all.now = Some(slot);
+        is_same
+    };
+    // SAFETY: our own view, which goes from one to the other, on the main thread.
+    unsafe {
+        let view = view as Id;
+        let from = if is_same { shown(view) } else { 0.0 };
+        if !is_same || send(view, sel("superview\0")) != on {
+            // Below what else is in there, such as a button or the filled part of a meter.
+            send_placed(on, sel("addSubview:positioned:relativeTo:\0"), view, -1, NIL);
+        }
+        send_rect(view, sel("setFrame:\0"), at);
+        send_flag(view, sel("setNeedsDisplay:\0"), true);
+        fade(view, from, 1.0, Motion::Hover);
+    }
+    hints::renew();
+}
+
+/// The pointer is over nothing that can be pressed.
+pub fn leave() {
+    let view = { let mut all = ALL.lock(); let now = all.now.take(); now.map_or(0, |it| all.lit[it].view) };
+    if view == 0 { return; }
+    let view = view as Id;
+    fade(view, shown(view), 0.0, Motion::Unhover);
+    hints::renew();
+}
+
+/// The button of the mouse is down on it, or up again.
+pub fn press(is_down: bool) {
+    let view = {
+        let mut all = ALL.lock();
+        let Some(now) = all.now else { return };
+        if std::mem::replace(&mut all.lit[now].is_pressed, is_down) == is_down { return; }
+        all.lit[now].view
+    };
+    // SAFETY: our own view, on the main thread.
+    unsafe { send_flag(view as Id, sel("setNeedsDisplay:\0"), true); }
+}
+
+/// What `on` shows is something else now.
+pub fn renew(on: Id) {
+    let views = { let all = ALL.lock(); all.lit.map(|it| if it.on == on as usize { it.view } else { 0 }) };
+    // SAFETY: as above, or nil.
+    for view in views { unsafe { send_flag(view as Id, sel("setNeedsDisplay:\0"), true); } }
+}
+
+/// At once, as what was under the pointer is somewhere else.
+pub fn clear() {
+    let views = { let mut all = ALL.lock(); all.now = None; all.lit.map(|it| it.view) };
+    for view in views { if view != 0 { stay(view as Id, 0.0); } }
+}
+
+/// How much of the one under the pointer is to be seen, and on what. For tests.
+pub fn now() -> Option<(usize, usize, f64)> {
+    let (on, key, view) = { let all = ALL.lock(); let it = all.lit[all.now?]; (it.on, it.key, it.view) };
+    Some((on, key, shown(view as Id)))
+}
+
+fn shown(view: Id) -> f64 {
+    // SAFETY: a view of ours with a layer, or nil.
+    unsafe { theme::seen(send(view, sel("layer\0")), "opacity") }
+}
+
+fn stay(view: Id, much: f64) {
+    // SAFETY: as above.
+    unsafe {
+        send(send(view, sel("layer\0")), sel("removeAllAnimations\0"));
+        send_real(view, sel("setAlphaValue:\0"), much);
+    }
+}
+
+pub(crate) fn fade(view: Id, from: f64, to: f64, motion: Motion) {
+    stay(view, to);
+    // SAFETY: as above.
+    if sidebar::has_motion() && from != to { theme::move_layer(unsafe { send(view, sel("layer\0")) }, "opacity", from, to, motion); }
+}

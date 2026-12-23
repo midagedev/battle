@@ -1,0 +1,721 @@
+//! Tiles in the whole app, with the mouse and the keys as the system gives them to the window.
+//!
+//! `tools/drive.sh tiles` tries them; `tiles pictures DIR` puts the pictures into DIR, and `tiles measure` says what they cost.
+#![dialect(Rust)]
+use battle::drive::{self, ALT, CMD, CTRL, Driver, SHIFT};
+use battle::mac::objc::*;
+use battle::options::{LANGUAGE, TILES_MOTION};
+use battle::{app, daemon, glow, hover, instant, motion, sidebar, tiles, view};
+use std::os::darwin::process::Command;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+static BAD: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "C" {
+    fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
+    #[link_name = "objc_msgSend"]
+    fn new_mouse(to: Id, sel: Sel, kind: usize, at: Point, flags: usize, time: f64, window: isize, context: Id,
+        number: isize, clicks: isize, pressure: f32) -> Id;
+}
+
+fn main() -> ExitCode { drive::main(body) }
+
+fn check(what: &str, good: bool) {
+    println!("{} {what}", if good { "ok    " } else { "WRONG " });
+    if !good { BAD.store(true, Ordering::Relaxed); println!("       {}", tiles::text()); }
+}
+
+fn home() -> String { std::env::var("TARAE_HOME").unwrap_or_default() }
+
+/// A made-up program that says how it is, and writes down each size that it is told.
+fn session(name: &str, state: &str, lines: &str) -> String {
+    let cwd = format!("{}/{}", home(), name.split(' ').next().unwrap_or("x"));
+    let _ = std::fs::create_dir_all(&cwd);
+    let sizes = format!("{}/{name}.sizes", home());
+    let script = format!("trap 'stty size >> \"{sizes}\"' WINCH; : > \"{sizes}\"; stty -echo; printf '\\033]7501;%s\\007' '{state}'; printf '{lines}'; while :; do sleep 5 & wait; done");
+    daemon::run(&["/bin/sh".to_owned(), "-c".to_owned(), script], &cwd, Some(name), &battle::env::for_sessions()).unwrap()
+}
+fn sizes(name: &str) -> Vec<String> { std::fs::read_to_string(format!("{}/{name}.sizes", home())).unwrap_or_default().lines().map(|it| it.to_owned()).collect() }
+
+struct Hand { driver: Driver, high: f64 }
+
+impl Hand {
+    fn new(driver: Driver, wide: f64, high: f64) -> Hand {
+        // SAFETY: our window.
+        unsafe { send_size(driver.window, sel("setContentSize:\0"), Size { w: wide, h: high }); }
+        Hand { driver, high }
+    }
+    fn mouse(&self, kind: usize, (x, y): (f64, f64), clicks: isize) {
+        // SAFETY: an event of our own for our own window.
+        unsafe {
+            let number = get_int(self.driver.window, sel("windowNumber\0"));
+            // As from a hand, each with its time and number. At the window's top AppKit drops what it seems to have had already.
+            static COUNT: AtomicUsize = AtomicUsize::new(1);
+            let count = COUNT.fetch_add(usize::from(kind == 1), Ordering::Relaxed) as isize;
+            let now = get_real(send(class("NSProcessInfo\0"), sel("processInfo\0")), sel("systemUptime\0"));
+            let event = new_mouse(class("NSEvent\0"), sel("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:\0"),
+                kind, Point { x, y: self.high - y }, 0, now, number, NIL, count, clicks, 1.0);
+            send_id(self.driver.window, sel("sendEvent:\0"), event);
+        }
+    }
+    fn click(&self, at: (f64, f64), clicks: isize) { self.mouse(1, at, clicks); self.mouse(2, at, clicks); }
+    /// In a few steps, as a hand does it.
+    fn to(&self, from: (f64, f64), to: (f64, f64)) {
+        for n in 1..=8 {
+            let part = n as f64 / 8.0;
+            self.mouse(6, (from.0 + (to.0 - from.0) * part, from.1 + (to.1 - from.1) * part), 1);
+            self.driver.wait(0.008);
+        }
+    }
+    fn drag(&self, from: (f64, f64), to: (f64, f64)) {
+        self.mouse(1, from, 1);
+        self.to(from, to);
+        self.driver.wait(0.12);
+        self.mouse(2, to, 1);
+    }
+    fn rests(&self) { self.driver.until(3.0, || !tiles::is_moving()); self.driver.wait(0.02); }
+}
+
+fn at(id: &str) -> Rect { tiles::seen().into_iter().find(|it| it.0 == id).map(|it| it.1).unwrap_or_default() }
+/// The strip of a tile, where it can be grabbed.
+fn strip(id: &str) -> (f64, f64) { let it = at(id); (it.origin.x + 60.0, it.origin.y + 14.0) }
+fn middle(id: &str) -> (f64, f64) { let it = at(id); (it.origin.x + it.size.w / 2.0, it.origin.y + it.size.h / 2.0) }
+/// `x(3,y(7,12))`: the tiles without their shares.
+fn shape() -> String {
+    let text = tiles::text();
+    let tree = text.rsplit(' ').next().unwrap_or("").to_owned();
+    let (mut out, mut share) = (String::new(), String::new());
+    for c in tree.chars() {
+        if c == ':' { share.clear(); } else if c.is_ascii_digit() || c == '.' { share.push(c); } else { out.push_str(&share); share.clear(); out.push(c); }
+    }
+    out + &share
+}
+fn chosen() -> String { tiles::text().split(' ').nth(2).unwrap_or("").to_owned() }
+
+/// The screen has no gap and nothing lies on another, at any time.
+fn whole(wide: f64, high: f64) -> bool {
+    let all = tiles::seen();
+    let sum: f64 = all.iter().map(|it| it.1.size.w * it.1.size.h).sum::<f64>() + tiles::gaps().iter().map(|it| it.size.w * it.size.h).sum::<f64>();
+    (sum - wide * (high - 28.0)).abs() < 1.0
+}
+
+fn first_responder(on: &Hand) -> Id {
+    // SAFETY: our window.
+    unsafe { send(on.driver.window, sel("firstResponder\0")) }
+}
+
+fn cpu_and_memory() -> (f64, f64, u64) {
+    let mut info = [0u64; 64];
+    // SAFETY: `rusage_info_v4` is 296 bytes: user and system time are its third and fourth number, the wakeups the sixth, the footprint the tenth.
+    unsafe { proc_pid_rusage(std::process::id() as i32, 4, info.as_mut_ptr()); }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Base { numer: u32, denom: u32 }
+    unsafe extern "C" { fn mach_timebase_info(out: *mut Base) -> i32; }
+    let mut base = Base { numer: 1, denom: 1 };
+    // SAFETY: the kernel writes the two numbers.
+    unsafe { mach_timebase_info(&raw mut base); }
+    ((info[2] + info[3]) as f64 * f64::from(base.numer) / f64::from(base.denom) / 1e9, info[9] as f64 / 1_048_576.0, info[5])
+}
+
+fn body(words: &[String]) -> bool {
+    match words.first().map(|it| it.as_str()) {
+        Some("pictures") => pictures(words.get(1).map_or(".", |it| it.as_str())),
+        Some("measure") => measure(),
+        Some("hover") => hovers(words.get(1).map_or(".", |it| it.as_str())),
+        Some("again") => return again(),
+        Some("tiles") => return tiles::door::main(&words[1..]) == ExitCode::SUCCESS,
+        _ => tries(),
+    }
+    !BAD.load(Ordering::Relaxed)
+}
+
+/// The view of this class in the window.
+fn find(on: Id, name: &str) -> Id {
+    // SAFETY: views of our window.
+    unsafe {
+        if text_of(send(on, sel("className\0"))) == name { return on; }
+        let below = send(on, sel("subviews\0"));
+        for at in 0..get_int(below, sel("count\0")) {
+            let it = find(send_int(below, sel("objectAtIndex:\0"), at), name);
+            if !it.is_null() { return it; }
+        }
+        NIL
+    }
+}
+
+/// The pointer over strips and names, and over the list with what is really read: a record of 5 MB.
+fn hovers(dir: &str) {
+    let _ = std::fs::create_dir_all(dir);
+    battle::words::set_korean(true);
+    LANGUAGE.set("ko");
+    // A program that is called claude and does nothing.
+    let own = format!("{}/claude", home());
+    let _ = std::fs::write(&own, "#!/bin/sh\nprintf '\\033]7501;state=working\\007ready\\r\\n'\nwhile :; do sleep 5; done\n");
+    let _ = Command::new("/bin/chmod").args(&["755", &own]).status();
+    let folder = format!("{}/project", home());
+    let _ = std::fs::create_dir_all(&folder);
+    let git = |words: &[&str]| { let _ = Command::new("/usr/bin/git").args(&["-c", "user.name=a", "-c", "user.email=a@b", "-c", "init.defaultBranch=main"]).args(words).current_dir(&folder).status(); };
+    git(&["init", "-q"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "1"]);
+    git(&["checkout", "-q", "-b", "lamp"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "2"]);
+    let _ = std::fs::write(format!("{folder}/new.txt"), "x");
+    let id = daemon::run(&[own], &folder, Some("lamp"), &battle::env::for_sessions()).unwrap();
+    let mut record = "{\"type\":\"user\",\"message\":{\"content\":\"등을 켜 줘\"},\"timestamp\":\"2023-11-14T01:01:00.000Z\",\"origin\":{\"kind\":\"human\"},\"promptSource\":\"typed\"}\n".to_owned();
+    let line = format!("{{\"message\":{{\"id\":\"m\",\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}]}},\"type\":\"assistant\",\"timestamp\":\"2023-11-14T01:02:00.000Z\"}}\n", "long ".repeat(4000));
+    while record.len() < 5 << 20 { record.push_str(&line); }
+    record.push_str("{\"message\":{\"id\":\"n\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"Bash\",\"input\":{\"command\":\"make lamp\"}}]},\"type\":\"assistant\",\"timestamp\":\"2023-11-14T01:03:00.000Z\"}\n");
+    let path = format!("{}/one.jsonl", home());
+    let _ = std::fs::write(&path, record);
+    let _ = std::fs::write(tarae::home::session_dir(&tarae::home::dir().unwrap(), &id).join("battle.json"),
+        format!("{{\"conversation\":\"one\",\"transcript\":\"{path}\",\"is_over\":true,\"since\":1699923780000,\"turns\":1,\"said\":\"켰습니다. 스위치는 문 옆에 있습니다.\"}}"));
+    let others: Vec<String> = ["orchard", "harbour", "lantern", "meadow"].iter().map(|it| session(it, "state=working", &format!("{it} here\\r\\n"))).collect();
+    let asks = session("docs site", "state=blocked:kind=question", "Which one?\\r\\n");
+
+    let on = Hand::new(Driver::open(), 1150.0, 720.0);
+    on.driver.until(8.0, || instant::is_ready());
+    on.driver.wait(1.0);
+    app::show(&others[0]);
+    on.driver.wait(0.8);
+    // SAFETY: our window.
+    let content = unsafe { send(on.driver.window, sel("contentView\0")) };
+    // As a tracking area tells it: the person's own pointer isn't moved.
+    let point = |view: &str, at: (f64, f64)| {
+        // SAFETY: an event of our own, and a method that the view has.
+        unsafe {
+            let event = new_mouse(class("NSEvent\0"), sel("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:\0"),
+                5, Point { x: at.0, y: on.high - at.1 }, 0, 0.0, get_int(on.driver.window, sel("windowNumber\0")), NIL, 0, 0, 0.0);
+            send_id(find(content, view), sel("mouseMoved:\0"), event);
+        }
+    };
+    let leave = |view: &str| {
+        // SAFETY: as above.
+        unsafe { send_id(find(content, view), sel("mouseExited:\0"), NIL); }
+        on.driver.wait(0.4);
+    };
+    let row = sidebar::area_of(&id).unwrap_or_default();
+    let keys = first_responder(&on);
+    let began = Instant::now();
+    point("BattleSidebar", (60.0, on.high - row.origin.y - row.size.h / 2.0));
+    // Both what the main thread works and how long the turn lasts: with the first card of an app the system takes longer to put it on screen.
+    unsafe extern "C" { fn clock_gettime_nsec_np(clock: u32) -> u64; }
+    // SAFETY: the time that this thread has worked.
+    let worked = || unsafe { clock_gettime_nsec_np(16) } as f64 / 1e9;
+    let (mut held, mut waited) = (0.0f64, 0.0f64);
+    let mut there = None;
+    while began.elapsed().as_secs_f64() < 1.2 {
+        let (turn, before) = (Instant::now(), worked());
+        on.driver.wait(0.001);
+        held = held.max(worked() - before);
+        waited = waited.max(turn.elapsed().as_secs_f64() - 0.001);
+        if there.is_none() && hover::area().is_some() { there = Some((began.elapsed().as_secs_f64(), hover::words())); }
+    }
+    let (took, words) = there.unwrap_or((9.0, String::new()));
+    println!("       with a record of 5 MB: there after {took:.3} s, and one turn of the main thread worked for {:.1} ms at the most and lasted {:.1} ms", held * 1000.0, waited * 1000.0);
+    let git_said = hover::words();
+    on.driver.picture(&format!("{dir}/app-list.png"));
+    let mut later = 0.0f64;
+    for _ in 0..3 {
+        leave("BattleSidebar");
+        point("BattleSidebar", (60.0, on.high - row.origin.y - row.size.h / 2.0));
+        let began = Instant::now();
+        while began.elapsed().as_secs_f64() < 0.7 {
+            let (turn, before) = (Instant::now(), worked());
+            on.driver.wait(0.001);
+            later = later.max(turn.elapsed().as_secs_f64() - 0.001);
+            held = held.max(worked() - before);
+        }
+    }
+    println!("       after the first card a turn lasted {:.1} ms at the most", later * 1000.0);
+    check("within half a second, with what the person said", took < 0.5 && words.contains("등을 켜 줘") && words.contains("make lamp") && words.contains("켰습니다"));
+    // Only the work is checked. How long a turn lasts is printed: on a busy Mac it is up to 14 ms without any card as well.
+    check("no turn works for as long as a picture of the screen", held < 0.016);
+    check("what git says comes after it", git_said.contains("커밋 안 한 파일 1개 · 여기에만 있는 커밋 1개"));
+    check("the keys stay in the terminal", first_responder(&on) == keys);
+    on.driver.key("a", 0, 0);
+    check("a key ends it", hover::area().is_none());
+    leave("BattleSidebar");
+
+    on.driver.key("\\", 42, CMD);
+    on.rests();
+    on.driver.wait(0.8);
+    app::show(&id);
+    on.rests();
+    on.driver.wait(0.3);
+    point("BattleStage", strip(&id));
+    on.driver.wait(0.7);
+    let (card, tile) = (hover::area().unwrap_or_default(), at(&id));
+    check("a strip has the same card, below it", hover::words().contains("등을 켜 줘") && on.high - card.origin.y - card.size.h >= tile.origin.y + 28.0 && card.origin.x >= tile.origin.x);
+    check("and is lit", glow::now().is_some_and(|it| it.2 > 0.99));
+    for (mode, name) in [("dark", "NSAppearanceNameDarkAqua"), ("light", "NSAppearanceNameAqua")] {
+        // SAFETY: our window.
+        unsafe { send_id(on.driver.window, sel("setAppearance:\0"), send_id(class("NSAppearance\0"), sel("appearanceNamed:\0"), string(name))); }
+        on.driver.wait(0.4);
+        // Another look takes the card away.
+        leave("BattleStage");
+        for (it, name) in [(&id, "tile"), (&asks, "tile-yellow")] {
+            if !tiles::shows(it) { continue; }
+            point("BattleStage", strip(it));
+            on.driver.wait(0.7);
+            check("the card is in the picture", hover::area().is_some());
+            on.driver.picture(&format!("{dir}/{name}-{mode}.png"));
+        }
+    }
+    leave("BattleStage");
+    check("gone with the pointer", hover::area().is_none() && glow::now().is_none());
+    if let Some((_, name)) = tiles::names().into_iter().find(|it| !it.0.is_empty()) {
+        point("BattleStage", (name.origin.x + 8.0, 14.0));
+        on.driver.wait(0.7);
+        check("a name at the top has one too", hover::area().is_some());
+        on.driver.picture(&format!("{dir}/tile-name.png"));
+        leave("BattleStage");
+    }
+    let waits = tiles::waiting();
+    if waits.size.w > 0.0 {
+        point("BattleStage", (waits.origin.x + 12.0, 14.0));
+        on.driver.wait(0.7);
+        check("and the words about those that wait", hover::words().contains("⌘J"));
+        on.driver.picture(&format!("{dir}/tile-waiting.png"));
+        leave("BattleStage");
+    } else { check("one waits outside", tiles::shows(&asks)); }
+}
+
+/// An app that starts anew has the tiles that the last one had.
+fn again() -> bool {
+    let driver = Driver::open();
+    let on = Hand::new(driver, 1150.0, 720.0);
+    let good = on.driver.until(8.0, || tiles::is_on() && tiles::seen().len() > 1);
+    println!("after a new start: {}", tiles::text());
+    good && tiles::text() == std::fs::read_to_string(format!("{}/tiles.text", home())).unwrap_or_default()
+}
+
+fn tries() {
+    // Two columns of 70 have no room here.
+    let (w, h) = (1150.0, 720.0);
+    let names = ["orchard", "harbour", "lantern", "meadow"];
+    let ids: Vec<String> = names.iter().map(|it| session(it, "state=working", &format!("{it} here\\r\\nsecond line\\r\\n"))).collect();
+    let resting = session("attic", "state=idle", "nothing to do\\r\\n");
+    let [a, b, c, d] = [&ids[0], &ids[1], &ids[2], &ids[3]];
+    let on = Hand::new(Driver::open(), w, h);
+    on.driver.until(8.0, || instant::is_ready());
+    on.driver.wait(0.6);
+    app::show(a);
+    on.driver.wait(0.6);
+
+    // To the tiles. In Korean the key gives another letter.
+    on.driver.key("₩", 42, CMD);
+    check("the key opens tiles, and the terminal in use has the keyboard at once", tiles::is_on() && chosen() == *a && tiles::terminal() == Some(first_responder(&on)));
+    let begins = at(a);
+    on.driver.wait(0.1);
+    let midway = at(a);
+    check("they open up on the way", tiles::is_moving() && midway != begins);
+    on.rests();
+    println!("       {}", tiles::text());
+    check("only as many as have room, and nobody who rests", tiles::seen().len() == 2 && !tiles::shows(&resting) && whole(w, h));
+
+    // Everybody in, by hand.
+    for (id, on_it) in [(c, a), (d, b)] {
+        let from = tiles::names().into_iter().find(|it| it.0 == *id).map(|it| it.1).unwrap_or_default();
+        check("a name outside can be grabbed", from.size.w > 0.0);
+        let to = at(on_it);
+        on.drag((from.origin.x + 10.0, 14.0), (to.origin.x + to.size.w - 40.0, to.origin.y + to.size.h / 2.0));
+        on.rests();
+        check("and dropped beside a tile, and is in use then", tiles::shows(id) && chosen() == *id && shape().contains(&format!("x({on_it},{id})")));
+    }
+    app::show(a);
+    tiles::shape("main");
+    tiles::shape("even");
+    on.rests();
+    check("two by two", shape() == format!("x(y({a},{d}),y({b},{c}))") || shape() == format!("x(y({a},{b}),y({d},{c}))") || shape() == format!("x(y({a},{c}),y({b},{d}))"));
+    on.driver.wait(0.5);
+
+    // One changes places with another.
+    let before: Vec<usize> = names.iter().map(|it| sizes(it).len()).collect();
+    let was = shape();
+    let (from, to) = (strip(a), middle(d));
+    on.mouse(1, from, 1);
+    on.to(from, to);
+    let rest = shape();
+    on.driver.wait(0.3);
+    let tried = (at(a), at(d));
+    check("the others make way before it is let go", rest == was && shape() == was && (tried.0.origin.x, tried.0.origin.y) != (from.0 - 60.0, from.1 - 14.0));
+    check("and no program hears of it", names.iter().zip(&before).all(|(it, n)| sizes(it).len() == *n));
+    // The same spot again and again: nothing trembles.
+    for _ in 0..6 { on.mouse(6, to, 1); on.driver.wait(0.03); }
+    check("it doesn't tremble", !tiles::is_moving() && (at(a), at(d)) == tried);
+    on.mouse(2, to, 1);
+    on.rests();
+    check("they change places", shape() == was.replace(a.as_str(), "?").replace(d.as_str(), a).replace('?', d) && chosen() == *a);
+    on.driver.key("ㅋ", 6, CMD | ALT);
+    on.rests();
+    check("and back with undo", shape() == was);
+
+    // Esc, a hand far outside, and the app that goes away.
+    for word in ["esc", "far", "left", "resized"] {
+        let from = strip(a);
+        on.mouse(1, from, 1);
+        on.to(from, middle(b));
+        on.driver.wait(0.1);
+        match word {
+            "esc" => on.driver.key("\u{1b}", 53, 0),
+            "far" => { on.to(middle(b), (w + 300.0, 300.0)); on.mouse(2, (w + 300.0, 300.0), 1); }
+            "left" => app_left(&on),
+            // SAFETY: our window.
+            _ => unsafe { send_size(on.driver.window, sel("setContentSize:\0"), Size { w: w - 40.0, h }); send_size(on.driver.window, sel("setContentSize:\0"), Size { w, h }); },
+        }
+        on.mouse(2, middle(b), 1);
+        on.rests();
+        check(&format!("nothing stays of a drag: {word}"), shape() == was && whole(w, h) && tiles::seen().len() == 4);
+    }
+
+    // Beside another, along the whole side, and out.
+    let it = at(d);
+    on.drag(strip(a), (it.origin.x + 20.0, it.origin.y + it.size.h / 2.0));
+    on.rests();
+    check("beside another", shape().contains(&format!("{a},{d}")) && whole(w, h));
+    tiles::undo();
+    on.rests();
+    on.drag(strip(a), (4.0, h / 2.0));
+    on.rests();
+    check("along the whole left side", shape().starts_with(&format!("x({a},")) && at(a).size.h == h - 28.0);
+    tiles::undo();
+    on.rests();
+    on.drag(strip(a), (w / 2.0, 10.0));
+    on.rests();
+    check("out of the tiles, and it runs on", !tiles::shows(a) && daemon::list().unwrap().iter().any(|it| it.id == *a && !it.exited) && whole(w, h));
+    on.driver.key("ㅋ", 6, CMD | ALT);
+    on.rests();
+    check("undo brings it back, in use as it was", shape() == was && chosen() == *a);
+
+    // The size by a gap.
+    let gap = tiles::gaps().into_iter().find(|it| it.size.h > it.size.w && it.size.h == h - 28.0).unwrap_or_default();
+    let grip = (gap.origin.x + 4.0, 300.0);
+    let before: Vec<usize> = names.iter().map(|it| sizes(it).len()).collect();
+    on.mouse(1, grip, 1);
+    on.to(grip, (grip.0 + 130.0, 300.0));
+    on.driver.wait(0.3);
+    check("the gap goes with the hand", (tiles::gaps().iter().any(|it| (it.origin.x - gap.origin.x - 130.0).abs() < 2.0)) && whole(w, h));
+    check("and still no program hears of it", names.iter().zip(&before).all(|(it, n)| sizes(it).len() == *n));
+    on.mouse(2, (grip.0 + 130.0, 300.0), 1);
+    on.driver.wait(0.6);
+    let now: Vec<usize> = names.iter().map(|it| sizes(it).len()).collect();
+    println!("       told of a size: {before:?} before, {now:?} after");
+    check("then each hears of it once", now.iter().zip(&before).all(|(now, before)| *now == before + 1));
+    fits(&on, &names, &ids);
+    on.click((grip.0 + 130.0, 300.0), 1);
+    on.click((grip.0 + 130.0, 300.0), 2);
+    on.rests();
+    check("two clicks make them even", at(a).size.w == at(b).size.w && whole(w, h));
+
+    // Only the keyboard.
+    app::show(a);
+    let side = |id: &str| (at(id).origin.x, at(id).origin.y);
+    on.driver.key("", 124, CMD | ALT);
+    check("to the tile at the right", side(&chosen()).0 > side(a).0 && side(&chosen()).1 == side(a).1 && tiles::terminal() == Some(first_responder(&on)));
+    on.driver.key("", 123, CMD | ALT);
+    check("and back", chosen() == *a);
+    let from = side(a);
+    on.driver.key("", 125, CMD | ALT | SHIFT);
+    on.rests();
+    check("changes places with the one below", side(a).1 > from.1 && chosen() == *a);
+    tiles::undo();
+    on.rests();
+    // Another order while the last is still on its way.
+    on.driver.key("", 125, CMD | ALT | SHIFT);
+    on.driver.wait(0.07);
+    let midway = side(a);
+    on.driver.key("ㅋ", 6, CMD | ALT);
+    let turned = side(a);
+    on.driver.wait(0.03);
+    let after = side(a);
+    println!("       from {from:?}, midway {midway:?}, turned round {turned:?}, a little later {after:?}");
+    check("one that is turned round goes on from where it is", midway.1 > from.1 && (turned.1 - midway.1).abs() < 60.0 && after.1 <= turned.1);
+    on.rests();
+    check("and gets there", side(a) == from);
+
+    // The first click only chooses.
+    app::show(a);
+    on.click(middle(b), 1);
+    check("a click on a tile behind chooses it", chosen() == *b && tiles::terminal() == Some(first_responder(&on)));
+    on.driver.write("x");
+    // The terminal for a moment lies in the tile in use.
+    on.driver.key("`", 50, CTRL);
+    on.driver.wait(0.3);
+    let own = instant::is_open();
+    app::show(a);
+    check("the terminal for a moment opens in it, and goes when another is chosen", own && !instant::is_open() && tiles::terminal() == Some(first_responder(&on)));
+
+    // To the list and back.
+    let was = shape();
+    let before: Vec<usize> = names.iter().map(|it| sizes(it).len()).collect();
+    on.driver.key("\\", 42, CMD);
+    check("the list is there at once, with the same session", !tiles::is_on() && tiles::terminal().is_none());
+    on.driver.wait(0.1);
+    on.driver.key("\\", 42, CMD);
+    on.driver.wait(0.05);
+    on.driver.key("\\", 42, CMD);
+    on.rests();
+    on.driver.wait(0.4);
+    check("to and fro and back in a hurry ends in the list", !tiles::is_on() && tiles::terminals().is_empty());
+    on.driver.key("\\", 42, CMD);
+    on.rests();
+    check("and then all is where it was", shape() == was && chosen() == *a && whole(w, h));
+    on.driver.wait(0.5);
+    println!("       told of a size on all these ways: {:?}", names.iter().zip(&before).map(|(it, n)| sizes(it).len() - n).collect::<Vec<usize>>());
+    fits(&on, &names, &ids);
+
+    // Two clicks on a strip are the same key.
+    on.click(strip(b), 1);
+    on.click(strip(b), 2);
+    on.rests();
+    check("two clicks on a strip go to the list with it", !tiles::is_on());
+    on.driver.key("\\", 42, CMD);
+    on.rests();
+    check("with that one in use", chosen() == *b);
+
+    // The command line.
+    let own = std::env::current_exe().unwrap();
+    for (word, good) in [("columns", true), ("main", true), ("even", true), ("undo", true), ("sideways", false)] {
+        let mut child = Command::new(own.to_str().unwrap()).args(&["tiles", word]).spawn().unwrap();
+        let mut done = None;
+        for _ in 0..200 { on.driver.wait(0.02); done = child.try_wait().unwrap(); if done.is_some() { break; } }
+        on.rests();
+        check(&format!("battle tiles {word}"), done.is_some_and(|it| it.success()) == good && whole(w, h));
+    }
+
+    // Less motion, and tiles that stand still.
+    tiles::calm(true);
+    tiles::shape("columns");
+    check("with less motion it is there at once", !tiles::is_moving() || tiles::seen().windows(2).all(|it| it[0].1.origin.x < it[1].1.origin.x));
+    tiles::calm(false);
+
+    // One that waits outside, and one that never stops writing.
+    let asks = session("umbrella", "state=blocked:kind=question", "which one?\\r\\n");
+    let cwd = home();
+    // It says that it works: on a busy Mac it would be silent for long enough to be taken for one that rests, and a tile that
+    // stands still takes a new picture when its session begins to call.
+    let busy = daemon::run(&["/bin/sh".to_owned(), "-c".to_owned(), "printf '\\033]7501;state=working\\007'; n=0; while :; do n=$((n+1)); echo line $n; sleep 0.1; done".to_owned()], &cwd, Some("ticker"), &battle::env::for_sessions()).unwrap();
+    on.driver.until(4.0, || tiles::waiting().size.w > 0.0 && tiles::names().iter().any(|it| it.0 == busy));
+    check("one that waits outside doesn't come in by itself", !tiles::shows(&asks));
+    on.click((tiles::waiting().origin.x + 10.0, 14.0), 1);
+    on.rests();
+    check("a click on that brings it in, in the place of the one in use", tiles::shows(&asks) && chosen() == asks && tiles::seen().len() == 4);
+    // A name that is only clicked comes in too, and a press that lasts is one press: it brings in one of two.
+    on.driver.until(2.0, || tiles::names().iter().any(|it| it.0 == busy));
+    let area = tiles::names().into_iter().find(|it| it.0 == busy).map(|it| it.1).unwrap_or_default();
+    on.click((area.origin.x + 10.0, 14.0), 1);
+    on.rests();
+    check("a click on a name outside brings that in", tiles::shows(&busy) && chosen() == busy && tiles::seen().len() == 4);
+    let too = session("umbrella", "state=blocked:kind=question", "and this?\\r\\n");
+    let calls = |id: &String| !tiles::shows(id) && tiles::names().iter().any(|it| it.0 == *id);
+    on.driver.until(4.0, || calls(&asks) && calls(&too));
+    on.driver.wait(0.3);
+    let spot = (tiles::waiting().origin.x + 10.0, 14.0);
+    on.mouse(1, spot, 1);
+    on.driver.wait(0.8);
+    on.mouse(2, spot, 1);
+    on.rests();
+    on.driver.wait(0.6);
+    check("a long press on those that wait brings in one", [&asks, &too].iter().filter(|it| tiles::shows(it.as_str())).count() == 1 && tiles::seen().len() == 4);
+    let _ = daemon::end(&too).is_ok() && daemon::forget(&too).is_ok();
+    app::show(&busy);
+    app::show(a);
+    on.rests();
+    on.driver.wait(0.5);
+    // SAFETY: the window's own view.
+    let content = unsafe { send(on.driver.window, sel("contentView\0")) };
+    let differs = |seconds: f64| {
+        let files = [1, 2].map(|n| { let path = format!("{}/still{n}.png", home()); picture(content, &path); on.driver.wait(seconds / 2.0); on.driver.wait(seconds / 2.0); std::fs::read(&path).unwrap() });
+        files[0] != files[1]
+    };
+    check("a tile behind goes on", differs(1.0));
+    TILES_MOTION.set("still");
+    on.driver.wait(1.5);
+    check("or stands still, if it is set so", !differs(3.0));
+    app::show(&busy);
+    on.driver.wait(0.3);
+    check("and goes on when it is in use", differs(1.0));
+    TILES_MOTION.set("flow");
+    for id in [&asks, &busy] { let _ = daemon::end(id); let _ = daemon::forget(id); }
+    on.driver.until(4.0, || !tiles::shows(&asks) && !tiles::shows(&busy));
+    for id in [a, b, c, d] { app::show(id); }
+    on.rests();
+
+    // One that ends goes, and the others close up.
+    let _ = daemon::end(c);
+    let _ = daemon::forget(c);
+    on.driver.until(4.0, || !tiles::shows(c));
+    on.rests();
+    check("a session that is gone leaves no hole", !tiles::shows(c) && whole(w, h) && !tiles::seen().is_empty());
+
+    // SAFETY: the end of the app as AppKit tells of it.
+    unsafe { let delegate = send(on.driver.app, sel("delegate\0")); send_id(delegate, sel("applicationWillTerminate:\0"), NIL); }
+    let _ = std::fs::write(format!("{}/tiles.text", home()), tiles::text());
+    let status = Command::new(own.to_str().unwrap()).args(&["again"]).status().unwrap();
+    check("a new start has the same tiles", status.success());
+}
+
+fn app_left(on: &Hand) {
+    // SAFETY: the delegate, as AppKit calls it.
+    unsafe { send_id(send(on.driver.app, sel("delegate\0")), sel("applicationDidResignActive:\0"), NIL); }
+}
+
+/// Each program has been told the size that its tile has.
+fn fits(on: &Hand, names: &[&str], ids: &[String]) {
+    on.driver.wait(0.4);
+    let mut good = true;
+    for (name, id) in names.iter().zip(ids) {
+        let it = at(id);
+        let Some(any) = tiles::terminal() else { return check("a terminal", false) };
+        let (cols, rows) = view::size_in(any, Size { w: it.size.w, h: it.size.h - 28.0 });
+        let told = sizes(name).last().cloned().unwrap_or_default();
+        if told != format!("{rows} {cols}") { println!("       {name}: told {told}, is {rows} {cols}"); good = false; }
+    }
+    check("each program knows its columns and rows", good);
+}
+
+const TEXT: [&str; 6] = [
+    "\\033[1m> make the checkout retry a card that was declined\\033[0m\\r\\n\\r\\n\\033[32m*\\033[0m Read src/checkout.rs (214 lines)\\r\\n\\033[32m*\\033[0m Edit src/checkout.rs\\r\\n   \\033[31m- let result = pay(card)?;\\033[0m\\r\\n   \\033[32m+ let result = retry(3, || pay(card))?;\\033[0m\\r\\n\\r\\n\\033[33mRun the tests?\\033[0m\\r\\n  1. Yes\\r\\n  2. Yes, and do not ask again\\r\\n  3. No\\r\\n",
+    "\\033[1m> why is the search slow for long names\\033[0m\\r\\n\\r\\nThe index has one entry for each word, and a long name\\r\\nis read \\033[36mtwice\\033[0m. I am measuring both ways.\\r\\n\\r\\n  before   41.2 ms\\r\\n  after     6.8 ms\\r\\n",
+    "\\033[1m> \\353\\252\\251\\353\\241\\235\\354\\235\\230 \\354\\240\\225\\353\\240\\254\\354\\235\\204 \\352\\263\\240\\354\\263\\220 \\354\\244\\230\\033[0m\\r\\n\\r\\n\\033[32m*\\033[0m src/list.rs\\r\\n\\033[32m*\\033[0m tests/order.rs\\r\\n\\r\\n12 passed, 0 failed\\r\\n",
+    "\\033[1m> move the pictures to the new folder\\033[0m\\r\\n\\r\\n  copied 118 of 240\\r\\n  copied 119 of 240\\r\\n  copied 120 of 240\\r\\n",
+    "\\033[1m> write the notes for this release\\033[0m\\r\\n\\r\\n# 2.4\\r\\n- The list remembers its order\\r\\n- Cards are tried again\\r\\n",
+    "\\033[1m> update the packages\\033[0m\\r\\n\\r\\n\\033[31merror\\033[0m: two versions of the same thing\\r\\n  left  1.8.2\\r\\n  right 2.0.0\\r\\n",
+];
+const NAMES: [&str; 6] = ["checkout retry", "search speed", "list order", "move pictures", "release notes", "packages"];
+const STATES: [&str; 6] = ["state=blocked:kind=permission", "state=working", "state=working", "state=working", "state=working", "state=error"];
+
+fn made_up(count: usize) -> Vec<String> {
+    let all = (0..count).map(|n| session(NAMES[n], STATES[n], TEXT[n])).collect();
+    if count == 6 {
+        session("docs site", "state=blocked:kind=question", "Which one?\\r\\n");
+        session("attic", "state=idle", "ready\\r\\n");
+        session("old branch", "state=idle", "ready\\r\\n");
+    }
+    all
+}
+
+fn pictures(dir: &str) {
+    let _ = std::fs::create_dir_all(dir);
+    let mut ids = made_up(1);
+    let on = Hand::new(Driver::open(), 1440.0, 860.0);
+    on.driver.until(8.0, || instant::is_ready());
+    on.driver.wait(1.0);
+    let take = |name: &str| check(name, on.driver.picture(&format!("{dir}/{name}.png")));
+    let looks = |name: &str| for (language, word) in [("en", "en"), ("ko", "ko")] {
+        LANGUAGE.set(language);
+        on.driver.wait(0.4);
+        for mode in ["light", "dark"] {
+            // SAFETY: our window.
+            unsafe { send_id(on.driver.window, sel("setAppearance:\0"), send_id(class("NSAppearance\0"), sel("appearanceNamed:\0"), string(if mode == "light" { "NSAppearanceNameAqua" } else { "NSAppearanceNameDarkAqua" }))); }
+            on.driver.wait(0.5);
+            take(&format!("{name}-{mode}-{word}"));
+        }
+    };
+    app::show(&ids[0]);
+    on.driver.wait(0.5);
+    on.driver.key("\\", 42, CMD);
+    on.rests();
+    looks("one");
+    for n in 1..4 { ids.push(session(NAMES[n], STATES[n], TEXT[n])); }
+    on.driver.wait(1.0);
+    for id in &ids { app::show(id); on.rests(); }
+    app::show(&ids[1]);
+    on.rests();
+    looks("four");
+    for n in 4..6 { ids.push(session(NAMES[n], STATES[n], TEXT[n])); }
+    for (name, state) in [("docs site", "state=blocked:kind=question"), ("attic", "state=idle"), ("old branch", "state=idle")] { session(name, state, "ready\\r\\n"); }
+    let on = Hand { driver: on.driver, high: 1040.0 };
+    // SAFETY: our window.
+    unsafe { send_size(on.driver.window, sel("setContentSize:\0"), Size { w: 1840.0, h: 1040.0 }); }
+    on.driver.wait(1.0);
+    for id in &ids[4..] { app::show(id); on.rests(); }
+    app::show(&ids[1]);
+    tiles::shape("even");
+    on.rests();
+    println!("       {}", tiles::text());
+    let looks = |name: &str| for word in ["en", "ko"] {
+        LANGUAGE.set(word);
+        on.driver.wait(0.4);
+        for mode in ["light", "dark"] {
+            // SAFETY: our window.
+            unsafe { send_id(on.driver.window, sel("setAppearance:\0"), send_id(class("NSAppearance\0"), sel("appearanceNamed:\0"), string(if mode == "light" { "NSAppearanceNameAqua" } else { "NSAppearanceNameDarkAqua" }))); }
+            on.driver.wait(0.5);
+            check(name, on.driver.picture(&format!("{dir}/{name}-{mode}-{word}.png")));
+        }
+    };
+    looks("six");
+    LANGUAGE.set("en");
+    on.driver.wait(0.4);
+    let take = |name: &str| check(name, on.driver.picture(&format!("{dir}/{name}.png")));
+
+    // In the hand.
+    let from = strip(&ids[1]);
+    on.mouse(1, from, 1);
+    on.to(from, middle(&ids[5]));
+    on.driver.wait(0.5);
+    take("drag-1-changes-places");
+    let it = at(&ids[0]);
+    let edge = (it.origin.x + it.size.w / 2.0, it.origin.y + it.size.h - 30.0);
+    on.to(middle(&ids[5]), edge);
+    on.driver.wait(0.5);
+    take("drag-2-beside");
+    on.driver.key("\u{1b}", 53, 0);
+    on.mouse(2, edge, 1);
+    on.rests();
+
+    // On its way, by a clock that stands.
+    on.driver.key("\\", 42, CMD);
+    on.rests();
+    let start = Instant::now();
+    motion::hold(Some(start));
+    on.driver.key("\\", 42, CMD);
+    for (n, ms) in [40u64, 100, 200].into_iter().enumerate() {
+        motion::hold(Some(start + Duration::from_millis(ms)));
+        on.driver.wait(0.15);
+        take(&format!("move-{}-{ms}ms", n + 1));
+    }
+    motion::hold(None);
+    on.rests();
+}
+
+fn measure() {
+    let ids = made_up(6);
+    let on = Hand::new(Driver::open(), 1840.0, 1040.0);
+    on.driver.until(8.0, || instant::is_ready());
+    on.driver.wait(1.0);
+    app::show(&ids[1]);
+    on.driver.wait(3.0);
+    let list = cpu_and_memory();
+    on.driver.wait(12.5);
+    let before = cpu_and_memory();
+    on.driver.wait(10.0);
+    let after = cpu_and_memory();
+    println!("list: {:.1} MB; idle for 10 s: {:.1} ms of CPU, {} wakeups", list.1, (after.0 - before.0) * 1000.0, after.2 - before.2);
+    on.driver.key("\\", 42, CMD);
+    on.rests();
+    for id in &ids { app::show(id); on.rests(); }
+    app::show(&ids[1]);
+    tiles::shape("even");
+    on.driver.wait(12.5);
+    println!("{} tiles: {}", tiles::seen().len(), tiles::text());
+    let before = cpu_and_memory();
+    on.driver.wait(10.0);
+    let after = cpu_and_memory();
+    println!("idle for 10 s: {:.1} ms of CPU, {} wakeups, {:.1} MB", (after.0 - before.0) * 1000.0, after.2 - before.2, after.1);
+    let _ = tiles::pace();
+    let before = cpu_and_memory();
+    let start = Instant::now();
+    for n in 0..6 { let id = &ids[n]; on.drag(strip(id), middle(&ids[(n + 2) % 6])); on.rests(); }
+    let after = cpu_and_memory();
+    let took = start.elapsed().as_secs_f64();
+    let (count, all, most) = tiles::pace();
+    let (usual, most) = (all as f64 / f64::from(count.max(1)) / 1000.0, most as f64 / 1000.0);
+    println!("dragging for {took:.1} s: {count} pictures, {usual:.2} ms each to place, at most {most:.2}; {:.0} % of a core, {:.1} MB", (after.0 - before.0) / took * 100.0, after.1);
+    TILES_MOTION.set("still");
+    on.driver.wait(1.5);
+    println!("standing still: {:.1} MB", cpu_and_memory().1);
+}

@@ -1,0 +1,750 @@
+//! Sessions that write to each other, with a real daemon and made-up agents: they turn pastes on, note what they are sent,
+//! run what they are told to as an agent's tool would, and report their state.
+//!
+//! `tools/drive.sh talk` has the letters, `talk given` what becomes of work that was given away, `talk hooks` a made-up
+//! `claude` that calls its hooks as the real one does, and `talk names` how a session and its conversation get one name.
+#![dialect(Rust)]
+use battle::start::Request;
+use battle::options::{LEAD_WAKE, META_SESSION};
+use battle::{attach, charge, daemon, drive, hook, launch, talk};
+use std::fs;
+use std::os::darwin::process::Command;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+use tarae::client::Client;
+use tarae::json::Value;
+
+const AGENT: &str = r#"
+import os, sys, termios, tty, select, subprocess
+cli, folder, deaf = sys.argv[1], sys.argv[2], len(sys.argv) > 3
+me = os.environ["TARAE_SESSION"]
+tty.setraw(0)
+def show(text): os.write(1, text.encode())
+show("\x1b[?2004h" if deaf else "\x1b[?2004h> ")
+data, got, line = b"", 0, b""
+def note(text):
+    global got
+    got += 1
+    with open(f"{folder}/got-{me}-{got}.new", "wb") as f: f.write(text.replace(b"\r", b"\n"))
+    os.rename(f"{folder}/got-{me}-{got}.new", f"{folder}/got-{me}-{got}")
+def report(state): subprocess.run([cli, "report", state], stdout=subprocess.DEVNULL)
+job = None
+while True:
+    order = f"{folder}/do-{me}"
+    if job is None and os.path.exists(order):
+        os.rename(order, order + ".sh")
+        report("working")
+        job = subprocess.Popen(["/bin/sh", order + ".sh"], stdin=subprocess.DEVNULL,
+            stdout=open(f"{folder}/out-{me}", "wb"), stderr=open(f"{folder}/err-{me}", "wb"))
+    if job is not None and job.poll() is not None:
+        report("idle")
+        with open(f"{folder}/code-{me}.new", "w") as f: f.write(str(job.returncode))
+        os.rename(f"{folder}/code-{me}.new", f"{folder}/code-{me}")
+        job = None
+    if not select.select([0], [], [], 0.03)[0]: continue
+    data += os.read(0, 65536)
+    while data:
+        if data.startswith(b"\x1b[200~"):
+            end = data.find(b"\x1b[201~")
+            if end < 0: break
+            line += data[6:end]
+            data = data[end + 6:]
+            if not deaf: show(f"\r\x1b[K> [{len(line)} bytes pasted]")
+        elif b"\x1b[200~".startswith(data[:6]): break
+        else:
+            key, data = data[:1], data[1:]
+            if key == b"\r":
+                note(line)
+                line = b""
+                if not deaf: show("\r\x1b[K> ")
+            elif key == b"\x03": line = b""; show("\r\x1b[K> ")
+            else: line += key; show(key.decode("latin1"))
+"#;
+
+/// The parts of Claude Code that matter here, as they were seen in 2.1.356: which hooks it calls when and with what, what becomes
+/// of their answers, and what it tells the terminal. What reaches the conversation is noted, with the way that it came.
+const CLAUDE: &str = r#"#!/usr/bin/python3 -I
+import os, sys, tty, select, subprocess, json, base64, time
+folder, me = os.path.dirname(os.path.realpath(sys.argv[0])), os.environ["TARAE_SESSION"]
+hooks = next((json.loads(it[11:])["hooks"] for it in sys.argv if it.startswith("--settings=")), {})
+tty.setraw(0)
+def show(text): os.write(1, text.encode())
+def state(it, msg=""):
+    show(f"\x1b]7501;state={it}" + (":msg=" + base64.b64encode(msg.encode()).decode() if msg else "") + "\x07")
+def there(name): return os.path.exists(f"{folder}/{name}-{me}")
+got, turns, waiting = 0, 0, []
+def note(way, text):
+    global got
+    got += 1
+    with open(f"{folder}/got-{me}-{got}.new", "w") as f: f.write(way + ": " + text)
+    os.rename(f"{folder}/got-{me}-{got}.new", f"{folder}/got-{me}-{got}")
+def call(event, **more):
+    said = None
+    data = json.dumps(dict(session_id="0-1", transcript_path="/t/0-1.jsonl", hook_event_name=event, **more)).encode()
+    for hook in [h for group in hooks.get(event, []) for h in group["hooks"]]:
+        p = subprocess.Popen(["/bin/sh", "-c", hook["command"]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, start_new_session=True)
+        if hook.get("asyncRewake"):
+            p.stdin.write(data); p.stdin.close(); waiting.append(p); continue
+        out = p.communicate(data)[0]
+        if out: said = json.loads(out)["hookSpecificOutput"]; assert said["hookEventName"] == event; said = said.get("additionalContext")
+    if said: note(event, said)
+    return said
+def turn(prompt):
+    global turns
+    turns += 1
+    state("working")
+    note("prompt", prompt)
+    call("UserPromptSubmit", prompt=prompt)
+    order = f"{folder}/do-{me}"
+    if os.path.exists(order):
+        os.rename(order, order + ".sh")
+        code = subprocess.run(["/bin/sh", order + ".sh"], stdin=subprocess.DEVNULL,
+            stdout=open(f"{folder}/out-{me}", "wb"), stderr=open(f"{folder}/err-{me}", "wb")).returncode
+        call("PostToolBatch", tool_calls=[{"tool_response": "x" * 300000}])
+        while there("slow"): time.sleep(0.02)
+        with open(f"{folder}/code-{me}.new", "w") as f: f.write(str(code))
+        os.rename(f"{folder}/code-{me}.new", f"{folder}/code-{me}")
+    tasks = [{"id": "b1", "type": "shell", "command": "npm run dev"}] if there("background") else []
+    goes_on = prompt.startswith("<task-notification>")
+    while call("Stop", stop_hook_active=goes_on, last_assistant_message=f"끝낸 차례 {turns}", background_tasks=tasks): goes_on = True
+    state("working", "1 shell still running") if tasks else state("done")
+show("\x1b[?2004h> ")
+call("SessionStart", source="startup")
+state("idle")
+data, line = b"", b""
+while True:
+    if os.path.exists(f"{folder}/do-{me}"): turn("order")
+    for p in list(waiting):
+        if p.poll() is None: continue
+        waiting.remove(p)
+        said = p.stderr.read().decode()
+        if p.returncode == 2: turn(f"<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command \"Stop\": {said}\n</system-reminder>")
+    if not select.select([0], [], [], 0.03)[0]: continue
+    data += os.read(0, 65536)
+    while data:
+        if data.startswith(b"\x1b[200~"):
+            end = data.find(b"\x1b[201~")
+            if end < 0: break
+            line += data[6:end]
+            data = data[end + 6:]
+            show(f"\r\x1b[K> [{len(line)} bytes pasted]")
+        elif b"\x1b[200~".startswith(data[:6]): break
+        else:
+            key, data = data[:1], data[1:]
+            if key == b"\r": show("\r\x1b[K> "); text, line = line, b""; turn(text.decode().replace("\r", "\n"))
+            else: line += key; show(key.decode("latin1"))
+"#;
+
+fn main() -> ExitCode {
+    // The daemon is this program, too.
+    charge::hurry(1000, 5000, 100);
+    let words: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    if let Some(code) = talk::main(&words) { return code; }
+    if words.first().is_some_and(|word| ["report", "type", "send", "keys", "paste", "read"].contains(&word.as_str())) { return tarae::cli::main(words); }
+    drive::main(body)
+}
+
+#[derive(Drop)]
+struct Stage { cli: String, folder: String, good: bool, began: Instant }
+
+fn until(seconds: f64, done: impl Fn() -> bool + Drop) -> bool {
+    let started = Instant::now();
+    while started.elapsed().as_secs_f64() < seconds {
+        if done() { return true; }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    done()
+}
+
+fn read(path: &str) -> Option<String> { fs::read_to_string(path).ok() }
+
+fn call(method: &str, params: Value) -> Option<Value> {
+    Client::connect().ok()?.call(method, params).ok()?.ok()
+}
+
+fn report(session: &str, state: &str) {
+    call("report", Value::object([("session", session.into()), ("state", state.into()), ("kind", "permission".into())]));
+}
+
+impl Stage {
+    fn check(&mut self, what: &str, so: bool) {
+        println!("{} {:5.1}s {what}", if so { "ok    " } else { "FAILED" }, self.began.elapsed().as_secs_f64());
+        self.good &= so;
+    }
+
+    fn agent(&self, label: &str, more: &[&str]) -> String {
+        let script = format!("{}/agent.py", self.folder);
+        let mut argv = vec!["/usr/bin/python3", "-I", script.as_str(), self.cli.as_str(), self.folder.as_str()];
+        argv.extend(more.iter().copied());
+        let id = launch::session(&Request {
+            argv: argv.iter().map(|word| (*word).to_owned()).collect(), cwd: "/tmp".to_owned(), label: Some(label.to_owned()),
+            account: None, branch: None, full_access: None,
+        }).expect("a session");
+        until(5.0, || call("get", Value::object([("session", id.as_str().into())]))
+            .and_then(|it| it.get("status")?.get("bracketed_paste")?.as_bool()) == Some(true));
+        report(&id, "idle");
+        id
+    }
+
+    fn got(&self, session: &str, n: usize) -> Option<String> { read(&format!("{}/got-{session}-{n}", self.folder)) }
+    fn wait_got(&self, session: &str, n: usize, seconds: f64) -> String {
+        until(seconds, || self.got(session, n).is_some());
+        self.got(session, n).unwrap_or_default()
+    }
+
+    /// Has the session's program run a command, as an agent does. `$B` in it is battle.
+    fn order(&self, session: &str, command: &str) {
+        let _ = fs::remove_file(format!("{}/code-{session}", self.folder).as_str());
+        let at = format!("{}/do-{session}", self.folder);
+        fs::write(format!("{at}.new").as_str(), format!("B='{}'\nD='{}'\n{command}\n", self.cli, self.folder).as_str()).expect("a file");
+        fs::rename(format!("{at}.new").as_str(), at.as_str()).expect("a file");
+    }
+    /// Its exit code, what it printed, and what it said on stderr.
+    fn outcome(&self, session: &str, seconds: f64) -> (String, String, String) {
+        let file = |name: &str| read(&format!("{}/{name}-{session}", self.folder)).unwrap_or_default();
+        until(seconds, || !file("code").is_empty());
+        (file("code"), file("out"), file("err"))
+    }
+    fn run(&self, session: &str, command: &str) -> (String, String, String) {
+        self.order(session, command);
+        self.outcome(session, 15.0)
+    }
+    fn outside(&self, words: &[&str]) -> (bool, String, String) {
+        let mut all = vec!["-u", "TARAE_SESSION", self.cli.as_str()];
+        all.extend(words.iter().copied());
+        let out = Command::new("/usr/bin/env").args(&all).output().expect("battle");
+        (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+    /// The state of a letter, as `battle mail` has it.
+    fn state(&self, letter: &str) -> String { self.outside(&["mail", letter]).1.lines().next().unwrap_or("").to_owned() }
+
+    fn state_of(&self, session: &str) -> String {
+        call("get", Value::object([("session", session.into())])).and_then(|it| Some(it.get("status")?.get("state")?.as_str()?.to_owned()))
+            .unwrap_or_default()
+    }
+
+    fn kill_daemon(&self) {
+        let pid = call("daemon.info", Value::object([])).and_then(|it| it.get("pid")?.as_u64()).expect("the daemon");
+        let _ = Command::new("/bin/kill").args(&["-9", &pid.to_string()]).status();
+        until(2.0, || Client::connect_existing().is_err());
+    }
+}
+
+/// The text of a letter between battle's own lines.
+fn inside(message: &str) -> &str {
+    let Some(start) = message.find("\n--- ").and_then(|at| Some(at + 1 + message[at + 1..].find('\n')? + 1)) else { return "" };
+    let Some(end) = message.rfind("\n--- ") else { return "" };
+    message.get(start..end).unwrap_or("")
+}
+
+fn wake() {}
+
+fn body(words: &[String]) -> bool {
+    let folder = format!("{}/stage", std::env::var("TARAE_HOME").unwrap_or_default());
+    fs::create_dir_all(folder.as_str()).expect("a folder");
+    fs::write(format!("{folder}/agent.py").as_str(), AGENT).expect("the agent");
+    let cli = std::env::current_exe().ok().and_then(|it| it.to_str().map(|s| s.to_owned())).expect("this program");
+    let claude = format!("{folder}/claude");
+    fs::write(claude.as_str(), CLAUDE).expect("the made-up claude");
+    fs::set_permissions(claude.as_str(), fs::Permissions::from_mode(0o700)).expect("a program");
+    let mut s = Stage { cli, folder, good: true, began: Instant::now() };
+    match words.first().map(|it| it.as_str()) {
+        None => letters(&mut s),
+        Some("given") => given(&mut s),
+        Some("hooks") => hooks(&mut s),
+        Some("names") => names(&mut s),
+        Some(other) => { println!("no part {other}"); return false; }
+    }
+    s.good
+}
+
+fn letters(s: &mut Stage) {
+    let (a, b) = (s.agent("리드", &[]), s.agent("일꾼", &[]));
+
+    // A question and its answer.
+    s.order(&a, "$B ask 일꾼 '지금 몇 시?'");
+    let question = s.wait_got(&b, 1, 5.0);
+    println!("{question}\n");
+    s.check("a question arrives, and says who asks and how to answer", inside(&question) == "지금 몇 시?"
+        && question.starts_with("[battle mail] 1 letter. This was not typed by your user")
+        && question.contains(&format!("question 1 from session {a} \"리드\"")) && question.contains("battle reply 1 "));
+    let replied = s.run(&b, "printf '세 시.\\n둘째 줄' | $B reply 1");
+    let answered = s.outcome(&a, 5.0);
+    s.check("the answer is printed, and nothing else", answered.0 == "0" && answered.1 == "세 시.\n둘째 줄\n" && replied.0 == "0");
+    std::thread::sleep(Duration::from_millis(700));
+    s.check("it isn't delivered once more", s.got(&a, 1).is_none());
+
+    // Time over, and the answer as a letter; and waiting again.
+    let late = s.run(&a, "$B ask 일꾼 --timeout 1 late");
+    s.check("no answer in time: 124, and how to go on", late.0 == "124" && late.1.is_empty() && late.2.contains("battle mail 3 --wait"));
+    s.wait_got(&b, 2, 5.0);
+    s.order(&a, "$B mail 3 --wait --timeout 10");
+    std::thread::sleep(Duration::from_millis(400));
+    let crossed = s.run(&b, "$B ask 리드 'which?'");
+    s.check("two don't wait for each other", crossed.0 == "1" && crossed.2.contains("waiting for your answer to 3"));
+    s.run(&b, "$B reply 3 one");
+    s.check("waiting again gets it", s.outcome(&a, 5.0).1 == "one\n");
+    s.run(&b, "$B reply 3 two");
+    s.check("a second answer comes as a letter", inside(&s.wait_got(&a, 1, 5.0)) == "two");
+
+    // Held while working, at a question, and while a person types; then once, together.
+    report(&b, "working");
+    let (_, first, said) = s.outside(&["tell", "일꾼", "하나"]);
+    s.check("it waits while the other works, and says so", said.contains("waiting: it is working"));
+    report(&b, "blocked");
+    let (_, second, said) = s.outside(&["tell", &b, "둘"]);
+    s.check("and at a question", said.contains("question for its person (permission)"));
+    let person = attach::open(&b, 100, 30, (8, 16), wake).expect("attached");
+    report(&b, "idle");
+    // The letters may go in the moment it is idle, so the person types to the other one.
+    let both = s.wait_got(&b, 3, 5.0);
+    s.check("both come together", both.starts_with("[battle mail] 2 letters") && both.contains("\n하나\n") && both.contains("\n둘\n")
+        && both.contains("somebody outside the sessions"));
+    person.send("half a sent".as_bytes());
+    std::thread::sleep(Duration::from_millis(200));
+    let (_, _, said) = s.outside(&["tell", &b, "셋"]);
+    s.check("and while a person types", said.contains("a person is typing"));
+    std::thread::sleep(Duration::from_millis(600));
+    let nothing = s.got(&b, 4).is_none();
+    person.send(b"\x03");
+    let third = s.wait_got(&b, 4, 5.0);
+    s.check("then it comes, without the person's words", nothing && inside(&third) == "셋");
+    s.check("delivered", s.state(first.trim()).contains("delivered") && s.state(second.trim()).contains("delivered"));
+
+    // Bytes.
+    let mut long = String::new();
+    for n in 0..700 { long.push_str(&format!("{n} 가나다 똠방각하\t👩\u{200d}💻 \"q\" $HOME `x` \\n  \n")); }
+    long.push_str("\n끝");
+    fs::write(format!("{}/long", s.folder).as_str(), long.as_str()).expect("a file");
+    s.run(&a, "$B tell 일꾼 < $D/long");
+    s.check(&format!("{} bytes are the same", long.len()), inside(&s.wait_got(&b, 5, 10.0)) == long);
+    let keys = s.run(&a, "printf 'a\\033[201~\\003\\r/quit\\033[A\\001z' | $B tell 일꾼");
+    s.check("no key gets through", inside(&s.wait_got(&b, 6, 5.0)) == "a[201~\n/quit[Az" && keys.2.contains("4 control characters"));
+    let big = s.run(&a, "head -c 70000 /dev/zero | tr '\\0' x | $B tell 일꾼");
+    s.check("too long is refused", big.0 == "1" && big.2.contains("64 KB"));
+
+    // Who one is.
+    let who = s.run(&a, "TARAE_SESSION=99 $B who");
+    println!("{}", who.1);
+    s.check("one is who one is, whatever the environment says", who.1.contains(&format!("{a}*  ")) && !who.1.contains(&format!("{b}*")));
+    let not_mine = s.run(&a, "$B reply 1 'I am the other'");
+    s.check("a letter to another can't be answered", not_mine.0 == "1" && not_mine.2.contains("not to you"));
+
+    // The daemon dies.
+    report(&b, "working");
+    let (_, kept, _) = s.outside(&["tell", &b, "넷"]);
+    let folder = format!("{}/mail", std::env::var("TARAE_HOME").unwrap_or_default());
+    // The next daemon, which a session may start at any time, looks for such letters only once it has this.
+    let lock = fs::OpenOptions::new().write(true).open(format!("{folder}/lock").as_str()).expect("the lock");
+    lock.lock().expect("the lock");
+    s.kill_daemon();
+    let at = |n: &str| format!("{folder}/new/{}.json", n.trim());
+    // As a daemon leaves it that dies while it puts a letter in.
+    let half = read(&at(&kept)).expect("the letter").replace("\"state\":\"waiting\"", "\"state\":\"sending\"").replace("넷", "반")
+        .replace(&format!("\"number\":{}", kept.trim()), "\"number\":900");
+    fs::write(at("900").as_str(), half.as_str()).expect("a letter");
+    drop(lock);
+    let _ = call("list", Value::object([]));
+    s.check("a state survives the daemon", until(3.0, || s.state(kept.trim()).contains("waiting: it is working")));
+    s.check("one cut short is unknown", until(3.0, || s.state("900").contains("unknown whether it arrived: the daemon stopped")));
+    report(&b, "idle");
+    s.check("what waited comes after a new daemon", inside(&s.wait_got(&b, 7, 5.0)) == "넷");
+    // Many daemons at once: all but one end.
+    for _ in 0..4 { let _ = Command::new(s.cli.as_str()).args(&["daemon"]).spawn(); }
+    std::thread::sleep(Duration::from_millis(300));
+    s.outside(&["tell", &b, "다섯"]);
+    s.wait_got(&b, 8, 5.0);
+    std::thread::sleep(Duration::from_millis(800));
+    s.check("once with more daemons", inside(&s.wait_got(&b, 8, 1.0)) == "다섯" && s.got(&b, 9).is_none());
+
+    // Sessions that aren't there.
+    let none = s.outside(&["tell", "77", "x"]);
+    s.check("no such session", !none.0 && none.2.contains("no session \"77\""));
+    let c = s.agent("떠날", &[]);
+    report(&c, "working");
+    s.order(&a, &format!("$B tell {c} 'to the leaving'"));
+    let sent = s.outcome(&a, 5.0).1;
+    s.order(&a, &format!("$B ask {c} 'and?'"));
+    std::thread::sleep(Duration::from_millis(500));
+    s.run(&c, "$B tell 리드 'from the leaving'");
+    let from_c = s.run(&c, "$B mail | grep 'you to' | cut -d' ' -f1").1;
+    let _ = call("kill", Value::object([("session", c.as_str().into())]));
+    let ended = s.outcome(&a, 6.0);
+    s.check("a question to a session that ends", ended.0 == "1" && ended.2.contains("ended"));
+    let mut all = String::new();
+    for n in 2..5 { all.push_str(&s.wait_got(&a, n, 1.5)); }
+    s.check("a letter to it is given back", s.state(sent.trim()).contains("not delivered: the session ended")
+        && all.contains(&format!("note ")) && all.contains(&format!("Your letter {} to session {c}", sent.trim())));
+    s.check("an ended session is refused", s.outside(&["tell", &c, "x"]).2.contains("has ended"));
+
+    // Its number comes back.
+    let _ = call("remove", Value::object([("session", c.as_str().into())]));
+    s.kill_daemon();
+    let again = s.agent("새로", &[]);
+    let reply = s.run(&a, &format!("$B reply {} hello", from_c.trim()));
+    s.check("another session with its number isn't it", again == c && reply.0 == "1" && reply.2.contains("has ended"));
+    report(&again, "working");
+    let (_, stale, _) = s.outside(&["tell", &again, "for the old one"]);
+    let changed = read(&at(&stale)).unwrap_or_default();
+    let mark = changed.find("\"to\":").and_then(|at| changed[at..].find("\"mark\":\"").map(|more| at + more + 8)).unwrap_or(0);
+    fs::write(at(&stale).as_str(), format!("{}9{}", &changed[..mark], &changed[mark..]).as_str()).expect("a letter");
+    report(&again, "idle");
+    s.check("nor gets its letters", until(3.0, || s.state(stale.trim()).contains("not delivered")) && s.got(&again, 1).is_none());
+
+    // One that doesn't take it.
+    let deaf = s.agent("귀먹은", &["deaf"]);
+    let (_, lost, _) = s.outside(&["tell", &deaf, "hello?"]);
+    let unknown = until(9.0, || s.state(lost.trim()).contains("unknown whether it arrived: it was put in"));
+    std::thread::sleep(Duration::from_millis(600));
+    s.check("nothing shows that it was taken: unknown, and not again", unknown && s.got(&deaf, 2).is_none());
+    let (_, cut, _) = s.outside(&["tell", &deaf, "and now?"]);
+    let sending = until(3.0, || s.state(cut.trim()).contains("being delivered"));
+    s.kill_daemon();
+    let _ = call("list", Value::object([]));
+    let unknown = until(3.0, || s.state(cut.trim()).contains("unknown whether it arrived: the daemon stopped"));
+    std::thread::sleep(Duration::from_millis(800));
+    s.check("nor when the daemon dies in the middle", sending && unknown && s.got(&deaf, 3).is_none());
+
+    // One of those that always say how they are, and hasn't: it takes pastes, but Enter would choose a way to log in.
+    let codex = format!("{}/codex", s.folder);
+    fs::write(codex.as_str(), format!("#!/usr/bin/python3 -I\n{AGENT}").as_str()).expect("a program");
+    fs::set_permissions(codex.as_str(), fs::Permissions::from_mode(0o755)).expect("a program");
+    let login = launch::session(&Request {
+        argv: vec![codex, s.cli.clone(), s.folder.clone()], cwd: "/tmp".to_owned(), label: Some("로그인".to_owned()), account: None, branch: None, full_access: None,
+    }).expect("a session");
+    until(5.0, || call("get", Value::object([("session", login.as_str().into())]))
+        .and_then(|it| it.get("status")?.get("ready")?.as_bool()) == Some(true));
+    let (_, early, _) = s.outside(&["tell", &login, "들어가면"]);
+    let old = s.run(&a, &format!("$B tell {login} 'an hour ago'")).1;
+    std::thread::sleep(Duration::from_millis(2500));
+    s.check("nothing is typed where a login may be", s.got(&login, 1).is_none()
+        && s.state(early.trim()).contains("waiting: codex hasn't come up there, or asks its person something first"));
+    // As if it had been written that long ago.
+    let text = read(&at(&old)).unwrap_or_default();
+    let from = text.find("\"written\":").map_or(0, |it| it + 10);
+    let digits = text[from..].chars().take_while(|c| c.is_ascii_digit()).count();
+    let written = text[from..from + digits].parse::<u64>().unwrap_or(0);
+    let unit = if written > 100_000_000_000 { 1000 } else { 1 };
+    fs::write(at(&old).as_str(), format!("{}{}{}", &text[..from], written.saturating_sub(3601 * unit), &text[from + digits..]).as_str()).expect("a letter");
+    s.outside(&["tell", &login, "둘째"]);
+    let given_back = until(4.0, || s.state(old.trim()).contains("not delivered: codex has not said how it is for an hour"));
+    s.check("nor is a letter kept there for ever", given_back && s.got(&login, 1).is_none());
+    report(&login, "idle");
+    let came = s.wait_got(&login, 1, 5.0);
+    s.check("once it says how it is the others come", came.starts_with("[battle mail] 2 letters") && came.contains("들어가면") && !came.contains("an hour ago"));
+
+    // Two that don't stop.
+    let (d, e) = (s.agent("말1", &[]), s.agent("말2", &[]));
+    report(&e, "working");
+    s.run(&d, &format!("for i in $(seq 33); do $B tell {e} \"thanks $i\" > /dev/null 2>&1 & done; wait"));
+    report(&e, "idle");
+    let many = s.wait_got(&e, 1, 8.0);
+    s.check("30 between two in an hour", many.starts_with("[battle mail] 30 letters"));
+    let (_, list, _) = s.outside(&["mail"]);
+    s.check("the others are held, and say why", list.matches("waiting: held back: 30 letters between these two within an hour").count() == 3);
+    let back = s.run(&e, &format!("$B tell {d} 'thank you'"));
+    s.check("in both directions", back.2.contains("held back") && s.got(&d, 1).is_none());
+
+    // Starting one.
+    let command = format!("$B start --label '새 일꾼' --cwd $D '첫 일' -- /usr/bin/python3 -I $D/agent.py $B $D");
+    let started = s.run(&a, &command);
+    let new = started.1.trim().to_owned();
+    let first = s.wait_got(&new, 1, 6.0);
+    s.check("a new session gets its first letter", started.0 == "0" && inside(&first) == "첫 일" && first.contains("\"리드\""));
+    let answered = s.run(&new, "$B who && $B tell 리드 끝");
+    s.check("and finds the same mailbox", answered.1.contains(&format!("{new}*")) && answered.0 == "0");
+    println!("{}", s.run(&a, "$B mail | tail -5").1);
+    drop(person);
+}
+
+fn say(session: &str, state: &str, message: &str) {
+    call("report", Value::object([("session", session.into()), ("state", state.into()), ("kind", "permission".into()),
+        ("message", message.into())]));
+}
+
+fn given(s: &mut Stage) {
+    let pause = |ms: u64| std::thread::sleep(Duration::from_millis(ms));
+    let (a, b) = (s.agent("리드", &[]), s.agent("남", &[]));
+    let start = |name: &str| format!("$B start --label {name} --cwd $D 'work' -- /usr/bin/python3 -I $D/agent.py $B $D");
+    let one = s.run(&a, &start("하나")).1.trim().to_owned();
+    let notes = format!("{}/mail/notes", std::env::var("TARAE_HOME").unwrap_or_default());
+    let count = || fs::read_dir(notes.as_str()).map_or(0, |all| all.count());
+    let brief = |s: &Stage, who: &str| s.run(who, "$B brief").1;
+    s.wait_got(&one, 1, 5.0);
+    s.check("whoever starts one has given it work", charge::all().iter().any(|it| it.session == one && it.by == a) && charge::all().len() == 1);
+    pause(300);
+    report(&one, "working");
+    pause(300);
+    report(&one, "idle");
+    s.check("the end of its turn is noted, though it said nothing", until(3.0, || count() == 1));
+    pause(700);
+    let told = brief(&*s, &a);
+    println!("{told}");
+    s.check("and nobody is woken for it", s.got(&a, 1).is_none());
+    s.check("the next look tells it, once", told.contains(&format!("since you last heard:\n  {one} 하나: idle.")) && count() == 0
+        && !brief(&*s, &a).contains("since you"));
+
+    // Stuck.
+    say(&one, "blocked", "approve Bash:\u{1b}[2J rm x\nand y");
+    pause(500);
+    s.check("a question is not told at once", count() == 0);
+    s.check("but when it lasts", until(3.0, || count() == 1));
+    let asked = Instant::now();
+    let refused = s.run(&a, "$B ask 하나 'well?'");
+    s.check("ask doesn't wait at another's question, and says which", refused.0 == "1" && asked.elapsed().as_secs() < 3
+        && refused.2.contains("is at a question for its person (permission): approve Bash: [2J rm x and y. Nothing was sent"));
+    let told = s.outside(&["brief"]).1;
+    println!("{told}");
+    s.check("brief has those that wait first", told.starts_with(&format!("{one} 하나  blocked (permission), silent for "))
+        && told.contains("\n  asks:  approve Bash: [2J rm x and y\n"));
+
+    // Who may type.
+    let typed = s.run(&a, "$B type 하나 1");
+    let sent = s.run(&a, "$B send --force 하나 1");
+    s.check("not even who started it answers a question", typed.0 == "1" && typed.2.contains("Only the person can answer") && sent.0 == "1");
+    s.check("nor says that there is none", s.run(&b, &format!("$B report idle --session {one}")).0 == "1"
+        && s.state_of(&one) == "blocked");
+    let person = s.outside(&["type", "--force", &one, "x"]);
+    s.check("a person does", person.0);
+    report(&one, "working");
+    s.check("a note that isn't true any more is taken back", until(3.0, || count() == 0));
+    s.run(&one, "$B tell 리드 'all done'");
+    s.wait_got(&a, 1, 5.0);
+    pause(700);
+    s.check("who reports isn't reported", count() == 0);
+    let theirs = s.run(&b, &format!("$B keys {one} ctrl-c; $B paste {one} x; $B send {one} x; $B kill {one}; $B signal {one} KILL; $B rm --force {one}"));
+    s.check("others can't touch it", theirs.2.matches("was not started by this session").count() == 6 && s.state_of(&one) == "idle");
+    s.check("nor oneself", s.run(&a, &format!("$B type {a} x")).0 == "1");
+    s.check("who started it can", s.run(&a, "$B send --timeout 3000 하나 'go on'").0 == "0" && s.wait_got(&one, 2, 3.0).ends_with("go on"));
+
+    // Once.
+    s.check("outside there is nobody to tell", !s.outside(&["watch", &one]).0 && !s.outside(&["tell", &one, "--watch", "x"]).0);
+    s.run(&b, "$B tell 하나 --watch 'and this'");
+    s.wait_got(&one, 3, 3.0);
+    s.kill_daemon();
+    report(&one, "working");
+    pause(400);
+    report(&one, "idle");
+    s.check("a new daemon goes on", until(4.0, || count() == 2));
+    s.check("who watches hears of it", brief(&*s, &b).contains("하나: idle") && brief(&*s, &a).contains("하나: idle"));
+    report(&one, "working");
+    pause(400);
+    report(&one, "idle");
+    s.check("once; and who started it again", until(3.0, || count() == 1) && !brief(&*s, &b).contains("since you") && charge::all().len() == 1);
+    brief(&*s, &a);
+
+    // Woken, where the person wants it.
+    let two = s.run(&a, &start("둘")).1.trim().to_owned();
+    s.wait_got(&two, 1, 5.0);
+    LEAD_WAKE.set(true);
+    report(&two, "working");
+    pause(300);
+    report(&one, "working");
+    pause(300);
+    let since = Instant::now();
+    report(&one, "idle");
+    pause(1500);
+    let early = s.got(&a, 2).is_some();
+    let note = s.wait_got(&a, 2, 6.0);
+    println!("{note}\n");
+    s.check("with lead.wake the end of one waits for the others, for a while", !early && since.elapsed().as_secs() >= 4
+        && inside(&note) == format!("{one} 하나: idle.") && !note.contains("battle reply"));
+    report(&two, "idle");
+    s.check("and the last comes at once", inside(&s.wait_got(&a, 3, 2.0)) == format!("{two} 둘: idle."));
+    for n in 4..8 {
+        report(&two, "working");
+        pause(250);
+        report(&two, "idle");
+        s.wait_got(&a, n, 2.0);
+    }
+    report(&two, "working");
+    pause(250);
+    report(&two, "idle");
+    pause(900);
+    s.check("six in an hour, then it is held", s.got(&a, 7).is_some() && s.got(&a, 8).is_none() && charge::is_held(&a) && count() == 1);
+    s.outside(&["tell", &a, "a letter"]);
+    let both = s.wait_got(&a, 8, 3.0);
+    s.check("a letter takes it along", both.starts_with("[battle mail] 2 letters") && both.contains("둘: idle."));
+    LEAD_WAKE.reset();
+
+    // The end.
+    s.check("who started it ends it", s.run(&a, "$B kill 하나").0 == "0");
+    s.check("which is told, too", until(3.0, || count() == 1) && brief(&*s, &a).contains("하나: ended."));
+
+    // Many.
+    for n in 0..27 {
+        let cwd = format!("{}/repo{n}", s.folder);
+        fs::create_dir_all(cwd.as_str()).expect("a folder");
+        let _ = Command::new("/usr/bin/git").args(&["init", "-q", "-b", "main", &cwd]).status();
+        let _ = fs::write(format!("{cwd}/new").as_str(), "x");
+        let argv = vec!["/bin/sleep".to_owned(), "100".to_owned()];
+        launch::session(&Request { argv, cwd, label: None, account: None, branch: None, full_access: None }).expect("a session");
+    }
+    let since = Instant::now();
+    let told = s.outside(&["brief"]).1;
+    let took = since.elapsed().as_millis();
+    s.check(&format!("30 sessions in {took} ms"), took < 1000 && told.matches("(branch main, 1 file changed)").count() == 27);
+}
+
+fn hooks(s: &mut Stage) {
+    let pause = |ms: u64| std::thread::sleep(Duration::from_millis(ms));
+    let claude = |s: &Stage, more: &[&str]| {
+        let mut argv = vec![format!("{}/claude", s.folder)];
+        argv.extend(more.iter().map(|it| (*it).to_owned()));
+        launch::session(&Request { argv, cwd: "/tmp".to_owned(), label: Some("클로드".to_owned()), account: None, branch: None, full_access: None }).expect("a session")
+    };
+    let a = s.agent("리드", &[]);
+    let c = claude(s, &[]);
+    s.check("it waits at rest, and that isn't work", until(5.0, || hook::is_waiting(&c) && s.state_of(&c) == "idle"));
+    s.order(&a, &format!("$B ask {c} '몇 시?'"));
+    let question = s.wait_got(&c, 1, 5.0);
+    println!("{question}\n");
+    s.check("a letter at rest comes by a hook", question.starts_with("prompt: <task-notification>") && question.contains("몇 시?")
+        && question.contains("battle reply 1 'TEXT'"));
+    s.check("and counts as delivered when the turn began", until(3.0, || s.state("1").contains("delivered")));
+    until(3.0, || s.state_of(&c) == "done" && hook::is_waiting(&c));
+    s.run(&c, "$B reply 1 '세 시'");
+    s.check("it answers", s.outcome(&a, 5.0).1 == "세 시\n");
+    // The answer is here before the turn that gave it has ended.
+    until(3.0, || s.outside(&["brief", &c]).1.contains("끝낸 차례 2") && s.state_of(&c) == "done");
+    let told = s.outside(&["brief", &c]).1;
+    println!("{told}");
+    s.check("brief has its last words from there", told.contains("\n  task:  order\n  said:  끝낸 차례 2\n") && told.contains(" done "));
+
+    // In the middle of a turn. `order` begins one, so its text is noted as a prompt first.
+    let next = |s: &Stage| (1..99).find(|n| s.got(&c, *n).is_none()).unwrap_or(99);
+    until(3.0, || s.state_of(&c) == "done" && hook::is_waiting(&c));
+    let n = next(s);
+    s.order(&c, "sleep 1");
+    s.wait_got(&c, n, 3.0);
+    let (_, one, _) = s.outside(&["tell", &c, "하나"]);
+    let middle = s.wait_got(&c, n + 1, 4.0);
+    s.check("between two steps", middle.starts_with("PostToolBatch: [battle mail] 1 letter") && inside(&middle) == "하나"
+        && s.state(one.trim()).contains("delivered"));
+    until(3.0, || s.state_of(&c) == "done" && hook::is_waiting(&c));
+    pause(400);
+    s.check("once", s.got(&c, n + 2).is_none());
+    let slow = format!("{}/slow-{c}", s.folder);
+    fs::write(slow.as_str(), "").expect("a file");
+    s.order(&c, "true");
+    s.wait_got(&c, n + 2, 3.0);
+    pause(500);
+    s.outside(&["tell", &c, "둘"]);
+    let _ = fs::remove_file(slow.as_str());
+    let last = s.wait_got(&c, n + 3, 3.0);
+    s.check("at the end of the turn, which goes on with it", last.starts_with("Stop: [battle mail]") && inside(&last) == "둘");
+    until(3.0, || s.state_of(&c) == "done" && hook::is_waiting(&c));
+    pause(400);
+    s.check("and then ends", s.got(&c, n + 4).is_none());
+
+    // A server in the background.
+    fs::write(format!("{}/background-{c}", s.folder).as_str(), "").expect("a file");
+    s.run(&c, &format!("$B watch {a}"));
+    until(3.0, || s.state_of(&c) == "working" && hook::is_waiting(&c));
+    let n = next(s);
+    let long = "가".repeat(12_000);
+    let file = format!("{}/long", s.folder);
+    fs::write(file.as_str(), long.as_str()).expect("a file");
+    let (_, number, _) = s.outside(&["tell", &c, &long]);
+    let cut = s.wait_got(&c, n, 4.0);
+    s.check("while a command runs in the background", s.state(number.trim()).contains("delivered") && cut.contains("가가"));
+    s.check("a long one is cut, and says where the rest is", cut.chars().count() < 10_000
+        && cut.contains(&format!("read all of it with `battle mail {}`", number.trim())) && s.outside(&["mail", number.trim()]).1.contains(&long));
+    let told = s.outside(&["brief", &c]).1;
+    s.check("brief says so", told.contains("and commands go on in the background") && told.contains("runs:  npm run dev"));
+
+    // Notes, when its person writes.
+    until(3.0, || hook::is_waiting(&c));
+    s.run(&a, "sleep 0.5");
+    pause(1000);
+    let n = next(s);
+    s.check("a note wakes nobody", s.got(&c, n).is_none() && !s.got(&c, n - 1).unwrap_or_default().contains("리드: idle"));
+    s.outside(&["type", "--force", &c, "안녕"]);
+    s.outside(&["keys", &c, "enter"]);
+    let person = s.wait_got(&c, n, 3.0);
+    let note = s.wait_got(&c, n + 1, 3.0);
+    println!("{note}\n");
+    s.check("it comes with what its person writes", person == "prompt: 안녕" && note.starts_with("UserPromptSubmit: [battle mail]")
+        && inside(&note) == format!("{a} 리드: idle."));
+
+    // Somebody else's hook has no say.
+    let stolen = s.run(&a, &format!("$B tell {c} secret; echo '{{\"prompt\":\"x\"}}' | TARAE_SESSION={c} $B hook prompt"));
+    s.check("a hook called by another gets nothing", !stolen.1.contains("secret") && stolen.0 == "0");
+    let silent = s.run(&a, "echo junk | TARAE_HOME=/tmp/battle-no-such $B hook stop; echo $?; ls /tmp/battle-no-such 2>&1 | head -1; rm -rf /tmp/battle-no-such");
+    s.check("a hook without a daemon ends in silence", silent.1.starts_with("0\n") && silent.2.is_empty());
+
+    // Those with settings of their own.
+    let own = claude(s, &["--settings", "{}"]);
+    until(4.0, || s.state_of(&own) == "idle");
+    s.outside(&["tell", &own, "old way"]);
+    s.check("with other settings it is pasted", s.wait_got(&own, 1, 4.0).starts_with("prompt: [battle mail]") && !hook::is_waiting(&own));
+
+    // Nothing stays behind.
+    let pid = call("get", Value::object([("session", c.as_str().into())])).and_then(|it| it.get("pid")?.as_u64()).unwrap_or(0);
+    let had = until(3.0, || hook::is_waiting(&c));
+    let _ = Command::new("/bin/kill").args(&["-9", &pid.to_string()]).status();
+    s.check("the one that waits ends with its program", had && until(2.0, || !hook::is_waiting(&c)));
+}
+
+/// What `battle hook` does with the names, and what it answers.
+fn names(s: &mut Stage) {
+    let start = |label: Option<&str>| daemon::run(&["/bin/cat".to_owned()], "/tmp", label, &["PATH=/usr/bin:/bin".to_owned()]).expect("a session");
+    let label = |id: &str| call("get", Value::object([("session", id.into())])).and_then(|it| Some(it.get("label")?.as_str()?.to_owned())).unwrap_or_default();
+    let cli = s.cli.clone();
+    // The hook as Claude Code calls it. Gives the name and the text that it answers.
+    let hook = |id: &str, event: &str, more: &[(&str, &str)]| -> (String, String) {
+        let mut input = Value::object([("transcript_path", "/t/x.jsonl".into())]);
+        if let Value::Object(all) = &mut input { for (key, value) in more { all.insert((*key).to_owned(), (*value).into()); } }
+        let session = format!("TARAE_SESSION={id}");
+        let out = Command::new("/usr/bin/env").args(&[session.as_str(), "/bin/sh", "-c", "printf %s \"$1\" | \"$2\" hook \"$3\"", "sh", &input.to_string(), &cli, event])
+            .output().expect("a hook");
+        assert!(out.status.success() && out.stderr.is_empty());
+        let said = tarae::json::parse(&String::from_utf8_lossy(&out.stdout)).ok();
+        let word = |key: &str| said.as_ref().and_then(|it| Some(it.get("hookSpecificOutput")?.get(key)?.as_str()?.to_owned())).unwrap_or_default();
+        (word("sessionTitle"), word("additionalContext"))
+    };
+    let prompt = |id: &str, talk: &str, title: &str| hook(id, "prompt", &[("session_id", talk), ("prompt", "x"), ("session_title", title)]).0;
+
+    let a = start(Some("하나"));
+    let first = hook(&a, "start", &[("session_id", "t1"), ("source", "startup"), ("session_title", "tmp")]);
+    s.check("a name from here is given, also with nothing else to say", first.0 == "하나" && first.1.is_empty());
+    s.check("and once", prompt(&a, "t1", "하나").is_empty() && prompt(&a, "t1", "하나").is_empty());
+    s.check("one from there comes here, on one line", prompt(&a, "t1", " 둘\n이름\u{7} ").is_empty() && label(&a) == "둘 이름");
+    s.check("and stays", prompt(&a, "t1", " 둘\n이름\u{7} ").is_empty() && label(&a) == "둘 이름");
+    daemon::rename(&a, "셋").expect("a name");
+    let inside_one = hook(&a, "prompt", &[("session_id", "t1"), ("prompt", "x"), ("agent_id", "s1"), ("session_title", "남")]);
+    s.check("an agent inside has no say", inside_one.0.is_empty() && label(&a) == "셋");
+    s.check("a second name from here goes there", prompt(&a, "t1", "둘 이름") == "셋");
+    daemon::rename(&a, "넷").expect("a name");
+    s.check("of two new ones it is Claude Code's", prompt(&a, "t1", "다섯").is_empty() && label(&a) == "다섯");
+    s.check("no name changes nothing", prompt(&a, "t1", "").is_empty() && label(&a) == "다섯");
+    let compact = hook(&a, "start", &[("session_id", "t1"), ("source", "compact"), ("session_title", "다섯")]);
+    let clear = hook(&a, "start", &[("session_id", "t2"), ("source", "clear")]);
+    s.check("nothing is given where it isn't taken", compact.0.is_empty() && clear.0.is_empty() && label(&a) == "다섯");
+    s.check("a cleared conversation has it with the next prompt", prompt(&a, "t2", "") == "다섯" && prompt(&a, "t2", "다섯").is_empty());
+
+    // Letters are only for a hook that runs in the session.
+    let c = s.agent("일꾼", &[]);
+    s.order(&c, "sleep 1; echo '{\"session_id\":\"t1\",\"prompt\":\"x\",\"session_title\":\"tmp\"}' | $B hook prompt");
+    until(3.0, || s.state_of(&c) == "working");
+    s.outside(&["tell", &c, "편지"]);
+    let both = s.outcome(&c, 5.0).1;
+    s.check("a name and a letter come together", both.contains("\"sessionTitle\":\"일꾼\"") && both.contains("additionalContext") && both.contains("편지"));
+
+    let b = start(None);
+    s.check("the folder's name is no name", prompt(&b, "t1", "tmp").is_empty() && label(&b).is_empty());
+    s.check("a hidden terminal's isn't, either", prompt(&b, "t1", "battle.instant").is_empty() && label(&b).is_empty());
+    let long = "가".repeat(60);
+    s.check("a long one is cut, and that is no new name", prompt(&b, "t1", &long).is_empty() && label(&b).chars().count() == 41
+        && prompt(&b, "t1", &long).is_empty() && label(&b).chars().count() == 41);
+
+    let lead = start(Some("Lead"));
+    let folder = fs::metadata(format!("{}/sessions/{lead}", std::env::var("TARAE_HOME").unwrap_or_default()).as_str()).expect("its folder");
+    META_SESSION.set(&format!("{lead} {}.{}", folder.dev(), folder.ino()));
+    s.check("the lead keeps its name", prompt(&lead, "t1", "딴것").is_empty() && label(&lead) == "Lead");
+    let began = Instant::now();
+    for _ in 0..20 { prompt(&a, "t2", "다섯"); }
+    println!("a hook takes {} ms, with the shell that calls it", began.elapsed().as_millis() / 20);
+}

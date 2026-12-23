@@ -1,0 +1,423 @@
+//! The accounts of Claude that a session can run as. Each has a folder of its own for `CLAUDE_CONFIG_DIR`, where its login
+//! is; conversations, skills and hooks are the same for all of them.
+//!
+//! On a Mac the login is in the Keychain, under a name made from the folder's path **as it was written**. So a path is
+//! decided once, kept in the list, and never made again from its parts; a new name for an account doesn't move its folder.
+//! Nothing here reads a login, or what `.claude.json` says about whose it is.
+
+use crate::say;
+use crate::words::tr;
+use std::fs;
+use std::os::darwin::process::{Command, Stdio};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, symlink};
+use std::lang::rust::native::sync::Mutex;
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Account {
+    /// What the person calls it.
+    pub name: String,
+    pub folder: String,
+}
+
+/// The account of `~/.claude`, as `claude` in any terminal has it. Always there, and first.
+pub const DEFAULT: &str = "기본";
+/// What a person reads for a name, and what the command line and agents have for it.
+pub fn shown(name: &str) -> &str { if name == DEFAULT { tr("default", "기본") } else { name } }
+
+/// What all accounts have in common, as links into `~/.claude`. What isn't here belongs to one account: its login, caches,
+/// and what a running `claude` keeps about itself (`.claude.json`, `sessions`, `daemon`, `jobs`, `teams`, ...). Something that
+/// a later `claude` adds is therefore not shared until it is named here, which is the harmless way to be wrong.
+/// `settings.json` can be a link because `claude` replaces the file that the link leads to, not the link.
+const SHARED: [&str; 26] = [
+    "projects", "projects-archive", "transcripts", "history.jsonl", "todos", "tasks", "plans", "file-history", "session-env",
+    "shell-snapshots", "paste-cache", "commands", "agents", "skills", "hooks", "plugins", "rules", "output-styles", "themes",
+    "scripts", "memory", "shared-memory", "keybindings.json", "settings.json", "statusline.sh", "workflows",
+];
+
+/// These would be used instead of the login of the account that the person chose.
+const INSTEAD_OF_LOGIN: [&str; 12] = [
+    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_PROFILE",
+    "ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_ORGANIZATION_ID", "ANTHROPIC_IDENTITY_TOKEN_FILE", "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "ANTHROPIC_FOUNDRY_API_KEY",
+];
+
+/// Held while the files here are read and written again.
+static FILES: Mutex<()> = Mutex::new(());
+
+fn home() -> String { std::env::var("HOME").unwrap_or_default() }
+
+/// Where battle keeps what is its own.
+fn place() -> String {
+    match std::env::var("BATTLE_HOME") {
+        Ok(it) if !it.is_empty() => it,
+        _ => format!("{}/Library/Application Support/battle", home()),
+    }
+}
+
+fn accounts_folder() -> String { format!("{}/accounts", place()) }
+
+fn there(path: &str) -> bool { fs::symlink_metadata(path).is_ok() }
+
+fn private_folder(path: &str) -> Result<(), String> {
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(path).map_err(|e| format!("{path}: {e}"))
+}
+
+/// The lines of one of our files, each in its fields.
+fn read(file: &str) -> Vec<Vec<String>> {
+    let text = fs::read_to_string(format!("{}/{file}", place()).as_str()).unwrap_or_default();
+    text.lines().map(|line| line.split('\t').map(|field| field.to_owned()).collect()).collect()
+}
+
+fn write(file: &str, lines: &[Vec<String>]) -> Result<(), String> {
+    private_folder(&place())?;
+    let path = format!("{}/{file}", place());
+    let new = format!("{path}.new");
+    let mut text = String::new();
+    for line in lines { text.push_str(&line.join("\t")); text.push('\n'); }
+    fs::write(new.as_str(), text.as_str()).map_err(|e| format!("{new}: {e}"))?;
+    fs::rename(new.as_str(), path.as_str()).map_err(|e| format!("{path}: {e}"))
+}
+
+const LIST: &str = "accounts.txt";
+const SESSIONS: &str = "session-accounts.txt";
+
+/// All but the default one.
+fn listed() -> Vec<Account> {
+    read(LIST).into_iter().filter_map(|line| match line.as_slice() {
+        [name, folder] => Some(Account { name: name.clone(), folder: folder.clone() }),
+        _ => None,
+    }).collect()
+}
+
+fn keep(all: &[Account]) -> Result<(), String> {
+    let lines: Vec<Vec<String>> = all.iter().map(|a| vec![a.name.clone(), a.folder.clone()]).collect();
+    write(LIST, &lines)
+}
+
+/// In the person's order; the first is the one to offer.
+pub fn all() -> Vec<Account> {
+    let mut all = vec![Account { name: DEFAULT.to_owned(), folder: format!("{}/.claude", home()) }];
+    all.extend(listed());
+    all
+}
+
+/// The default one also by what it is called in English, unless another is.
+fn find(name: &str) -> Option<Account> {
+    let all = all();
+    let at = all.iter().position(|a| a.name == name).or(if name == "default" { Some(0) } else { None })?;
+    all.get(at).cloned()
+}
+
+/// What a session of this account needs in its environment, as `NAME=value`. Rather use [`apply`], which also takes away what
+/// would be used instead of the login, and says when an account is gone.
+pub fn env(name: &str) -> Vec<String> {
+    find(name).filter(|a| a.name != DEFAULT).map(|a| vec![format!("CLAUDE_CONFIG_DIR={}", a.folder)]).unwrap_or_default()
+}
+
+fn without(env: Vec<String>, names: &[&str]) -> Vec<String> {
+    env.into_iter().filter(|it| !names.contains(&it.split('=').next().unwrap_or(""))).collect()
+}
+
+/// The environment of a session of this account, from that of any session. An account that is gone is an error: going on
+/// would silently use another one.
+pub fn apply(name: &str, env: Vec<String>) -> Result<Vec<String>, String> {
+    let account = find(name).ok_or_else(|| say!(("The account '{name}' isn't in the list", "'{name}' 계정이 목록에 없습니다")))?;
+    let mut env = without(env, &["CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR"]);
+    if account.name == DEFAULT { return Ok(env); }
+    if !fs::metadata(account.folder.as_str()).is_ok_and(|it| it.is_dir()) {
+        return Err(say!(("The folder of the account '{name}' is gone: {}", "'{name}' 계정의 폴더가 없습니다: {}"), account.folder));
+    }
+    if is_ours(&account.folder) { share(&account.folder)?; }
+    env = without(env, &INSTEAD_OF_LOGIN);
+    env.push(format!("CLAUDE_CONFIG_DIR={}", account.folder));
+    Ok(env)
+}
+
+/// Whether battle made the folder. Others, such as Orca's, are used but never written to.
+fn is_ours(folder: &str) -> bool { folder.starts_with(&format!("{}/", accounts_folder())) }
+
+/// Makes the links that are missing. What is already there stays, whatever it is.
+fn share(folder: &str) -> Result<(), String> {
+    let from = format!("{}/.claude", home());
+    for name in SHARED {
+        let (original, link) = (format!("{from}/{name}"), format!("{folder}/{name}"));
+        if there(&original) && !there(&link) {
+            symlink(original.as_str(), link.as_str()).map_err(|e| format!("{link}: {e}"))?;
+        }
+    }
+    // Not a link: what this file refers to by a relative path is then still looked for beside the original.
+    let ours = format!("{folder}/CLAUDE.md");
+    if there(&format!("{from}/CLAUDE.md")) && !there(&ours) {
+        fs::write(ours.as_str(), "@~/.claude/CLAUDE.md\n").map_err(|e| format!("{ours}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// What should be shared but is the account's own, because it was there before the original was.
+pub fn unshared(name: &str) -> Vec<String> {
+    let Some(account) = find(name) else { return Vec::new() };
+    if account.name == DEFAULT { return Vec::new(); }
+    SHARED.iter().filter(|it| {
+        there(&format!("{}/.claude/{it}", home()))
+            && fs::symlink_metadata(format!("{}/{it}", account.folder).as_str()).is_ok_and(|m| !m.file_type().is_symlink())
+    }).map(|it| (*it).to_owned()).collect()
+}
+
+fn good_name(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 40 || name.chars().any(|c| c.is_control()) {
+        return Err(tr("A name has from 1 to 40 letters", "이름은 한 글자에서 마흔 글자까지입니다").to_owned());
+    }
+    Ok(name.to_owned())
+}
+
+/// A folder's name for an account: small Latin letters, as neither a capital nor the two ways to write a Hangul syllable may
+/// make two paths of one folder.
+fn plain(name: &str) -> String {
+    let word: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
+    let word = word.trim_matches('-');
+    if word.is_empty() || !name.is_ascii() { "account".to_owned() } else { word.to_owned() }
+}
+
+/// The first of `word`, `word-2`, `word-3`... that is not `taken`.
+fn free(word: &str, taken: impl Fn(&str) -> bool + Drop) -> String {
+    let mut name = word.to_owned();
+    let mut number = 2;
+    while taken(&name) { name = format!("{word}-{number}"); number += 1; }
+    name
+}
+
+/// Makes a folder of battle's own for an account of this name.
+fn folder_for(name: &str, all: &[Account], also_not: impl Fn(&str) -> bool + Drop) -> Result<String, String> {
+    let root = accounts_folder();
+    private_folder(&root)?;
+    let last = free(&plain(name), |it| {
+        let folder = format!("{root}/{it}");
+        all.iter().any(|a| a.folder == folder) || also_not(&folder)
+    });
+    let folder = format!("{root}/{last}");
+    private_folder(&folder)?;
+    share(&folder)?;
+    Ok(folder)
+}
+
+/// Adds an account with a folder of its own, not logged in. For one that is there it makes the links that are missing. One that
+/// was taken off the list gets its old folder back if its name is in plain Latin letters, and with it its login.
+pub fn make(name: &str) -> Result<Account, String> {
+    let name = good_name(name)?;
+    let _held = FILES.lock();
+    if let Some(account) = find(&name) {
+        if is_ours(&account.folder) { private_folder(&account.folder)?; share(&account.folder)?; }
+        return Ok(account);
+    }
+    let mut all = listed();
+    // Any other name becomes "account", which says nothing about whose folder it was.
+    let vague = plain(&name) != name.to_ascii_lowercase();
+    let folder = folder_for(&name, &all, move |it| vague && there(it))?;
+    let account = Account { name, folder };
+    all.push(account.clone());
+    keep(&all)?;
+    Ok(account)
+}
+
+/// A new name; the folder stays where it is.
+pub fn rename(name: &str, new: &str) -> Result<(), String> {
+    let new = good_name(new)?;
+    if name == DEFAULT { return Err(tr("The default account can't be renamed", "기본 계정의 이름은 바꿀 수 없습니다").to_owned()); }
+    let _held = FILES.lock();
+    if new != name && find(&new).is_some() { return Err(say!(("There is an account '{new}' already", "'{new}' 계정이 이미 있습니다"))); }
+    let mut all = listed();
+    let Some(it) = all.iter_mut().find(|a| a.name == name) else { return Err(say!(("There is no account '{name}'", "'{name}' 계정이 없습니다"))) };
+    it.name = new.clone();
+    keep(&all)?;
+    let mut sessions = read(SESSIONS);
+    for line in sessions.iter_mut() { if line.len() == 3 && line[2] == name { line[2] = new.clone(); } }
+    write(SESSIONS, &sessions)
+}
+
+/// Takes it off the list. The folder and the login stay.
+pub fn remove(name: &str) -> Result<(), String> {
+    if name == DEFAULT { return Err(tr("The default account can't be removed", "기본 계정은 뺄 수 없습니다").to_owned()); }
+    let _held = FILES.lock();
+    let all: Vec<Account> = listed().into_iter().filter(|a| a.name != name).collect();
+    keep(&all)
+}
+
+/// Puts it at this place among the accounts after the default one, counted from 0.
+pub fn reorder(name: &str, to: usize) -> Result<(), String> {
+    let _held = FILES.lock();
+    let mut all = listed();
+    let Some(from) = all.iter().position(|a| a.name == name) else { return Err(say!(("The account '{name}' can't be moved", "'{name}' 계정을 옮길 수 없습니다"))) };
+    let it = all.remove(from);
+    let to = to.min(all.len());
+    all.insert(to, it);
+    keep(&all)
+}
+
+/// The accounts that Orca has and the list doesn't. Orca calls them by address, which battle doesn't read, so they are numbered;
+/// [`who_command`] shows the person which is which.
+pub fn import_candidates() -> Vec<Account> {
+    let root = format!("{}/Library/Application Support/orca/claude-profiles", home());
+    let Ok(entries) = fs::read_dir(root.as_str()) else { return Vec::new() };
+    let mut ids: Vec<String> = entries.filter_map(|it| it.ok())
+        .filter_map(|it| it.file_name().to_str().map(|s| s.to_owned())).collect();
+    ids.sort();
+    let known = listed();
+    ids.into_iter().map(|id| format!("{root}/{id}/home"))
+        .filter(|folder| fs::metadata(folder.as_str()).is_ok_and(|it| it.is_dir()))
+        .enumerate()
+        .map(|(n, folder)| Account { name: format!("Orca {}", n + 1), folder })
+        .filter(|a| !known.iter().any(|k| k.folder == a.folder))
+        .collect()
+}
+
+/// Adds an account in the folder that it already has, such as Orca's: with the same path it has the same login. battle writes
+/// nothing there. It is gone when the other app deletes the folder; see [`move_out`]. To begin with a folder of its own
+/// instead, [`make`] one of the same name.
+pub fn adopt(candidate: &Account) -> Result<Account, String> {
+    let name = good_name(&candidate.name)?;
+    if !candidate.folder.starts_with('/') || candidate.folder.chars().any(|c| c.is_control()) {
+        return Err(say!(("This folder can't be used: {}", "쓸 수 없는 폴더입니다: {}"), candidate.folder));
+    }
+    if !fs::metadata(candidate.folder.as_str()).is_ok_and(|it| it.is_dir()) {
+        return Err(say!(("There is no such folder: {}", "폴더가 없습니다: {}"), candidate.folder));
+    }
+    let _held = FILES.lock();
+    let before = all();
+    if let Some(same) = before.iter().find(|a| a.folder == candidate.folder) { return Ok(same.clone()); }
+    let account = Account { name: free(&name, |it| before.iter().any(|a| a.name == it)), folder: candidate.folder.clone() };
+    let mut all = listed();
+    all.push(account.clone());
+    keep(&all)?;
+    Ok(account)
+}
+
+/// Gives an account from another app a folder of battle's own, before that app goes. The person has to log in once more.
+pub fn move_out(name: &str) -> Result<Account, String> {
+    let _held = FILES.lock();
+    let mut all = listed();
+    let Some(at) = all.iter().position(|a| a.name == name) else { return Err(say!(("The account '{name}' can't be moved", "'{name}' 계정을 옮길 수 없습니다"))) };
+    if is_ours(&all[at].folder) { return Ok(all[at].clone()); }
+    // Not a folder that was there before: it could have the login of another account.
+    let folder = folder_for(name, &all, |it| there(it))?;
+    all[at].folder = folder;
+    keep(&all)?;
+    Ok(all[at].clone())
+}
+
+/// Whether the account's folder is another app's.
+pub fn is_borrowed(name: &str) -> bool { name != DEFAULT && find(name).is_some_and(|a| !is_ours(&a.folder)) }
+
+/// Logs in, in a session of the account: it opens the browser, and ends when it is done.
+pub fn login_command(_name: &str) -> Vec<String> { words(&["claude", "auth", "login"]) }
+
+/// Shows, in a session of the account, whose login it has. For the person's eyes: battle doesn't read it.
+pub fn who_command(_name: &str) -> Vec<String> { words(&["claude", "auth", "status", "--text"]) }
+
+/// Goes on with a conversation, in a session of any account: they share the conversations. End the session that has it first.
+pub fn resume_command(conversation: &str) -> Vec<String> { words(&["claude", "--resume", conversation]) }
+
+fn words(all: &[&str]) -> Vec<String> { all.iter().map(|word| (*word).to_owned()).collect() }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum Login {
+    /// There is one. Whether it is still good, only `claude` can tell.
+    Stored,
+    Missing,
+    Unknown,
+}
+
+/// Whether the account has a login, from the names in the Keychain alone. Takes some 20ms: not for the main thread.
+pub fn state(name: &str) -> Login {
+    let Some(account) = find(name) else { return Login::Unknown };
+    if there(&format!("{}/.credentials.json", account.folder)) { return Login::Stored; }
+    let item = if name == DEFAULT { "Claude Code-credentials".to_owned() } else { keychain_item(&account.folder) };
+    // Without -g and -w it neither prints the secret nor asks the person for leave.
+    let status = Command::new("/usr/bin/security").args(&["find-generic-password", "-s", &item])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    match status.ok().and_then(|it| it.code()) {
+        Some(0) => Login::Stored,
+        // errSecItemNotFound
+        Some(44) => Login::Missing,
+        _ => Login::Unknown,
+    }
+}
+
+unsafe extern "C" {
+    #[partial]
+    fn CC_SHA256(data: *const u8, length: u32, digest: *mut u8) -> *mut u8;
+}
+
+/// The name of the login of a `CLAUDE_CONFIG_DIR`: not documented, but so in 2.1.356 for each folder that was tried.
+fn keychain_item(folder: &str) -> String {
+    let mut digest = [0u8; 32];
+    // SAFETY: of libSystem; it reads `folder` and writes 32 bytes.
+    unsafe { CC_SHA256(folder.as_ptr(), folder.len() as u32, digest.as_mut_ptr()); }
+    let start: String = digest[..4].iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("Claude Code-credentials-{start}")
+}
+
+/// Tells a session from an earlier one of the same number: tarae goes on from the highest that is left, so numbers come back.
+/// The folder that it makes for each has another inode every time; APFS doesn't give one out twice.
+fn mark(session: &str) -> Option<String> {
+    if session.is_empty() || !session.chars().all(|c| c.is_ascii_alphanumeric()) { return None; }
+    let home = tarae::home::dir().ok()?;
+    let folder = fs::metadata(tarae::home::session_dir(&home, session)).ok()?;
+    Some(format!("{}.{}", folder.dev(), folder.ino()))
+}
+
+pub fn remember(session: &str, name: &str) {
+    let Some(now) = mark(session) else { return };
+    let _held = FILES.lock();
+    let mut lines: Vec<Vec<String>> = read(SESSIONS).into_iter()
+        .filter(|line| line.len() == 3 && line[0] != session && mark(&line[0]).as_ref() == Some(&line[1])).collect();
+    lines.push(vec![session.to_owned(), now, name.to_owned()]);
+    if let Err(why) = write(SESSIONS, &lines) { eprintln!("battle: {why}"); }
+}
+
+/// The account that a session was started with.
+pub fn of(session: &str) -> Option<String> {
+    let line = read(SESSIONS).into_iter().find(|line| line.len() == 3 && line[0] == session)?;
+    (mark(session).as_ref() == Some(&line[1])).then(|| line[2].clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_is_named_in_small_latin_letters() {
+        assert_eq!(plain("Work"), "work");
+        assert_eq!(plain("Orca 1"), "orca-1");
+        assert_eq!(plain("../x"), "x");
+        assert_eq!(plain("회사"), "account");
+        assert_eq!(plain("회사 b"), "account");
+        assert_eq!(plain(".."), "account");
+    }
+
+    #[test]
+    fn a_taken_name_gets_a_number() {
+        assert_eq!(free("work", |_| false), "work");
+        assert_eq!(free("work", |it| it == "work" || it == "work-2"), "work-3");
+    }
+
+    #[test]
+    fn a_name_fits_in_a_line() {
+        assert_eq!(good_name(" 회사 "), Ok("회사".to_owned()));
+        assert!(good_name("a\tb").is_err());
+        assert!(good_name(" ").is_err());
+    }
+
+    #[test]
+    fn a_login_is_found_by_the_path_as_written() {
+        // printf %s /tmp/a | shasum -a 256
+        assert_eq!(keychain_item("/tmp/a"), "Claude Code-credentials-d9b741ea");
+        assert!(keychain_item("/tmp/a/") != keychain_item("/tmp/a"));
+    }
+
+    #[test]
+    fn what_would_be_used_instead_of_the_login_goes() {
+        let env = vec!["PATH=/bin".to_owned(), "ANTHROPIC_API_KEY=x=y".to_owned(), "ANTHROPIC_API_KEYS=z".to_owned()];
+        assert_eq!(without(env, &INSTEAD_OF_LOGIN), vec!["PATH=/bin".to_owned(), "ANTHROPIC_API_KEYS=z".to_owned()]);
+    }
+}

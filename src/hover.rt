@@ -1,0 +1,903 @@
+//! The card beside what the pointer rests on: which session that is and how far it has come, without a press. `docs/DESIGN.md` chapter 8.
+//!
+//! It is over the terminal and never over the list. It takes no click and no key, and goes away by itself. [`point`] is for whoever
+//! has rows: it says what the pointer is on, and with what is known of it already ([`About`]). What takes a while is read on
+//! a thread of its own, a little before the card is due, so that it comes up whole. Nothing here makes anything up: a line for
+//! which there is nothing isn't there.
+//!
+//! What the person and the agents said is only ever drawn. It isn't written down anywhere.
+//!
+//! Until the pointer comes over something there is no view, no timer and no thread, and there is none again when it has gone.
+
+use crate::back::{self, Back, End, Says, What};
+use crate::flow::{self, Flow, Span};
+use crate::load_window::{self as own, Topic};
+use crate::mac::objc::*;
+use crate::motion::{self, Motion};
+use crate::notify::block;
+use crate::theme::{self, APART, EDGE, FLOAT, Face, From, HAIR, NEAR, Piece, Role, State, TIGHT};
+use crate::words::tr;
+use crate::{brief, env, glow, hook, load, room, say, sidebar, tidy, worktree};
+use std::lang::rust::native::sync::{Arc, Mutex};
+use std::path::Path;
+use std::os::darwin::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+use tarae::client::Client;
+use tarae::json::Value;
+
+// ---- What it is told
+
+/// What whoever has the row knows of a session.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct Known {
+    pub id: String,
+    pub name: String,
+    pub state: State,
+    /// How it is, in words, and since when, in milliseconds since 1970.
+    pub word: String,
+    pub since: Option<u64>,
+    /// What it uses much of, or for how long it has stood still.
+    pub trouble: Option<String>,
+    /// What it asks, or why it failed.
+    pub asks: Option<String>,
+    pub why: Option<String>,
+    pub is_given: bool,
+    pub folder: String,
+    /// The repository, if it is in one, and its branch.
+    pub repository: Option<String>,
+    pub branch: Option<String>,
+    pub program: String,
+    pub account: Option<String>,
+    /// For the lead: what it gave to others, by name, and how that is.
+    pub given: Option<Vec<(String, String, State)>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub enum About {
+    Session(Known),
+    /// A project: its name, its folder, and how its sessions are.
+    Project { title: String, folder: String, counts: Vec<(String, State)> },
+    /// Those that rest, with when something last happened.
+    Resting(Vec<(String, Option<u64>)>),
+    Mac(Topic),
+    /// A button: what it does, its keys, and a word more.
+    Says { what: String, keys: String, more: String },
+}
+
+/// On which side of what the pointer is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side { Right, Below }
+
+/// Something that was done, in words, and what came of it.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Act { pub what: String, pub end: String, pub has_failed: bool }
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct Used { pub cpu: f64, pub memory: u64, /** By name, with how many of each. */ pub commands: Vec<(String, usize)>, /** The hour, in cores. */ pub past: Vec<Option<f32>> }
+
+/// Files that aren't committed, and commits that are on no other branch and nowhere else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Git { Unknown, Failed, Is { files: usize, commits: usize } }
+
+/// What has to be read.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct Read {
+    pub said: Option<(String, u64)>,
+    pub answer: Option<String>,
+    pub done: Vec<Act>,
+    pub more: usize,
+    pub used: Option<Used>,
+    pub git: Git,
+    pub worktrees: usize,
+    pub mac: Option<(load::Mac, Arc<Flow>)>,
+    pub folders: Vec<(String, u64)>,
+}
+
+impl Read {
+    pub fn none() -> Read { Read { said: None, answer: None, done: Vec::new(), more: 0, used: None, git: Git::Unknown, worktrees: 0, mac: None, folders: Vec::new() } }
+}
+
+// ---- When it comes and goes
+
+#[derive(Clone, Drop)]
+struct Spot { window: usize, key: String, at: Rect, side: Side, about: About }
+
+/// How far the card for the present spot is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step { None, Waits, Reads, /** It would be there, but for what is still being read. */ Due, Shown }
+
+/// What was read of a session, and what that went by.
+#[derive(Drop)]
+struct Kept { id: String, stamp: Stamp, at: Instant, read: Read }
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+struct Stamp { conversation: String, turns: u64, is_over: bool, state: String, size: u64, changed: u128 }
+
+#[derive(Drop)]
+struct Card {
+    view: usize,
+    spot: Option<Spot>,
+    step: Step,
+    is_up: bool,
+    is_leaving: bool,
+    /// An answer to an earlier turn is thrown away.
+    turn: u64,
+    read: Read,
+    is_read: bool,
+    told: Vec<(u64, Read)>,
+    cells: Vec<Cell>,
+    /// Where the pointer was last, and what it stays on after the person began to do something else.
+    last: Option<Point>,
+    quiet: Option<String>,
+    kept: Vec<Kept>,
+}
+
+static CARD: Mutex<Card> = Mutex::new(Card {
+    view: 0, spot: None, step: Step::None, is_up: false, is_leaving: false, turn: 0,
+    read: Read { said: None, answer: None, done: Vec::new(), more: 0, used: None, git: Git::Unknown, worktrees: 0, mac: None, folders: Vec::new() },
+    is_read: false, told: Vec::new(), cells: Vec::new(), last: None, quiet: None, kept: Vec::new(),
+});
+/// The pointer is on something that has a card. Asked at every event of the app, once there is a view.
+static IS_ON: AtomicBool = AtomicBool::new(false);
+static PRETENDED: Mutex<Option<fn(&str) -> Read>> = Mutex::new(None);
+/// As many as a person goes over, and no more.
+const KEPT: usize = 48;
+/// How long what git said is good for.
+const GOOD: Duration = Duration::from_secs(30);
+
+fn with<R>(f: impl FnOnce(&mut Card) -> R) -> R { f(&mut CARD.lock()) }
+
+unsafe extern "C" {
+    #[link_name = "class_addMethod"]
+    fn add_hit(class: Id, sel: Sel, f: extern "C" fn(Id, Sel, Point) -> Id, types: *const u8) -> bool;
+    #[link_name = "objc_msgSend"]
+    fn send_later(to: Id, sel: Sel, what: Sel, with: Id, seconds: f64) -> Id;
+    #[link_name = "objc_msgSend"]
+    fn cancel(to: Id, sel: Sel, target: Id);
+    /// `addObserver:selector:name:object:`.
+    #[link_name = "objc_msgSend"]
+    fn observe(to: Id, sel: Sel, who: Id, what: Sel, name: Id, object: Id);
+}
+
+/// What is read of a session, by its id, of a project, by its folder, or of the Mac is this from now on. For tests.
+pub fn pretend(f: Option<fn(&str) -> Read>) { *PRETENDED.lock() = f; with(|it| it.kept.clear()); }
+
+fn view() -> Id {
+    let before = with(|it| it.view);
+    if before != 0 { return before as Id; }
+    // SAFETY: each function has the shape that AppKit's headers give the method, and the view lives as long as the app.
+    let view = unsafe {
+        let it = subclass("NSView\0", "BattleCard\0");
+        let mut ok = add_draw(it, sel("drawRect:\0"), draw, types::DRAW.as_ptr());
+        ok &= add_flag(it, sel("isFlipped\0"), yes, types::FLAG.as_ptr());
+        ok &= add_hit(it, sel("hitTest:\0"), hits_nothing, "@@:{CGPoint=dd}\0".as_ptr());
+        for (name, f) in [("battleStep:\0", step as extern "C" fn(Id, Sel, Id)), ("battleGone:\0", gone), ("battleHidden:\0", hidden), ("battleRead:\0", was_read), ("battleAway:\0", away)] {
+            ok &= add_one(it, sel(name), f, types::ONE.as_ptr());
+        }
+        assert!(ok, "a method was not added");
+        objc_registerClassPair(it);
+        let view = send_rect(send(it, sel("alloc\0")), sel("initWithFrame:\0"), Rect::default());
+        send_flag(view, sel("setWantsLayer:\0"), true);
+        send_flag(view, sel("setClipsToBounds:\0"), false);
+        send_flag(view, sel("setHidden:\0"), true);
+        theme::float_shadow(view);
+        // Whatever the person does ends it: keys, buttons and the wheel, a menu, another app.
+        let call: extern "C" fn(Id, Id) -> Id = seen;
+        if let Some(block) = block(call) {
+            send_int_id(class("NSEvent\0"), sel("addLocalMonitorForEventsMatchingMask:handler:\0"), 1 << 1 | 1 << 3 | 1 << 10 | 1 << 22 | 1 << 25, block);
+        }
+        let center = send(class("NSNotificationCenter\0"), sel("defaultCenter\0"));
+        for name in ["NSMenuDidBeginTrackingNotification", "NSApplicationDidResignActiveNotification"] {
+            observe(center, sel("addObserver:selector:name:object:\0"), view, sel("battleAway:\0"), string(name), NIL);
+        }
+        view
+    };
+    with(|it| it.view = view as usize);
+    view
+}
+
+extern "C" fn yes(_: Id, _: Sel) -> bool { true }
+extern "C" fn hits_nothing(_: Id, _: Sel, _: Point) -> Id { NIL }
+extern "C" fn seen(_: Id, event: Id) -> Id { dismiss(); event }
+extern "C" fn away(_: Id, _: Sel, _: Id) { dismiss(); }
+
+/// Has the view be told once, and not of what it waited for before.
+fn wait(seconds: f64, what: &str) {
+    let view = view();
+    // SAFETY: our view, which lives as long as the app.
+    unsafe {
+        cancel(class("NSObject\0"), sel("cancelPreviousPerformRequestsWithTarget:\0"), view);
+        if !what.is_empty() { send_later(view, sel("performSelector:withObject:afterDelay:\0"), sel(what), NIL, seconds); }
+    }
+}
+
+/// Whether the person moved the pointer there. An event also comes when what is below a pointer that lies still has changed.
+fn has_moved(event: Id) -> bool {
+    // SAFETY: an event of the mouse. 5 is one that moved.
+    let (kind, at) = unsafe { (get_int(event, sel("type\0")), get_point(event, sel("locationInWindow\0"))) };
+    let before = with(|it| it.last.replace(at));
+    kind == 5 && before != Some(at)
+}
+
+/// Which of these are the largest, the largest first and of the same the first: `most` of them. A few of a few, for which each kind of
+/// `sort` would bring seven kilobytes of its own.
+pub(crate) fn largest(of: &[u64], most: usize) -> Vec<usize> {
+    let mut all: Vec<usize> = Vec::new();
+    let mut is_in = vec![false; of.len()];
+    while all.len() < most.min(of.len()) {
+        let mut best: Option<usize> = None;
+        for at in 0..of.len() { if !is_in[at] && best.is_none_or(|best| of[at] > of[best]) { best = Some(at); } }
+        if let Some(at) = best { is_in[at] = true; all.push(at); }
+    }
+    all
+}
+
+/// The pointer is on something: in which window, what that is called, and where it is in the window's own coordinates.
+pub fn point(event: Id, window: Id, key: &str, at: Rect, side: Side, about: &dyn Fn() -> Option<About>) {
+    let is_moved = has_moved(event);
+    let (is_same, is_quiet, was_leaving) = with(|it| {
+        let is_same = it.spot.as_ref().is_some_and(|spot| spot.key == key);
+        (is_same, it.quiet.as_deref() == Some(key), std::mem::replace(&mut it.is_leaving, false))
+    });
+    if is_same {
+        if was_leaving { wait(0.0, ""); }
+        let is_elsewhere = with(|it| { let is_up = it.is_up; it.spot.as_mut().is_some_and(|spot| std::mem::replace(&mut spot.at, at) != at) && is_up });
+        if is_elsewhere { put(); }
+        return;
+    }
+    if is_quiet || !is_moved { return; }
+    let Some(about) = about() else { return leave() };
+    let has_all = matches!(about, About::Resting(_) | About::Says { .. });
+    let is_up = with(|it| {
+        it.quiet = None;
+        it.turn += 1;
+        let before = match &about { About::Session(known) => it.kept.iter().find(|old| old.id == known.id).map(|old| old.read.clone()), _ => None };
+        it.is_read = has_all || before.is_some();
+        it.read = before.unwrap_or_else(|| Read::none());
+        it.spot = Some(Spot { window: window as usize, key: key.to_owned(), at, side, about });
+        it.step = if it.is_up { Step::Due } else { Step::Waits };
+        it.is_up
+    });
+    IS_ON.store(true, Ordering::Release);
+    if !is_up { return wait(motion::READ_AFTER, "battleStep:\0"); }
+    if !has_all { read(); }
+    if with(|it| it.is_read) { wait(0.0, ""); put(); } else { wait(motion::READ_WAIT, "battleStep:\0"); }
+}
+
+extern "C" fn step(_: Id, _: Sel, _: Id) {
+    let (now, is_read) = with(|it| (it.step, it.is_read));
+    match now {
+        Step::Waits => {
+            with(|it| it.step = Step::Reads);
+            if !with(|it| matches!(it.spot.as_ref().map(|it| &it.about), Some(About::Resting(_) | About::Says { .. }) | None)) { read(); }
+            wait(motion::REST - motion::READ_AFTER, "battleStep:\0");
+        }
+        Step::Reads if !is_read => { with(|it| it.step = Step::Due); wait(motion::READ_WAIT, "battleStep:\0"); }
+        Step::Reads | Step::Due => put(),
+        Step::None | Step::Shown => {}
+    }
+}
+
+/// The pointer has moved to where nothing has a card, or with no event it is outside of all.
+pub fn left(event: Id) {
+    if event.is_null() { with(|it| it.last = None); } else { has_moved(event); }
+    leave();
+}
+
+fn leave() {
+    let (is_on, is_up) = with(|it| { it.quiet = None; (it.spot.is_some() && !it.is_leaving, it.is_up) });
+    if !is_on { return; }
+    if !is_up { return end(false); }
+    with(|it| it.is_leaving = true);
+    wait(motion::SLIP, "battleGone:\0");
+}
+
+extern "C" fn gone(_: Id, _: Sel, _: Id) { if with(|it| it.is_leaving) { end(true); } }
+
+/// The person does something else. It doesn't come again for as long as the pointer stays where it is.
+pub fn dismiss() {
+    if !IS_ON.load(Ordering::Acquire) { return; }
+    let quiet = with(|it| it.spot.as_ref().map(|it| it.key.clone()));
+    end(false);
+    with(|it| it.quiet = quiet);
+}
+
+fn end(softly: bool) {
+    IS_ON.store(false, Ordering::Release);
+    let (view, was_up) = with(|it| {
+        it.spot = None;
+        (it.step, it.is_leaving) = (Step::None, false);
+        it.turn += 1;
+        it.told.clear();
+        (it.view as Id, std::mem::replace(&mut it.is_up, false))
+    });
+    if view.is_null() { return; }
+    wait(0.0, "");
+    if !was_up { return; }
+    if softly && sidebar::has_motion() {
+        // SAFETY: our view, on the main thread.
+        glow::fade(view, unsafe { theme::seen(send(view, sel("layer\0")), "opacity") }, 0.0, Motion::Card);
+        wait(Motion::Card.lasts(), "battleHidden:\0");
+    } else { hidden(view, sel("battleHidden:\0"), NIL); }
+}
+
+extern "C" fn hidden(view: Id, _: Sel, _: Id) {
+    if with(|it| { if !it.is_up { it.cells.clear(); it.read = Read::none(); } it.is_up }) { return; }
+    // SAFETY: our view, on the main thread.
+    unsafe { send_flag(view, sel("setHidden:\0"), true); }
+}
+
+/// What the pointer is on, if that has a card.
+pub fn key() -> Option<String> { if IS_ON.load(Ordering::Acquire) { with(|it| it.spot.as_ref().map(|it| it.key.clone())) } else { None } }
+
+/// More is known of what the pointer is on, or it is gone. Times go on too.
+pub fn renew(about: Option<About>) {
+    let Some(about) = about else { return leave() };
+    let (is_other, is_shown) = with(|it| {
+        let is_other = it.spot.as_mut().is_some_and(|spot| { let is_other = spot.about != about; spot.about = about; is_other });
+        if is_other { it.turn += 1; }
+        (is_other, it.step == Step::Shown)
+    });
+    if is_other && is_shown { read(); }
+    if is_shown { put(); }
+}
+
+/// Whether it can be seen, and where in its window's content. For tests.
+pub fn area() -> Option<Rect> {
+    let view = with(|it| if it.is_up { it.view } else { 0 });
+    // SAFETY: our view.
+    if view == 0 { None } else { Some(unsafe { get_rect(view as Id, sel("frame\0")) }) }
+}
+
+/// All the words on it, a line for each. For tests.
+pub fn words() -> String {
+    with(|it| it.cells.iter().filter_map(|it| match it { Cell::Text { words, .. } => Some(words.clone()), _ => None }).collect::<Vec<_>>().join("\n"))
+}
+
+/// Lays it out with what is known now, and has it come up or slide there.
+fn put() {
+    let view = view();
+    let Some((spot, read, is_up)) = with(|it| { it.step = Step::Shown; Some((it.spot.clone()?, it.read.clone(), it.is_up)) }) else { return };
+    // SAFETY: our view and that of the window, on the main thread.
+    unsafe {
+        let content = send(spot.window as Id, sel("contentView\0"));
+        if content.is_null() { return; }
+        let all = get_rect(content, sel("bounds\0")).size;
+        let is_flipped = get_flag(content, sel("isFlipped\0"));
+        let at = convert_rect(content, sel("convertRect:fromView:\0"), spot.at, NIL);
+        // From the top, as it is laid out.
+        let top = if is_flipped { at.origin.y } else { all.h - at.origin.y - at.size.h };
+        let x = if spot.side == Side::Right { at.origin.x + at.size.w } else { at.origin.x };
+        let most = if spot.side == Side::Right { all.w - x - NEAR } else { all.w - NEAR * 2.0 };
+        let (cells, size) = page(&spot.about, &read, theme::card_wide().min(most).max(theme::card_least()), tidy::now());
+        let x = x.min(all.w - NEAR - size.w).max(NEAR);
+        let high = size.h.min(all.h - NEAR * 2.0);
+        let y = match spot.side {
+            Side::Right => top,
+            // Above it, where there is no room below.
+            Side::Below if top + at.size.h + TIGHT + high > all.h - NEAR && top - TIGHT - high >= NEAR => top - TIGHT - high,
+            Side::Below => top + at.size.h + TIGHT,
+        }.min(all.h - NEAR - high).max(NEAR).round();
+        let area = rect(x.round(), if is_flipped { y } else { all.h - y - high }, size.w, high);
+        let old = get_rect(view, sel("frame\0"));
+        let layer = send(view, sel("layer\0"));
+        let seen = if get_flag(view, sel("isHidden\0")) { 0.0 } else { theme::seen(layer, "opacity") };
+        with(|it| (it.cells, it.is_up) = (cells, true));
+        if send(view, sel("superview\0")) != content || !is_up { send_id(content, sel("addSubview:\0"), view); }
+        send_flag(view, sel("setHidden:\0"), false);
+        send_rect(view, sel("setFrame:\0"), area);
+        send_flag(view, sel("setNeedsDisplay:\0"), true);
+        let may_move = sidebar::has_motion();
+        if !is_up {
+            glow::fade(view, seen, 1.0, Motion::Card);
+            // Out of the list, or down from the strip.
+            let (what, from) = if spot.side == Side::Right { ("transform.translation.x", -TIGHT) } else { ("transform.translation.y", if is_flipped { -TIGHT } else { TIGHT }) };
+            if may_move { theme::move_layer(layer, what, from, 0.0, Motion::Card); }
+        } else if may_move {
+            // Its upper edge goes with the row.
+            let edge = |it: Rect| if is_flipped { it.origin.y } else { it.origin.y + it.size.h };
+            if old.origin.x != area.origin.x { theme::move_layer(layer, "transform.translation.x", old.origin.x - area.origin.x, 0.0, Motion::Card); }
+            if edge(old) != edge(area) { theme::move_layer(layer, "transform.translation.y", edge(old) - edge(area), 0.0, Motion::Card); }
+        }
+    }
+}
+
+// ---- Reading. None of it on the main thread.
+
+fn read() {
+    let Some((turn, about)) = with(|it| Some((it.turn, it.spot.as_ref()?.about.clone()))) else { return };
+    let tell = move |read: Read| {
+        let view = with(|it| if it.turn == turn { it.told.push((turn, read)); it.view } else { 0 });
+        if view != 0 { later(view as Id, "battleRead:\0"); }
+    };
+    let pretended = *PRETENDED.lock();
+    if let Some(pretended) = pretended {
+        std::thread::spawn(move || match &about {
+            About::Session(it) => { let read = pretended(&it.id); keep(it, &Stamp::default(), &read); tell(read) }
+            About::Project { folder, .. } => tell(pretended(folder)),
+            About::Mac(topic) => tell(pretended(&format!("{topic:?}"))),
+            _ => {}
+        });
+        return;
+    }
+    std::thread::spawn(move || match &about {
+        About::Session(known) => read_session(known, &tell),
+        About::Project { folder, .. } => tell(Read { worktrees: worktree::every(folder).map_or(0, |all| all.iter().filter(|it| !it.is_main).count()), ..Read::none() }),
+        About::Mac(topic) => {
+            let mut folders: Vec<(String, u64)> = if *topic == Topic::Disk { room::look().folders.iter().filter_map(|it| Some((it.path.clone(), it.size?.0))).collect() } else { Vec::new() };
+            let sizes: Vec<u64> = folders.iter().map(|it| it.1).collect();
+            folders = largest(&sizes, back::MOST).into_iter().map(|at| folders[at].clone()).collect();
+            tell(Read { mac: load::latest().map(|it| (it.mac.clone(), flow::look(Span::Hour))), folders, ..Read::none() });
+        }
+        About::Resting(_) | About::Says { .. } => {}
+    });
+}
+
+extern "C" fn was_read(_: Id, _: Sel, _: Id) {
+    let is_due = with(|it| {
+        let turn = it.turn;
+        let Some((_, read)) = std::mem::take(&mut it.told).into_iter().rev().find(|told| told.0 == turn) else { return false };
+        let is_other = !it.is_read || it.read != read;
+        (it.read, it.is_read) = (read, true);
+        // One that is there and says the same isn't drawn again.
+        it.step == Step::Due || it.step == Step::Shown && is_other
+    });
+    if is_due { put(); }
+}
+
+fn read_session(known: &Known, tell: &dyn Fn(Read)) {
+    let used = used(&known.id);
+    let (stamp, answer) = stamp(known);
+    let (before, git) = with(|it| match it.kept.iter().find(|it| it.id == known.id) {
+        Some(it) => (Some(it.read.clone()).filter(|_| it.stamp == stamp), if it.at.elapsed() < GOOD && it.stamp == stamp { it.read.git } else { Git::Unknown }),
+        None => (None, Git::Unknown),
+    });
+    let mut read = match before {
+        Some(before) => Read { used, git, ..before },
+        None => {
+            let found = conversation(&known.id).unwrap_or_default();
+            Read { said: found.said.as_ref().map(|it| (it.text.clone(), it.at)), done: found.done.iter().map(|it| act(&it.what, &known.folder)).collect(), more: found.more, answer: answer.or(found.answer.clone()), used, ..Read::none() }
+        }
+    };
+    let asks_git = known.repository.is_some() && git == Git::Unknown && known.given.is_none();
+    keep(known, &stamp, &read);
+    tell(read.clone());
+    if !asks_git { return; }
+    // The card has a line for it already, so that it can come later.
+    read.git = changes(&known.folder).unwrap_or(Git::Failed);
+    keep(known, &stamp, &read);
+    tell(read);
+}
+
+fn keep(known: &Known, stamp: &Stamp, read: &Read) {
+    with(|it| {
+        it.kept.retain(|it| it.id != known.id);
+        if it.kept.len() >= KEPT { it.kept.remove(0); }
+        it.kept.push(Kept { id: known.id.clone(), stamp: stamp.clone(), at: Instant::now(), read: read.clone() });
+    });
+}
+
+fn conversation(id: &str) -> Option<Back> {
+    let session = Client::connect_existing().ok()?.call("get", Value::object([("session", id.into())])).ok()?.ok()?;
+    back::read(&session)
+}
+
+/// Whether anything can be another than before, and the last words of the agent. While a turn runs these are older than what the person
+/// said last, and would look like the answer to it.
+fn stamp(known: &Known) -> (Stamp, Option<String>) {
+    let Some(facts) = hook::facts(&known.id) else { return (Stamp { state: known.word.clone(), ..Stamp::default() }, None) };
+    let (size, changed) = std::fs::metadata(facts.transcript.as_str()).map_or((0, 0), |it| {
+        (it.len(), it.modified().ok().and_then(|it| it.duration_since(UNIX_EPOCH).ok()).map_or(0, |it| it.as_nanos()))
+    });
+    let said = back::plain::opening(&facts.said, LETTERS);
+    (Stamp { conversation: facts.conversation.clone(), turns: facts.turns, is_over: facts.is_over, state: known.word.clone(), size, changed }, Some(said).filter(|it| facts.is_over && !it.is_empty()))
+}
+
+fn used(id: &str) -> Option<Used> {
+    let report = load::latest()?;
+    let it = report.sessions.iter().find(|it| it.id == id)?;
+    let past = flow::look(Span::Hour).shares.iter().find(|it| it.id.as_deref() == Some(id)).map(|it| it.past.clone()).unwrap_or_default();
+    let commands = if it.commands > 0 { it.top.iter().map(|it| (it.name.clone(), it.count)).collect() } else { Vec::new() };
+    Some(Used { cpu: it.cpu, memory: it.memory, commands, past })
+}
+
+fn act(what: &What, folder: &str) -> Act {
+    let (what, end, has_failed) = match what {
+        What::Edited(file) => {
+            let path = file.path.strip_prefix(folder).and_then(|it| it.strip_prefix('/')).filter(|_| !folder.is_empty()).unwrap_or(&file.path);
+            // The end of it says more than its beginning, which is cut last.
+            let path = path.rsplit('/').take(2).collect::<Vec<&str>>().into_iter().rev().collect::<Vec<&str>>().join("/");
+            let end = match file.lines { Some((more, 0)) => format!("+{more}"), Some((more, less)) => format!("+{more} −{less}"), None => String::new() };
+            (if file.is_new { say!(("Made {path}", "만듦 {path}")) } else { say!(("Changed {path}", "고침 {path}")) }, end, false)
+        }
+        // The command itself is for a machine to read.
+        What::Ran { says, end, .. } => (match says {
+            Says::For(it) => it.clone(),
+            Says::Program(it) if it.is_empty() => tr("Ran a command", "명령 돌림").to_owned(),
+            Says::Program(it) => say!(("Ran {it}", "돌림 {it}")),
+        }, match end {
+            End::Running => tr("still runs", "도는 중").to_owned(),
+            End::Good => tr("worked", "성공").to_owned(),
+            End::Failed(_) => tr("failed", "실패").to_owned(),
+            End::Stopped => tr("stopped", "멈춤").to_owned(),
+        }, matches!(end, End::Failed(_))),
+    };
+    Act { what: brief::one_line(&what, LETTERS), end, has_failed }
+}
+
+/// As in `brief.rt`: no program that the repository names is run, and nothing is written into it.
+fn git(folder: &str, words: &[&str]) -> Option<String> {
+    let path = env::for_sessions().iter().find_map(|it| it.strip_prefix("PATH=").map(|it| it.to_owned())).unwrap_or_default().split(':').filter(|it| it.starts_with('/'))
+        .map(|it| format!("{it}/git")).find(|it| Path::new(it.as_str()).is_file()).unwrap_or_else(|| "/usr/bin/git".to_owned());
+    let mut command = Command::new(&path);
+    command.args(&["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]).args(words)
+        .current_dir(folder).env("GIT_OPTIONAL_LOCKS", "0").env("GIT_NO_LAZY_FETCH", "1").env("GIT_TERMINAL_PROMPT", "0").env("LC_ALL", "C");
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] { command.env_remove(name); }
+    let out = command.stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn changes(folder: &str) -> Option<Git> {
+    let said = git(folder, &["status", "--porcelain=v2", "--branch"])?;
+    let files = said.lines().filter(|it| !it.is_empty() && !it.starts_with('#')).count();
+    let branch = said.lines().find_map(|it| it.strip_prefix("# branch.head ")).filter(|it| *it != "(detached)").map(|it| format!("--exclude={it}"));
+    // On no other branch, neither here nor at a remote. No more are counted than anybody would read.
+    let mut words = vec!["rev-list", "--count", "--max-count=999", "HEAD", "--not"];
+    words.extend(branch.as_deref());
+    words.extend_from_slice(&["--branches", "--remotes", "--tags"]);
+    let commits = git(folder, &words).and_then(|it| it.trim().parse().ok()).unwrap_or(0);
+    Some(Git::Is { files, commits })
+}
+
+// ---- What it says and how that looks: what the person said themselves is the largest thing on it.
+
+/// Letters of what was said, and rows of it, of what is asked, and of all that is listed.
+const LETTERS: usize = 400;
+const ROWS: usize = 3;
+const ASKED: usize = 6;
+const LISTED: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+enum Cell {
+    Text { words: String, face: Face, role: Role, from: From, x: f64, base: f64, room: f64 },
+    Fill { role: Role, at: Rect },
+    Course { points: Vec<(f64, f64)>, base: f64 },
+}
+
+/// A curve has at least this many points.
+const FEW_POINTS: usize = 3;
+
+/// Writes from the top to the bottom.
+#[derive(Drop)]
+struct Pen { cells: Vec<Cell>, wide: f64, y: f64 }
+
+impl Pen {
+    fn room(&self) -> f64 { self.wide - EDGE * 2.0 }
+    fn gap(&mut self, much: f64) { self.y += much; }
+    fn rule(&mut self) {
+        self.y += APART;
+        self.cells.push(Cell::Fill { role: Role::Chosen, at: rect(EDGE, self.y, self.room(), 1.0) });
+        self.y += APART;
+    }
+    /// A line with something at its right, which is there however long the words are. That gets no more than half of the line.
+    fn pair(&mut self, words: &str, face: Face, role: Role, right: &str, other: Role) { self.sides(words, face, role, right, Face::Small, other); }
+    fn sides(&mut self, words: &str, face: Face, role: Role, right: &str, small: Face, other: Role) {
+        let high = face.line() + HAIR;
+        let end = if right.is_empty() { 0.0 } else { theme::width(right, small).ceil().min(self.room() / 2.0) };
+        let base = theme::base(self.y, high, face);
+        self.cells.push(Cell::Text { words: words.to_owned(), face, role, from: From::Left, x: EDGE, base, room: self.room() - if end > 0.0 { end + APART } else { 0.0 } });
+        if end > 0.0 { self.cells.push(Cell::Text { words: right.to_owned(), face: small, role: other, from: From::Right, x: self.wide - EDGE, base, room: end + 1.0 }); }
+        self.y += high;
+    }
+    fn line(&mut self, words: &str, face: Face, role: Role) { self.pair(words, face, role, "", role); }
+    fn text(&mut self, words: &str, face: Face, role: Role, most: usize) {
+        for row in rows(words, face, self.room(), most) { self.line(&row, face, role); }
+    }
+    /// What comes next, in a small line above it.
+    fn part(&mut self, words: &str, role: Role) {
+        self.y += APART;
+        self.line(words, Face::Small, role);
+        self.y += HAIR;
+    }
+    fn course(&mut self, of: &[Option<f64>], most: f64, at: Rect) {
+        // One or two minutes are a dash that says nothing.
+        if most <= 0.0 || of.iter().flatten().count() < FEW_POINTS { return; }
+        let count = of.len().max(2) - 1;
+        for run in own::runs(of.iter().enumerate().map(|(n, v)| v.map(|v| (at.origin.x + at.size.w * n as f64 / count as f64, at.origin.y + at.size.h - (at.size.h - 1.0) * (v / most).clamp(0.0, 1.0))))) {
+            self.cells.push(Cell::Course { points: run, base: at.origin.y + at.size.h });
+        }
+    }
+}
+
+/// `text` in as many rows as it needs, `most` at most. The last one has all that is left, to be cut where it is drawn.
+pub(crate) fn rows(text: &str, face: Face, room: f64, most: usize) -> Vec<String> {
+    let mut all: Vec<String> = Vec::new();
+    let mut left = text.trim();
+    while !left.is_empty() && all.len() + 1 < most && theme::width(left, face) > room {
+        let ends: Vec<usize> = left.char_indices().map(|(at, _)| at).skip(1).collect();
+        // By halves: as much as there is room for.
+        let (mut least, mut far) = (0, ends.len());
+        while least + 1 < far {
+            let half = (least + far) / 2;
+            if theme::width(&left[..ends[half]], face) <= room { least = half; } else { far = half; }
+        }
+        let Some(&end) = ends.get(least) else { break };
+        // Between two words, unless that leaves half of the row empty.
+        let end = if left[end..].starts_with(' ') { end } else { left[..end].rfind(' ').filter(|at| *at * 2 > end).unwrap_or(end) };
+        all.push(left[..end].trim_end().to_owned());
+        left = left[end..].trim_start();
+    }
+    if !left.is_empty() { all.push(left.to_owned()); }
+    all
+}
+
+pub(crate) fn ago(at: u64, now: u64) -> String {
+    let age = sidebar::age(at, now);
+    // "now" and "yesterday" are no lengths.
+    let minutes = now.saturating_sub(at) / 60_000;
+    if minutes == 0 || (crate::words::is_korean() && (1440..2880).contains(&minutes)) { age } else { say!(("{age} ago", "{age} 전")) }
+}
+
+fn home(path: &str) -> String { sidebar::tilde(path, &std::env::var("HOME").unwrap_or_default()) }
+
+/// The colour of words about a state, on a ground that has none.
+fn role_of(state: State) -> Role { match state { State::Call | State::Ask => Role::AskWords, State::Fail => Role::Fail, State::News => Role::Name, State::Working | State::Resting => Role::Quiet } }
+
+fn page(about: &About, read: &Read, wide: f64, now: u64) -> (Vec<Cell>, Size) {
+    let mut pen = Pen { cells: Vec::new(), wide, y: APART };
+    match about {
+        About::Session(known) => session(&mut pen, known, read, now),
+        About::Project { title, folder, counts } => {
+            pen.line(title, Face::Strong, Role::Name);
+            pen.line(&home(folder), Face::Small, Role::Quiet);
+            pen.gap(NEAR);
+            for (words, state) in counts { pen.line(words, Face::Name, role_of(*state)); }
+            let n = read.worktrees;
+            if n > 0 { pen.gap(NEAR); pen.line(&if n == 1 { tr("1 worktree", "worktree 1개").to_owned() } else { say!(("{n} worktrees", "worktree {n}개")) }, Face::Small, Role::Quiet); }
+        }
+        About::Resting(all) => {
+            let count = all.len();
+            pen.pair(tr("Resting", "쉬는 세션"), Face::Strong, Role::Name, &say!(("{count}", "{count}개")), Role::Quiet);
+            pen.gap(TIGHT);
+            for (name, since) in all.iter().take(LISTED) { pen.pair(name, Face::Name, Role::Quiet, &since.map(|it| ago(it, now)).unwrap_or_default(), Role::Quiet); }
+            let rest = count.saturating_sub(LISTED);
+            if rest > 0 { pen.gap(TIGHT); pen.line(&say!(("and {rest} more", "그 밖에 {rest}개")), Face::Small, Role::Quiet); }
+        }
+        About::Mac(topic) => mac(&mut pen, *topic, read, now),
+        About::Says { what, keys, more } => {
+            // As wide as its words.
+            let end = if keys.is_empty() { 0.0 } else { theme::width(keys, Face::Small).ceil() + EDGE };
+            pen.wide = (theme::width(what, Face::Name).ceil() + end).max(if more.is_empty() { 0.0 } else { theme::width(more, Face::Small).ceil() }).min(wide - EDGE * 2.0) + EDGE * 2.0 + 1.0;
+            pen.y = NEAR;
+            pen.pair(what, Face::Name, Role::Name, keys, Role::Quiet);
+            if !more.is_empty() { pen.text(more, Face::Small, Role::Quiet, ROWS); }
+            let size = Size { w: pen.wide.ceil(), h: pen.y + NEAR };
+            return (pen.cells, size);
+        }
+    }
+    (pen.cells, Size { w: wide, h: (pen.y + APART).ceil() })
+}
+
+fn session(pen: &mut Pen, known: &Known, read: &Read, now: u64) {
+    // Both are in the row beside it already. What is large here is what isn't there.
+    let mut state = vec![known.word.clone()];
+    state.extend(known.since.map(|it| sidebar::age(it, now)));
+    let face = if matches!(known.state, State::Working | State::Resting) { Face::Small } else { Face::SmallStrong };
+    pen.sides(&if known.is_given { format!("↳ {}", known.name) } else { known.name.clone() }, Face::SmallStrong, Role::Name, &state.join(" · "), face, role_of(known.state));
+    if let Some(trouble) = &known.trouble { pen.line(trouble, Face::SmallStrong, Role::Name); }
+    if let Some(asks) = &known.asks {
+        pen.part(tr("It asks", "묻는 말"), Role::Quiet);
+        pen.text(asks, Face::Name, Role::Name, ASKED);
+    }
+    if let Some(why) = &known.why {
+        pen.part(tr("Why", "까닭"), Role::Quiet);
+        pen.text(why, Face::Name, Role::Name, ROWS);
+    }
+    if let Some(given) = &known.given && !given.is_empty() {
+        pen.part(tr("What it gave to others", "맡긴 일"), Role::Quiet);
+        for (name, said, state) in given.iter().take(LISTED) { pen.pair(name, Face::Name, Role::Name, said, role_of(*state)); }
+        let rest = given.len().saturating_sub(LISTED);
+        if rest > 0 { pen.line(&say!(("and {rest} more", "그 밖에 {rest}개")), Face::Small, Role::Quiet); }
+    }
+    if let Some((said, at)) = &read.said {
+        let when = ago(*at, now);
+        pen.part(&say!(("You, {when}", "나, {when}")), Role::Quiet);
+        pen.text(said, Face::Strong, Role::Name, ROWS);
+    }
+    if let Some(answer) = &read.answer {
+        pen.part(tr("Its last words", "에이전트의 마지막 말"), Role::Quiet);
+        pen.text(answer, Face::Name, Role::Quiet, ROWS);
+    }
+    if !read.done.is_empty() {
+        let n = read.more;
+        pen.part(&if n > 0 { say!(("Done since you said that, after {n} more", "말한 뒤에 한 일, 앞서 {n}가지 더")) } else { tr("Done since you said that", "말한 뒤에 한 일").to_owned() }, Role::Quiet);
+        for it in &read.done { pen.pair(&it.what, Face::Small, Role::Name, &it.end, if it.has_failed { Role::Fail } else { Role::Quiet }); }
+    }
+    pen.rule();
+    let who = [Some(&known.program), known.account.as_ref()].into_iter().flatten().filter(|it| !it.is_empty()).cloned().collect::<Vec<_>>().join(" · ");
+    if known.given.is_none() {
+        let place: Vec<String> = known.repository.iter().chain(&known.branch).cloned().collect();
+        if place.is_empty() { pen.pair(&home(&known.folder), Face::Small, Role::Quiet, &who, Role::Quiet); } else {
+            pen.pair(&place.join(" · "), Face::Small, Role::Name, &who, Role::Quiet);
+            pen.line(&home(&known.folder), Face::Small, Role::Quiet);
+            match read.git {
+                Git::Is { files: 0, commits: 0 } => pen.line(tr("Everything is committed", "모두 커밋됨"), Face::Small, Role::Quiet),
+                Git::Is { files, commits } => {
+                    let mut all = Vec::new();
+                    if files > 0 { all.push(if files == 1 { tr("1 file not committed", "커밋 안 한 파일 1개").to_owned() } else { say!(("{files} files not committed", "커밋 안 한 파일 {files}개")) }); }
+                    if commits > 0 { all.push(if commits == 1 { tr("1 commit only here", "여기에만 있는 커밋 1개").to_owned() } else { say!(("{commits} commits only here", "여기에만 있는 커밋 {commits}개")) }); }
+                    pen.line(&all.join(" · "), Face::Small, Role::Name);
+                }
+                // Its place is kept, so that nothing jumps when git has answered.
+                Git::Unknown => pen.gap(Face::Small.line() + HAIR),
+                Git::Failed => {}
+            }
+        }
+    } else { pen.line(&who, Face::Small, Role::Quiet); }
+    if let Some(it) = &read.used {
+        pen.gap(NEAR);
+        let (cpu, memory) = (own::cores_exact(it.cpu), it.memory as f64 / f64::from(1u32 << 30));
+        let size = theme::card_course();
+        let past: Vec<Option<f64>> = it.past.iter().map(|it| it.map(f64::from)).collect();
+        let most = past.iter().flatten().copied().fold(1.0, f64::max);
+        pen.course(&past, most, rect(pen.wide - EDGE - size.w, pen.y + Face::Small.line() + HAIR - size.h, size.w, size.h));
+        pen.line(&say!(("CPU {cpu} · memory {memory:.1} GB", "CPU {cpu} · 메모리 {memory:.1} GB")), Face::Small, Role::Quiet);
+        let runs = it.commands.iter().map(|(name, count)| if *count > 1 { format!("{name} ×{count}") } else { name.clone() }).collect::<Vec<_>>().join(", ");
+        if !runs.is_empty() { pen.line(&say!(("Runs {runs}", "도는 명령 {runs}")), Face::Small, Role::Quiet); }
+    }
+}
+
+fn mac(pen: &mut Pen, topic: Topic, read: &Read, now: u64) {
+    pen.line(own::title(topic), Face::Strong, Role::Name);
+    if let Some((it, flow)) = &read.mac {
+        let last = flow.points.iter().rev().take(ROWS).find_map(|it| *it);
+        let gb = |bytes: u64| own::memory(bytes).round() as u64;
+        let (words, used, all) = match topic {
+            Topic::Cpu => {
+                let cpu = last.map_or(it.cpu, |it| f64::from(it.cpu));
+                let (some, left) = (own::cores_exact(cpu), own::cores_exact((f64::from(it.cores) - cpu).max(0.0)));
+                (say!(("{some} in use, {left} left", "{some} 쓰는 중, {left} 남음")), cpu, f64::from(it.cores))
+            }
+            Topic::Memory => {
+                let used = last.map_or(it.memory_used, |it| it.memory);
+                let (some, left) = (gb(used), gb(it.memory.saturating_sub(used)));
+                (say!(("{some} GB in use, {left} GB left", "{some} GB 쓰는 중, {left} GB 남음")), used as f64, it.memory as f64)
+            }
+            Topic::Disk => {
+                let (some, left) = (own::about(it.disk.saturating_sub(it.disk_free)), own::about(it.disk_free));
+                (say!(("{some} in use, {left} left", "{some} 쓰는 중, {left} 남음")), it.disk.saturating_sub(it.disk_free) as f64, it.disk as f64)
+            }
+        };
+        let whole = match topic { Topic::Cpu => own::cores(f64::from(it.cores)), Topic::Memory => format!("{} GB", gb(it.memory)), Topic::Disk => own::about(it.disk) };
+        let percent = own::percent(used, all);
+        pen.pair(&words, Face::Name, Role::Name, &format!("{whole}{percent}"), Role::Quiet);
+        // The disk's would be a flat line all day.
+        if topic != Topic::Disk && flow.points.iter().flatten().count() >= FEW_POINTS {
+            pen.gap(NEAR);
+            let at = rect(EDGE, pen.y, pen.room(), theme::TALL);
+            pen.course(&flow.points.iter().map(|it| it.map(|it| if topic == Topic::Cpu { f64::from(it.cpu) } else { it.memory as f64 })).collect::<Vec<_>>(), all, at);
+            pen.gap(theme::TALL + HAIR);
+            pen.pair(tr("an hour ago", "1시간 전"), Face::Small, Role::Quiet, tr("now", "지금"), Role::Quiet);
+        }
+        let mut shares: Vec<&flow::Share> = flow.shares.iter().filter(|_| topic != Topic::Disk).collect();
+        if topic == Topic::Memory { shares = largest(&shares.iter().map(|it| it.memory).collect::<Vec<u64>>(), ROWS).into_iter().map(|at| shares[at]).collect(); }
+        let most: Vec<(String, String)> = shares.into_iter().take(ROWS).map(|it| {
+            (it.id.as_ref().map_or_else(|| tr("outside the sessions", "세션 밖").to_owned(), |id| sidebar::called(id).unwrap_or_else(|| it.name.clone())),
+                if topic == Topic::Cpu { own::cores_exact(it.cpu) } else { format!("{:.1} GB", own::memory(it.memory)) })
+        }).chain(read.folders.iter().map(|(path, size)| (home(path), own::about(*size)))).collect();
+        if !most.is_empty() {
+            pen.part(if topic == Topic::Disk { tr("Largest folders of the sessions", "세션들의 큰 폴더") } else { tr("Use the most", "많이 쓰는 곳") }, Role::Quiet);
+            for (who, much) in &most { pen.pair(who, Face::Name, Role::Name, much, Role::Quiet); }
+        }
+        if let Some(spike) = flow.spikes.iter().find(|it| own::is_of(it, topic)) {
+            let when = if spike.until.is_none() { tr("now", "지금").to_owned() } else { ago(spike.from.saturating_mul(1000), now) };
+            pen.part(&say!(("Shot up, {when}", "튄 것, {when}")), Role::Quiet);
+            let whose = spike.session.as_ref().and_then(|id| sidebar::called(id));
+            pen.pair(&[Some(own::what(spike)), whose].into_iter().flatten().collect::<Vec<_>>().join(" · "), Face::Name, Role::Name, &own::much(spike), Role::Quiet);
+        }
+    }
+    pen.gap(APART);
+    pen.line(tr("Press for more", "누르면 자세히"), Face::Small, Role::Quiet);
+}
+
+extern "C" fn draw(view: Id, _: Sel, _: Rect) {
+    let cells = with(|it| it.cells.clone());
+    // SAFETY: our view, while AppKit draws it.
+    let area = unsafe { get_rect(view, sel("bounds\0")) };
+    theme::fill(Role::Raised, area, FLOAT);
+    for it in &cells {
+        match it {
+            Cell::Text { words, face, role, from, x, base, room } => { theme::write(&Piece::plain(words), *face, *role, *from, *x, *base, *room); }
+            Cell::Fill { role, at } => theme::fill(*role, *at, 0.0),
+            Cell::Course { points, base } => own::course(points, *base, Role::Chosen, Some(Role::Quiet)),
+        }
+    }
+    theme::outline(Role::Line, area, FLOAT, 1.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn known() -> Known {
+        Known {
+            id: "1".to_owned(), name: "n".to_owned(), state: State::Working, word: "Working".to_owned(), since: None, trouble: None, asks: None, why: None, is_given: false,
+            folder: "/a".to_owned(), repository: None, branch: None, program: "claude".to_owned(), account: None, given: None,
+        }
+    }
+    fn words_of(about: &About, read: &Read) -> Vec<String> {
+        page(about, read, 344.0, 10_000_000).0.into_iter().filter_map(|it| match it { Cell::Text { words, .. } => Some(words), _ => None }).collect()
+    }
+
+    #[test]
+    fn the_largest_are_first_and_of_the_same_the_first() {
+        assert!(largest(&[3, 9, 3, 7, 9], 4) == [1, 4, 3, 0]);
+        assert!(largest(&[1, 2], 5) == [1, 0] && largest(&[], 3).is_empty());
+    }
+
+    #[test]
+    fn hover_says_nothing_of_what_it_does_not_know() {
+        let all = words_of(&About::Session(known()), &Read::none());
+        assert_eq!(all.join("|"), "n|Working|/a|claude");
+    }
+
+    #[test]
+    fn hover_has_the_persons_words_before_what_came_of_them() {
+        let read = Read { said: Some(("make it so".to_owned(), 10_000_000 - 120_000)), answer: Some("done".to_owned()), done: vec![Act { what: "Ran x".to_owned(), end: "worked".to_owned(), has_failed: false }], ..Read::none() };
+        let all = words_of(&About::Session(known()), &read);
+        let at = |it: &str| all.iter().position(|word| word == it).unwrap();
+        assert!(at("make it so") < at("done") && at("done") < at("Ran x") && at("Ran x") < at("claude"));
+    }
+
+    #[test]
+    fn hover_never_shows_a_command_as_it_was_run() {
+        let ran = |says: Says, end: End| { let it = act(&What::Ran { command: "cd /a && python3 -I - <<'E' x".to_owned(), says, end, files: Vec::new() }, "/a"); format!("{} {} {}", it.what, it.end, it.has_failed) };
+        assert_eq!(ran(Says::For("Count the files".to_owned()), End::Good), "Count the files worked false");
+        assert_eq!(ran(Says::Program("git push".to_owned()), End::Failed(Some(1))), "Ran git push failed true");
+        assert_eq!(ran(Says::Program(String::new()), End::Running), "Ran a command still runs false");
+    }
+
+    #[test]
+    fn hover_keeps_the_place_of_what_git_says() {
+        let about = About::Session(Known { repository: Some("r".to_owned()), branch: Some("b".to_owned()), ..known() });
+        let high = |git: Git| page(&about, &Read { git, ..Read::none() }, 344.0, 0).1.h;
+        assert!(high(Git::Unknown) == high(Git::Is { files: 3, commits: 2 }) && high(Git::Unknown) == high(Git::Is { files: 0, commits: 0 }));
+    }
+
+    #[test]
+    fn hover_cuts_long_words_into_rows_that_fit() {
+        for text in ["한글로 길게 쓴 말은 낱말 사이에서 잘린다 ".repeat(9), "x".repeat(300), "a b c ".repeat(60)] {
+            let all = rows(&text, Face::Strong, 300.0, 3);
+            assert!(all.len() == 3 && all[..2].iter().all(|it| theme::width(it, Face::Strong) <= 300.0 && !it.is_empty()));
+            let letters = |it: &str| it.chars().filter(|c| *c != ' ').collect::<String>();
+            assert!(letters(&all.concat()) == letters(&text));
+        }
+        assert!(rows("  ", Face::Name, 300.0, 3).is_empty() && rows("a", Face::Name, 0.0, 3).join("") == "a");
+    }
+
+    #[test]
+    fn hover_lists_no_more_than_eight_that_rest() {
+        let all: Vec<(String, Option<u64>)> = (0..11).map(|n| (format!("s{n}"), None)).collect();
+        let words = words_of(&About::Resting(all), &Read::none());
+        assert!(words.contains(&"s7".to_owned()) && !words.contains(&"s8".to_owned()) && words.last().unwrap().contains('3'));
+    }
+
+    #[test]
+    fn hover_counts_commits_that_are_nowhere_else() {
+        let top = std::env::temp_dir().join(format!("battle-hover-{}", std::process::id())).to_string_lossy().into_owned();
+        std::fs::create_dir_all(top.as_str()).unwrap();
+        let run = |words: &[&str]| { let mut all = vec!["-c", "user.name=a", "-c", "user.email=a@b"]; all.extend_from_slice(words); git(&top, &all).unwrap() };
+        run(&["init", "-q", "-b", "main"]);
+        run(&["commit", "-q", "--allow-empty", "-m", "1"]);
+        run(&["checkout", "-q", "-b", "new"]);
+        run(&["commit", "-q", "--allow-empty", "-m", "2"]);
+        run(&["commit", "-q", "--allow-empty", "-m", "3"]);
+        std::fs::write(format!("{top}/f").as_str(), "x").unwrap();
+        assert_eq!(changes(&top), Some(Git::Is { files: 1, commits: 2 }));
+        run(&["checkout", "-q", "main"]);
+        assert_eq!(changes(&top), Some(Git::Is { files: 1, commits: 0 }));
+        std::fs::remove_dir_all(top.as_str()).unwrap();
+        assert_eq!(changes(&top), None);
+    }
+}

@@ -1,0 +1,382 @@
+//! The pictures that programs draw in a terminal, on their way to a phone. They can have megabytes, and most of them are above
+//! the screen. So the phone gets something small in the place of each: the head of a PNG file of the same size, with a name in it.
+//! Its terminal lays that out as it would the picture, and asks for the picture by this name (`GET /api/drawn`) once its place is
+//! in view.
+//!
+//! That is done where the daemon says all of the terminal anew, which has pictures in one form only. In what comes after that they
+//! are in any form, and often in pieces. There a small one goes on as it is, and one that is not makes the phone's terminal be
+//! said anew.
+
+use crate::phone::picture::{self, Picture};
+use std::lang::rust::native::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Bytes of a picture, as the program wrote them, that go on as they are.
+const SMALL: usize = 32 << 10;
+/// How long the next piece of a picture may take. A program that ended in the middle never sends it.
+const PATIENCE: Duration = Duration::from_secs(1);
+/// What a name comes after in a stand-in: the signature of a PNG file, and its first chunk up to the two sides.
+const HEAD: &[u8; 16] = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR";
+/// The start of the one command that sends a picture, in what the daemon says anew, and of those that go on with it.
+const SENDS: &[u8] = b"\x1b_Ga=t,";
+const GOES_ON: &[u8] = b"\x1b_Gm=";
+
+unsafe extern "C" { fn CC_SHA256(bytes: *const u8, count: u32, hash: *mut u8) -> *mut u8; }
+
+/// How the bytes of a picture are to be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind { Rgb, Rgba, File }
+
+/// A picture of a session that a phone may ask for.
+#[derive(Drop)]
+pub struct Drawn { pub name: String, state: Mutex<State> }
+
+#[derive(Drop)]
+enum State {
+    Raw { kind: Kind, width: u32, height: u32, bytes: Vec<u8> },
+    /// What the phone gets, or nothing for what is no picture. The bytes of the program are gone by then.
+    Made(Option<Arc<Picture>>),
+}
+
+impl Drawn {
+    pub fn get(&self) -> Option<Arc<Picture>> {
+        let mut state = self.state.lock();
+        if let State::Raw { kind, width, height, bytes } = &mut *state {
+            let made = picture::of(*kind, *width, *height, std::mem::take(bytes)).map(|it| Arc::new(it));
+            *state = State::Made(made);
+        }
+        match &*state { State::Made(it) => it.clone(), State::Raw { .. } => None }
+    }
+}
+
+/// The terminal with something small for each picture, and the pictures. Those that are in `had` already are taken from there.
+pub fn apart(all: &[u8], had: &[Arc<Drawn>]) -> (Vec<u8>, Vec<Arc<Drawn>>) {
+    let mut out = Vec::new();
+    let mut drawn: Vec<Arc<Drawn>> = Vec::new();
+    let (mut from, mut at) = (0, 0);
+    while let Some(next) = escape(all, at) {
+        at = next + 1;
+        if !all[next..].starts_with(SENDS) { continue; }
+        out.extend_from_slice(&all[from..next]);
+        let (sent, end) = read(all, next);
+        (from, at) = (end, end);
+        // One that can't be read is left out, whatever its size.
+        let Some(Sent { id, number, kind, width, height, bytes }) = sent else { continue };
+        let name = name(kind, width, height, &bytes);
+        let mut stands = HEAD.to_vec();
+        stands.extend_from_slice(&width.to_be_bytes());
+        stands.extend_from_slice(&height.to_be_bytes());
+        stands.extend_from_slice(name.as_bytes());
+        let number = if number == 0 { String::new() } else { format!(",I={number}") };
+        out.extend_from_slice(format!("\u{1b}_Ga=t,q=2,i={id},f=100{number};{}\u{1b}\\", base64(&stands)).as_bytes());
+        if drawn.iter().any(|it| it.name == name) { continue; }
+        let known = had.iter().find(|it| it.name == name).cloned();
+        drawn.push(known.unwrap_or_else(|| Arc::new(Drawn { name, state: Mutex::new(State::Raw { kind, width, height, bytes }) })));
+    }
+    out.extend_from_slice(&all[from..]);
+    (out, drawn)
+}
+
+fn escape(all: &[u8], from: usize) -> Option<usize> { all.get(from..)?.iter().position(|byte| *byte == 0x1b).map(|at| from + at) }
+
+#[derive(Drop)]
+struct Sent { id: u32, number: u32, kind: Kind, width: u32, height: u32, bytes: Vec<u8> }
+
+/// The picture that the command at `start` sends, with all of its pieces, and where they end.
+fn read(all: &[u8], start: usize) -> (Option<Sent>, usize) {
+    let mut sent = Sent { id: 0, number: 0, kind: Kind::File, width: 0, height: 0, bytes: Vec::new() };
+    let (mut at, mut is_good) = (start, true);
+    loop {
+        let end = escape(all, at + 1).unwrap_or(all.len());
+        let body = &all[(at + 3).min(end)..end];
+        let split = body.iter().position(|byte| *byte == b';').unwrap_or(body.len());
+        let mut goes_on = false;
+        for key in body[..split].split(|byte| *byte == b',') {
+            let Some(value) = std::str::from_utf8(key.get(2..).unwrap_or(b"")).ok().and_then(|it| it.parse::<u32>().ok()) else { continue };
+            match key[0] {
+                b'i' => sent.id = value,
+                b'I' => sent.number = value,
+                b's' => sent.width = value,
+                b'v' => sent.height = value,
+                b'm' => goes_on = value == 1,
+                b'f' => sent.kind = match value { 24 => Kind::Rgb, 32 => Kind::Rgba, _ => Kind::File },
+                _ => {}
+            }
+        }
+        is_good &= unbase64(body.get(split + 1..).unwrap_or(b""), &mut sent.bytes);
+        // After `ESC \`.
+        at = (end + 2).min(all.len());
+        if !goes_on { break; }
+        if !all[at..].starts_with(GOES_ON) { is_good = false; break; }
+    }
+    is_good &= sent.id != 0 && sent.width != 0 && sent.height != 0 && !sent.bytes.is_empty();
+    (if is_good { Some(sent) } else { None }, at)
+}
+
+/// The same for the same picture, whenever it is sent, so that the phone needs it once.
+fn name(kind: Kind, width: u32, height: u32, bytes: &[u8]) -> String {
+    let mut hash = [0u8; 32];
+    // SAFETY: a hash has 32 bytes, and no picture has as many as 4 GB.
+    unsafe { CC_SHA256(bytes.as_ptr(), bytes.len() as u32, hash.as_mut_ptr()); }
+    let mut of = hash.to_vec();
+    of.extend_from_slice(&width.to_le_bytes());
+    of.extend_from_slice(&height.to_le_bytes());
+    of.push(kind as u8);
+    // SAFETY: the same.
+    unsafe { CC_SHA256(of.as_ptr(), of.len() as u32, hash.as_mut_ptr()); }
+    hash[..16].iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for group in bytes.chunks(3) {
+        let at = |index: usize| u32::from(group.get(index).copied().unwrap_or(0));
+        let bits = at(0) << 16 | at(1) << 8 | at(2);
+        for digit in 0..4 {
+            out.push(if digit <= group.len() { char::from(DIGITS[(bits >> (18 - 6 * digit)) as usize & 63]) } else { '=' });
+        }
+    }
+    out
+}
+
+const fn values() -> [u8; 256] {
+    let mut all = [255u8; 256];
+    let mut at = 0;
+    while at < 26 { all[b'A' as usize + at] = at as u8; all[b'a' as usize + at] = 26 + at as u8; at += 1; }
+    at = 0;
+    while at < 10 { all[b'0' as usize + at] = 52 + at as u8; at += 1; }
+    all[b'+' as usize] = 62;
+    all[b'/' as usize] = 63;
+    all
+}
+static VALUES: [u8; 256] = values();
+
+/// Whether that was base64. Each piece is one by itself.
+fn unbase64(text: &[u8], out: &mut Vec<u8>) -> bool {
+    out.reserve(text.len() / 4 * 3);
+    let end = text.iter().rposition(|byte| *byte != b'=').map_or(0, |at| at + 1);
+    for group in text[..end].chunks(4) {
+        let mut bits = 0u32;
+        for byte in group {
+            let value = VALUES[usize::from(*byte)];
+            if value == 255 { return false; }
+            bits = bits << 6 | u32::from(value);
+        }
+        match group.len() {
+            4 => out.extend_from_slice(&[(bits >> 16) as u8, (bits >> 8) as u8, bits as u8]),
+            3 => out.extend_from_slice(&[(bits >> 10) as u8, (bits >> 2) as u8]),
+            2 => out.push((bits >> 4) as u8),
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Follows the output of a program for as much as is needed to know where a picture begins and ends.
+#[derive(Drop)]
+pub struct Watch {
+    at: At,
+    /// The first bytes of what is between `ESC _`, `ESC P` or `ESC ]` and its end, with the character after the escape.
+    head: Vec<u8>,
+    /// Bytes of the picture that is being sent, in all of its pieces.
+    size: usize,
+    /// When the last piece came, if there will be another one.
+    waits: Option<Instant>,
+    /// When there was any output.
+    last: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum At { Text, Escape, Inside }
+
+/// As many as tell a picture from everything else, and have the keys of a command.
+const MOST_HEAD: usize = 200;
+
+impl Default for Watch {
+    fn default() -> Watch { Watch { at: At::Text, head: Vec::new(), size: 0, waits: None, last: None } }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Piece { Whole, First, Next, Last }
+
+impl Watch {
+    /// Takes what the program wrote. Whether it has more of a picture than goes on as it is, or the end of one whose start the
+    /// phone's terminal never saw.
+    pub fn sees(&mut self, bytes: &[u8]) -> bool {
+        let (mut from, mut is_large) = (0, false);
+        self.last = Some(Instant::now());
+        while from < bytes.len() {
+            match self.at {
+                At::Text => match escape(bytes, from) { None => break, Some(at) => { self.at = At::Escape; from = at + 1; } },
+                At::Escape => {
+                    let byte = bytes[from];
+                    from += 1;
+                    self.head.clear();
+                    self.at = match byte { b'_' | b'P' | b']' => { self.head.push(byte); At::Inside } 0x1b => At::Escape, _ => At::Text };
+                }
+                At::Inside => {
+                    let is_command = self.head[0] == b']';
+                    let end = bytes[from..].iter().position(|byte| matches!(byte, 0x1b | 0x18 | 0x1a) || *byte == 7 && is_command).map(|at| from + at);
+                    let part = &bytes[from..end.unwrap_or(bytes.len())];
+                    let room = MOST_HEAD.saturating_sub(self.head.len()).min(part.len());
+                    self.head.extend_from_slice(&part[..room]);
+                    let piece = self.piece();
+                    if piece.is_some() { self.size = self.size.saturating_add(part.len()); }
+                    is_large |= self.size > SMALL;
+                    let Some(end) = end else { break };
+                    from = end + 1;
+                    self.at = if bytes[end] == 0x1b { At::Escape } else { At::Text };
+                    match piece {
+                        // The start of it was in what came before the terminal was said anew.
+                        Some(Piece::Next | Piece::Last) if self.waits.is_none() => { is_large = true; self.waits = if piece == Some(Piece::Next) { Some(Instant::now()) } else { None }; }
+                        Some(Piece::First | Piece::Next) => self.waits = Some(Instant::now()),
+                        Some(Piece::Whole | Piece::Last) => self.waits = None,
+                        None => {}
+                    }
+                    if self.waits.is_none() { self.size = 0; }
+                }
+            }
+        }
+        is_large
+    }
+
+    /// Whether the program is in the middle of a picture, so that saying the terminal anew now would lose it.
+    pub fn is_busy(&self) -> bool {
+        let is_new = |at: Option<Instant>| at.is_some_and(|at| at.elapsed() < PATIENCE);
+        is_new(self.waits) || self.at == At::Inside && self.piece().is_some() && is_new(self.last)
+    }
+
+    /// What `head` is the start of, if that is a picture.
+    fn piece(&self) -> Option<Piece> {
+        let (first, rest) = self.head.split_first()?;
+        match first {
+            b'P' => {
+                let after = rest.iter().position(|byte| !matches!(byte, b'0'..=b'9' | b';'))?;
+                if rest[after] == b'q' { Some(Piece::Whole) } else { None }
+            }
+            b']' => {
+                let rest = rest.strip_prefix(b"1337;")?;
+                if rest.starts_with(b"File=") { return Some(Piece::Whole); }
+                if rest.starts_with(b"MultipartFile=") { return Some(Piece::First); }
+                if rest.starts_with(b"FilePart=") { return Some(Piece::Next); }
+                if rest.starts_with(b"FileEnd") { Some(Piece::Last) } else { None }
+            }
+            _ => {
+                let keys = rest.strip_prefix(b"G")?;
+                let keys = keys.split(|byte| *byte == b';').next()?;
+                let has_more = keys.split(|byte| *byte == b',').any(|key| key == b"m=1");
+                // One that goes on says no more than that, and perhaps whether it wants an answer.
+                let goes_on = keys.starts_with(b"m=") && keys.split(|byte| *byte == b',').all(|key| matches!(key.first(), Some(b'm' | b'q')));
+                Some(match (goes_on, has_more) { (true, true) => Piece::Next, (true, false) => Piece::Last, (false, true) => Piece::First, (false, false) => Piece::Whole })
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// As the daemon sends one, in pieces of 3,072 bytes.
+    fn sent(id: u32, format: &str, bytes: &[u8]) -> String {
+        let mut out = format!("\u{1b}_Ga=t,q=2,i={id},{format},");
+        let count = bytes.chunks(3072).count();
+        for (n, part) in bytes.chunks(3072).enumerate() {
+            let more = u8::from(n + 1 < count);
+            out.push_str(&format!("m={more};{}\u{1b}\\", base64(part)));
+            if more == 1 { out.push_str("\u{1b}_G"); }
+        }
+        out
+    }
+
+    #[test]
+    fn a_picture_leaves_its_size_and_a_name() {
+        let pixels: Vec<u8> = (0..60 * 50 * 3).map(|n| (n % 251) as u8).collect();
+        let (one, two) = (sent(7, "f=24,s=60,v=50,I=3", &pixels), sent(9, "f=100,s=16,v=16", b"no picture"));
+        let all = format!("a\u{1b}[31mb{one}{two}c\r\n\u{1b}_Ga=p,C=1,q=2,i=7,x=0,y=0,w=60,h=50\u{1b}\\{}", one.replace("i=7", "i=8"));
+        let (out, drawn) = apart(all.as_bytes(), &[]);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("a\u{1b}[31mb\u{1b}_Ga=t,q=2,i=7,f=100,I=3;"), "{text:?}");
+        assert!(text.contains("c\r\n\u{1b}_Ga=p,C=1,q=2,i=7,x=0,y=0,w=60,h=50\u{1b}\\\u{1b}_Ga=t,q=2,i=8,"));
+        assert!(text.len() < 600);
+        // The same picture by two numbers is one.
+        assert_eq!(drawn.len(), 2);
+        let start = text.find("I=3;").unwrap() + 4;
+        let mut stands = Vec::new();
+        assert!(unbase64(text[start..].split('\u{1b}').next().unwrap().as_bytes(), &mut stands));
+        assert_eq!(stands.len(), 56);
+        assert_eq!((&stands[..16], &stands[16..24]), (&HEAD[..], &[0u8, 0, 0, 60, 0, 0, 0, 50][..]));
+        assert_eq!(&stands[24..], drawn[0].name.as_bytes());
+        // What the terminal makes of it.
+        let mut term = yeoul::Term::new(20, 10, 0);
+        term.set_image_limit(1 << 20);
+        term.set_cell_size(10, 20);
+        term.feed(text.as_bytes());
+        let places = term.pictures(0..10);
+        assert_eq!((places.len(), places[0].cols, places[0].rows, places[0].image.width), (1, 6, 3, 60));
+        // Said anew, it is still the one that was made ready.
+        let made = drawn[0].get().unwrap();
+        assert_eq!((made.kind, &made.bytes[..8]), ("image/png", &HEAD[..8]));
+        assert!(drawn[1].get().is_none());
+        let (_, again) = apart(all.as_bytes(), &drawn);
+        assert!(Arc::ptr_eq(&again[0], &drawn[0]) && Arc::ptr_eq(&again[0].get().unwrap(), &made));
+    }
+
+    #[test]
+    fn one_that_cant_be_read_is_left_out() {
+        for wrong in ["\u{1b}_Ga=t,q=2,i=7,f=24,s=1,v=1,m=0;*\u{1b}\\", "\u{1b}_Ga=t,q=2,i=7,f=24,s=1,v=1,m=1;AAAA\u{1b}\\", "\u{1b}_Ga=t,q=2,f=100;AAAA\u{1b}\\", "\u{1b}_Ga=t,,;\u{1b}\\"] {
+            let (out, drawn) = apart(format!("a{wrong}b").as_bytes(), &[]);
+            assert_eq!((out.as_slice(), drawn.len()), (&b"ab"[..], 0), "{wrong:?}");
+        }
+        for cut in ["\u{1b}_Ga=t,", "\u{1b}_Ga=t,i=1;AA", "\u{1b}_Ga=t,i=1;AA\u{1b}"] { assert_eq!(apart(cut.as_bytes(), &[]).0, b"", "{cut:?}"); }
+        for other in ["", "\u{1b}", "text \u{1b}[0m", "\u{1b}_Ga=d\u{1b}\\"] { assert_eq!(apart(other.as_bytes(), &[]).0, other.as_bytes()); }
+    }
+
+    #[test]
+    fn base64_comes_back() {
+        for length in 0..70usize {
+            let bytes: Vec<u8> = (0..length).map(|n| (n * 37) as u8).collect();
+            let mut out = Vec::new();
+            assert!(unbase64(base64(&bytes).as_bytes(), &mut out));
+            assert_eq!(out, bytes);
+        }
+    }
+
+    #[test]
+    fn a_large_picture_is_seen_in_every_form() {
+        let many = "A".repeat(SMALL + 10);
+        let pieces = |size: usize, count: usize| (0..count).map(|n| format!("\u{1b}_G{}m={};{}\u{1b}\\", if n == 0 { "a=T,f=100," } else { "" }, u8::from(n + 1 < count), "A".repeat(size))).collect::<String>();
+        for large in [format!("\u{1b}_Ga=T,f=24;{many}\u{1b}\\"), format!("\u{1b}P0;1;q{many}\u{1b}\\"), format!("\u{1b}]1337;File=inline=1:{many}\u{7}"), pieces(4096, 9),
+            format!("\u{1b}]1337;MultipartFile=inline=1\u{7}{}\u{1b}]1337;FileEnd\u{7}", format!("\u{1b}]1337;FilePart={}\u{7}", "A".repeat(4096)).repeat(9))] {
+            // However it is cut.
+            for size in [1usize, 7, 4096, 1 << 20] {
+                let mut watch = Watch::default();
+                assert!(!watch.sees(b"before \x1b[1m"));
+                let mut is_large = false;
+                for part in large.as_bytes().chunks(size) { is_large |= watch.sees(part); }
+                assert!(is_large && !watch.is_busy(), "{size} {:?}", &large[..20]);
+                assert!(!watch.sees(b"after") && !watch.is_busy());
+            }
+        }
+        for small in [pieces(4096, 7).repeat(3), format!("\u{1b}]0;{many}\u{7}"), format!("\u{1b}P$q{many}\u{1b}\\"), format!("\u{1b}]52;c;{many}\u{1b}\\{many}")] {
+            let mut watch = Watch::default();
+            assert!(!watch.sees(small.as_bytes()) && !watch.is_busy(), "{:?}", &small[..12]);
+        }
+    }
+
+    #[test]
+    fn the_middle_of_a_picture_is_no_time_to_say_it_anew() {
+        let mut watch = Watch::default();
+        watch.sees(b"\x1b_Ga=T,f=100,m=1;AAAA");
+        assert!(watch.is_busy());
+        watch.sees(b"\x1b\\ text");
+        assert!(watch.is_busy());
+        assert!(!watch.sees(b"\x1b_Gm=0;AAAA\x1b\\"));
+        assert!(!watch.is_busy());
+        // Pieces of one that began before.
+        assert!(watch.sees(b"\x1b_Gm=1;AAAA\x1b\\") && watch.is_busy());
+        assert!(!watch.sees(b"\x1b_Gm=0;AAAA\x1b\\") && !watch.is_busy());
+        assert!(watch.sees(b"\x1b_Gm=0;AAAA\x1b\\") && !watch.is_busy());
+    }
+}

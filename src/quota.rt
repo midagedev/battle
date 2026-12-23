@@ -1,0 +1,871 @@
+//! How much of its limits each account of Claude has used, as far as `claude` has said so itself.
+//!
+//! There is one source: the JSON that Claude Code gives to a status line (<https://code.claude.com/docs/en/statusline>), which
+//! has `rate_limits` after the first answer of a session. Nothing is asked of Anthropic, and no login is read. So of an
+//! account that rests, battle knows what was seen last and no more, and says when that was: see `docs/CLAUDE-TERMS.md`.
+//!
+//! `claude --settings` counts before the person's own settings, so `battle statusline` stands where theirs would. It notes the
+//! numbers and then becomes the person's command, with the same input: what that prints, and how it ends, is what Claude Code
+//! gets. Where a person has one already, battle's is not put there at all as long as [`takes_the_place`] says no.
+
+pub mod picture;
+
+use crate::record::{self, Backward};
+use crate::{account, agent, hook, say, settings, talk};
+use crate::words::tr;
+use std::ffi::{CString, c_char, c_int};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::lang::rust::native::sync::Mutex;
+use std::os::darwin::process::{Command, Stdio};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+use tarae::json::{self, Number, Value};
+
+/// Whether battle also stands before a status line that the person has. Off, as not everything about that is known: what
+/// a real `claude` makes of it was not seen, and changes to `padding` and the like in the middle of a session don't arrive.
+fn takes_the_place() -> bool { crate::options::SESSION_LIMITS.is_on() }
+
+// ---- What is known: numbers only.
+
+/// The windows that are shown, by Claude Code's names, and how long each is, in seconds.
+pub const WINDOWS: [(&str, u64); 2] = [("five_hour", 5 * 3600), ("seven_day", 7 * 86_400)];
+pub const CLAUDE: &str = "claude";
+
+/// A value that one window had.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+struct Window {
+    name: String,
+    /// In hundredths of a percent, so that two can be compared.
+    used: u64,
+    /// When it begins anew, in seconds since 1970.
+    resets: u64,
+    /// When this value was first seen, in milliseconds since 1970.
+    seen: u64,
+    /// Another account had the very same, so that one of them has the other's.
+    mixed: bool,
+}
+
+/// What a source has said about one account. Another agent's would have a source and windows of its own.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+struct Known { source: String, folder: String, windows: Vec<Window> }
+
+/// A value as it comes in: the window, hundredths of a percent, and when it resets.
+type Got = (&'static str, u64, u64);
+
+/// What can be said of a window now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum View {
+    /// Seen in the last minutes. Hundredths of a percent, and seconds since 1970.
+    Now { used: u64, resets: u64 },
+    /// Of a window that still runs. It can only have become more; `seen` is in milliseconds.
+    Least { used: u64, resets: u64, seen: u64 },
+    /// The window that was seen is over, and nothing is known of the next.
+    Back { resets: u64 },
+    Unknown,
+}
+
+/// All of a window, in hundredths of a percent.
+const FULL: u64 = 10_000;
+
+/// Whether a time in seconds has come. It may be out of a file, and any number.
+fn is_over(resets: u64, now: u64) -> bool { resets.saturating_mul(1000) <= now }
+
+/// For how long a value is a new one, in milliseconds.
+const NEW: u64 = 5 * 60_000;
+/// Two times this near, in seconds, are the same window's.
+const SAME: u64 = 60;
+/// After this many seconds it says nothing any more that a window ended.
+const LONG_AGO: u64 = 6 * 86_400;
+
+/// Takes values of an account in. Gives whether anything changed.
+///
+/// A session at rest goes on giving what it heard last. So a value of a window that is over is dropped, and so is a lower one of the same
+/// window. The same one again doesn't count as seen now: it may be old.
+fn take(all: &mut Vec<Known>, source: &str, folder: &str, got: &[Got], now: u64) -> bool {
+    let before = all.clone();
+    for (name, used, resets) in got.iter().copied() {
+        let long = WINDOWS.iter().find(|it| it.0 == name).map_or(0, |it| it.1);
+        if used > FULL || is_over(resets, now) || resets > (now / 1000).saturating_add(long + 3600) { continue; }
+        let mut mixed = false;
+        for other in all.iter_mut().filter(|it| it.source == source && it.folder != folder) {
+            for it in other.windows.iter_mut().filter(|it| it.name == name && it.used == used && it.resets == resets) {
+                it.mixed = true;
+                mixed = true;
+            }
+        }
+        if !all.iter().any(|it| it.source == source && it.folder == folder) {
+            all.push(Known { source: source.to_owned(), folder: folder.to_owned(), windows: Vec::new() });
+        }
+        let Some(own) = all.iter_mut().find(|it| it.source == source && it.folder == folder) else { continue };
+        let new = Window { name: name.to_owned(), used, resets, seen: now, mixed };
+        let Some(it) = own.windows.iter_mut().find(|it| it.name == name) else { own.windows.push(new); continue };
+        if !is_over(it.resets, now) && it.resets.abs_diff(resets) <= SAME {
+            // Once mixed, no value of this window can be told from the other account's.
+            it.mixed |= mixed;
+            if used > it.used { it.used = used; it.seen = now; }
+        } else if it.resets < resets { *it = new; }
+    }
+    *all != before
+}
+
+/// Forgets the windows that an account no longer has. An answer brings all that there are, and some plans have no five hours.
+fn leave_out(all: &mut Vec<Known>, source: &str, folder: &str, got: &[Got]) -> bool {
+    let Some(own) = all.iter_mut().find(|it| it.source == source && it.folder == folder).filter(|_| !got.is_empty()) else { return false };
+    let before = own.windows.len();
+    own.windows.retain(|it| got.iter().any(|got| got.0 == it.name));
+    own.windows.len() != before
+}
+
+fn view_of(it: Option<&Window>, now: u64) -> View {
+    let Some(it) = it else { return View::Unknown };
+    if it.mixed { return View::Unknown; }
+    let (used, resets, seen) = (it.used, it.resets, it.seen);
+    if is_over(resets, now) { return if (now / 1000).saturating_sub(resets) > LONG_AGO { View::Unknown } else { View::Back { resets } }; }
+    if now.saturating_sub(seen) < NEW { View::Now { used, resets } } else { View::Least { used, resets, seen } }
+}
+
+fn number(value: Option<&Value>) -> Option<f64> {
+    match value? {
+        Value::Number(Number::Unsigned(it)) => Some(*it as f64),
+        Value::Number(Number::Float(it)) => Some(*it),
+        _ => None,
+    }
+}
+
+/// The values in what a status line gets.
+fn values_in(input: &Value) -> Vec<Got> {
+    let Some(limits) = input.get("rate_limits") else { return Vec::new() };
+    WINDOWS.iter().filter_map(|(name, _)| {
+        let it = limits.get(name)?;
+        let used = number(it.get("used_percentage")).filter(|it| (0.0..=100.0).contains(it))?;
+        let resets = number(it.get("resets_at")).filter(|it| (0.0..1e11).contains(it))?;
+        Some((*name, (used * 100.0).round() as u64, resets as u64))
+    }).collect()
+}
+
+// ---- The file.
+
+const FILE: &str = "quota.json";
+
+fn read() -> Vec<Known> {
+    let text = settings::folder().and_then(|it| fs::read_to_string(it.join(FILE)).ok()).unwrap_or_default();
+    let Ok(all) = json::parse(&text) else { return Vec::new() };
+    let text = |it: &Value, key: &str| it.get(key).and_then(Value::as_str).map(|it| it.to_owned());
+    let count = |it: &Value, key: &str| it.get(key).and_then(Value::as_u64);
+    all.as_array().into_iter().flatten().filter_map(|it| Some(Known {
+        source: text(it, "source")?, folder: text(it, "folder")?,
+        windows: it.get("windows").and_then(Value::as_array).into_iter().flatten().filter_map(|it| Some(Window {
+            name: text(it, "name")?, used: count(it, "used").filter(|it| *it <= FULL)?, resets: count(it, "resets").filter(|it| *it < 100_000_000_000)?, seen: count(it, "seen")?,
+            mixed: it.get("mixed").and_then(Value::as_bool) == Some(true),
+        })).collect(),
+    })).collect()
+}
+
+fn write(all: &[Known], folder: &Path) -> Option<()> {
+    let all = all.iter().map(|it| Value::object([
+        ("source", (&it.source).into()), ("folder", (&it.folder).into()),
+        ("windows", Value::Array(it.windows.iter().map(|it| Value::object([
+            ("name", (&it.name).into()), ("used", it.used.into()), ("resets", it.resets.into()), ("seen", it.seen.into()),
+            ("mixed", it.mixed.into()),
+        ])).collect())),
+    ])).collect();
+    let new = folder.join(format!("{FILE}.{}", std::process::id()));
+    let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&new).ok()?;
+    let done = file.write_all(Value::Array(all).to_string().as_bytes()).and_then(|()| fs::rename(&new, folder.join(FILE)));
+    if done.is_err() { let _ = fs::remove_file(&new); }
+    done.ok()
+}
+
+/// Changes the file while no other process does. If one holds it for long, this is left out: the next answer brings another value.
+fn change(how: impl FnOnce(&mut Vec<Known>) -> bool + Drop) -> Option<()> {
+    let folder = settings::folder().filter(|it| it.is_absolute())?;
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(&folder).ok()?;
+    let lock = OpenOptions::new().write(true).create(true).mode(0o600).open(folder.join("quota.lock")).ok()?;
+    if !(0..10).any(|n| {
+        if n > 0 { std::thread::sleep(Duration::from_millis(2)); }
+        lock.try_lock().is_ok()
+    }) { return None; }
+    let mut all = read();
+    if how(&mut all) { write(&all, &folder)?; }
+    Some(())
+}
+
+/// `is_all` says that the account has no other windows than these.
+fn save(folder: &str, got: &[Got], is_all: bool) {
+    if got.is_empty() { return; }
+    let accounts = account::all();
+    if !accounts.iter().any(|it| it.folder == folder) { return; }
+    let _ = change(|all| {
+        let before = all.len();
+        all.retain(|it| accounts.iter().any(|a| a.folder == it.folder));
+        let is_less = is_all && leave_out(all, CLAUDE, folder, got);
+        take(all, CLAUDE, folder, got, talk::now()) || is_less || all.len() != before
+    });
+}
+
+/// For an account that logs in again: it may be somebody else's then.
+pub fn forget(folder: &str) {
+    let _ = change(|all| { let before = all.len(); all.retain(|it| it.folder != folder); all.len() != before });
+}
+
+/// The two windows of each of these folders, in the order of [`WINDOWS`].
+pub fn views(folders: &[String]) -> Vec<[View; 2]> { views_in(&read(), folders) }
+
+/// What is known of each account by its name, for who asks every few seconds: the file is read again only when it is another one.
+pub fn by_account() -> Vec<(String, [View; 2])> {
+    static LAST: Mutex<Option<((u64, i64, i64), Vec<Known>)>> = Mutex::new(None);
+    // Each change is a new file.
+    let Some(stamp) = settings::folder().and_then(|it| fs::metadata(it.join(FILE)).ok()).map(|it| (it.ino(), it.mtime(), it.mtime_nsec())) else { return Vec::new() };
+    let accounts = account::all();
+    let folders: Vec<String> = accounts.iter().map(|it| it.folder.clone()).collect();
+    let mut last = LAST.lock();
+    if last.as_ref().is_none_or(|it| it.0 != stamp) { *last = Some((stamp, read())); }
+    let views = last.as_ref().map(|it| views_in(&it.1, &folders)).unwrap_or_default();
+    accounts.iter().map(|it| it.name.clone()).zip(views).filter(|it| it.1 != [View::Unknown; 2]).collect()
+}
+
+/// The account whose limits a session uses. None for a program that isn't Claude Code.
+pub fn account_of(program: &str, account: Option<&str>) -> Option<String> {
+    (agent::base(program) == CLAUDE).then(|| account.unwrap_or(account::DEFAULT).to_owned())
+}
+
+fn views_in(all: &[Known], folders: &[String]) -> Vec<[View; 2]> {
+    let now = talk::now();
+    folders.iter().map(|folder| {
+        let known = all.iter().find(|it| it.source == CLAUDE && it.folder == *folder);
+        WINDOWS.map(|(name, _)| view_of(known.and_then(|it| it.windows.iter().find(|it| it.name == name)), now))
+    }).collect()
+}
+
+// ---- In words.
+
+#[repr(C)]
+#[derive(Clone, Copy, Drop)]
+struct Local { second: c_int, minute: c_int, hour: c_int, day: c_int, month: c_int, year: c_int, weekday: c_int, yearday: c_int, summer: c_int, offset: i64, zone: *const c_char }
+
+unsafe extern "C" {
+    fn localtime_r(time: *const i64, out: *mut Local) -> *mut Local;
+}
+
+fn local(seconds: u64) -> Local {
+    // SAFETY: zeroes are such a struct, and it is as time.h has it.
+    unsafe { let mut out: Local = std::mem::zeroed(); localtime_r(&(seconds as i64), &mut out); out }
+}
+
+/// `15:20`, and with the day of the week if that isn't today.
+pub fn clock(at: u64, now: u64) -> String {
+    let (it, today) = (local(at), local(now / 1000));
+    let time = format!("{:02}:{:02}", it.hour, it.minute);
+    if (it.year, it.yearday) == (today.year, today.yearday) { return time; }
+    const DAYS: [(&str, &str); 7] = [("Sun", "일"), ("Mon", "월"), ("Tue", "화"), ("Wed", "수"), ("Thu", "목"), ("Fri", "금"), ("Sat", "토")];
+    let (english, korean) = DAYS[it.weekday.rem_euclid(7) as usize];
+    format!("{} {time}", tr(english, korean))
+}
+
+fn ago(at: u64, now: u64) -> String {
+    let m = now.saturating_sub(at) / 60_000;
+    if m < 60 { say!(("{m} min ago", "{m}분 전")) } else if m < 1440 { say!(("{} h ago", "{}시간 전"), m / 60) } else { say!(("{} d ago", "{}일 전"), m / 1440) }
+}
+
+pub fn title(window: usize) -> &'static str { if window == 0 { tr("5 hours", "5시간") } else { tr("Week", "주간") } }
+
+impl View {
+    /// How much of the bar is full, from 0 to 1. None where nothing can be said.
+    pub fn part(self) -> Option<f64> {
+        match self { View::Now { used, .. } | View::Least { used, .. } => Some(used as f64 / FULL as f64), _ => None }
+    }
+
+    /// All of it. A percentage is cut and not rounded, as it says what was used at least.
+    pub fn words(self, now: u64) -> String {
+        match self {
+            View::Now { used, resets } => say!(("{}% · resets {}", "{}% · {} 초기화"), used / 100, clock(resets, now)),
+            View::Least { used, resets, seen } =>
+                say!(("at least {}%, seen {} · resets {}", "적어도 {}% · {} 봄 · {} 초기화"), used / 100, ago(seen, now), clock(resets, now)),
+            View::Back { resets } => say!(("reset {}, not known since", "{} 초기화됨 · 그 뒤로는 모름"), clock(resets, now)),
+            View::Unknown => tr("not known yet", "아직 모름").to_owned(),
+        }
+    }
+
+    fn short(self, now: u64) -> String {
+        match self {
+            View::Now { used, .. } => format!("{}%", used / 100),
+            View::Least { used, seen, .. } => say!(("at least {}%, {}", "적어도 {}%, {}"), used / 100, ago(seen, now)),
+            View::Back { .. } => tr("not known since its reset", "초기화된 뒤로는 모름").to_owned(),
+            View::Unknown => tr("not known yet", "아직 모름").to_owned(),
+        }
+    }
+}
+
+/// More than this, in hundredths of a percent, stands out.
+const NEARLY: u64 = 9_000;
+
+/// One window as the bottom of the list says it.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Line {
+    /// Which of [`WINDOWS`].
+    pub window: usize,
+    /// In hundredths of a percent, if that is known.
+    pub used: Option<u64>,
+    /// How long until it begins anew, and what is used.
+    pub said: String,
+    pub is_short: bool,
+}
+
+impl Line {
+    /// How much of the bar is full, from 0 to 1.
+    pub fn part(&self) -> Option<f64> { self.used.map(|it| it as f64 / FULL as f64) }
+}
+
+/// The windows of which something is known, and no line for another: a plan may have only one of them.
+pub fn lines(views: [View; 2], now: u64) -> Vec<Line> {
+    views.into_iter().enumerate().filter_map(|(window, view)| Some(match view {
+        View::Now { used, resets } => Line { window, used: Some(used), said: format!("{} ({}%)", until(window, resets, now), used / 100), is_short: used > NEARLY },
+        // At least that. The whole word is on the card: it would come and go all day, and take the meter's place each time.
+        View::Least { used, resets, .. } => Line { window, used: Some(used), said: format!("{} ({}%+)", until(window, resets, now), used / 100), is_short: used > NEARLY },
+        View::Back { .. } => Line { window, used: None, said: tr("unknown since reset", "초기화 뒤 모름").to_owned(), is_short: false },
+        View::Unknown => return None,
+    })).collect()
+}
+
+/// `in 2 h 10 min`. Of a week only the largest unit: nobody plans by the minutes of a day after tomorrow.
+fn until(window: usize, resets: u64, now: u64) -> String {
+    let m = resets.saturating_mul(1000).saturating_sub(now).div_ceil(60_000).max(1);
+    let (d, h, rest) = (m / 1440, m / 60, m % 60);
+    if window == 1 && d > 0 { say!(("in {d} d", "{d}일 뒤")) }
+    else if h > 0 && (window == 1 || rest == 0) { say!(("in {h} h", "{h}시간 뒤")) }
+    else if h > 0 { say!(("in {h} h {rest} min", "{h}시간 {rest}분 뒤")) }
+    else { say!(("in {rest} min", "{rest}분 뒤")) }
+}
+
+/// As long as what is said of a window gets.
+pub fn longest() -> &'static str { tr("in 4 h 44 min (44%+)", "4시간 44분 뒤 (44%+)") }
+
+pub fn short_title(window: usize) -> &'static str { if window == 0 { tr("5 h", "5시간") } else { tr("Week", "주간") } }
+
+/// For the card beside those lines: the first window that is known, when it begins anew, and then when that was seen, all of the
+/// other window, and the account if it has to be said.
+pub fn card(views: [View; 2], account: Option<&str>, now: u64) -> Option<(String, String, String)> {
+    let mut known = views.into_iter().enumerate().filter(|it| it.1 != View::Unknown);
+    let (at, first) = known.next()?;
+    let name = title(at);
+    let (used, resets, seen) = match first {
+        View::Now { used, resets } => (format!("{}%", used / 100), say!(("resets {}", "{} 초기화"), clock(resets, now)), Some(tr("Seen just now", "방금 봄").to_owned())),
+        View::Least { used, resets, seen } =>
+            (say!(("at least {}%", "적어도 {}%"), used / 100), say!(("resets {}", "{} 초기화"), clock(resets, now)), Some(say!(("Seen {}", "{} 봄"), ago(seen, now)))),
+        View::Back { .. } | View::Unknown => (first.words(now), String::new(), None),
+    };
+    let account = account.map(|it| say!(("Account: {it}", "계정: {it}")));
+    let more: Vec<String> = seen.into_iter().chain(known.map(|(at, view)| format!("{}: {}", title(at), view.words(now)))).chain(account).collect();
+    Some((format!("Claude, {name}: {used}"), resets, more.join(". ")))
+}
+
+/// Both windows in one line.
+pub fn line(views: [View; 2]) -> String {
+    let now = talk::now();
+    if views == [View::Unknown; 2] { return tr("Limits: not known yet", "한도: 아직 모름").to_owned(); }
+    format!("{}: {}  ·  {}: {}", title(0), views[0].short(now), title(1), views[1].short(now))
+}
+
+// ---- A session that has reached its limit.
+
+/// A turn ended at a limit, and none has begun since.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reached {
+    /// In seconds since 1970, if Claude Code wrote it down.
+    pub until: Option<u64>,
+}
+
+impl Reached {
+    pub fn words(self, now: u64) -> String {
+        match self.until {
+            Some(at) => say!(("Limit reached · resets {}", "한도에 닿음 · {} 초기화"), clock(at, now)),
+            None => tr("Limit reached", "한도에 닿음").to_owned(),
+        }
+    }
+}
+
+/// For the list: whether this session waits at a limit.
+pub fn limit_of(session: &str) -> Option<Reached> { reached(&hook::facts(session)?, talk::now()) }
+
+fn reached(facts: &hook::Facts, now: u64) -> Option<Reached> {
+    if !facts.is_limited || facts.until != 0 && is_over(facts.until, now) { return None; }
+    Some(Reached { until: Some(facts.until).filter(|it| *it != 0) })
+}
+
+/// The end of the record is enough: the line was written just now.
+const TAIL: u64 = 1 << 20;
+/// An older line, in milliseconds, is about a limit before this one.
+const JUST: u64 = 2 * 60_000;
+
+/// Which window it was and when that one resets, by the last line about a limit in the conversation's record. The format isn't
+/// documented, so whatever doesn't look right is nothing.
+fn limit_in(record: &str, now: u64) -> Option<(String, u64)> {
+    let mut lines = Backward::open(record, TAIL)?;
+    while let Some(line) = lines.next() {
+        if record::field(line, "error") != Some(&b"\"rate_limit\""[..]) { continue; }
+        if record::time(record::field(line, "timestamp")?.trim_ascii().strip_prefix(b"\"")?.strip_suffix(b"\"")?)? .saturating_add(JUST) < now { return None; }
+        let limits = record::field(line, "quotaLimits")?;
+        let resets: u64 = std::str::from_utf8(record::field(limits, "resetsAt")?).ok()?.trim().parse().ok()?;
+        if is_over(resets, now) || resets > now / 1000 + 8 * 86_400 { return None; }
+        return Some((record::text(record::field(limits, "rateLimitType")?).unwrap_or_default(), resets));
+    }
+    None
+}
+
+/// After a hook said that a limit ended the turn: when it resets, or 0. The account's window is full then.
+pub fn at_limit(record: &str) -> u64 {
+    // The line may be on its way.
+    let found = (0..4).find_map(|n| {
+        if n > 0 { std::thread::sleep(Duration::from_millis(100)); }
+        limit_in(record, talk::now())
+    });
+    let Some((name, resets)) = found else { return 0 };
+    if let (Some((name, _)), Some(folder)) = (WINDOWS.iter().find(|it| it.0 == name), own_folder()) { save(&folder, &[(*name, FULL, resets)], false); }
+    resets
+}
+
+// ---- The status line.
+
+/// With one of these it is not the folder's login that is used. Whether they are there is all that is looked at.
+const OTHER_LOGINS: [&str; 3] = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"];
+
+fn usual_folder() -> Option<String> { std::env::var("HOME").ok().filter(|it| !it.is_empty()).map(|it| format!("{it}/.claude")) }
+
+/// The folder of the account that this process works for.
+fn own_folder() -> Option<String> {
+    if OTHER_LOGINS.iter().any(|it| std::env::var_os(it).is_some_and(|it| !it.is_empty())) { return None; }
+    std::env::var("CLAUDE_CONFIG_DIR").ok().filter(|it| !it.is_empty()).or_else(usual_folder)
+}
+
+/// The person's own, as their settings have it. Nothing else of those files is kept or told.
+#[derive(Debug, Default, Drop)]
+struct Own {
+    /// There is one, or a file that can't be read, which may have one.
+    is_there: bool,
+    command: Option<String>,
+    /// `padding`, `refreshInterval` and `hideVimModeIndicator`.
+    more: Vec<(&'static str, Value)>,
+}
+
+/// Where a project's local settings are if it is a repository: at its root, and for a worktree at that of the main checkout.
+fn root_of(project: &Path, home: &str) -> Option<PathBuf> {
+    let at = project.ancestors().find(|it| fs::symlink_metadata(it.join(".git")).is_ok())?;
+    let mut root = at.to_path_buf();
+    if fs::metadata(at.join(".git")).ok()?.is_file() {
+        let text = fs::read_to_string(at.join(".git")).ok()?;
+        if let Some((main, _)) = text.trim().strip_prefix("gitdir:")?.trim().split_once("/.git/worktrees/") { root = at.join(main); }
+    }
+    unsafe extern "C" { fn geteuid() -> u32; }
+    // SAFETY: it only asks.
+    let me = unsafe { geteuid() };
+    let is_mine = |it: &Path| fs::metadata(it).map_or(true, |it| it.uid() == me);
+    (root != Path::new(home) && is_mine(&root) && is_mine(&root.join(".git")) && is_mine(&root.join(".claude"))).then_some(root)
+}
+
+/// The files that Claude Code reads below `--settings`, the first counting most: local, the project's, the person's.
+/// <https://code.claude.com/docs/en/settings#settings-precedence>
+fn files(project: &str, config: &str, home: &str) -> Vec<PathBuf> {
+    let project = Path::new(project);
+    let mut out = Vec::new();
+    if project.is_absolute() {
+        if let Some(root) = root_of(project, home) { out.push(root.join(".claude/settings.local.json")); }
+        for name in ["settings.local.json", "settings.json"] {
+            let it = project.join(".claude").join(name);
+            if !out.contains(&it) { out.push(it); }
+        }
+    }
+    out.push(Path::new(config).join("settings.json"));
+    out
+}
+
+fn own(files: &[PathBuf]) -> Own {
+    let mut out = Own::default();
+    for file in files {
+        // Not a pipe, which would wait for its other side.
+        if !fs::metadata(file).is_ok_and(|it| it.is_file()) { continue; }
+        let Some(all) = fs::read_to_string(file).ok().and_then(|it| json::parse(&it).ok()) else { out.is_there = true; continue };
+        let Some(it) = all.get("statusLine") else { continue };
+        out.is_there = true;
+        if out.command.is_some() { continue; }
+        let Some(command) = it.get("command").and_then(Value::as_str).filter(|it| !it.trim().is_empty()) else { continue };
+        out.command = Some(command.to_owned());
+        for name in ["padding", "refreshInterval", "hideVimModeIndicator"] {
+            if let Some(value @ (Value::Number(_) | Value::Bool(_))) = it.get(name) { out.more.push((name, value.clone())); }
+        }
+    }
+    out
+}
+
+/// What goes into `claude --settings` for a session in `cwd` with this environment, apart from the command itself. None if
+/// battle keeps out of it: the person has a status line, or the login isn't the account's.
+pub fn for_claude(cwd: &str, env: &[String]) -> Option<Value> {
+    let of = |name: &str| env.iter().find_map(|it| it.split_once('=').filter(|it| it.0 == name && !it.1.is_empty())).map(|it| it.1.to_owned());
+    if OTHER_LOGINS.iter().any(|it| of(it).is_some()) { return None; }
+    let config = of("CLAUDE_CONFIG_DIR").or_else(usual_folder)?;
+    let own = own(&files(cwd, &config, &std::env::var("HOME").unwrap_or_default()));
+    if own.is_there && !takes_the_place() { return None; }
+    let mut out = Value::object([]);
+    if let Value::Object(out) = &mut out { for (name, value) in own.more { out.insert(name.to_owned(), value); } }
+    Some(out)
+}
+
+/// Whether an account's own settings have a status line, so that battle hears nothing from it.
+fn is_left_alone(config: &str) -> bool { !takes_the_place() && own(&[Path::new(config).join("settings.json")]).is_there }
+
+/// Why nothing is known, if there is a reason that the person can't see.
+pub fn why_unknown(folder: &str) -> Option<&'static str> {
+    is_left_alone(folder).then(|| tr(LEFT_ALONE.0, LEFT_ALONE.1))
+}
+
+const LEFT_ALONE: (&str, &str) = ("Claude Code has a status line of your own here. battle leaves it alone, so it hears of a limit only when one is reached.",
+    "이 계정에는 직접 만든 상태줄이 있습니다. battle은 그것을 그대로 두므로 한도에 닿았을 때만 압니다.");
+
+/// `battle statusline`
+fn status_line() -> ExitCode {
+    let mut input = Vec::new();
+    let _ = std::io::stdin().lock().read_to_end(&mut input);
+    let it = json::parse(&String::from_utf8_lossy(&input)).unwrap_or_default();
+    // First, as this takes less than a millisecond and what comes after it may take any time, or be ended.
+    if let Some(folder) = own_folder() { save(&folder, &values_in(&it), true); }
+    let place = it.get("workspace").and_then(|it| it.get("project_dir")).or_else(|| it.get("cwd")).and_then(Value::as_str).unwrap_or("");
+    let config = std::env::var("CLAUDE_CONFIG_DIR").ok().filter(|it| !it.is_empty()).or_else(usual_folder).unwrap_or_default();
+    match own(&files(place, &config, &std::env::var("HOME").unwrap_or_default())).command {
+        Some(command) => become_own(&command, &input),
+        None => ExitCode::SUCCESS,
+    }
+}
+
+unsafe extern "C" {
+    fn pipe(ends: *mut c_int) -> c_int;
+    fn dup2(from: c_int, to: c_int) -> c_int;
+    fn execv(path: *const c_char, argv: *const *const c_char) -> c_int;
+    fn signal(number: c_int, action: usize) -> usize;
+}
+
+/// This process turns into the person's command, so that Claude Code ends the right one when it has enough of it.
+fn become_own(command: &str, input: &[u8]) -> ExitCode {
+    let (Ok(shell), Ok(flag), Ok(line)) = (CString::new("/bin/sh"), CString::new("-c"), CString::new(command)) else { return ExitCode::from(1) };
+    let mut ends = [-1; 2];
+    // SAFETY: two new descriptors that are nobody else's.
+    let (from, mut to) = unsafe {
+        if pipe(ends.as_mut_ptr()) != 0 { return beside(command, input); }
+        (File::from_raw_fd(ends[0]), File::from_raw_fd(ends[1]))
+    };
+    // F_SETFL with O_NONBLOCK: nobody reads yet, and it holds 64 KB at most.
+    // SAFETY: descriptors of ours.
+    unsafe { tarae::sys::c::fcntl_set(to.as_raw_fd(), 4, 4); }
+    let mut at = 0;
+    while at < input.len() {
+        match to.write(input.get(at..).unwrap_or_default()) { Ok(n) if n > 0 => at += n, _ => return beside(command, input) }
+    }
+    drop(to);
+    let argv = [shell.as_ptr(), flag.as_ptr(), line.as_ptr(), std::ptr::null()];
+    // SAFETY: strings that end with 0, and a list of them that ends with null. SIGPIPE is ignored here, and would stay so.
+    unsafe {
+        dup2(from.as_raw_fd(), 0);
+        drop(from);
+        signal(13, 0);
+        execv(shell.as_ptr(), argv.as_ptr());
+    }
+    ExitCode::from(127)
+}
+
+/// The same with a process of its own, for more input than a pipe holds.
+fn beside(command: &str, input: &[u8]) -> ExitCode {
+    let Ok(mut child) = Command::new("/bin/sh").args(&["-c", command]).stdin(Stdio::piped()).spawn() else { return ExitCode::from(1) };
+    if let Some(mut to) = child.stdin.take() { let _ = to.write_all(input); }
+    let code = child.wait().ok().and_then(|it| it.code()).unwrap_or(1);
+    ExitCode::from(u8::try_from(code).unwrap_or(1))
+}
+
+// ---- The command line.
+
+const USAGE: &str = "battle quota [--json]: how much of its limits each account of Claude has used, as far as Claude Code said so.
+In a session it is that session's account only.";
+
+/// `battle quota` and `battle statusline`. None for any other word.
+pub fn main(words: &[String]) -> Option<ExitCode> {
+    match words.first()?.as_str() {
+        "statusline" => Some(status_line()),
+        "quota" => Some(match words.get(1..)? {
+            [] => tell(false),
+            [it] if it == "--json" => tell(true),
+            [it] if matches!(it.as_str(), "--help" | "-h" | "help") => { println!("{USAGE}"); ExitCode::SUCCESS }
+            _ => { eprintln!("{USAGE}"); ExitCode::from(64) }
+        }),
+        _ => None,
+    }
+}
+
+/// An agent sees its own account only: with the others beside it, it could pick the one with the most room, and work isn't
+/// spread over accounts. This is against mistakes; the file belongs to the user it runs as.
+fn tell(as_json: bool) -> ExitCode {
+    let session = std::env::var("TARAE_SESSION").ok().filter(|it| !it.is_empty());
+    let mut accounts = account::all();
+    if let Some(session) = &session {
+        let own = account::of(session).unwrap_or_else(|| account::DEFAULT.to_owned());
+        accounts.retain(|it| it.name == own);
+    }
+    let folders: Vec<String> = accounts.iter().map(|it| it.folder.clone()).collect();
+    let (views, now) = (views(&folders), talk::now());
+    if as_json {
+        let all = accounts.iter().zip(&views).map(|(account, views)| Value::object([
+            ("account", account::shown(&account.name).into()), ("source", CLAUDE.into()),
+            ("windows", Value::Array(views.iter().zip(WINDOWS).map(|(view, (name, _))| as_value(*view, name)).collect())),
+        ])).collect();
+        println!("{}", Value::Array(all));
+        return ExitCode::SUCCESS;
+    }
+    for (account, views) in accounts.iter().zip(&views) {
+        println!("{}", account::shown(&account.name));
+        for (at, view) in views.iter().enumerate() { println!("  {:<8} {}", title(at), view.words(now)); }
+    }
+    let left: Vec<&str> = accounts.iter().zip(&views).filter(|(it, views)| **views == [View::Unknown; 2] && is_left_alone(&it.folder))
+        .map(|(it, _)| account::shown(&it.name)).collect();
+    if !left.is_empty() { println!("{}: {}", left.join(", "), LEFT_ALONE.0); }
+    if session.is_some() { println!("This is to tell the user. Never change accounts because of a usage limit."); }
+    ExitCode::SUCCESS
+}
+
+pub fn as_value(view: View, name: &str) -> Value {
+    let percent = |used: u64| Value::Number(Number::Float(used as f64 / 100.0));
+    match view {
+        View::Now { used, resets } => Value::object([("name", name.into()), ("state", "now".into()), ("used_percentage", percent(used)), ("resets_at", resets.into())]),
+        View::Least { used, resets, seen } => Value::object([("name", name.into()), ("state", "at_least".into()), ("used_percentage", percent(used)),
+            ("resets_at", resets.into()), ("seen_at", (seen / 1000).into())]),
+        View::Back { resets } => Value::object([("name", name.into()), ("state", "reset".into()), ("reset_at", resets.into())]),
+        View::Unknown => Value::object([("name", name.into()), ("state", "unknown".into())]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 2026-12-23 00:00 UTC, in seconds.
+    const T: u64 = 1_797_984_000;
+    const H: u64 = 3600;
+
+    fn at(all: &[Known], folder: &str, name: &str, now: u64) -> View {
+        view_of(all.iter().find(|it| it.folder == folder).and_then(|it| it.windows.iter().find(|it| it.name == name)), now * 1000)
+    }
+
+    #[test]
+    fn quota_keeps_the_most_of_a_window() {
+        let mut all = Vec::new();
+        let mut put = |used: u64, resets: u64, now: u64| take(&mut all, CLAUDE, "/a", &[("five_hour", used, resets)], now * 1000);
+        assert!(put(4000, T + 3 * H, T));
+        // Lower, the same, a window that is over, one before, more than all, and one that ends too late to be of five hours.
+        assert!(!put(3000, T + 3 * H, T + 9) && !put(4000, T + 3 * H, T + 9) && !put(9000, T, T + 9) && !put(9000, T + 2 * H, T + 9)
+            && !put(10_001, T + 3 * H, T + 9) && !put(100, T + 9 * H, T + 9));
+        assert!(put(4100, T + 3 * H + 1, T + 60));
+        // The next one begins low.
+        assert!(put(100, T + 8 * H, T + 4 * H));
+        assert!(at(&all, "/a", "five_hour", T + 4 * H) == View::Now { used: 100, resets: T + 8 * H });
+    }
+
+    #[test]
+    fn quota_says_four_things() {
+        let mut all = Vec::new();
+        take(&mut all, CLAUDE, "/a", &[("five_hour", 4250, T + 3 * H)], T * 1000);
+        let of = |now: u64| at(&all, "/a", "five_hour", now);
+        assert!(of(T + 299) == View::Now { used: 4250, resets: T + 3 * H });
+        assert!(of(T + 300) == View::Least { used: 4250, resets: T + 3 * H, seen: T * 1000 });
+        assert!(of(T + 3 * H) == View::Back { resets: T + 3 * H });
+        assert!(of(T + 9 * 24 * H) == View::Unknown);
+        assert!(at(&all, "/a", "seven_day", T) == View::Unknown && at(&all, "/b", "five_hour", T) == View::Unknown);
+    }
+
+    #[test]
+    fn quota_has_a_line_for_what_there_is() {
+        let now = T * 1000;
+        let of = |views: [View; 2]| lines(views, now).iter().map(|it| format!("{} {}{}", short_title(it.window), it.said, if it.is_short { "!" } else { "" })).collect::<Vec<_>>().join("; ");
+        let five = View::Now { used: 4250, resets: T + 2 * H + 600 };
+        let week = |used: u64| View::Now { used, resets: T + 3 * 24 * H + 5 * H };
+        let old = View::Least { used: 4250, resets: T + 2 * H, seen: now - 9 * 60_000 };
+        crate::words::set_korean(false);
+        assert_eq!(of([five, week(6100)]), "5 h in 2 h 10 min (42%); Week in 3 d (61%)");
+        // A plan without the five hours, one that only has these, and nothing heard yet.
+        assert_eq!(of([View::Unknown, week(6100)]), "Week in 3 d (61%)");
+        assert_eq!(of([five, View::Unknown]), "5 h in 2 h 10 min (42%)");
+        assert_eq!(of([View::Unknown; 2]), "");
+        assert_eq!(of([old, week(9000)]), "5 h in 2 h (42%+); Week in 3 d (90%)");
+        assert_eq!(of([View::Back { resets: T - 60 }, week(9001)]), "5 h unknown since reset; Week in 3 d (90%)!");
+        assert_eq!(of([View::Now { used: 9950, resets: T + 1 }, View::Now { used: 0, resets: T + 5 * H + 60 }]), "5 h in 1 min (99%)!; Week in 5 h (0%)");
+        crate::words::set_korean(true);
+        assert_eq!(of([five, week(6100)]), "5시간 2시간 10분 뒤 (42%); 주간 3일 뒤 (61%)");
+        assert_eq!(of([old, View::Back { resets: T - 60 }]), "5시간 2시간 뒤 (42%+); 주간 초기화 뒤 모름");
+        let (what, resets, more) = card([old, week(6100)], Some("two"), now).unwrap();
+        assert!(what == "Claude, 5시간: 적어도 42%" && resets.ends_with(" 초기화") && more.starts_with("9분 전 봄. 주간: 61% · ") && more.ends_with(". 계정: two"));
+        assert!(card([View::Unknown, week(6100)], None, now).unwrap().2 == "방금 봄" && card([View::Unknown; 2], None, now).is_none());
+    }
+
+    #[test]
+    fn quota_is_of_claude_only() {
+        assert!(account_of("claude", None).as_deref() == Some(account::DEFAULT) && account_of("/x/claude", Some("two")).as_deref() == Some("two"));
+        assert!(account_of("codex", Some("two")).is_none() && account_of("zsh", None).is_none());
+    }
+
+    #[test]
+    fn quota_forgets_a_window_that_no_longer_comes() {
+        let folder = usual_folder().unwrap();
+        let resets = talk::now() / 1000 + H;
+        let of = || by_account().into_iter().find(|it| it.0 == account::DEFAULT).map(|it| it.1.map(|it| it != View::Unknown));
+        assert!(of().is_none());
+        save(&folder, &[("five_hour", 10, resets), ("seven_day", 20, resets)], true);
+        assert!(of() == Some([true, true]));
+        // A limit that was reached is one of them, and says nothing of the other. So does an answer without any.
+        save(&folder, &[("seven_day", FULL, resets)], false);
+        save(&folder, &[], true);
+        assert!(of() == Some([true, true]));
+        save(&folder, &[("seven_day", FULL, resets)], true);
+        assert!(of() == Some([false, true]));
+    }
+
+    #[test]
+    fn quota_doubts_two_accounts_with_the_same() {
+        let mut all = Vec::new();
+        let mut put = |folder: &str, used: u64, resets: u64, now: u64| { take(&mut all, CLAUDE, folder, &[("seven_day", used, resets)], now * 1000); };
+        put("/a", 1200, T + 50 * H, T);
+        put("/b", 1300, T + 50 * H, T);
+        put("/c", 1200, T + 51 * H, T);
+        put("/d", 1200, T + 50 * H, T);
+        // More of the same window doesn't make it right again; the next window does.
+        put("/a", 1500, T + 50 * H, T + 1);
+        assert!(["/a", "/d"].iter().all(|it| at(&all, it, "seven_day", T + 1) == View::Unknown));
+        assert!(["/b", "/c"].iter().all(|it| at(&all, it, "seven_day", T + 1) != View::Unknown));
+        take(&mut all, CLAUDE, "/a", &[("seven_day", 100, T + 200 * H)], (T + 60 * H) * 1000);
+        assert!(at(&all, "/a", "seven_day", T + 60 * H) != View::Unknown);
+    }
+
+    #[test]
+    fn quota_is_read_as_documented() {
+        let of = |text: &str| values_in(&json::parse(text).unwrap());
+        assert!(of(r#"{"rate_limits":{"five_hour":{"used_percentage":23.5,"resets_at":1738425600},"seven_day":{"used_percentage":41,"resets_at":1738857600}}}"#)
+            == vec![("five_hour", 2350, 1_738_425_600), ("seven_day", 4100, 1_738_857_600)]);
+        assert!(of(r#"{"rate_limits":{"seven_day":{"used_percentage":0,"resets_at":5}}}"#) == vec![("seven_day", 0, 5)]);
+        for none in ["{}", "[]", r#"{"rate_limits":null}"#, r#"{"rate_limits":{"five_hour":{"used_percentage":null,"resets_at":1}}}"#,
+            r#"{"rate_limits":{"five_hour":{"used_percentage":-1,"resets_at":1}}}"#] { assert!(of(none).is_empty(), "{none}"); }
+    }
+
+    #[test]
+    fn quota_comes_back_from_the_file() {
+        let folder = usual_folder().unwrap();
+        let resets = talk::now() / 1000 + H;
+        save(&folder, &[("five_hour", 10, resets)], true);
+        save("/not/listed", &[("five_hour", 20, resets)], true);
+        let file = settings::folder().unwrap().join(FILE);
+        assert!(fs::metadata(&file).unwrap().mode() & 0o777 == 0o600);
+        assert!(views(&[folder.clone(), "/not/listed".to_owned()]) == vec![[View::Now { used: 10, resets }, View::Unknown], [View::Unknown; 2]]);
+        forget(&folder);
+        assert!(views(&[folder]) == vec![[View::Unknown; 2]]);
+        fs::write(&file, "[{\"source\":1},3").unwrap();
+        assert!(read().is_empty());
+    }
+
+    #[test]
+    fn quota_finds_the_status_line_that_would_be_used() {
+        let base = settings::folder().unwrap().join("own");
+        let put = |name: &str, text: &str| { let it = base.join(name); fs::create_dir_all(it.parent().unwrap()).unwrap(); fs::write(it, text).unwrap(); };
+        let line = |command: &str, more: &str| format!("{{\n  \"env\": {{\"SECRET\": \"x\"}},\n  \"statusLine\": {{\"type\": \"command\", \"command\": \"{command}\"{more}}}\n}}\n");
+        let path = |name: &str| base.join(name).to_str().unwrap().to_owned();
+        let find = |project: &str| own(&files(&path(project), &path("config"), "/nobody"));
+        put("repo/.git/HEAD", "");
+        put("repo/sub/x", "");
+        put("tree/.git", &format!("gitdir: {}/.git/worktrees/tree\n", path("repo")));
+        assert!(!find("repo").is_there);
+        put("config/settings.json", &line("user", ", \"padding\": 2, \"refreshInterval\": 5, \"other\": 1"));
+        let it = find("repo/sub");
+        assert!(it.command.as_deref() == Some("user") && it.more.len() == 2 && !format!("{it:?}").contains("SECRET"));
+        put("repo/.claude/settings.json", &line("project", ""));
+        // The shared file counts only where the session is; the local one in the whole repository.
+        assert!(find("repo").command.as_deref() == Some("project") && find("repo/sub").command.as_deref() == Some("user"));
+        put("repo/.claude/settings.local.json", &line("local", ""));
+        for place in ["repo", "repo/sub", "tree"] { assert!(find(place).command.as_deref() == Some("local"), "{place}"); }
+        put("config/settings.json", "{ // broken");
+        fs::remove_dir_all(base.join("repo/.claude")).unwrap();
+        assert!(find("repo").is_there && find("repo").command.is_none());
+    }
+
+    #[test]
+    fn quota_leaves_a_status_line_alone() {
+        let config = settings::folder().unwrap().join("config");
+        fs::create_dir_all(&config).unwrap();
+        let env = vec![format!("CLAUDE_CONFIG_DIR={}", config.display())];
+        assert!(for_claude("/", &env).map(|it| it.to_string()).as_deref() == Some("{}"));
+        fs::write(config.join("settings.json"), "{\"statusLine\":{\"type\":\"command\",\"command\":\"x\"}}").unwrap();
+        assert!(for_claude("/", &env).is_none());
+        fs::write(config.join("settings.json"), "{}").unwrap();
+        assert!(for_claude("/", &env).is_some() && for_claude("/", &[env[0].clone(), "CLAUDE_CODE_OAUTH_TOKEN=x".to_owned()]).is_none());
+    }
+
+    #[test]
+    fn quota_goes_through_battle_if_the_person_wants_it() {
+        let config = settings::folder().unwrap().join("config");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(config.join("settings.json"), "{\"statusLine\":{\"type\":\"command\",\"command\":\"x\",\"padding\":2,\"refreshInterval\":5}}").unwrap();
+        let env = vec![format!("CLAUDE_CONFIG_DIR={}", config.display())];
+        assert!(for_claude("/", &env).is_none());
+        crate::options::SESSION_LIMITS.set(true);
+        assert!(for_claude("/", &env).map(|it| it.to_string()).as_deref() == Some("{\"padding\":2,\"refreshInterval\":5}"));
+    }
+
+    #[test]
+    fn quota_reads_only_the_last_limit_of_a_record() {
+        let path = settings::folder().unwrap().join("record.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let now = record::time(b"2026-12-23T00:00:30.000Z").unwrap();
+        let line = |time: &str, more: &str| format!("{{\"type\":\"assistant\",\"timestamp\":\"{time}\",\"error\":\"rate_limit\"{more}}}\n");
+        let limit = |kind: &str, at: u64| format!(",\"quotaLimits\":{{\"status\":\"rejected\",\"rateLimitType\":\"{kind}\",\"resetsAt\":{at}}}");
+        let of = |text: String| { fs::write(&path, text).unwrap(); limit_in(path.to_str().unwrap(), now) };
+        let good = line("2026-12-23T00:00:29.000Z", &limit("five_hour", T + H));
+        assert!(of(format!("{good}{{\"type\":\"system\"}}\n")) == Some(("five_hour".to_owned(), T + H)));
+        // One without the time hides an older one; one from before is about another limit; and words in a text are no error.
+        assert!(of(format!("{good}{}", line("2026-12-23T00:00:29.500Z", ""))).is_none());
+        assert!(of(line("2026-12-22T23:50:00.000Z", &limit("five_hour", T + H))).is_none());
+        assert!(of(line("2026-12-23T00:00:29.000Z", &limit("five_hour", T))).is_none());
+        assert!(of("{\"message\":\"\\\"error\\\":\\\"rate_limit\\\"\"}\n".to_owned()).is_none());
+    }
+
+    #[test]
+    fn quota_has_words_in_both_languages() {
+        let now = T * 1000;
+        let least = View::Least { used: 9999, resets: T + 60, seen: now - 2 * H * 1000 };
+        crate::words::set_korean(false);
+        assert!(least.words(now).starts_with("at least 99%, seen 2 h ago · resets ") && View::Unknown.words(now) == "not known yet");
+        assert!(line([least, View::Unknown]).starts_with("5 hours: at least 99%, "));
+        crate::words::set_korean(true);
+        assert!(least.words(now).starts_with("적어도 99% · 2시간 전 봄 · ") && Reached { until: None }.words(now) == "한도에 닿음");
+        assert!(clock(T + 3 * 24 * H, now).chars().count() == 7 && clock(T, now).len() == 5);
+    }
+
+    #[test]
+    fn quota_takes_any_number() {
+        let most = u64::MAX;
+        for text in ["1e300", "99999999999999999999", "18446744073709551615", "-1", "1e-300"] {
+            let all = json::parse(&format!("{{\"rate_limits\":{{\"five_hour\":{{\"used_percentage\":{text},\"resets_at\":{text}}}}}}}")).unwrap();
+            take(&mut Vec::new(), CLAUDE, "/a", &values_in(&all), T * 1000);
+        }
+        for now in [0, T * 1000, most] {
+            let mut all = Vec::new();
+            for (used, resets) in [(0, 0), (most, most), (FULL, most), (FULL, now / 1000), (1, (now / 1000).saturating_add(5))] { take(&mut all, CLAUDE, "/a", &[("five_hour", used, resets)], now); }
+            for (resets, seen) in [(0, most), (most, 0), (most, most), (0, 0)] {
+                let it = view_of(Some(&Window { name: String::new(), used: FULL, resets, seen, mixed: false }), now);
+                assert!(!it.words(now).is_empty() && !it.short(now).is_empty());
+                lines([it; 2], now);
+            }
+            reached(&hook::Facts { is_limited: true, until: most, ..hook::Facts::default() }, now).map(|it| it.words(now));
+        }
+    }
+
+    #[test]
+    fn quota_is_no_limit_after_its_reset() {
+        let facts = |is_limited: bool, until: u64| hook::Facts { is_limited, until, ..hook::Facts::default() };
+        assert!(reached(&facts(true, T), (T - 1) * 1000) == Some(Reached { until: Some(T) }) && reached(&facts(true, T), T * 1000).is_none());
+        assert!(reached(&facts(true, 0), T * 1000) == Some(Reached { until: None }) && reached(&facts(false, 0), 5).is_none());
+    }
+}

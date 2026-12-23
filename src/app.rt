@@ -1,0 +1,792 @@
+//! The window, the menu, and what connects the parts. Everything here runs on the main thread except what other threads
+//! leave in `NEWS`.
+
+use crate::attach::{self, Attached, Link};
+use crate::list::{self, List, Need, Session, Way};
+use crate::mac::objc::*;
+use crate::keys::Mods;
+use crate::letters::Letters;
+use crate::look::letters;
+use crate::options::{self, CURSOR_BLINK, CURSOR_SHAPE, FONT_SIZE, KEY_TILES, KEY_TILES_UNDO, LANGUAGE, NOTIFY_BADGE, OPTION_LEFT, OPTION_RIGHT, SCREEN_MOTION, SCREEN_PAD, SIDEBAR_BARS, SIDEBAR_RESTING, SIDEBAR_WIDTH, Setting, THEME_ASK, THEME_CONTRAST, THEME_DARK, THEME_LIGHT, THEME_MODE, WINDOW_PLACE};
+use crate::frame::{self, Title};
+use crate::order::Order;
+use crate::paint::Look;
+use crate::sidebar::{self, Act, Choice, Load, Work};
+use crate::start::{self, Request};
+use crate::theme::GAP;
+use crate::words::tr;
+use crate::{account_window, back_view, clipboard, daemon, env, find, finish, hints, instant, launch, load, load_window, look, menu, meta, notify, order, pace, phone_window, restore, settings, task_window, say, slow, theme, themes, tidy, tiles, view, worktree};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::lang::rust::native::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tarae::client::Client;
+use tarae::json::Value;
+use yeoul::Event;
+
+#[derive(Drop)]
+struct App {
+    list: List,
+    /// Those that were shown stay attached, so that going back to one is instant and has its scrollback.
+    attached: Vec<Arc<Attached>>,
+    window: usize,
+    sidebar: usize,
+    terminal: usize,
+    /// What the title says, about which session, and whether it stays although nothing is wrong any more.
+    said: String,
+    said_of: String,
+    keep_said: bool,
+    /// The font that the terminal has.
+    font: Letters,
+}
+
+unsafe extern "C" {
+    /// `addObserver:selector:name:object:`.
+    #[link_name = "objc_msgSend"]
+    fn observe(to: Id, sel: Sel, who: Id, what: Sel, name: Id, object: Id);
+}
+
+static APP: Mutex<Option<App>> = Mutex::new(None);
+/// The object that other threads wake the main one through.
+static DELEGATE: AtomicUsize = AtomicUsize::new(0);
+/// What other threads have for the main one.
+static NEWS: Mutex<Vec<News>> = Mutex::new(Vec::new());
+
+#[derive(Drop)]
+enum News {
+    /// The sessions as the daemon told them last.
+    Sessions(Vec<Session>),
+    Started(String),
+    Failed(&'static str, String),
+    /// The sessions are the same, but what the list shows of them may not be.
+    Look,
+    /// What the Mac and the sessions use, and what the sessions have done.
+    Load(Option<Load>),
+    Work(Vec<Work>),
+    /// These were changed, by whoever it was.
+    Settings(Vec<&'static Setting>),
+    /// The file of a theme that is in use has changed.
+    Theme,
+}
+
+/// `f` must not call AppKit, which could call back in here.
+fn with<R>(f: impl FnOnce(&mut App) -> R + Drop) -> Option<R> { APP.lock().as_mut().map(f) }
+
+fn wake() {
+    let to = DELEGATE.load(Ordering::Acquire);
+    if to != 0 { slow::asked(); later(to as Id, "battleWoken:\0"); }
+}
+
+fn tell(news: News) {
+    NEWS.lock().push(news);
+    wake();
+}
+
+fn look_again() { tell(News::Look); }
+fn sessions_changed(all: Vec<Session>) {
+    load::stir();
+    tell(News::Sessions(all));
+}
+
+extern "C" fn woken(_: Id, _: Sel, _: Id) {
+    slow::looked();
+    let news = std::mem::take(&mut *NEWS.lock());
+    for one in news {
+        match one {
+            News::Sessions(all) => take_sessions(all),
+            News::Started(id) => show(&id),
+            News::Failed(what, why) => complain(what, &why),
+            News::Look => refresh(),
+            News::Load(load) => sidebar::set_load(load),
+            News::Work(work) => sidebar::set_work(work),
+            News::Settings(changed) => follow(&changed),
+            News::Theme => recolor(),
+        }
+    }
+    let Some((terminal, all, shown)) = with(|app| (app.terminal as Id, app.attached.clone(), app.list.shown().map(|s| s.to_owned()))) else { return };
+    for one in &all {
+        let is_shown = shown.as_deref() == Some(one.session());
+        for event in one.take_events() {
+            match event {
+                Event::Bell => notify::bell(one.session()),
+                // A program that nobody looks at doesn't get to change the clipboard.
+                Event::Copy(text) if is_shown => { clipboard::copy(&text); }
+                _ => {}
+            }
+        }
+        if is_shown { say_link(one); }
+    }
+    view::changed(terminal);
+    tiles::woken();
+    instant::woken();
+}
+
+/// The window's title, and over the terminal what is wrong between here and the session, if anything is.
+fn say_link(one: &Attached) {
+    let dropped = one.take_dropped();
+    let said = match one.link() {
+        Link::Rejoining => tr("Reconnecting… what you type now will be thrown away soon", "다시 잇는 중… 지금 치는 글자는 곧 버려집니다").to_owned(),
+        Link::Lost(why) => say!(("Disconnected. Pick it in the list again to reconnect ({why})", "끊겼습니다. 목록에서 다시 고르면 잇습니다 ({why})")),
+        Link::Ended => tr("This session has ended", "끝난 세션").to_owned(),
+        _ if dropped > 0 => tr("Some of what you typed while disconnected did not arrive. Check the screen", "끊긴 사이에 친 글자 일부가 전해지지 않았습니다. 화면을 확인하세요").to_owned(),
+        _ => String::new(),
+    };
+    let Some((window, name, about, before)) = with(|app| {
+        let name = app.list.get(one.session()).map(|s| s.label.clone().unwrap_or_else(|| s.program.clone())).unwrap_or_default();
+        let now = format!("{name}\n{said}");
+        // What was lost stays said until something else is, or another session is shown.
+        let same = app.said == now || (said.is_empty() && dropped == 0 && app.said_of == one.session() && app.keep_said);
+        let before = if same { None } else { Some(()) };
+        if before.is_some() { app.keep_said = dropped > 0; app.said = now; app.said_of = one.session().to_owned(); }
+        let about = app.list.get(one.session()).map(|s| {
+            let mut all = vec![list::base(&list::place(&s.cwd).root).to_owned(), s.program.clone()];
+            all.extend(s.account.clone());
+            all
+        }).unwrap_or_default();
+        (app.window as Id, name, about, before)
+    }) else { return };
+    if before.is_none() { return; }
+    // SAFETY: the window, on the main thread.
+    unsafe {
+        send_id(window, sel("setTitle:\0"), string(if name.is_empty() { "battle" } else { &name }));
+    }
+    frame::say(Title { name, about, wrong: said });
+}
+
+fn take_sessions(all: Vec<Session>) {
+    let lead = meta::id();
+    with(|app| {
+        app.list.set_lead(lead);
+        app.attached.retain(|a| all.iter().any(|s| s.id == a.session()));
+        tidy::prepare(&mut app.list);
+        app.list.update(all);
+    });
+    refresh();
+    instant::look();
+    // They have shown another one by themselves, if theirs has gone.
+    if tiles::is_on() { return; }
+    let nothing = with(|app| app.list.shown().is_none_or(|id| app.list.get(id).is_none())) == Some(true);
+    let first = with(|app| app.list.instead().map(|id| id.to_owned())).flatten();
+    if let (true, Some(id)) = (nothing, first) { bring(&id); }
+}
+
+/// The list and the badge, after a change of the sessions or of what is shown.
+fn refresh() {
+    let Some((lines, rows, shown, lead)) = with(|app| {
+        tidy::look(&mut app.list);
+        let rows: Vec<(Need, Session)> = app.list.urgent().into_iter().map(|(need, s)| (need, s.clone())).collect();
+        (app.list.lines(), rows, app.list.shown().map(|s| s.to_owned()), meta::look(&app.list))
+    }) else { return };
+    let lead_asks = lead.now.as_ref().is_some_and(|(need, _)| *need == Need::Answer);
+    notify::badge(rows.iter().filter(|(need, _)| *need <= Need::Look).count() + usize::from(lead_asks));
+    let all: Vec<Session> = rows.iter().chain(&lead.now).map(|(_, s)| s.clone()).collect();
+    notify::update(&all, shown.as_deref());
+    // The lead can be found too, though it is in no order.
+    if find::panel().is_some() { find::update(lead.now.iter().cloned().chain(rows.iter().cloned()).collect(), shown.clone()); }
+    WORKS.store(rows.iter().chain(&lead.now).any(|(need, _)| *need == Need::Working), Ordering::Release);
+    if !all.iter().any(|it| shown.as_deref() == Some(&it.id) && it.state == "blocked" && !it.exited) { back_view::asks_no_more(); }
+    let placed: Vec<(Need, Session)> = lead.now.iter().cloned().chain(rows.iter().cloned()).collect();
+    sidebar::show(lines, lead);
+    tiles::set_shown(shown.as_deref());
+    tiles::take(placed, shown.as_deref());
+    // Its name may have come only now, or be another.
+    let one = with(|app| app.list.shown().and_then(|id| app.attached.iter().find(|it| it.session() == id).cloned())).flatten();
+    if let Some(one) = one { say_link(&one); }
+}
+
+/// The person goes to a session. What lies over the terminal would hide what it asks.
+pub fn show(id: &str) {
+    instant::close_now();
+    if tiles::is_on() { tiles::go(id) } else { bring(id) }
+    if let Some(one) = with(|app| app.attached.iter().find(|it| it.session() == id).cloned()).flatten() { one.here(); }
+}
+
+/// The view that the person types into: that of the tile in use, or the one beside the list.
+fn in_use() -> Option<Id> { tiles::terminal().or_else(|| with(|app| app.terminal as Id)) }
+
+// What the tiles need of the app.
+
+fn tile_joins(id: &str, (cols, rows): (u16, u16), cell: (u16, u16)) -> Option<Arc<Attached>> {
+    let before = with(|app| {
+        app.attached.retain(|a| a.session() != id || !matches!(a.link(), Link::Lost(_)));
+        app.attached.iter().find(|a| a.session() == id).cloned()
+    })?;
+    if before.is_some() { return before; }
+    match attach::open(id, cols, rows, cell, wake) {
+        Ok(attached) => {
+            let attached = Arc::new(attached);
+            with(|app| app.attached.push(Arc::clone(&attached)));
+            Some(attached)
+        }
+        // Its strip says so. A window for each of them would be in the way.
+        Err(e) => { eprintln!("battle: a tile isn't joined to {id}: {e}"); None }
+    }
+}
+fn tile_chosen(id: &str) {
+    let Some(attached) = with(|app| {
+        app.list.show(id);
+        // Those that are neither in a tile nor in use are read without being drawn.
+        for one in &app.attached { if !tiles::shows(one.session()) { one.set_shown(false); } }
+        app.attached.iter().find(|a| a.session() == id).cloned()
+    }) else { return };
+    find::seen(id);
+    if let Some(one) = &attached { say_link(one); }
+    refresh();
+}
+fn tiles_closed(id: Option<&str>) { if let Some(id) = id { bring(id); } }
+fn tiles_find() { find_session(NIL, sel("findSession:\0"), NIL); }
+
+extern "C" fn toggle_tiles(_: Id, _: Sel, _: Id) { if !instant::is_repeated() { tiles::toggle(with(|app| app.list.shown().map(|it| it.to_owned())).flatten().as_deref()); } }
+extern "C" fn even_tiles(_: Id, _: Sel, _: Id) { tiles::shape("even"); }
+extern "C" fn main_tile(_: Id, _: Sel, _: Id) { tiles::shape("main"); }
+extern "C" fn tile_columns(_: Id, _: Sel, _: Id) { tiles::shape("columns"); }
+extern "C" fn undo_tiles(_: Id, _: Sel, _: Id) { tiles::undo(); }
+
+/// The window has another size, and the sessions out of sight hear of it now. If they did only when the person goes to them, that
+/// would fold their long past anew on the main thread, and an agent draws all of its screen again: it looks as if battle stood still.
+pub fn even_out(view: Id) {
+    if tiles::is_on() || with(|app| app.terminal) != Some(view as usize) { return; }
+    let ((cols, rows), cell) = (view::size(view), view::cell(view));
+    let others = with(|app| app.attached.iter().filter(|it| app.list.shown() != Some(it.session())).cloned().collect::<Vec<_>>()).unwrap_or_default();
+    if others.is_empty() { return; }
+    std::thread::spawn(move || {
+        for one in others {
+            let is_other = { let term = one.term(); (term.cols(), term.rows()) != (usize::from(cols), usize::from(rows)) };
+            if is_other || one.cell() != cell { one.resize(cols, rows, cell); }
+        }
+    });
+}
+
+fn bring(id: &str) {
+    let Some((terminal, before, left)) = with(|app| {
+        app.list.set_now(tidy::now());
+        let left = app.list.left(id);
+        app.list.show(id);
+        // One that was given up on is joined anew.
+        app.attached.retain(|a| a.session() != id || !matches!(a.link(), Link::Lost(_)));
+        for one in &app.attached { one.set_shown(one.session() == id); }
+        (app.terminal as Id, app.attached.iter().find(|a| a.session() == id).cloned(), left)
+    }) else { return };
+    find::seen(id);
+    let (cols, rows) = view::size(terminal);
+    let attached = match before {
+        Some(attached) => Some(attached),
+        None => match attach::open(id, cols, rows, view::cell(terminal), wake) {
+            Ok(attached) => {
+                let attached = Arc::new(attached);
+                with(|app| app.attached.push(Arc::clone(&attached)));
+                Some(attached)
+            }
+            Err(e) => { complain(tr("Could not attach to the session", "세션에 붙지 못했습니다"), &e.to_string()); None }
+        },
+    };
+    if let Some(one) = &attached { say_link(one); }
+    view::show(terminal, attached);
+    back_view::open(id, left);
+    refresh();
+}
+
+/// Starts what was asked for. A worktree of a large repository takes a while, so not on this thread.
+pub fn started(request: Request) { start_with(move || launch::session(&request)); }
+
+fn start_with(start: impl FnOnce() -> Result<String, String> + Send + Drop + 'static) {
+    std::thread::spawn(move || {
+        match start() {
+            Ok(id) => {
+                if let Ok(all) = daemon::list() { tell(News::Sessions(all)); }
+                tell(News::Started(id));
+            }
+            Err(why) => tell(News::Failed(tr("The session could not be started", "세션을 시작하지 못했습니다"), why)),
+        }
+    });
+}
+
+/// Shows the first of the sessions that were started again.
+fn sessions_back(ids: Vec<String>) {
+    std::thread::spawn(move || {
+        if let Ok(all) = daemon::list() { tell(News::Sessions(all)); }
+        if let Some(id) = ids.first() { tell(News::Started(id.clone())); }
+    });
+}
+
+fn to_lead(back: bool) {
+    match with(|app| app.list.way_to_lead(back)) {
+        Some(Way::Show(id)) => show(&id),
+        Some(Way::Start) => start_with(|| meta::open()),
+        Some(Way::Stay) | None => {}
+    }
+}
+
+/// The person has moved something in the list.
+fn reorder(f: impl FnOnce(&List, &mut Order) + Drop) {
+    if with(|app| order::change(|it| f(&app.list, it))) == Some(true) { order::save_soon(); }
+    refresh();
+}
+
+/// Removes the worktree of a session that has ended, and the session. Not if another one still runs in that worktree.
+fn act(what: Act) {
+    match what {
+        Act::Show(id) => show(&id),
+        Act::New => ask_new(None),
+        Act::NewIn(folder) => ask_new(Some(folder)),
+        Act::Lead => to_lead(false),
+        Act::Load(line) => to_load(line),
+        Act::PutSession(id, beside) => reorder(|list, order| { list.put_session(order, &id, &beside); }),
+        Act::PutProject(root, beside) => reorder(|list, order| { list.put_project(order, &root, &beside); }),
+        Act::Unsort => reorder(|_, order| *order = Order::default()),
+        // Ending a program can take seconds.
+        other => {
+            // Its end is no news to who asked for it.
+            if let Act::End(id) | Act::Finish(id, _) = &other { with(|app| app.list.close(id)); }
+            std::thread::spawn(move || {
+                let done = match &other {
+                    Act::Rename(id, label) => daemon::rename(id, label),
+                    Act::End(id) => restore::end(id),
+                    Act::Forget(id) => daemon::forget(id),
+                    Act::Finish(id, with_folder) => finish::finish(id, *with_folder).map(|kept| if let Some(why) = kept {
+                        tell(News::Failed(tr("The session is closed. Its worktree was kept", "세션은 닫았고, worktree는 남겼습니다"), why));
+                    }),
+                    Act::Show(_) | Act::New | Act::NewIn(_) | Act::Lead | Act::Load(_) | Act::PutSession(..) | Act::PutProject(..) | Act::Unsort => Ok(()),
+                };
+                match done {
+                    Ok(()) => if let Ok(all) = daemon::list() { tell(News::Sessions(all)); },
+                    Err(why) => tell(News::Failed(tr("That could not be done", "하지 못했습니다"), why)),
+                }
+            });
+        }
+    }
+}
+
+/// The terminal for a moment, in the folder of the session on screen.
+fn instant() {
+    let Some(shown) = with(|app| app.list.shown().and_then(|id| app.list.get(id)).map(|s| (s.id.clone(), s.cwd.clone()))) else { return };
+    let Some(terminal) = in_use() else { return };
+    let mut look = Look::main(&letters());
+    // What sinks behind it is of the same colour.
+    look::dress(&mut look, theme::in_dark(terminal));
+    instant::toggle(terminal, instant::folder_for(shown, meta::id().as_deref()), look);
+}
+fn first_key(view: Id, code: u16, mods: Mods) -> bool { instant_key(view, code, mods) || sidebar::drag::key(code, mods) || tiles::key(view, code, mods) }
+fn instant_key(_: Id, code: u16, mods: Mods) -> bool {
+    match instant::key(code, mods) {
+        Some(instant::Asked::Toggle) => instant(),
+        Some(instant::Asked::Keep) => instant::keep(),
+        Some(instant::Asked::Nothing) => {}
+        None => return false,
+    }
+    true
+}
+extern "C" fn toggle_instant(_: Id, _: Sel, _: Id) { if !instant::is_repeated() { instant(); } }
+extern "C" fn keep_instant(_: Id, _: Sel, _: Id) { if !instant::is_repeated() { instant::keep(); } }
+fn instant_kept(id: &str) {
+    let id = id.to_owned();
+    start_with(move || Ok(id));
+}
+
+/// The project of the session on screen, unless that is the lead's.
+fn project() -> Option<String> {
+    let lead = meta::id();
+    with(|app| app.list.shown().filter(|id| lead.as_deref() != Some(*id)).and_then(|id| app.list.get(id)).map(|it| list::place(&it.cwd).root)).flatten()
+}
+/// The one that ⌘J goes to now.
+fn next() -> Option<String> { with(|app| app.list.next_stop().map(|s| s.to_owned())).flatten() }
+
+/// In that folder, or else in the project of the session on screen.
+fn ask_new(folder: Option<String>) {
+    let folder = folder.or_else(project);
+    if let Some(window) = with(|app| app.window as Id) { start::ask_in(window, started, folder); }
+}
+
+pub fn complain(what: &str, why: &str) {
+    eprintln!("battle: {what}: {why}");
+    // SAFETY: an alert, on the main thread.
+    unsafe { send(alert(what, why), sel("runModal\0")); }
+}
+
+fn alert(what: &str, why: &str) -> Id {
+    // SAFETY: a new alert, on the main thread.
+    unsafe {
+        let it = send(send(send(class("NSAlert\0"), sel("alloc\0")), sel("init\0")), sel("autorelease\0"));
+        send_id(it, sel("setMessageText:\0"), string(what));
+        send_id(it, sel("setInformativeText:\0"), string(why));
+        it
+    }
+}
+
+/// Whether macOS runs this from a copy that goes away with the app, as it does with one that was opened where it was loaded to.
+/// The daemon would be started from there, and could start no session once the app has ended.
+fn is_temporary(executable: &str) -> bool { executable.contains("/AppTranslocation/") }
+
+/// What is said then, in place of a window.
+pub fn homeless() -> Id {
+    alert(tr("Move battle to Applications first", "먼저 battle을 응용 프로그램 폴더로 옮겨 주세요"),
+        tr("macOS runs it from a temporary copy as long as it is where it was downloaded, and new sessions would fail once that is gone. Drag it to Applications in the Finder, and open it there.",
+            "받은 자리에서 열면 macOS가 임시 사본으로 돌리고, 그 사본이 없어지면 새 세션이 열리지 않습니다. Finder에서 응용 프로그램 폴더로 끌어다 놓고 거기서 여세요."))
+}
+
+extern "C" fn new_session(_: Id, _: Sel, _: Id) { ask_new(None); }
+extern "C" fn next_waiting(_: Id, _: Sel, _: Id) {
+    if let Some(id) = with(|app| app.list.go_on()).flatten() { show(&id); }
+}
+extern "C" fn find_session(_: Id, _: Sel, _: Id) {
+    let Some((window, terminal, rows, shown)) = with(|app| {
+        let rows: Vec<(Need, Session)> = app.list.lead().into_iter().chain(app.list.urgent()).map(|(need, s)| (need, s.clone())).collect();
+        (app.window as Id, app.terminal as Id, rows, app.list.shown().map(|s| s.to_owned()))
+    }) else { return };
+    // Before the letters go elsewhere, whether or not this window has the keys.
+    view::finish_composing(in_use().unwrap_or(terminal));
+    find::open(window, rows, shown, show);
+}
+extern "C" fn lead_and_back(_: Id, _: Sel, _: Id) { to_lead(true); }
+extern "C" fn go_down(_: Id, _: Sel, _: Id) { if let Some(id) = sidebar::next() { show(&id); } }
+extern "C" fn go_up(_: Id, _: Sel, _: Id) { if let Some(id) = sidebar::previous() { show(&id); } }
+extern "C" fn move_up(_: Id, _: Sel, _: Id) { if !tiles::is_on() { sidebar::drag::step(-1); } }
+extern "C" fn move_down(_: Id, _: Sel, _: Id) { if !tiles::is_on() { sidebar::drag::step(1); } }
+/// To the one that the item names, though the list may have changed since the menu opened; or by a key to the one at that place now.
+extern "C" fn go_to(_: Id, _: Sel, item: Id) {
+    let (id, place) = menu::about(item);
+    let id = if id.is_empty() { usize::try_from(place).ok().and_then(sidebar::nth) } else { Some(id) };
+    if let Some(id) = id { show(&id); }
+}
+extern "C" fn went_away(_: Id, _: Sel, _: Id) { keep_place(); tiles::let_go(); sidebar::drag::let_go(); with(|app| { app.list.set_now(tidy::now()); app.list.set_away(true); }); }
+extern "C" fn came_back(_: Id, _: Sel, _: Id) {
+    let back = with(|app| {
+        app.list.set_now(tidy::now());
+        let shown = app.list.shown().map(|id| (id.to_owned(), app.list.left(id)));
+        app.list.set_away(false);
+        shown
+    }).flatten();
+    if let Some((id, left)) = back { back_view::open(&id, left); }
+    refresh();
+}
+
+// ---- What the sessions use and do
+
+/// Whether any session works.
+static WORKS: AtomicBool = AtomicBool::new(false);
+
+/// Nothing is measured or counted for a window that nobody can see.
+extern "C" fn seen_or_not(_: Id, _: Sel, _: Id) {
+    let Some(window) = with(|app| app.window as Id) else { return };
+    // SAFETY: the window, on the main thread. NSWindowOcclusionStateVisible.
+    let is_seen = unsafe { get_int(window, sel("occlusionState\0")) } & 2 != 0;
+    load::visible(is_seen);
+    sidebar::set_visible(is_seen);
+}
+
+/// On the thread of `load::watch`, every few seconds.
+fn weighed(mut report: load::Report) {
+    // The CPU of a Mac at work goes up and down all the time. What is said is about the last half minute, unless it runs short.
+    static USUAL: Mutex<Option<f64>> = Mutex::new(None);
+    let cpu = report.mac.cpu;
+    let usual = { let mut usual = USUAL.lock(); let new = usual.map_or(cpu, |it| if report.mac.short_cpu { cpu } else { it + (cpu - it) / 4.0 }); *usual = Some(new); new };
+    report.mac.cpu = usual;
+    static LAST: Mutex<Option<Load>> = Mutex::new(None);
+    static LOOKED: Mutex<(Option<Instant>, Vec<Work>, Option<pace::Watch>)> = Mutex::new((None, Vec::new(), None));
+    let (new, is_new) = {
+        let mut last = LAST.lock();
+        let new = Some(sidebar::weigh(&report, last.as_ref()));
+        let other = *last != new;
+        *last = new.clone();
+        (new, other)
+    };
+    if is_new { tell(News::Load(new)); }
+
+    // The bars move on by one every two minutes. While something works, they and what has come to a stand are looked at sooner.
+    let mut looked = LOOKED.lock();
+    let has_bars = looked.1.iter().any(|it| it.bars.is_some_and(|it| it.iter().any(|high| *high > 0)));
+    let wait = if WORKS.load(Ordering::Acquire) { 10 } else if has_bars || looked.0.is_none() { 120 } else { return };
+    if looked.0.is_some_and(|it| it.elapsed() < Duration::from_secs(wait)) { return; }
+    looked.0 = Some(Instant::now());
+    let Some(sessions) = Client::connect_existing().ok().and_then(|mut it| it.call("list", Value::object([])).ok()).and_then(|it| it.ok()) else { return };
+    let cores = |id: &str| report.sessions.iter().find(|it| it.id == id).map(|it| it.commands_cpu as f32);
+    let work = sidebar::work(&looked.2.get_or_insert_with(pace::Watch::default).look(&sessions, &cores));
+    if work != looked.1 {
+        looked.1 = work.clone();
+        tell(News::Work(work));
+    }
+}
+/// The next time the window is where it was.
+fn keep_place() {
+    let Some(window) = with(|app| app.window as Id) else { return };
+    // SAFETY: our window, on the main thread.
+    let place = unsafe { text_of(send(window, sel("stringWithSavedFrame\0"))) };
+    if !place.is_empty() && WINDOW_PLACE.get().as_deref() != Some(&place) { WINDOW_PLACE.set(&place); }
+}
+extern "C" fn ends(_: Id, _: Sel, _: Id) {
+    phone_window::stop();
+    keep_place();
+    crate::flow::quit();
+    order::save();
+    tiles::quit();
+    instant::quit();
+    if let Some(view) = with(|app| app.sidebar as Id) {
+        let wide = sidebar::width(view).round() as i64;
+        if wide != SIDEBAR_WIDTH.get() { SIDEBAR_WIDTH.set(wide); }
+    }
+}
+extern "C" fn open_accounts(_: Id, _: Sel, _: Id) { if let Some(window) = with(|app| app.window as Id) { account_window::open(window); } }
+extern "C" fn open_phones(_: Id, _: Sel, _: Id) { if let Some(window) = with(|app| app.window as Id) { phone_window::open(window); } }
+extern "C" fn open_past(_: Id, _: Sel, _: Id) { restore::open(); }
+fn to_load(line: load_window::Topic) { if let Some(window) = with(|app| app.window as Id) { load_window::open(window, line, show); } }
+extern "C" fn open_load(_: Id, _: Sel, _: Id) { to_load(load_window::Topic::Cpu); }
+extern "C" fn open_tasks(_: Id, _: Sel, _: Id) {
+    if let Some(window) = with(|app| app.window as Id) { task_window::open(window); }
+}
+/// The letters of the terminal as the person set them.
+fn use_font() {
+    let font = letters();
+    let new = font.clone();
+    let terminal = with(|app| if app.font == new { None } else { app.font = new; Some(app.terminal as Id) }).flatten();
+    if let Some(terminal) = terminal {
+        view::set_look(terminal, Look::main(&font));
+        instant::set_look(Look::main(&font));
+        tiles::set_look(Look::main(&font));
+    }
+}
+fn resize_text(by: f64) {
+    if by == 0.0 { FONT_SIZE.reset(); } else { FONT_SIZE.set((FONT_SIZE.get() + by).clamp(6.0, 72.0)); }
+    use_font();
+}
+
+/// The colours, the padding and the cursor as the settings have them now, everywhere and at once.
+fn recolor() {
+    if themes::put_on() { theme::redraw(); }
+    if let Some(terminal) = with(|app| app.terminal as Id) { view::recolor(terminal); }
+    if let Some(open) = instant::terminal() { view::recolor(open); }
+    tiles::recolor();
+    tell_colors();
+}
+fn theme_changed() { tell(News::Theme); }
+/// The window's buttons came or went.
+fn framed() {
+    sidebar::put_all();
+    tiles::set_inset(frame::beside_buttons());
+}
+/// Whether it was dark when that was last looked at. AppKit tells of each view that is put in, too, and the tiles put some in when
+/// they are drawn anew.
+static IS_DARK: AtomicUsize = AtomicUsize::new(0);
+extern "C" fn turned(_: Id, _: Sel, _: Id) {
+    let Some(terminal) = with(|app| app.terminal as Id) else { return };
+    let dark = usize::from(theme::in_dark(terminal));
+    if IS_DARK.swap(dark, Ordering::AcqRel) != dark { tiles::recolor(); }
+    tell_colors();
+}
+
+/// Programs that ask are answered with the colours as they are now, and those that want to hear of dark and light do, in all
+/// sessions. The daemon does both.
+fn tell_colors() {
+    let Some(terminal) = with(|app| app.terminal as Id) else { return };
+    let dark = theme::in_dark(terminal);
+    daemon::set_colors(&theme::terminal(dark), dark);
+}
+
+fn settings_changed(changed: Vec<&'static Setting>) { tell(News::Settings(changed)); }
+
+/// Makes the app as the settings have it now. The others are read at the moment they count.
+fn follow(changed: &[&'static Setting]) {
+    use_font();
+    tiles::follow(changed);
+    if SIDEBAR_WIDTH.is_in(changed) {
+        if let Some(sidebar) = with(|app| app.sidebar as Id) { sidebar::set_width(sidebar, SIDEBAR_WIDTH.get() as f64); }
+    }
+    if [THEME_MODE.setting(), THEME_LIGHT.setting(), THEME_DARK.setting(), THEME_CONTRAST.setting(), THEME_ASK.setting(), SCREEN_PAD.setting(), CURSOR_SHAPE.setting(), CURSOR_BLINK.setting()]
+        .iter().any(|it| it.is_in(changed)) { recolor(); }
+    if OPTION_LEFT.is_in(changed) || OPTION_RIGHT.is_in(changed) { view::option_is_alt(OPTION_LEFT.is_on(), OPTION_RIGHT.is_on()); }
+    if LANGUAGE.is_in(changed) { crate::words::begin(); }
+    if [LANGUAGE.setting(), KEY_TILES.setting(), KEY_TILES_UNDO.setting()].iter().any(|it| it.is_in(changed)) {
+        // SAFETY: the app, on the main thread.
+        menu::put(unsafe { send(class("NSApplication\0"), sel("sharedApplication\0")) });
+    }
+    if LANGUAGE.is_in(changed) {
+        sidebar::speak();
+        account_window::speak();
+        phone_window::speak();
+        task_window::speak();
+    }
+    if [NOTIFY_BADGE.setting(), LANGUAGE.setting(), SIDEBAR_BARS.setting(), SIDEBAR_RESTING.setting(), SCREEN_MOTION.setting()].iter().any(|it| it.is_in(changed)) { refresh(); }
+}
+extern "C" fn larger(_: Id, _: Sel, _: Id) { resize_text(1.0); }
+extern "C" fn smaller(_: Id, _: Sel, _: Id) { resize_text(-1.0); }
+extern "C" fn as_it_was(_: Id, _: Sel, _: Id) { resize_text(0.0); }
+extern "C" fn yes_one(_: Id, _: Sel, _: Id) -> bool { true }
+
+/// For the menus.
+fn menu_now() -> menu::Now {
+    let (lead, has_tiles, has_instant) = (meta::id(), tiles::is_on(), instant::is_open());
+    let numbered = sidebar::numbered();
+    let (has_above, has_below, is_ready) = (sidebar::previous().is_some(), sidebar::next().is_some(), instant::is_ready());
+    let Some((mut now, list)) = with(|app| {
+        let list = &app.list;
+        let shown = list.shown().and_then(|id| list.get(id)).cloned();
+        // Among those of its project that the list has above the line for what rests.
+        let off: Vec<String> = [list::Shelf::Past, list::Shelf::Resting].into_iter().flat_map(|it| list.shelved(it)).filter_map(|id| list.get(&id).and_then(|it| it.mark.clone())).collect();
+        let mark = shown.as_ref().and_then(|it| it.mark.clone());
+        let place = list.there().into_iter().find_map(|(_, marks)| {
+            let marks: Vec<&String> = marks.iter().filter(|it| !off.contains(it)).collect();
+            Some((marks.iter().position(|it| Some(*it) == mark.as_ref())?, marks.len()))
+        }).filter(|_| !has_tiles);
+        let all = list.ordered();
+        let is_lead = shown.as_ref().is_some_and(|it| lead.as_deref() == Some(it.id.as_str()));
+        (menu::Now {
+            is_linked: false, is_lead, has_tiles, has_above, has_below, has_instant, can_rename: !is_lead && shown.is_some(),
+            can_move_up: place.is_some_and(|(at, _)| at > 0), can_move_down: place.is_some_and(|(at, count)| at + 1 < count),
+            has_next: list.next_stop().is_some(), can_lead: !matches!(list.way_to_lead(true), Way::Stay),
+            can_instant: has_instant || is_ready && shown.is_some(),
+            rows: numbered.iter().filter_map(|id| all.iter().find(|it| it.1.id == *id).map(|(need, it)| (*need, (*it).clone()))).collect(),
+            shown,
+        }, app.sidebar as Id)
+    }) else { return menu::Now::default() };
+    now.is_linked = now.shown.as_ref().is_some_and(|it| list::place(&it.cwd).linked);
+    // SAFETY: our view, on the main thread. The tiles hide it, and so does whoever folds it.
+    now.can_rename &= !unsafe { get_flag(list, sel("isHiddenOrHasHiddenAncestor\0")) } && sidebar::width(list) > 0.0;
+    now
+}
+/// Something for the session that was on screen when the menu opened.
+extern "C" fn choose_here(_: Id, _: Sel, item: Id) {
+    let (id, tag) = menu::about(item);
+    let all = [Choice::Rename, Choice::Finish, Choice::KeepFolder, Choice::End, Choice::Forget];
+    if let Some(choice) = all.into_iter().find(|it| *it as isize == tag) { sidebar::choose(&id, choice); }
+}
+
+/// Makes the app and its window, and gives both. In the background it takes neither the focus nor a place in the Dock.
+pub fn open(background: bool) -> (Id, Id) {
+    // SAFETY: calls as AppKit's headers have them, on the main thread.
+    unsafe {
+        let app = send(class("NSApplication\0"), sel("sharedApplication\0"));
+        send_int(app, sel("setActivationPolicy:\0"), if background { 1 } else { 0 });
+        crate::words::begin();
+        themes::put_on();
+
+        let it = subclass("NSObject\0", "BattleDelegate\0");
+        let mut ok = add_one(it, sel("battleWoken:\0"), woken, types::ONE.as_ptr());
+        ok &= add_one(it, sel("battleTurned:\0"), turned, types::ONE.as_ptr());
+        ok &= add_one(it, sel("newSession:\0"), new_session, types::ONE.as_ptr());
+        ok &= add_one(it, sel("nextWaiting:\0"), next_waiting, types::ONE.as_ptr());
+        ok &= add_one(it, sel("findSession:\0"), find_session, types::ONE.as_ptr());
+        ok &= add_one(it, sel("leadAndBack:\0"), lead_and_back, types::ONE.as_ptr());
+        ok &= add_one(it, sel("openAccounts:\0"), open_accounts, types::ONE.as_ptr());
+        ok &= add_one(it, sel("openPhones:\0"), open_phones, types::ONE.as_ptr());
+        ok &= add_one(it, sel("openPast:\0"), open_past, types::ONE.as_ptr());
+        ok &= add_one(it, sel("openTasks:\0"), open_tasks, types::ONE.as_ptr());
+        ok &= add_one(it, sel("openLoad:\0"), open_load, types::ONE.as_ptr());
+        ok &= add_one(it, sel("toggleInstant:\0"), toggle_instant, types::ONE.as_ptr());
+        ok &= add_one(it, sel("keepInstant:\0"), keep_instant, types::ONE.as_ptr());
+        for (name, f) in [("toggleTiles:\0", toggle_tiles as extern "C" fn(Id, Sel, Id)), ("evenTiles:\0", even_tiles), ("mainTile:\0", main_tile), ("tileColumns:\0", tile_columns), ("undoTiles:\0", undo_tiles)] {
+            ok &= add_one(it, sel(name), f, types::ONE.as_ptr());
+        }
+        ok &= add_one(it, sel("largerText:\0"), larger, types::ONE.as_ptr());
+        ok &= add_one(it, sel("smallerText:\0"), smaller, types::ONE.as_ptr());
+        ok &= add_one(it, sel("usualText:\0"), as_it_was, types::ONE.as_ptr());
+        ok &= add_one(it, sel("goDown:\0"), go_down, types::ONE.as_ptr());
+        ok &= add_one(it, sel("goUp:\0"), go_up, types::ONE.as_ptr());
+        ok &= add_one(it, sel("goTo:\0"), go_to, types::ONE.as_ptr());
+        ok &= add_one(it, sel("moveUp:\0"), move_up, types::ONE.as_ptr());
+        ok &= add_one(it, sel("moveDown:\0"), move_down, types::ONE.as_ptr());
+        ok &= add_one(it, sel("applicationDidResignActive:\0"), went_away, types::ONE.as_ptr());
+        ok &= add_one(it, sel("applicationDidBecomeActive:\0"), came_back, types::ONE.as_ptr());
+        ok &= add_one(it, sel("battleSeen:\0"), seen_or_not, types::ONE.as_ptr());
+        ok &= add_one(it, sel("applicationWillTerminate:\0"), ends, types::ONE.as_ptr());
+        ok &= add_one(it, sel("chooseHere:\0"), choose_here, types::ONE.as_ptr());
+        ok &= add_flag_one(it, sel("applicationShouldTerminateAfterLastWindowClosed:\0"), yes_one, types::FLAG_ONE.as_ptr());
+        objc_registerClassPair(it);
+        assert!(ok, "a method was not added");
+        let delegate = send(send(it, sel("alloc\0")), sel("init\0"));
+        send_id(app, sel("setDelegate:\0"), delegate);
+
+        let (w, h) = (1100.0, 720.0);
+        let window = new_window(send(class("NSWindow\0"), sel("alloc\0")),
+            sel("initWithContentRect:styleMask:backing:defer:\0"), rect(80.0, 80.0, w, h), frame::STYLE, 2, false);
+        frame::dress(window);
+        send_flag(window, sel("setReleasedWhenClosed:\0"), false);
+        send_id(window, sel("setTitle:\0"), string("battle"));
+        let content = send(window, sel("contentView\0"));
+        view::register();
+        menu::begin(menu_now, recolor);
+        let sidebar = sidebar::create(rect(0.0, 0.0, sidebar::WIDTH + GAP, h), act);
+        send_int(sidebar, sel("setAutoresizingMask:\0"), 16);
+        let font = letters();
+        let left = sidebar::WIDTH + GAP;
+        let terminal = view::create(rect(left, 0.0, w - left, h), Look::main(&font));
+        send_int(terminal, sel("setAutoresizingMask:\0"), 2 | 16);
+        view::option_is_alt(OPTION_LEFT.is_on(), OPTION_RIGHT.is_on());
+        send_id(content, sel("addSubview:\0"), sidebar);
+        send_id(content, sel("addSubview:\0"), terminal);
+        let back = back_view::create(terminal);
+        send_id(content, sel("addSubview:\0"), back);
+        *APP.lock() = Some(App {
+            list: List::default(), attached: Vec::new(),
+            window: window as usize, sidebar: sidebar as usize, terminal: terminal as usize,
+            said: String::new(), said_of: String::new(), keep_said: false, font,
+        });
+        frame::begin(window, sidebar, terminal, framed);
+        menu::put(app);
+        sidebar::set_width(sidebar, SIDEBAR_WIDTH.get() as f64);
+        // AppKit moves it if that screen is gone.
+        if let Some(place) = WINDOW_PLACE.get() { send_id(window, sel("setFrameFromString:\0"), string(&place)); }
+        send_id(window, sel("makeFirstResponder:\0"), terminal);
+        observe(send(class("NSNotificationCenter\0"), sel("defaultCenter\0")), sel("addObserver:selector:name:object:\0"), delegate, sel("battleSeen:\0"),
+            string("NSWindowDidChangeOcclusionStateNotification"), window);
+        send_id(window, sel("makeKeyAndOrderFront:\0"), NIL);
+        seen_or_not(NIL, sel("battleSeen:\0"), NIL);
+        DELEGATE.store(delegate as usize, Ordering::Release);
+        options::watch(settings_changed);
+        themes::watch(theme_changed);
+        IS_DARK.store(usize::from(theme::in_dark(terminal)), Ordering::Release);
+        tell_colors();
+        env::prepare();
+        view::keys_first(first_key);
+        instant::begin(instant::Hooks { wake, changed: look_again, kept: instant_kept, failed: complain });
+        tiles::begin(tiles::Hooks { attach: tile_joins, chosen: tile_chosen, row: sidebar::area_of, single: tiles_closed, before: instant::close_now, find: tiles_find },
+            content, sidebar, terminal, Look::main(&letters()));
+        hints::begin(window, hints::Hooks { next, project });
+        notify::start(show);
+        phone_window::start();
+        restore::begin(window, sessions_back);
+        clipboard::clean();
+        std::thread::spawn(|| {
+            // A daemon of another version goes first, if nothing runs in it.
+            if let Err(why) = daemon::fit() { eprintln!("battle: the daemon that runs: {why}"); }
+            daemon::watch(sessions_changed);
+            load::tender();
+            load::watch(weighed);
+            restore::look();
+            tidy::begin(look_again);
+        });
+        (app, window)
+    }
+}
+
+pub fn run() -> ExitCode {
+    // SAFETY: the main thread, as this is what `main` calls.
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        if std::env::current_exe().is_ok_and(|it| is_temporary(&it.to_string_lossy())) {
+            let app = send(class("NSApplication\0"), sel("sharedApplication\0"));
+            send_int(app, sel("setActivationPolicy:\0"), 0);
+            send_flag(app, sel("activateIgnoringOtherApps:\0"), true);
+            crate::words::begin();
+            send(homeless(), sel("runModal\0"));
+            objc_autoreleasePoolPop(pool);
+            return ExitCode::FAILURE;
+        }
+        let (app, _) = open(false);
+        send_flag(app, sel("activateIgnoringOtherApps:\0"), true);
+        send(app, sel("run\0"));
+        objc_autoreleasePoolPop(pool);
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_temporary_copy_is_known_by_its_path() {
+        assert!(is_temporary("/private/var/folders/ab/xyz/T/AppTranslocation/0A1B-2C/d/battle.app/Contents/MacOS/battle"));
+        for path in ["/Applications/battle.app/Contents/MacOS/battle", "/Users/me/Downloads/battle.app/Contents/MacOS/battle"] {
+            assert!(!is_temporary(path), "{path}");
+        }
+    }
+}

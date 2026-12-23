@@ -1,0 +1,788 @@
+//! How much of the Mac was in use over the last hour and the last day, and what shot up.
+//!
+//! [`crate::load`] measures and tells this: [`tick`] every five seconds with what the whole Mac uses, also while nobody sees the
+//! window, and [`looked`] whenever it has looked at the processes. A window asks [`look`]. Everything is in rings of a fixed
+//! size, about 100 KB with 40 sessions, and is written to a file once, when the app ends. Of a program only the name is kept.
+#![dialect(Rust)]
+use crate::{brief, settings, talk};
+use std::fs::{self, DirBuilder};
+use std::lang::rust::native::sync::{Arc, Mutex};
+use std::os::unix::fs::DirBuilderExt;
+use std::str::SplitWhitespace;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// One moment. `None` in a series is a time that nobody measured: the app was closed, or the Mac slept.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Point {
+    /// In cores: the mean, and the most.
+    pub cpu: f32,
+    pub cpu_most: f32,
+    /// In bytes: in use, and free on the disk.
+    pub memory: u64,
+    pub disk: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Span { Hour, Day }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Much at once.
+    Burst,
+    /// One process that has held on to a core for long.
+    Stuck,
+    Memory,
+}
+
+/// Something that shot up.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct Spike {
+    pub kind: Kind,
+    /// Seconds since 1970. `until` is `None` while it goes on.
+    pub from: u64,
+    pub until: Option<u64>,
+    /// The program, and how many of them. Empty if it was over before it had been seen.
+    pub program: String,
+    pub count: usize,
+    /// In cores, or in bytes for [`Kind::Memory`]: the most in five seconds, the mean of one that is stuck, and how much it grew.
+    pub much: f64,
+    /// `None` is outside of all sessions. Empty for a session that is gone and whose number another one has now.
+    pub session: Option<String>,
+}
+
+/// One session, or with no id all that is outside of them. `past` is in cores, over the same time as the points but in larger
+/// steps: 60 of a minute for the hour, 288 of five minutes for the day.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct Share { pub id: Option<String>, pub name: String, pub cpu: f64, pub memory: u64, pub past: Vec<Option<f32>> }
+
+/// All that a picture needs. Series go from the oldest to now, evenly.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct Flow {
+    pub span: Span,
+    /// When the last point was, in seconds since 1970, and how many seconds are from one to the next.
+    pub now: u64,
+    pub step: u64,
+    pub points: Vec<Option<Point>>,
+    /// The latest first.
+    pub spikes: Vec<Spike>,
+    /// Those that use the most first.
+    pub shares: Vec<Share>,
+}
+
+/// What is known now. Cheap, and from any thread.
+pub fn look(span: Span) -> Arc<Flow> {
+    let now = talk::now();
+    let mut book = BOOK.lock();
+    book.begin(now);
+    if let Some(it) = &book.shown && it.span == span { return Arc::clone(it); }
+    let it = Arc::new(book.show(span, now));
+    book.shown = Some(Arc::clone(&it));
+    it
+}
+
+/// While the window is open it is measured more often.
+pub fn watched(on: bool) {
+    WATCHED.store(on, Ordering::Release);
+    if on { crate::load::wake(); }
+}
+
+/// The app ends: what is known is kept for the next time.
+pub fn quit() {
+    let text = {
+        let book = BOOK.lock();
+        // Nothing was read or measured, so what is in the file is still all there is.
+        if !book.has_begun { return; }
+        book.to_text(talk::now())
+    };
+    let Some(folder) = settings::folder().and_then(|it| it.to_str().map(|it| it.to_owned())) else { return };
+    let _ = DirBuilder::new().recursive(true).mode(0o700).create(folder.as_str());
+    if let Err(why) = talk::write_private(&format!("{folder}/{FILE}"), &text) { eprintln!("battle: what the Mac used is not kept: {why}"); }
+}
+
+// ---- What `load` tells. Times in here are in milliseconds since 1970.
+
+static WATCHED: AtomicBool = AtomicBool::new(false);
+static BOOK: Mutex<Book> = Mutex::new(Book::new());
+
+pub(crate) fn is_watched() -> bool { WATCHED.load(Ordering::Acquire) }
+
+/// What the whole Mac used from `from` until `to`.
+pub(crate) fn tick(from: u64, to: u64, cpu: f64, memory: u64, disk: u64) {
+    let mut book = BOOK.lock();
+    book.begin(to);
+    book.tick(from, to, cpu, memory, disk);
+}
+
+/// The processes have been looked at.
+pub(crate) fn looked(it: &Look) {
+    let mut book = BOOK.lock();
+    book.begin(it.to);
+    book.looked(it);
+}
+
+/// Whether something shoots up at this moment, so that it has to be looked at closely until it is over.
+pub(crate) fn is_up() -> bool { BOOK.lock().spikes.iter().any(|it| it.spike.until.is_none() && it.spike.kind != Kind::Stuck) }
+
+/// A session, or a program outside of all.
+#[derive(Clone, Debug, Default, Drop)]
+pub(crate) struct Source {
+    /// Tells one from another.
+    pub place: u64,
+    pub session: Option<String>,
+    /// In the last five seconds, and by what for the most part.
+    pub cores: f64,
+    pub program: String,
+    pub count: usize,
+    /// By how many bytes it has grown since the look before, how much more it had for a moment, and what grew the most.
+    pub grown: f64,
+    pub extra: f64,
+    pub large: String,
+    pub large_count: usize,
+}
+
+/// Processes of one program in one place that have held on to a core for long.
+#[derive(Clone, Debug, Drop)]
+pub(crate) struct Held { pub place: u64, pub session: Option<String>, pub program: String, pub count: usize, pub from: u64, pub cores: f64 }
+
+#[derive(Clone, Debug, Drop)]
+pub(crate) struct Now { pub place: u64, pub id: Option<String>, pub name: String, pub cpu: f64, pub memory: u64, /** Since the look before. */ pub mean: f64 }
+
+#[derive(Clone, Debug, Default, Drop)]
+pub(crate) struct Look {
+    /// The last five seconds or so, and since the look before.
+    pub from: u64,
+    pub before: u64,
+    pub to: u64,
+    pub sources: Vec<Source>,
+    pub held: Vec<Held>,
+    /// Those that use the most first.
+    pub all: Vec<Now>,
+}
+
+// ---- A ring.
+
+/// The same number of cells always, each for `step` milliseconds and with `wide` numbers, the first of which is a mean of cores.
+/// It isn't a number where nobody measured. A second one is the most.
+#[derive(Clone, Debug, Drop)]
+struct Ring { step: u64, len: usize, wide: usize, last: u64, cells: Vec<f32>, /** Of the last cell. */ sum: f64, over: f64 }
+
+impl Ring {
+    const fn new(step: u64, len: usize, wide: usize) -> Ring { Ring { step, len, wide, last: 0, cells: Vec::new(), sum: 0.0, over: 0.0 } }
+
+    fn at(&self, n: u64) -> usize { (n % self.len as u64) as usize * self.wide }
+
+    fn cell(&self, n: u64) -> Option<&[f32]> {
+        if n > self.last || self.last - n >= self.len as u64 { return None; }
+        let at = self.at(n);
+        self.cells.get(at..at + self.wide).filter(|it| !it[0].is_nan())
+    }
+
+    /// Makes `n` the last cell. Those in between are empty.
+    fn go_to(&mut self, n: u64) {
+        // Somebody has set the clock back: what comes after now can't be told apart from what will come.
+        if self.cells.is_empty() || n.saturating_add(1) < self.last || n - n.min(self.last) >= self.len as u64 {
+            self.cells.clear();
+            self.cells.resize(self.len * self.wide, f32::NAN);
+        } else if n <= self.last { return; } else {
+            for it in self.last + 1..=n {
+                let at = self.at(it);
+                for it in self.cells[at..at + self.wide].iter_mut() { *it = f32::NAN; }
+            }
+        }
+        (self.last, self.sum, self.over) = (n, 0.0, 0.0);
+    }
+
+    fn set(&mut self, n: u64, row: &[f32]) {
+        self.go_to(n);
+        if n < self.last { return; }
+        let at = self.at(n);
+        for (to, from) in self.cells[at..].iter_mut().zip(row) { *to = *from; }
+    }
+
+    /// Each cell gets what was measured at its middle. That is for steps as long as those of the clock, which is never quite
+    /// true: with a mean each peak would be spread over two.
+    fn mark(&mut self, from: u64, to: u64, row: &[f32]) {
+        let half = self.step / 2;
+        let first = (from.saturating_sub(half)).div_ceil(self.step);
+        let end = to.saturating_sub(half).div_ceil(self.step);
+        for n in first.max(end.saturating_sub(self.len as u64))..end { self.set(n, row); }
+    }
+
+    /// Each cell has the mean over the time that was measured of it.
+    fn add(&mut self, from: u64, to: u64, row: &[f32]) {
+        let end = to.div_ceil(self.step);
+        for n in (from / self.step).max(end.saturating_sub(self.len as u64))..end {
+            self.go_to(n);
+            if n < self.last { continue; }
+            let part = (to.min((n + 1) * self.step) - from.max(n * self.step)) as f64;
+            let most = if self.over > 0.0 { self.cell(n).and_then(|it| it.get(1).copied()).unwrap_or(0.0) } else { 0.0 };
+            self.sum += f64::from(row[0]) * part;
+            self.over += part;
+            let mean = (self.sum / self.over) as f32;
+            let at = self.at(n);
+            for (n, it) in row.iter().enumerate() { self.cells[at + n] = match n { 0 => mean, 1 => it.max(most), _ => *it }; }
+        }
+    }
+
+    /// The last cell of a picture. One that is only about to be measured isn't a gap.
+    fn end(&self, now: u64) -> u64 {
+        let end = now / self.step;
+        if end >= self.last && end - self.last <= 2 && !self.cells.is_empty() { self.last } else { end }
+    }
+
+    fn cells(&self, now: u64) -> impl Iterator<Item = Option<&[f32]>> {
+        let end = self.end(now) + 1;
+        (end.saturating_sub(self.len as u64)..end).map(|n| self.cell(n))
+    }
+
+    /// Where it ends, and each cell as numbers with commas, or `-`.
+    fn write(&self, out: &mut String, name: &str) {
+        for word in [name, " ", &self.last.to_string()] { out.push_str(word); }
+        let mut first = (self.last + 1).saturating_sub(self.len as u64);
+        while first <= self.last && self.cell(first).is_none() { first += 1; }
+        for n in first..=self.last {
+            out.push(' ');
+            let Some(cell) = self.cell(n) else { out.push('-'); continue };
+            for (n, it) in cell.iter().enumerate() {
+                if n > 0 { out.push(','); }
+                // Cores with two decimals, the others are whole.
+                let whole = if n < 2 { f64::from(*it) * 100.0 } else { f64::from(*it) };
+                out.push_str(&(whole.round() as i64).to_string());
+            }
+        }
+        out.push('\n');
+    }
+
+    /// `None` if it isn't as `write` leaves it, or is from later than `now`.
+    fn read(&mut self, mut words: SplitWhitespace, now: u64) -> Option<()> {
+        let last: u64 = words.next()?.parse().ok()?;
+        let all: Vec<&str> = words.collect();
+        if last > now / self.step + 1 || all.len() > self.len || all.len() as u64 > last + 1 { return None; }
+        self.go_to(last);
+        for (n, word) in all.iter().rev().enumerate() {
+            if *word == "-" { continue; }
+            let at = self.at(last - n as u64);
+            let mut count = 0;
+            for (n, it) in word.split(',').enumerate() {
+                let it = f64::from(it.parse::<u32>().ok()?);
+                if n >= self.wide { return None; }
+                self.cells[at + n] = (if n < 2 { it / 100.0 } else { it }) as f32;
+                count += 1;
+            }
+            if count != self.wide { return None; }
+        }
+        Some(())
+    }
+}
+
+// ---- What shoots up.
+
+/// In five seconds, in seconds of CPU. How long it takes to be seen isn't asked, so also something short is, if it was much.
+const BURST: f64 = 20.0;
+/// Bytes in a minute, with some room as looks are a minute apart.
+const GROWTH: f64 = 4.0 * 1073741824.0;
+const MINUTE: u64 = 65_000;
+/// Milliseconds after which the same is another one.
+const APART: u64 = 30_000;
+const DAY: u64 = 86_400;
+const MOST_SPIKES: usize = 200;
+
+#[derive(Clone, Debug, Drop)]
+struct Known { spike: Spike, place: u64, /** When it was last up. */ last: u64, /** Of a growth, where it began. */ base: f64 }
+
+/// Something is up from `new.from`, in seconds, until `to`. It goes on from what was up before, if that was the same.
+fn put(all: &mut Vec<Known>, new: Known) {
+    for it in all.iter_mut().rev() {
+        if it.place != new.place || it.spike.kind != new.spike.kind || it.spike.session != new.spike.session { continue; }
+        if new.spike.from.saturating_mul(1000) > it.last.saturating_add(APART) { continue; }
+        // In a session, what wasn't seen belongs to what was.
+        let is_same = it.spike.program == new.spike.program || (new.spike.session.is_some() && (it.spike.program.is_empty() || new.spike.program.is_empty()));
+        if !is_same { continue; }
+        if it.spike.program.is_empty() { it.spike.program = new.spike.program.clone(); }
+        it.spike.count = it.spike.count.max(new.spike.count);
+        it.spike.much = if new.spike.kind == Kind::Memory { it.spike.much.max(new.spike.much + new.base - it.base) } else { it.spike.much.max(new.spike.much) };
+        it.spike.until = None;
+        it.last = it.last.max(new.last);
+        return;
+    }
+    if all.len() >= MOST_SPIKES { all.remove(0); }
+    all.push(new);
+}
+
+/// What wasn't up again at `to` is over.
+fn settle(all: &mut [Known], to: u64, only_bursts: bool) {
+    for it in all.iter_mut() {
+        if it.spike.until.is_none() && it.last < to && (it.spike.kind == Kind::Burst || !only_bursts) { it.spike.until = Some(it.end()); }
+    }
+}
+
+/// Seconds are only told in fives, as it isn't known any better.
+fn fives(at: u64) -> u64 { at / 5000 * 5 }
+
+impl Known { fn end(&self) -> u64 { fives(self.last.saturating_add(2500)).max(self.spike.from + 5) } }
+
+/// `cores` from `from` to `to`.
+fn is_burst(cores: f64, from: u64, to: u64) -> bool {
+    let seconds = to.saturating_sub(from) as f64 / 1000.0;
+    cores * seconds >= BURST && cores * 5.0 >= BURST
+}
+
+/// How much one place has, counted from when it began to change: what goes from one place to another is no growth.
+#[derive(Clone, Debug, Drop)]
+struct Line { place: u64, /** When, and how much then. */ past: Vec<(u64, f64)> }
+
+/// Notes a change since `before`. If that makes it more than ever in the last minute, and by much, says since when, from how much,
+/// and to how much.
+fn grow(lines: &mut Vec<Line>, place: u64, before: u64, to: u64, by: f64, extra: f64) -> Option<(u64, f64, f64)> {
+    let at = lines.iter().position(|it| it.place == place).unwrap_or_else(|| {
+        lines.push(Line { place, past: vec![(before, 0.0)] });
+        lines.len() - 1
+    });
+    let line = lines.get_mut(at)?;
+    // Nothing is told of a place that stays as it is, so it was so until now.
+    let now = line.past.last().map_or(0.0, |it| it.1) + by;
+    line.past.retain(|it| it.0.saturating_add(MINUTE) >= to);
+    if line.past.is_empty() { line.past.push((before, now - by)); }
+    let top = line.past.iter().fold(f64::NEG_INFINITY, |top, it| top.max(it.1));
+    let mut least = line.past[0];
+    for it in &line.past { if it.1 <= least.1 { least = *it; } }
+    let high = now + extra;
+    line.past.push((to, now));
+    (high > top && high - least.1 > GROWTH).then_some((least.0, least.1, high))
+}
+
+/// How long a process has held on to a core.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Hold { from: u64, seconds: f64, held: f64, used: f64 }
+
+const CORE: f64 = 0.9;
+const LONG: f64 = 600.0;
+
+impl Hold {
+    /// It has used `own` seconds of CPU in the last `seconds`. A dip doesn't count, as others want the cores, too, but it has to
+    /// be so all in all.
+    pub(crate) fn step(&mut self, to: u64, seconds: f64, own: f64) {
+        if seconds <= 0.0 { return; }
+        let held = self.held + own.min(seconds);
+        let is_on = if self.seconds > 0.0 { own >= seconds / 2.0 && held >= CORE * (self.seconds + seconds) } else { own >= CORE * seconds };
+        if !is_on { *self = Hold::default(); return; }
+        if self.seconds == 0.0 { self.from = to.saturating_sub((seconds * 1000.0) as u64); }
+        self.seconds += seconds;
+        self.held = held;
+        self.used += own;
+    }
+    /// Since when, and with how many cores.
+    pub(crate) fn told(&self) -> Option<(u64, f64)> { (self.seconds > LONG).then(|| (self.from, self.used / self.seconds)) }
+}
+
+/// The cores of the last `tick` seconds of `over`, in which `used` seconds of CPU were used. It had `rate` before that. If the whole
+/// Mac was `sudden`, what is more than that is from the last few seconds, which can't have more than `most`.
+pub(crate) fn lately(used: f64, over: f64, tick: f64, rate: f64, sudden: bool, most: f64) -> f64 {
+    if over <= 0.0 { return 0.0; }
+    if !sudden || tick <= 0.0 || over <= tick * 2.0 { return used / over; }
+    (used - rate * (over - tick)).clamp(0.0, most.max(0.0) * tick) / tick
+}
+
+// ---- All of it.
+
+#[derive(Clone, Debug, Drop)]
+struct Past { place: u64, hour: Ring, day: Ring }
+
+impl Past { fn new(place: u64) -> Past { Past { place, hour: Ring::new(60_000, 60, 1), day: Ring::new(300_000, 288, 1) } } }
+
+const MOST_PASTS: usize = 64;
+
+#[derive(Drop)]
+struct Book {
+    has_begun: bool,
+    hour: Ring,
+    day: Ring,
+    pasts: Vec<Past>,
+    /// The oldest first.
+    spikes: Vec<Known>,
+    lines: Vec<Line>,
+    all: Vec<Now>,
+    shown: Option<Arc<Flow>>,
+}
+
+const FILE: &str = "flow.txt";
+const FIRST: &str = "battle flow 1";
+const KINDS: [(Kind, &str); 3] = [(Kind::Burst, "burst"), (Kind::Stuck, "stuck"), (Kind::Memory, "memory")];
+
+impl Book {
+    const fn new() -> Book {
+        Book {
+            has_begun: false, hour: Ring::new(5000, 720, 4), day: Ring::new(60_000, 1440, 4), pasts: Vec::new(), spikes: Vec::new(),
+            lines: Vec::new(), all: Vec::new(), shown: None,
+        }
+    }
+
+    /// Reads what was kept, once.
+    fn begin(&mut self, now: u64) {
+        if self.has_begun { return; }
+        let path = settings::folder().map(|it| it.join(FILE));
+        let is_fine = path.as_ref().and_then(|it| fs::metadata(it).ok()).is_some_and(|it| it.len() < 1 << 20);
+        if let Some(old) = path.filter(|_| is_fine).and_then(|it| fs::read_to_string(&it).ok()).and_then(|it| Book::from_text(&it, now)) { *self = old; }
+        self.has_begun = true;
+    }
+
+    fn tick(&mut self, from: u64, to: u64, cpu: f64, memory: u64, disk: u64) {
+        let row = [cpu as f32, cpu as f32, (memory >> 20) as f32, (disk >> 20) as f32];
+        self.hour.mark(from, to, &row);
+        self.day.add(from, to, &row);
+        // Nothing can have done it if all together have not.
+        if !is_burst(cpu, from, to) { settle(&mut self.spikes, to, true); }
+        self.shown = None;
+    }
+
+    fn looked(&mut self, it: &Look) {
+        let known = |place: u64, session: &Option<String>, kind: Kind, from: u64, program: &str, count: usize, much: f64| Known {
+            spike: Spike { kind, from, until: None, program: program.to_owned(), count, much, session: session.clone() },
+            place: if session.is_some() { place } else { 0 }, last: it.to, base: 0.0,
+        };
+        for one in &it.sources {
+            if is_burst(one.cores, it.from, it.to) {
+                put(&mut self.spikes, known(one.place, &one.session, Kind::Burst, fives(it.from), &one.program, one.count, one.cores));
+            }
+            if one.grown == 0.0 && one.extra == 0.0 { continue; }
+            if let Some((from, base, high)) = grow(&mut self.lines, one.place, it.before, it.to, one.grown, one.extra) {
+                let mut new = known(one.place, &one.session, Kind::Memory, fives(from), &one.large, one.large_count, high - base);
+                new.base = base;
+                put(&mut self.spikes, new);
+            }
+        }
+        self.lines.retain(|line| line.past.last().is_some_and(|last| last.0.saturating_add(MINUTE) >= it.to));
+        for one in &it.held { put(&mut self.spikes, known(one.place, &one.session, Kind::Stuck, fives(one.from), &one.program, one.count, one.cores)); }
+        settle(&mut self.spikes, it.to, false);
+
+        for one in &it.all {
+            let at = self.pasts.iter().position(|it| it.place == one.place).unwrap_or_else(|| {
+                // The one that has been quiet for the longest goes.
+                if self.pasts.len() >= MOST_PASTS {
+                    let mut old = 0;
+                    for (n, it) in self.pasts.iter().enumerate() { if it.hour.last < self.pasts[old].hour.last { old = n; } }
+                    self.pasts.remove(old);
+                }
+                self.pasts.push(Past::new(one.place));
+                self.pasts.len() - 1
+            });
+            let Some(past) = self.pasts.get_mut(at) else { continue };
+            past.hour.add(it.before, it.to, &[one.mean as f32]);
+            past.day.add(it.before, it.to, &[one.mean as f32]);
+        }
+        self.all = it.all.clone();
+        self.shown = None;
+    }
+
+    fn show(&self, span: Span, now: u64) -> Flow {
+        let ring = if span == Span::Hour { &self.hour } else { &self.day };
+        let points = ring.cells(now).map(|it| it.map(|it| Point {
+            cpu: it[0], cpu_most: it[1], memory: (it[2] as u64) << 20, disk: (it[3] as u64) << 20,
+        })).collect();
+        let seconds = ring.step / 1000;
+        let since = (now / 1000).saturating_sub(if span == Span::Hour { 3600 } else { DAY });
+        let mut spikes: Vec<Spike> = Vec::new();
+        for it in &self.spikes {
+            if it.spike.until.is_some_and(|it| it < since) { continue; }
+            let mut spike = it.spike.clone();
+            if let Some(id) = &spike.session && self.all.iter().any(|now| now.id.as_ref() == Some(id) && now.place != it.place) { spike.session = Some(String::new()); }
+            let at = spikes.iter().position(|it| it.from <= spike.from).unwrap_or(spikes.len());
+            spikes.insert(at, spike);
+        }
+        let shares = self.all.iter().map(|it| {
+            let past = self.pasts.iter().find(|past| past.place == it.place).map(|it| if span == Span::Hour { &it.hour } else { &it.day });
+            Share {
+                id: it.id.clone(), name: it.name.clone(), cpu: it.cpu, memory: it.memory,
+                past: past.map_or(Vec::new(), |past| past.cells(now).map(|it| it.map(|it| it[0])).collect()),
+            }
+        }).collect();
+        Flow { span, now: ((ring.end(now) + 1) * seconds).min(now / 1000), step: seconds, points, spikes, shares }
+    }
+
+    fn to_text(&self, now: u64) -> String {
+        let mut out = String::with_capacity(64 << 10);
+        out.push_str(FIRST);
+        out.push('\n');
+        if !self.hour.cells.is_empty() { self.hour.write(&mut out, "hour"); }
+        if !self.day.cells.is_empty() { self.day.write(&mut out, "day"); }
+        for it in &self.pasts {
+            if it.day.last.saturating_add(it.day.len as u64) < now / it.day.step { continue; }
+            it.hour.write(&mut out, &format!("past-hour {}", it.place));
+            it.day.write(&mut out, &format!("past-day {}", it.place));
+        }
+        for it in &self.spikes {
+            let kind = KINDS.iter().find(|(kind, _)| *kind == it.spike.kind).map_or("", |(_, word)| *word);
+            let until = it.spike.until.unwrap_or_else(|| it.end());
+            let much = if it.spike.kind == Kind::Memory { it.spike.much } else { it.spike.much * 100.0 };
+            // The name is the last, as there can be spaces in it.
+            for word in ["spike ", kind, " ", &it.spike.from.to_string(), " ", &until.to_string(), " ", &(much.round() as u64).to_string(), " ",
+                &it.spike.count.to_string(), " ", &it.place.to_string(), " ", it.spike.session.as_deref().unwrap_or("-"), " ", &it.spike.program, "\n"] {
+                out.push_str(word);
+            }
+        }
+        out.push_str("end\n");
+        out
+    }
+
+    /// `None` if anything in it is not as `to_text` writes it. What is older than a day is left out.
+    fn from_text(text: &str, now: u64) -> Option<Book> {
+        let mut book = Book::new();
+        let mut lines = text.lines();
+        if lines.next()? != FIRST { return None; }
+        loop {
+            let line = lines.next()?;
+            let mut words = line.split_whitespace();
+            match words.next()? {
+                "end" => break,
+                "hour" => book.hour.read(words, now)?,
+                "day" => book.day.read(words, now)?,
+                name @ ("past-hour" | "past-day") => {
+                    let place: u64 = words.next()?.parse().ok()?;
+                    if name == "past-hour" {
+                        if book.pasts.len() >= MOST_PASTS { return None; }
+                        book.pasts.push(Past::new(place));
+                    }
+                    let past = book.pasts.last_mut().filter(|it| it.place == place)?;
+                    if name == "past-hour" { past.hour.read(words, now)?; } else { past.day.read(words, now)?; }
+                }
+                "spike" => {
+                    let mut parts = line.splitn(9, ' ').skip(1);
+                    let word = parts.next()?;
+                    let kind = KINDS.iter().find(|(_, own)| *own == word)?.0;
+                    let mut numbers = [0u64; 5];
+                    for it in numbers.iter_mut() { *it = parts.next()?.parse().ok()?; }
+                    let [from, until, much, count, place] = numbers;
+                    let session = Some(parts.next()?).filter(|it| *it != "-");
+                    if session.is_some_and(|it| !it.chars().all(|c| c.is_ascii_alphanumeric())) || until < from || until > now / 1000 + 60 { return None; }
+                    let program = brief::one_line(parts.next()?, 32);
+                    if until.saturating_add(DAY) < now / 1000 { continue; }
+                    if book.spikes.len() >= MOST_SPIKES { return None; }
+                    book.spikes.push(Known {
+                        spike: Spike {
+                            kind, from, until: Some(until), program, count: count.min(100_000) as usize,
+                            much: if kind == Kind::Memory { much as f64 } else { much as f64 / 100.0 }, session: session.map(|it| it.to_owned()),
+                        },
+                        // After a new start it's never the same one that goes on.
+                        place, last: 0, base: 0.0,
+                    });
+                }
+                _ => return None,
+            }
+        }
+        Some(book)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// 2026-12-23 or so, at the start of five minutes.
+    const T: u64 = 1_798_000_200_000;
+    const GB: f64 = 1073741824.0;
+
+    /// A look at the last five seconds, with the one before as long ago as it says.
+    fn at(to: u64, before: u64, sources: Vec<Source>) -> Look { Look { from: to - 5000, before: to - before, to, sources, ..Look::default() } }
+    fn of(session: Option<&str>, program: &str, cores: f64) -> Source {
+        Source { place: session.map_or(500, |it| 100 + it.len() as u64), session: session.map(|it| it.to_owned()), program: program.to_owned(), cores, count: 1, ..Source::default() }
+    }
+    fn grows(place: u64, grown: f64, extra: f64) -> Source { Source { place, grown, extra, large: "big".to_owned(), large_count: 1, ..Source::default() } }
+
+    #[test]
+    fn a_ring_turns_and_has_gaps() {
+        let mut ring = Ring::new(5000, 4, 1);
+        let told = |ring: &Ring, now: u64| ring.cells(now).map(|it| it.map_or("-".to_owned(), |it| it[0].to_string())).collect::<Vec<String>>().join(" ");
+        // The clock runs a little slow, and yet no cell is left out and none is a mean of two.
+        let mut to = T;
+        for n in 1..=6 { ring.mark(to, to + 5030, &[n as f32]); to += 5030; }
+        assert_eq!(told(&ring, to), "3 4 5 6");
+        // It is asked before the next one is there, and long after.
+        assert_eq!(told(&ring, to + 5000), "3 4 5 6");
+        assert_eq!(told(&ring, to + 60_000), "- - - -");
+        // The Mac slept for two cells, and then for a long time.
+        ring.mark(to + 10_000, to + 15_000, &[7.0]);
+        assert_eq!(told(&ring, to + 15_000), "6 - - 7");
+        ring.mark(to + 900_000, to + 905_000, &[8.0]);
+        assert_eq!(told(&ring, to + 905_000), "- - - 8");
+        assert!(ring.cells.len() == 4);
+    }
+
+    #[test]
+    fn a_cell_of_a_minute_has_the_mean_and_the_most() {
+        let mut book = Book::new();
+        for n in 0..24 { book.tick(T + n * 5000, T + (n + 1) * 5000, if n == 3 { 12.0 } else { 0.0 }, 3 << 30, 7 << 30); }
+        let day = book.show(Span::Day, T + 120_000);
+        assert!(day.points.len() == 1440 && day.step == 60 && day.now == T / 1000 + 120);
+        let (first, second) = (day.points[1438].unwrap(), day.points[1439].unwrap());
+        assert!((first.cpu - 1.0).abs() < 0.001 && first.cpu_most == 12.0 && first.memory == 3 << 30 && first.disk == 7 << 30);
+        assert!(second.cpu == 0.0 && second.cpu_most == 0.0 && day.points[1437].is_none());
+        let hour = book.show(Span::Hour, T + 120_000);
+        assert!(hour.points.len() == 720 && hour.points[720 - 24 + 3].unwrap().cpu == 12.0 && hour.points[720 - 25].is_none());
+        // One look over a minute and a half goes into both of its minutes.
+        let mut ring = Ring::new(60_000, 60, 1);
+        ring.add(T + 30_000, T + 120_000, &[2.0]);
+        assert_eq!(ring.cells(T + 120_000).filter(|it| it.is_some_and(|it| it[0] == 2.0)).count(), 2);
+    }
+
+    #[test]
+    fn much_at_once_is_a_burst_however_short() {
+        let run = |cores: f64| { let mut book = Book::new(); book.looked(&at(T, 5000, vec![of(Some("1"), "rustc", cores)])); book.spikes.len() };
+        assert!(run(3.9) == 0 && run(4.0) == 1);
+        // As much in twice the time is not.
+        assert!(!is_burst(2.1, 0, 10_000) && is_burst(4.1, 0, 10_000) && !is_burst(12.0, 0, 1000));
+
+        let mut book = Book::new();
+        book.looked(&at(T, 5000, vec![of(Some("1"), "", 6.0), of(None, "Xcode", 5.0)]));
+        assert!(book.show(Span::Hour, T).spikes.iter().all(|it| it.until.is_none()));
+        // It is over as soon as all together are too little, without another look.
+        book.tick(T, T + 5000, 1.0, 0, 0);
+        let first = book.show(Span::Hour, T + 5000).spikes;
+        assert!(first.iter().all(|it| it.from == T / 1000 - 5 && it.until == Some(T / 1000)));
+        // Half a minute later it is the same one, and its name is known now. In another session it is another one.
+        book.looked(&at(T + 35_000, 5000, vec![of(Some("1"), "rustc", 9.0), of(Some("22"), "rustc", 5.0), of(None, "Safari", 5.0)]));
+        let all = book.show(Span::Hour, T + 35_000).spikes;
+        let one = all.iter().find(|it| it.session.as_deref() == Some("1")).unwrap();
+        assert!(all.len() == 4 && one.program == "rustc" && one.much == 9.0 && one.from == T / 1000 - 5 && one.until.is_none());
+        assert!(all[0].from >= all[3].from);
+        // And after more than that it's a new one.
+        book.looked(&at(T + 40_000, 5000, Vec::new()));
+        book.looked(&at(T + 75_000, 5000, vec![of(Some("1"), "rustc", 9.0)]));
+        assert_eq!(book.show(Span::Hour, T + 75_000).spikes.len(), 5);
+        // A day later nobody is told.
+        assert!(book.show(Span::Day, T + 90_000_000).spikes.iter().all(|it| it.until.is_none()));
+    }
+
+    #[test]
+    fn what_is_seen_afterwards_belongs_to_the_last_seconds() {
+        // It had a core all the time, and 40 seconds of CPU at the end.
+        assert!((lately(95.0, 60.0, 5.0, 1.0, true, 14.0) - 8.0).abs() < 1e-9);
+        // Without anything sudden it was spread.
+        assert!((lately(95.0, 60.0, 5.0, 1.0, false, 14.0) - 95.0 / 60.0).abs() < 1e-9);
+        assert!(lately(600.0, 60.0, 5.0, 0.0, true, 6.0) == 6.0 && lately(10.0, 60.0, 5.0, 1.0, true, 6.0) == 0.0);
+        assert!(lately(10.0, 5.0, 5.0, 9.0, true, 14.0) == 2.0 && lately(1.0, 0.0, 0.0, 0.0, true, 0.0) == 0.0);
+    }
+
+    #[test]
+    fn one_that_holds_on_to_a_core_is_told_after_ten_minutes() {
+        let mut hold = Hold::default();
+        for n in 1..=20 { hold.step(T + n * 30_000, 30.0, 28.0); }
+        assert!(hold.told().is_none());
+        // Others took the core from it for a while.
+        hold.step(T + 630_000, 30.0, 22.0);
+        assert!(hold.told().is_some_and(|(from, cores)| from == T && cores > 0.9 && cores < 0.95));
+        hold.step(T + 660_000, 30.0, 10.0);
+        assert!(hold == Hold::default());
+        for n in 1..=50 { hold.step(T + n * 30_000, 30.0, 26.0); }
+        assert!(hold.told().is_none());
+
+        let mut book = Book::new();
+        let held = |from: u64| Held { place: 101, session: Some("1".to_owned()), program: "node".to_owned(), count: 1, from, cores: 1.0 };
+        for n in 0..3 { let mut it = at(T + 660_000 + n * 60_000, 60_000, Vec::new()); it.held.push(held(T)); book.looked(&it); }
+        // The rest of the Mac is quiet, which says nothing.
+        book.tick(T + 780_000, T + 785_000, 1.1, 0, 0);
+        assert!(book.spikes.len() == 1 && book.spikes[0].spike.from == T / 1000 && book.spikes[0].spike.until.is_none());
+        book.looked(&at(T + 840_000, 60_000, Vec::new()));
+        assert_eq!(book.spikes[0].spike.until, Some(T / 1000 + 780));
+    }
+
+    #[test]
+    fn four_gigabytes_in_a_minute_are_told() {
+        let mut book = Book::new();
+        // As much in two minutes isn't.
+        for n in 1..=12 { book.looked(&at(T + n * 10_000, 10_000, vec![grows(7, 0.5 * GB, 0.0)])); }
+        assert!(book.spikes.is_empty());
+        // One look after a minute, and it goes on; the whole of it is told.
+        let mut book = Book::new();
+        for n in 1..=3 { book.looked(&at(T + n * 60_000, 60_000, vec![grows(7, 5.0 * GB, 0.0)])); }
+        assert!(book.spikes.len() == 1 && (book.spikes[0].spike.much - 15.0 * GB).abs() < 1.0 && book.spikes[0].spike.program == "big");
+        assert!(book.spikes[0].spike.from == T / 1000 && book.spikes[0].spike.until.is_none());
+        // It stays as large as it is.
+        book.looked(&at(T + 185_000, 5000, Vec::new()));
+        assert!(book.spikes[0].spike.until == Some(T / 1000 + 180));
+        // It had it only between two looks. One that gives back and takes again as much has not grown.
+        let mut book = Book::new();
+        book.looked(&at(T, 30_000, vec![grows(7, 0.0, 6.0 * GB), grows(8, -5.0 * GB, 0.0)]));
+        book.looked(&at(T + 5000, 5000, vec![grows(8, 5.0 * GB, 0.0)]));
+        assert!(book.spikes.len() == 1 && book.spikes[0].spike.much == 6.0 * GB);
+    }
+
+    fn filled() -> Book {
+        let mut book = Book::new();
+        book.tick(T - 5000, T, 3.25, 5 << 30, 6 << 30);
+        book.tick(T + 60_000, T + 65_000, 1.5, 5 << 30, 6 << 30);
+        let mut it = at(T + 65_000, 5000, vec![of(Some("1"), "", 6.0), of(None, "two words", 5.5), grows(500, 5.0 * GB, 0.0)]);
+        it.all.push(Now { place: 101, id: Some("1".to_owned()), name: "a name".to_owned(), cpu: 6.0, memory: 9, mean: 5.0 });
+        book.looked(&it);
+        book
+    }
+
+    #[test]
+    fn it_comes_back_from_the_text() {
+        let text = filled().to_text(T + 65_000);
+        assert!(!text.contains("a name"));
+        let book = Book::from_text(&text, T + 65_000).unwrap();
+        assert!(book.to_text(T + 65_000) == text);
+        for span in [Span::Hour, Span::Day] {
+            let (old, new) = (filled().show(span, T + 65_000), book.show(span, T + 65_000));
+            assert!(old.points == new.points && old.spikes.len() == new.spikes.len());
+        }
+        let mut names: Vec<String> = book.spikes.iter().map(|it| it.spike.program.clone()).collect();
+        names.sort();
+        assert_eq!(names.join(","), ",big,two words");
+        assert!(book.spikes.iter().all(|it| it.spike.until == Some(T / 1000 + 65)));
+        // The number is another session's now.
+        let mut book = book;
+        book.all = vec![Now { place: 7, id: Some("1".to_owned()), name: String::new(), cpu: 0.0, memory: 0, mean: 0.0 }];
+        assert!(book.show(Span::Hour, T + 65_000).spikes.iter().any(|it| it.session.as_deref() == Some("")));
+        // Two days later nothing of it is left.
+        let late = T + 2 * 86_400_000;
+        let old = Book::from_text(&text, late).unwrap();
+        assert!(old.spikes.is_empty() && old.show(Span::Day, late).points.iter().all(|it| it.is_none()));
+        assert!(!old.to_text(late).contains("past"));
+    }
+
+    #[test]
+    fn a_broken_file_is_no_file() {
+        let text = filled().to_text(T + 65_000);
+        let read = |text: &str| Book::from_text(text, T + 65_000).is_some();
+        assert!(read(&text) && !read("") && !read("else\nend\n"));
+        assert!(!read(&text[..text.len() / 2]) && !read(&text.replace("burst", "bust")) && !read(&text.replace("end", "and")));
+        assert!(!read(&text.replace(",", ",x")) && !read(&text.replace(",", " ")) && !read(&text.replace("spike burst ", "spike burst 99999999999999999999")));
+        for line in ["hour 18446744073709551615 1,1,1,1", "hour 3 1,1,1,1 1,1,1,1 1,1,1,1 1,1,1,1 1,1,1,1", "day 1 1,1,1,1,1", "past-day 1 1 1",
+            "spike burst 9 8 1 1 1 - a", "spike burst 1 2 3 4 5 ../x a", "spike burst 1 18446744073709551615 3 4 5 - a"] {
+            assert!(!read(&format!("{FIRST}\n{line}\nend\n")));
+        }
+        assert!(read(&format!("{FIRST}\nhour 3 1,1,1,1 - 4294967295,0,4294967295,0\nend\n")));
+    }
+
+    #[test]
+    fn it_is_kept_for_this_person_only() {
+        let folder = settings::folder().unwrap();
+        let path = folder.join(FILE);
+        // Without having begun nothing is written.
+        quit();
+        assert!(!path.exists());
+        let now = talk::now();
+        tick(now - 5000, now, 2.0, 1 << 30, 1 << 30);
+        assert!(look(Span::Hour).points.iter().flatten().count() == 1 && Arc::ptr_eq(&look(Span::Hour), &look(Span::Hour)));
+        quit();
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        *BOOK.lock() = Book::new();
+        assert!(look(Span::Day).points.iter().flatten().count() >= 1);
+        fs::write(&path, "nonsense").unwrap();
+        *BOOK.lock() = Book::new();
+        assert!(look(Span::Day).points.iter().flatten().count() == 0);
+    }
+
+    #[test]
+    fn all_of_it_stays_small() {
+        let mut book = Book::new();
+        for n in 0..300u64 {
+            let mut it = at(T + n * 60_000, 60_000, vec![of(None, &format!("program {n}"), 9.0)]);
+            for place in 0..70 { it.all.push(Now { place: place + n, id: None, name: String::new(), cpu: 0.0, memory: 0, mean: 0.1 }); }
+            book.looked(&it);
+        }
+        assert!(book.spikes.len() == MOST_SPIKES && book.pasts.len() == MOST_PASTS && book.to_text(T + 18_000_000).len() < 1 << 20);
+    }
+}

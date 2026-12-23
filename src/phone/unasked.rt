@@ -1,0 +1,170 @@
+//! Which files battle opens for a phone although nobody has pressed anything: small pictures come by themselves once a session
+//! says their name, and what it says can come from anywhere.
+//!
+//! macOS asks the person before a program looks into some folders, and it would ask in the name of battle, on a Mac where nobody
+//! sits. So whatever is in them isn't even looked at, and neither is what is on another volume. What is left is what the session
+//! works on, which is its folder and the checkout around it, and the folders for temporary files. A press is asked by a person,
+//! and has none of this.
+
+use std::fs::{self, File};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
+
+/// In the home folder. macOS asks for each of them, or for something in it: `Library` has iCloud, what other clouds put there, and
+/// the data of other apps. Whoever has a session in there works there already, but it isn't battle that was allowed to.
+const SHUT: [&str; 8] = ["Desktop", "Documents", "Downloads", "Library", "Pictures", "Movies", "Music", ".Trash"];
+/// Other volumes, and folders where a mere look goes out to the network.
+const ELSEWHERE: [&str; 4] = ["/Volumes", "/Network", "/net", "/home"];
+const MOST_LINKS: usize = 32;
+
+#[derive(Drop)]
+pub struct Bounds {
+    /// Real paths. Something has to be in one of them.
+    roots: Vec<String>,
+    /// The same folders, also by the names that lead there through links. Nothing is looked at that isn't in one or on the way.
+    ways: Vec<String>,
+    shut: Shut,
+}
+
+#[derive(Drop)]
+struct Shut {
+    paths: Vec<String>,
+    /// Device and inode, as a folder has more names than one: a disk that doesn't tell cases apart has its own idea of which.
+    folders: Vec<(u64, u64)>,
+    devices: Vec<u64>,
+}
+
+impl Bounds {
+    /// For a session that works in `cwd`.
+    pub fn of(cwd: &str) -> Bounds {
+        let own = std::env::var("TMPDIR").unwrap_or_default();
+        Bounds::new(&std::env::var("HOME").unwrap_or_default(), &["/tmp", own.as_str()], cwd)
+    }
+
+    fn new(home: &str, temporary: &[&str], cwd: &str) -> Bounds {
+        let shut = Shut::new(home);
+        let (mut roots, mut ways) = (Vec::new(), Vec::new());
+        let real_home = shut.walk(home, &|_| true).unwrap_or_else(|| home.to_owned());
+        // A folder that has all of the home folder in it says nothing about what the session works on.
+        let has_home = |root: &str| root != real_home && is_in(&real_home, root);
+        let mut add = |name: &str, real: String| {
+            ways.extend([name.trim_end_matches('/').to_owned(), real.clone()]);
+            roots.push(real);
+        };
+        for (at, name) in temporary.iter().enumerate().filter(|(_, name)| name.starts_with('/')) {
+            if let Some(real) = shut.walk(name, &|_| true) && (at == 0 || !has_home(&real)) { add(name, real); }
+        }
+        if cwd.starts_with('/') && let Some(real) = shut.walk(cwd, &|_| true) && !has_home(&real) {
+            // The checkout around it. A home folder that is one itself would be all that the person has.
+            let checkout = Path::new(real.as_str()).ancestors().find(|it| fs::symlink_metadata(it.join(".git")).is_ok()).and_then(|it| it.to_str()).map(|it| it.to_owned());
+            if let Some(root) = checkout && !is_in(&real_home, &root) { add(&root, root.clone()); }
+            add(cwd, real);
+        }
+        Bounds { roots, ways, shut }
+    }
+
+    /// The file at a path, opened, if it is within the bounds once all links are followed.
+    pub fn open(&self, path: &str) -> Option<File> {
+        const O_NONBLOCK: i32 = 0x4;
+        const O_NOFOLLOW_ANY: i32 = 0x2000_0000;
+        let real = self.shut.walk(path, &|at| self.ways.iter().any(|way| is_in(at, way) || is_in(way, at)))?;
+        if !self.roots.iter().any(|root| is_in(&real, root)) { return None; }
+        // No part of it may have become a link since.
+        fs::OpenOptions::new().read(true).custom_flags(O_NOFOLLOW_ANY | O_NONBLOCK).open(&real).ok()
+    }
+}
+
+impl Shut {
+    fn new(home: &str) -> Shut {
+        let paths: Vec<String> = if home.starts_with('/') { SHUT.iter().map(|it| format!("{}/{it}", home.trim_end_matches('/'))).collect() } else { Vec::new() };
+        // To look at the folder itself, and not at what is in it, asks nobody.
+        let folders = paths.iter().filter_map(|it| fs::symlink_metadata(it).ok()).map(|it| (it.dev(), it.ino())).collect();
+        let devices = ["/", home, "/private/tmp", "/private/var"].iter().filter_map(|it| fs::symlink_metadata(it).ok()).map(|it| it.dev()).collect();
+        Shut { paths, folders, devices }
+    }
+
+    fn has(&self, path: &str) -> bool {
+        self.paths.iter().map(|it| it.as_str()).chain(ELSEWHERE).any(|shut| path.get(..shut.len()).is_some_and(|start| start.eq_ignore_ascii_case(shut))
+            && path[shut.len()..].chars().next().is_none_or(|c| c == '/'))
+    }
+
+    /// The real path, by a walk of our own: the system's would follow a link into a folder that is shut before anybody could tell.
+    /// Nothing is looked at that `may` says no to.
+    fn walk(&self, path: &str, may: &dyn Fn(&str) -> bool) -> Option<String> {
+        if !path.starts_with('/') { return None; }
+        let parts = |path: &str| path.split('/').rev().map(|it| it.to_owned()).collect::<Vec<String>>();
+        let (mut left, mut at, mut links) = (parts(path), String::new(), 0);
+        while let Some(part) = left.pop() {
+            match part.as_str() {
+                "" | "." => continue,
+                ".." => { at = at.rsplit_once('/').map(|(above, _)| above.to_owned()).unwrap_or_default(); continue }
+                _ => {}
+            }
+            let next = format!("{at}/{part}");
+            if self.has(&next) || !may(&next) { return None; }
+            let about = fs::symlink_metadata(&next).ok()?;
+            if self.folders.contains(&(about.dev(), about.ino())) { return None; }
+            if about.file_type().is_symlink() {
+                links += 1;
+                if links > MOST_LINKS { return None; }
+                let to = fs::read_link(&next).ok()?;
+                let to = to.to_str()?;
+                if to.starts_with('/') { at = String::new(); }
+                left.extend(parts(to));
+                continue;
+            }
+            if !self.devices.contains(&about.dev()) { return None; }
+            at = next;
+        }
+        if at.is_empty() { None } else { Some(at) }
+    }
+}
+
+fn is_in(path: &str, folder: &str) -> bool { path.strip_prefix(folder).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn only_what_the_session_works_on() {
+        // Not in a folder for temporary files, as those are open to all.
+        let all = std::env::current_dir().unwrap().join("out").join(format!("unasked-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&all);
+        let at = |name: &str| all.join(name).to_str().unwrap().to_owned();
+        for it in ["home/Desktop/project", "home/Documents", "home/Library/Mobile Documents", "home/work/repo/.git", "home/work/repo/sub/out", "home/work/other", "home/.git", "temporary"] { fs::create_dir_all(at(it)).unwrap(); }
+        for it in ["home/Desktop/a.png", "home/Desktop/project/a.png", "home/Documents/a.png", "home/Library/Mobile Documents/a.png", "home/work/repo/a.png", "home/work/repo/sub/out/a.png", "home/work/other/a.png",
+            "home/a.png", "temporary/a.png"] { fs::write(at(it), "x").unwrap(); }
+        symlink(at("home/Desktop/a.png"), at("home/work/repo/desk.png")).unwrap();
+        symlink("../../../Desktop", at("home/work/repo/sub/desk")).unwrap();
+        symlink(at("home/work/other/a.png"), at("home/work/repo/other.png")).unwrap();
+        symlink("out/a.png", at("home/work/repo/sub/good.png")).unwrap();
+        symlink("round.png", at("home/work/repo/round.png")).unwrap();
+        symlink(at("home/work/repo"), at("way")).unwrap();
+        let (home, temporary) = (at("home"), at("temporary"));
+        let bounds = |cwd: &str| Bounds::new(&home, &[temporary.as_str()], &at(cwd));
+        let opens = |bounds: &Bounds, name: &str| bounds.open(&at(name)).is_some();
+
+        let it = bounds("home/work/repo/sub");
+        for yes in ["home/work/repo/sub/out/a.png", "home/work/repo/a.png", "home/work/repo/sub/../a.png", "home/work/repo/sub/good.png", "temporary/a.png"] { assert!(opens(&it, yes), "{yes}"); }
+        for no in ["home/work/other/a.png", "home/a.png", "home/Desktop/a.png", "home/desktop/a.png", "home/Documents/a.png", "home/work/repo/desk.png", "home/work/repo/sub/desk/a.png", "home/work/repo/other.png",
+            "home/work/repo/round.png", "home/work/repo/nothing.png", "home/work/repo/../../Desktop/a.png"] { assert!(!opens(&it, no), "{no}"); }
+        for no in ["/Volumes/x/a.png", "/net/host/a.png", "/etc/hosts", "a.png", ""] { assert!(it.open(no).is_none(), "{no}"); }
+
+        // By a link that leads to the folder, both ways to name it are good.
+        let it = bounds("way/sub");
+        assert!(opens(&it, "way/sub/out/a.png") && opens(&it, "home/work/repo/sub/out/a.png") && !opens(&it, "way/desk.png"));
+        // One that works in such a folder has nothing but the temporary files, whatever its case or its name.
+        for cwd in ["home/Desktop/project", "home/desktop/project", "home/De\u{17f}ktop/project", "home/Library/Mobile Documents", "home/work/repo/sub/desk/project"] {
+            let it = bounds(cwd);
+            assert!(!opens(&it, "home/Desktop/project/a.png") && it.open(&format!("{}/a.png", at(cwd))).is_none() && opens(&it, "temporary/a.png"), "{cwd}");
+        }
+        // In the home folder itself there is all but those, although it is a checkout. That says nothing of a folder in it, and what is above the home folder is too much.
+        let it = bounds("home");
+        assert!(opens(&it, "home/a.png") && opens(&it, "home/work/other/a.png") && !opens(&it, "home/Desktop/a.png"));
+        assert!(!opens(&bounds("home/work/other"), "home/a.png") && opens(&bounds("home/work/other"), "home/work/other/a.png"));
+        assert!(!opens(&bounds(""), "home/a.png") && !Bounds::new(&home, &[], "/").open(&at("home/a.png")).is_some());
+        fs::remove_dir_all(&all).unwrap();
+    }
+}

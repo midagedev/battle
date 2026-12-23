@@ -1,0 +1,122 @@
+#!/bin/bash
+# build.sh [OUT]: compiles battle with Rattle, crate by crate and without proofs, and links it with the Mac's frameworks.
+#   MAIN=file.rt   another program on top of the same library, such as examples/window.rt
+#   TEST=1         the program that runs the library's #[test]s; use tools/test.sh
+#   OPT=1          optimized: specializes, inlines and allocates registers. It also compiles Rattle's library, once
+#
+# RATTLE_HOME has the compiler for Apple silicon and what belongs to it (default: ~/.cache/battle-rattle):
+#   bin/rattle                              a release of github.com/punnerud/rattle-macos
+#   share/rattle/rattle-lib-aarch64-macos   its library bundle
+#   port                                    a checkout of its commit, for the runtime's C half
+# TARAE and YEOUL are checkouts of github.com/midagedev/tarae and yeoul (default: beside this one).
+set -euo pipefail
+# After what the person does on this Mac, however many of these run.
+renice -n 10 -p $$ > /dev/null 2>&1 || true
+here=$(cd "$(dirname "$0")/.." && pwd)
+home=${RATTLE_HOME:-$HOME/.cache/battle-rattle}
+tarae=${TARAE:-$here/../tarae}
+yeoul=${YEOUL:-$here/../yeoul}
+opt=${OPT:-}
+[ "$opt" != 0 ] || opt=
+work=${WORK:-$here/out/build${TEST:+-test}${opt:+-opt}}
+mkdir -p "$work"
+library=core,os,access,global,alloc,heap,std
+out=${1:-$here/out/battle}
+main=${MAIN:-$here/src/main.rt}
+tests=()
+if [ -n "${TEST:-}" ]; then main=$home/port/rattle/bazel/harness/plain.rt tests=(--tests); fi
+
+# A check that fails says in which file, so the executable has the name of each one. From here they are short, and don't
+# have the name of whoever built it.
+for it in home tarae yeoul work out main; do case ${!it} in (/*) ;; (*) printf -v "$it" %s "$PWD/${!it}" ;; esac; done
+cd "$here"
+
+rattle() { "$home/bin/rattle" "$@"; }
+below=() objects=() exports=()
+add() { # add INTERFACE CODEGEN OBJECT
+  below+=(--interface "$1" --codegen-interface "$2")
+  objects+=("$3")
+}
+# The optimizer takes a crate's bodies, and those that the crates below let it copy.
+optimized() { # optimized STEM ROOT OPTION...
+  local stem=$1 root=$2
+  shift 2
+  rattle bodies "$@" --output "$stem.rtb" --export-output "$stem.rtg" "$root"
+  rattle object "$@" --output "$stem.rto" "$stem.rtb" ${exports[@]+"${exports[@]}"} 2> "$stem.notes" \
+    || { cat "$stem.notes" >&2; return 1; }
+}
+for it in ${library//,/ }; do
+  at=$(echo "$home/share/rattle/rattle-lib-aarch64-macos/crates/$it"/*/)
+  object=$at$it.object
+  if [ -n "$opt" ]; then
+    # The bundle has no bodies, so they come from its sources. Its folders are named after what is in them.
+    stem=$here/out/library-opt/$it-$(basename "$at")
+    mkdir -p "$here/out/library-opt"
+    if [ ! -f "$stem.done" ] || [ "$home/bin/rattle" -nt "$stem.done" ]; then
+      cd "$home/port/rattle"
+      optimized "$stem" "library/$it/src/lib.rt" --crate-name "$it" --library-crates "$library" \
+        --target aarch64-macos ${below[@]+"${below[@]}"}
+      cd "$here"
+      touch "$stem.done"
+    fi
+    exports+=("$stem.rtg") object=$stem.rto
+  fi
+  add "$at$it.interface" "$at$it.codegen-interface" "$object"
+done
+
+compile() { # compile NAME ROOT [OPTION]...
+  local name=$1 root=${2#"$here/"} stem=$work/$1
+  shift 2
+  local front=(--crate-name "$name" --library-crates "$library" --target aarch64-macos "${below[@]}" "$@")
+  last=("${front[@]}")
+  # Not again if neither the crate, what is below it, nor the compiler has changed.
+  local key
+  key=$({ printf '%s\n' "${front[@]}" "$root" "$opt"; stat -f '%m %z' "$home/bin/rattle"
+    find "$(dirname "$root")" -type f \( -name '*.rt' -o -name '*.rs' -o -path '*/web/*' \) -print0 | sort -z | xargs -0 shasum
+    for it in "${below[@]}" ${exports[@]+"${exports[@]}"}; do case $it in ("$work"/*) shasum "$it" ;; esac; done; } | shasum)
+  if [ -f "$stem.rto" ] && [ "$(cat "$stem.key" 2> /dev/null)" = "$key" ]; then
+    add "$stem.rti" "$stem.rtc" "$stem.rto"
+    [ -z "$opt" ] || exports+=("$stem.rtg")
+    return
+  fi
+  rm -f "$stem.key"
+  # The two don't need each other.
+  rattle interface "${front[@]}" --output "$stem.rti" --codegen-output "$stem.rtc" "$root" &
+  local first=$!
+  if [ -n "$opt" ]; then
+    optimized "$stem" "$root" "${front[@]}"
+  else
+    rattle object "${front[@]}" --baseline --output "$stem.rto" "$root"
+  fi
+  wait $first
+  [ -z "$opt" ] || exports+=("$stem.rtg")
+  echo "$key" > "$stem.key"
+  add "$stem.rti" "$stem.rtc" "$stem.rto"
+}
+version() { sed -n 's/^version = "\(.*\)"/\1/p' "$1" | sed -n 1p; }
+# With the commit, so that an app can tell another daemon from its own.
+v=$(version "$tarae/Cargo.toml")+$(git -C "$tarae" rev-parse --short HEAD 2> /dev/null || echo unknown)
+compile yeoul "$yeoul/src/lib.rs"
+compile tarae_ring "$tarae/crates/tarae-ring/src/lib.rs"
+compile tarae_vt "$tarae/crates/tarae-vt/src/lib.rs" --env "tarae_vt/CARGO_PKG_VERSION=$v"
+compile tarae "$tarae/crates/tarae/src/lib.rs" --feature tarae/rattle --env "tarae/CARGO_PKG_VERSION=$v"
+compile battle "$here/src/lib.rt" ${tests[@]+"${tests[@]}"}
+[ -z "${TEST:-}" ] || rattle test-list --tests "${last[@]}" --output "$work/tests.txt" src/lib.rt
+# As in what bundle.sh writes into Info.plist, for `battle --version`.
+commit=$(git rev-parse --short=12 HEAD 2> /dev/null || echo unknown)
+[ -z "$(git status --porcelain 2> /dev/null)" ] || commit=$commit+
+compile battle_main "$main" --env "battle_main/BATTLE_VERSION=$(cat VERSION) ($commit)"
+
+runtime=$home/port/rattle/compiler/backend/runtime/darwin
+for it in shim threads; do
+  [ "$work/$it.o" -nt "$runtime/$it.c" ] || clang -arch arm64 -O2 -c "$runtime/$it.c" -o "$work/$it.o"
+done
+rattle link --unproved --target aarch64-macos --library-crates "$library" --crate-name battle_main \
+  --output "$work/linked.o" "${objects[@]}"
+# The frameworks are loaded at their first use, and AppKit when `mac::objc::class` first looks for one of its classes. The
+# daemon, the keepers and the command line are this same file and use none, which saves each of them memory and time.
+delayed=()
+for it in AppKit CoreText CoreGraphics ImageIO CoreFoundation; do delayed+=("-Wl,-delay_framework,$it"); done
+# The linker says that it ignores this for CoreGraphics, and then does it.
+cc -arch arm64 "$work/linked.o" "$work/shim.o" "$work/threads.o" "${delayed[@]}" -o "$out" \
+  2> >(grep -v "delay-init link with .*/CoreGraphics' will be ignored" >&2)

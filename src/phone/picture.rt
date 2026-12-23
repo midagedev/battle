@@ -1,0 +1,509 @@
+//! `POST /api/picture`: a picture that a session speaks of by its name, for the phone to show. An agent draws none itself; it says
+//! `out/shot.png`, and somebody away from the Mac would never see it.
+//!
+//! What the phone sends is the line that was pressed and where, and which part of it is the name is found as a click on the Mac
+//! finds it. A device that gets here can run commands as the person, so this hides nothing from it. But it is made to give away
+//! nothing but pictures, whatever a program prints: what a file is, its first bytes say and then the system's own reader, and
+//! whatever isn't a picture gets the same answer as what isn't there.
+//!
+//! `POST /api/thumbs` says for the names in view which of them are pictures, and `small` gets one of those as large as a thumb. Nobody
+//! has pressed anything then, so both only look where [`Bounds`] lets them.
+
+use crate::daemon;
+use crate::link;
+use crate::mac::objc::*;
+use crate::phone::api::{self, Answer};
+use crate::phone::drawn::Kind;
+use crate::phone::unasked::Bounds;
+use std::fs::{File, Metadata};
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::lang::rust::native::sync::Mutex;
+use tarae::json::Value;
+use yeoul::Term;
+
+/// Its longer side, at most. A phone has 1,300 pixels across, so there is something left to look closer at.
+const LONGEST: isize = 2048;
+/// Pixels go as PNG, which keeps lines and letters sharp, unless that is more than this and a JPEG will do.
+const PIXELS_AS_PNG: usize = 1 << 20;
+/// Up to here it goes as it is, so that what moves goes on moving.
+const AS_IT_IS: usize = 4 << 20;
+const MOST_BYTES: u64 = 64 << 20;
+/// As in `image.rt`: decoding more takes a second and more than 160 MB.
+const MOST_PIXELS: isize = 40_000_000;
+const MOST_TEXT: usize = 4096;
+/// Of a small one: twice what a phone shows in six rows, for a wide one. A drawing that isn't solid has to be a PNG, and if that is
+/// more than so many bytes, half of it has to do.
+const SMALL: isize = 480;
+const SMALL_BYTES: usize = 96 << 10;
+/// Names at once.
+const MOST_NAMES: usize = 16;
+
+unsafe extern "C" {
+    fn CFDataCreate(allocator: Id, bytes: *const u8, length: isize) -> Id;
+    fn CFDataCreateMutable(allocator: Id, most: isize) -> Id;
+    fn CFDataGetBytePtr(data: Id) -> *const u8;
+    fn CFDataGetLength(data: Id) -> isize;
+    fn CFRelease(it: Id);
+    fn CGImageSourceCreateWithData(data: Id, options: Id) -> Id;
+    fn CGImageSourceGetType(source: Id) -> Id;
+    fn CGImageSourceCopyPropertiesAtIndex(source: Id, index: usize, options: Id) -> Id;
+    fn CGImageSourceCreateThumbnailAtIndex(source: Id, index: usize, options: Id) -> Id;
+    fn CGDataProviderCreateWithCFData(data: Id) -> Id;
+    fn CGColorSpaceCreateWithName(name: Id) -> Id;
+    fn CGImageCreate(width: usize, height: usize, bits: usize, bits_all: usize, row: usize, space: Id, info: u32, from: Id,
+        decode: *const f64, smooth: bool, intent: i32) -> Id;
+    fn CGImageGetWidth(image: Id) -> usize;
+    fn CGImageGetHeight(image: Id) -> usize;
+    fn CGImageGetAlphaInfo(image: Id) -> u32;
+    fn CGImageDestinationCreateWithData(data: Id, kind: Id, count: usize, options: Id) -> Id;
+    fn CGImageDestinationAddImage(to: Id, image: Id, options: Id);
+    fn CGImageDestinationFinalize(to: Id) -> bool;
+    fn CGBitmapContextCreate(data: Id, width: usize, height: usize, bits: usize, row: usize, space: Id, info: u32) -> Id;
+    fn CGBitmapContextGetData(context: Id) -> *const u8;
+    fn CGBitmapContextCreateImage(context: Id) -> Id;
+    fn CGContextDrawImage(context: Id, area: Rect, image: Id);
+}
+
+/// What a picture is sent as, and its bytes.
+#[derive(Drop)]
+pub struct Picture { pub kind: &'static str, pub bytes: Vec<u8> }
+
+/// One at a time, as each can take a lot of memory for a moment.
+static ONE: Mutex<()> = Mutex::new(());
+
+fn none() -> Answer { api::error(404, "no_picture", "there is no picture by that name") }
+
+/// `session`, and either `url`, a `file://` address, or `lines`: up to 8 of `{"before", "after"}`, the text on both sides of
+/// where it was pressed. The first one that names a picture counts. `small`: nobody has pressed it.
+pub fn find(asked: &Value) -> Result<Picture, Answer> {
+    let small = api::flag(asked, "small")?;
+    let id = api::asked_session(asked)?;
+    let mut client = api::connect()?;
+    api::about(&mut client, id)?;
+    drop(client);
+    if let Some(url) = asked.get("url") {
+        let path = url.as_str().and_then(of_url).ok_or_else(|| none())?;
+        return load(&path).ok_or_else(|| none());
+    }
+    let lines = asked.get("lines").and_then(|it| lines_of(it)).ok_or_else(|| api::bad("lines has from 1 to 8, and no line is like that"))?;
+    let cwd = daemon::folder(id).unwrap_or_default();
+    if small {
+        return unasked(&lines, &cwd, &Bounds::of(&cwd)).and_then(|(file, _)| whole(file, true)).ok_or_else(|| none());
+    }
+    for (before, after) in lines {
+        for name in names(before, after).into_iter().chain(with_spaces(before, after)) {
+            let Some(there) = link::existing(std::slice::from_ref(&name), &cwd) else { continue };
+            if let Some(it) = load(&there.name) { return Ok(it); }
+        }
+    }
+    Err(none())
+}
+
+/// `session` and `names`, each of them `lines` as above. Which of them are pictures that may come by themselves: a mark for each,
+/// which is another one once the file has changed, or `null`.
+pub fn marks(asked: &Value) -> Result<Answer, Answer> {
+    let id = api::asked_session(asked)?;
+    let names = asked.get("names").and_then(|it| it.as_array()).filter(|all| (1..=MOST_NAMES).contains(&all.len())).ok_or_else(|| api::bad("names has from 1 to 16"))?;
+    let mut client = api::connect()?;
+    api::about(&mut client, id)?;
+    drop(client);
+    let cwd = daemon::folder(id).unwrap_or_default();
+    let bounds = Bounds::of(&cwd);
+    let marks = names.iter().map(|it| lines_of(it).and_then(|lines| unasked(&lines, &cwd, &bounds)).map_or(Value::Null, |(_, mark)| mark.into())).collect();
+    Ok(api::good(Value::object([("pictures", Value::Array(marks))])))
+}
+
+fn lines_of(all: &Value) -> Option<Vec<(&str, &str)>> {
+    let all = all.as_array().filter(|all| (1..=8).contains(&all.len()))?;
+    all.iter().map(|line| {
+        let part = |key: &str| api::text(line, key).unwrap_or("");
+        let (before, after) = (part("before"), part("after"));
+        let good = before.len() + after.len() <= MOST_TEXT && !before.contains(char::is_control) && !after.contains(char::is_control);
+        if good { Some((before, after)) } else { None }
+    }).collect()
+}
+
+/// The first of what may be named there that begins as a picture does, and its mark.
+fn unasked(lines: &[(&str, &str)], cwd: &str, bounds: &Bounds) -> Option<(File, String)> {
+    for (before, after) in lines {
+        for name in names(before, after).into_iter().chain(with_spaces(before, after)) {
+            for path in link::paths(&name.name, cwd) {
+                let Some(file) = bounds.open(&path) else { continue };
+                let Some(about) = begun(&file) else { continue };
+                let what = format!("{} {} {} {} {}", about.dev(), about.ino(), about.len(), about.mtime(), about.mtime_nsec());
+                return Some((file, api::tag(what.as_bytes()).trim_matches('"').to_owned()));
+            }
+        }
+    }
+    None
+}
+
+/// What may be a name there, by the rule of the Mac's terminal, which is about cells. So the line goes into one that is wide enough.
+fn names(before: &str, after: &str) -> Vec<link::Name> {
+    // No character takes more cells than bytes.
+    let mut term = Term::new(before.len() + after.len() + 2, 1, 0);
+    drop(term.feed(before.as_bytes()));
+    let col = term.cursor().col;
+    drop(term.feed(after.as_bytes()));
+    link::names(&term, 0, col)
+}
+
+/// A name with spaces that nobody put into quotes, as the Mac calls its own screenshots: from each word before it to where the
+/// name ends, the nearest first. That is asked of the disk only for pictures, so a few wrong ones do no harm.
+fn with_spaces(before: &str, after: &str) -> Vec<link::Name> {
+    const WORDS: usize = 12;
+    let text = format!("{before}{after}");
+    let lower = text.to_ascii_lowercase();
+    // The press can be on the ending itself.
+    let from = (before.len().saturating_sub(5)..=before.len()).find(|at| text.is_char_boundary(*at)).unwrap_or(0);
+    let ends = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic"].iter().filter_map(|end| lower[from..].find(*end).map(|at| from + at + end.len()));
+    let Some(end) = ends.filter(|end| *end >= before.len()).min() else { return Vec::new() };
+    let starts = text[..end].char_indices().rev().filter(|(at, c)| *c == ' ' && *at < before.len()).map(|(at, _)| at + 1);
+    starts.chain([0]).take(WORDS).map(|start| text[start..end].trim_start_matches(['"', '\'', '`', '(', '@']))
+        .filter(|name| name.contains(' ') && !name.starts_with(' '))
+        .map(|name| link::Name { name: name.to_owned(), line: None, column: None, cells: Vec::new() }).collect()
+}
+
+/// The path in a `file://` address of this Mac.
+fn of_url(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("file") || url.len() > MOST_TEXT { return None; }
+    let (host, path) = rest.split_at(rest.find('/')?);
+    if !(host.is_empty() || host.eq_ignore_ascii_case("localhost") || is_this_mac(host)) { return None; }
+    let path = path.split(['?', '#']).next()?;
+    let mut out = Vec::new();
+    let mut bytes = path.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte != b'%' { out.push(byte); continue; }
+        let mut digit = || bytes.next().and_then(|byte| char::from(byte).to_digit(16));
+        let (high, low) = (digit()?, digit()?);
+        out.push((high * 16 + low) as u8);
+    }
+    String::from_utf8(out).ok().filter(|path| !path.contains(char::is_control))
+}
+
+fn is_this_mac(host: &str) -> bool {
+    unsafe extern "C" { fn gethostname(name: *mut u8, size: usize) -> i32; }
+    let mut name = [0u8; 256];
+    // SAFETY: the size is that of the buffer, less the NUL that stays at its end.
+    if unsafe { gethostname(name.as_mut_ptr(), name.len() - 1) } != 0 { return false; }
+    let end = name.iter().position(|byte| *byte == 0).unwrap_or(0);
+    end > 0 && host.as_bytes().eq_ignore_ascii_case(&name[..end])
+}
+
+/// The picture in a file, or nothing for everything else.
+fn load(path: &str) -> Option<Picture> {
+    if !path.starts_with('/') { return None; }
+    const O_NONBLOCK: i32 = 0x4;
+    const O_NOFOLLOW: i32 = 0x100;
+    // Where the links lead. What is looked at from here on is the open file, so nothing can take its place; and a pipe with
+    // nobody at its other end doesn't hold this up.
+    let real = std::fs::canonicalize(path).ok()?;
+    whole(std::fs::OpenOptions::new().read(true).custom_flags(O_NOFOLLOW | O_NONBLOCK).open(&real).ok()?, false)
+}
+
+/// What a file is, if it begins as a picture does.
+fn begun(file: &File) -> Option<Metadata> {
+    use std::os::unix::fs::FileExt;
+    let about = file.metadata().ok()?;
+    if !about.is_file() || about.len() > MOST_BYTES { return None; }
+    let mut start = [0u8; 32];
+    let some = file.read_at(&mut start, 0).ok()?;
+    kind_of(&start[..some])?;
+    Some(about)
+}
+
+fn whole(file: File, small: bool) -> Option<Picture> {
+    begun(&file)?;
+    let _one = ONE.lock();
+    let mut bytes = Vec::new();
+    file.take(MOST_BYTES).read_to_end(&mut bytes).ok()?;
+    // SAFETY: the pool of this thread, and what is made in between stays in between.
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let it = fit(bytes, true, small);
+        objc_autoreleasePoolPop(pool);
+        it
+    }
+}
+
+/// One that a program drew, within the same bounds. Its place in the terminal has the sides that the file says, so it isn't turned
+/// as the camera was held, and neither does the Mac's terminal turn it.
+pub fn of(kind: Kind, width: u32, height: u32, bytes: Vec<u8>) -> Option<Picture> {
+    let _one = ONE.lock();
+    // SAFETY: as in `load`.
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let it = match kind {
+            Kind::File => fit(bytes, false, false),
+            Kind::Rgb => pixels(&bytes, width as usize, height as usize, 3),
+            Kind::Rgba => pixels(&bytes, width as usize, height as usize, 4),
+        };
+        objc_autoreleasePoolPop(pool);
+        it
+    }
+}
+
+/// # Safety
+/// There is a pool around it.
+unsafe fn pixels(bytes: &[u8], width: usize, height: usize, channels: usize) -> Option<Picture> {
+    if width == 0 || height == 0 || width.checked_mul(height)? > MOST_PIXELS as usize || bytes.len() != width * height * channels { return None; }
+    let is_solid = channels == 3 || bytes.chunks(4).all(|pixel| pixel[3] == 255);
+    // SAFETY: there are as many bytes as the sizes say, and the image has its own copy. No alpha is 0, one at the end that wasn't
+    // multiplied is 3, and one to pass over is 5. What is created here is released here.
+    unsafe {
+        let data = CFDataCreate(NIL, bytes.as_ptr(), bytes.len() as isize);
+        if data.is_null() { return None; }
+        let from = CGDataProviderCreateWithCFData(data);
+        CFRelease(data);
+        let space = CGColorSpaceCreateWithName(string("kCGColorSpaceSRGB"));
+        let info = match (channels, is_solid) { (3, _) => 0, (_, true) => 5, _ => 3 };
+        let image = CGImageCreate(width, height, 8, 8 * channels, width * channels, space, info, from, NIL as *const f64, true, 0);
+        CFRelease(space);
+        CFRelease(from);
+        if image.is_null() { return None; }
+        let mut it = written(image, false);
+        if is_solid && it.as_ref().is_some_and(|it| it.bytes.len() > PIXELS_AS_PNG) { it = written(image, true); }
+        CFRelease(image);
+        it
+    }
+}
+
+/// What the first bytes say: the kind for the browser, which is empty for one that it doesn't show, and the system's names for it.
+fn kind_of(start: &[u8]) -> Option<(&'static str, &'static [&'static str])> {
+    if start.starts_with(b"\x89PNG\r\n\x1a\n") { return Some(("image/png", &["public.png"])); }
+    if start.starts_with(b"\xff\xd8\xff") { return Some(("image/jpeg", &["public.jpeg"])); }
+    if start.starts_with(b"GIF87a") || start.starts_with(b"GIF89a") { return Some(("image/gif", &["com.compuserve.gif"])); }
+    if start.starts_with(b"RIFF") && start.get(8..12) == Some(&b"WEBP"[..]) { return Some(("image/webp", &["org.webmproject.webp"])); }
+    if start.get(4..8) == Some(&b"ftyp"[..]) && start.get(8..12).is_some_and(|it| matches!(it, b"heic" | b"heix" | b"mif1" | b"hevc" | b"msf1")) {
+        return Some(("", &["public.heic", "public.heif", "public.heics", "public.heifs"]));
+    }
+    None
+}
+
+/// The picture as it is, or smaller, once the system has said that it is one. `turned` as the camera was held, or as its bytes are.
+/// `small`: as large as a thumb, and nothing in it moves.
+///
+/// # Safety
+/// There is a pool around it.
+unsafe fn fit(bytes: Vec<u8>, turned: bool, small: bool) -> Option<Picture> {
+    let (kind, names) = kind_of(&bytes)?;
+    // SAFETY: what is created here is released here, and the bytes that come out are copied before that. The names are the values
+    // of ImageIO's constants.
+    unsafe {
+        let data = CFDataCreate(NIL, bytes.as_ptr(), bytes.len() as isize);
+        if data.is_null() { return None; }
+        let source = CGImageSourceCreateWithData(data, NIL);
+        CFRelease(data);
+        if source.is_null() { return None; }
+        let is_good = names.contains(&text_of(CGImageSourceGetType(source)).as_str());
+        let about = if is_good { CGImageSourceCopyPropertiesAtIndex(source, 0, NIL) } else { NIL };
+        if about.is_null() { CFRelease(source); return None; }
+        let side = |name: &str| {
+            let number = send_id(about, sel("objectForKey:\0"), string(name));
+            if number.is_null() { 0 } else { get_int(number, sel("integerValue\0")) }
+        };
+        let (width, height) = (side("PixelWidth"), side("PixelHeight"));
+        // A browser would turn it.
+        let stays = turned || side("Orientation") <= 1;
+        CFRelease(about);
+        let can = width > 0 && height > 0 && width.checked_mul(height).is_some_and(|all| all <= MOST_PIXELS);
+        if can && stays && !small && !kind.is_empty() && width.max(height) <= LONGEST && bytes.len() <= AS_IT_IS {
+            CFRelease(source);
+            return Some(Picture { kind, bytes });
+        }
+        drop(bytes);
+        let it = if !can { None } else if small { little(source) } else { smaller(source, turned) };
+        CFRelease(source);
+        it
+    }
+}
+
+/// # Safety
+/// `source` is a CGImageSource, and there is a pool.
+unsafe fn smaller(source: Id, turned: bool) -> Option<Picture> {
+    // SAFETY: as the caller says, and as in `fit`.
+    unsafe {
+        let image = sized(source, turned, LONGEST);
+        if image.is_null() { return None; }
+        // None, and two that say that the fourth byte means nothing.
+        let is_solid = matches!(CGImageGetAlphaInfo(image), 0 | 5 | 6);
+        let it = written(image, is_solid);
+        CFRelease(image);
+        it
+    }
+}
+
+/// # Safety
+/// As for `smaller`.
+unsafe fn little(source: Id) -> Option<Picture> {
+    // SAFETY: as in `fit`. The context is of 8 bits for each of 4 channels, the last of them alpha, and has the memory of its rows
+    // for as long as it is there.
+    unsafe {
+        let mut last = None;
+        for longest in [SMALL, SMALL / 2] {
+            let image = sized(source, true, longest);
+            if image.is_null() { return None; }
+            let (width, height) = (CGImageGetWidth(image), CGImageGetHeight(image));
+            let space = CGColorSpaceCreateWithName(string("kCGColorSpaceSRGB"));
+            let context = CGBitmapContextCreate(NIL, width, height, 8, width * 4, space, 1);
+            CFRelease(space);
+            if context.is_null() { CFRelease(image); return None; }
+            CGContextDrawImage(context, Rect { origin: Point { x: 0.0, y: 0.0 }, size: Size { w: width as f64, h: height as f64 } }, image);
+            CFRelease(image);
+            // Programs that take pictures of a screen say that they have alpha, and then every pixel is solid.
+            let is_solid = std::slice::from_raw_parts(CGBitmapContextGetData(context), width * height * 4).chunks(4).all(|pixel| pixel[3] == 255);
+            let image = CGBitmapContextCreateImage(context);
+            CFRelease(context);
+            if image.is_null() { return None; }
+            last = written(image, is_solid);
+            CFRelease(image);
+            if last.as_ref().is_none_or(|it| it.bytes.len() <= SMALL_BYTES) { break; }
+        }
+        last
+    }
+}
+
+/// The picture with this longer side, or as it is if that is shorter. The caller releases it.
+///
+/// # Safety
+/// As for `smaller`.
+unsafe fn sized(source: Id, turned: bool, longest: isize) -> Id {
+    // SAFETY: as in `fit`.
+    unsafe {
+        let dictionary = || send(class("NSMutableDictionary\0"), sel("dictionary\0"));
+        let set = |it: Id, name: &str, value: Id| { send_ids(it, sel("setObject:forKey:\0"), value, string(name)); };
+        let number = |value: isize| send_int(class("NSNumber\0"), sel("numberWithInteger:\0"), value);
+        let options = dictionary();
+        set(options, "kCGImageSourceCreateThumbnailFromImageAlways", number(1));
+        set(options, "kCGImageSourceThumbnailMaxPixelSize", number(longest));
+        set(options, "kCGImageSourceCreateThumbnailWithTransform", number(isize::from(turned)));
+        CGImageSourceCreateThumbnailAtIndex(source, 0, options)
+    }
+}
+
+/// The file of a picture, with its longer side as long as may be at most.
+///
+/// # Safety
+/// `image` is a CGImage, and there is a pool.
+unsafe fn written(image: Id, as_jpeg: bool) -> Option<Picture> {
+    // SAFETY: as the caller says, and as in `fit`.
+    unsafe {
+        let (kind, name) = if as_jpeg { ("image/jpeg", "public.jpeg") } else { ("image/png", "public.png") };
+        let out = CFDataCreateMutable(NIL, 0);
+        let to = CGImageDestinationCreateWithData(out, string(name), 1, NIL);
+        let mut bytes = Vec::new();
+        if !to.is_null() {
+            let how = send(class("NSMutableDictionary\0"), sel("dictionary\0"));
+            let set = |name: &str, value: Id| { send_ids(how, sel("setObject:forKey:\0"), value, string(name)); };
+            set("kCGImageDestinationLossyCompressionQuality", send_real(class("NSNumber\0"), sel("numberWithDouble:\0"), 0.86));
+            // It would make a small one larger.
+            if CGImageGetWidth(image).max(CGImageGetHeight(image)) > LONGEST as usize {
+                set("kCGImageDestinationImageMaxPixelSize", send_int(class("NSNumber\0"), sel("numberWithInteger:\0"), LONGEST));
+            }
+            CGImageDestinationAddImage(to, image, how);
+            if CGImageDestinationFinalize(to) {
+                bytes.extend_from_slice(std::slice::from_raw_parts(CFDataGetBytePtr(out), CFDataGetLength(out) as usize));
+            }
+            CFRelease(to);
+        }
+        CFRelease(out);
+        if bytes.is_empty() { None } else { Some(Picture { kind, bytes }) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_name_that_was_pressed() {
+        let first = |before: &str, after: &str| names(before, after).first().map(|it| it.name.clone()).unwrap_or_default();
+        assert_eq!(first("그림은 out/화", "면.png에 있습니다"), "out/화면.png에");
+        assert!(names("그림은 out/화", "면.png에 있습니다").iter().any(|it| it.name == "out/화면.png"));
+        assert_eq!(first("Wrote ~/a", "/b.png."), "~/a/b.png.");
+        assert_eq!(first("in \"my sho", "ts/one two.png\" now"), "my shots/one two.png");
+        let all = |before: &str, after: &str| with_spaces(before, after).iter().map(|it| it.name.clone()).collect::<Vec<_>>();
+        assert_eq!(all("Saved /a/Screen Shot 3.1", "2.png now"), ["Shot 3.12.png", "/a/Screen Shot 3.12.png", "Saved /a/Screen Shot 3.12.png"]);
+        assert_eq!(all("새 그림.p", "ng을"), ["새 그림.png"]);
+        assert!(all("one ", "two").is_empty() && all("a.png b", "c").is_empty());
+        assert!(names("", "").is_empty() && names("one ", "two").is_empty());
+    }
+
+    #[test]
+    fn addresses_of_files() {
+        assert_eq!(of_url("file:///tmp/a%20b.png").as_deref(), Some("/tmp/a b.png"));
+        assert_eq!(of_url("file://localhost/a.png?x#y").as_deref(), Some("/a.png"));
+        for no in ["file://elsewhere.example/a.png", "http://localhost/a.png", "file:///a%0a.png", "file:///a%", "file:///%ff"] { assert_eq!(of_url(no), None, "{no}"); }
+    }
+
+    #[test]
+    fn pixels_become_a_file() {
+        let sides = |it: &Picture| { let at = |n: usize| u32::from_be_bytes([it.bytes[n], it.bytes[n + 1], it.bytes[n + 2], it.bytes[n + 3]]); (at(16), at(20)) };
+        let small = of(Kind::Rgba, 30, 20, vec![128; 30 * 20 * 4]).unwrap();
+        assert_eq!((small.kind, sides(&small)), ("image/png", (30, 20)));
+        let long = of(Kind::Rgb, 4096, 10, vec![9; 4096 * 10 * 3]).unwrap();
+        assert_eq!((long.kind, sides(&long)), ("image/png", (2048, 5)));
+        // Noise, which a PNG file has no way to make small.
+        let mut last = 1u32;
+        let noise: Vec<u8> = (0..900 * 900 * 4).map(|n| { last = last.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); if n % 4 == 3 { 255 } else { (last >> 24) as u8 } }).collect();
+        let large = of(Kind::Rgba, 900, 900, noise.clone()).unwrap();
+        assert_eq!(large.kind, "image/jpeg");
+        let mut clear = noise;
+        clear[3] = 0;
+        assert_eq!(of(Kind::Rgba, 900, 900, clear).unwrap().kind, "image/png");
+        assert!(of(Kind::Rgb, 2, 2, vec![0; 11]).is_none() && of(Kind::Rgb, 0, 0, Vec::new()).is_none() && of(Kind::File, 3, 3, b"secret".to_vec()).is_none());
+        assert_eq!(of(Kind::File, 1, 1, crate::phone::icon::ICON.to_vec()).unwrap().bytes, crate::phone::icon::ICON);
+    }
+
+    #[test]
+    fn small_ones() {
+        let dir = std::env::temp_dir().join(format!("battle-small-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+        let small = |name: &str| whole(File::open(at(name)).unwrap(), true);
+        // A page of 900 by 600 that says it has alpha, solid and not.
+        let mut page: Vec<u8> = (0..900 * 600 * 4usize).map(|n| if n % 4 == 3 { 255 } else { (n / 4 % 900 / 5) as u8 }).collect();
+        std::fs::write(at("solid.png"), of(Kind::Rgba, 900, 600, page.clone()).unwrap().bytes).unwrap();
+        page[3] = 0;
+        std::fs::write(at("clear.png"), of(Kind::Rgba, 900, 600, page).unwrap().bytes).unwrap();
+        let (solid, clear) = (small("solid.png").unwrap(), small("clear.png").unwrap());
+        assert!(solid.kind == "image/jpeg" && solid.bytes.len() < 60_000, "{} {}", solid.kind, solid.bytes.len());
+        assert_eq!((clear.kind, u32::from_be_bytes([clear.bytes[16], clear.bytes[17], clear.bytes[18], clear.bytes[19]])), ("image/png", 480));
+        std::fs::write(at("words.png"), "secret").unwrap();
+        assert!(small("words.png").is_none());
+
+        // The mark is that of the file as it is, and what is no picture has none.
+        let folder = dir.to_str().unwrap();
+        let mark = |after: &str| unasked(&[("Wrote ", after)], folder, &Bounds::of(folder)).map(|(_, mark)| mark);
+        let first = mark("solid.png에 있습니다").unwrap();
+        assert!(mark("solid.png") == Some(first.clone()) && mark("clear.png").is_some_and(|it| it != first));
+        assert!(mark("words.png").is_none() && mark("nothing.png").is_none() && mark("/etc/hosts").is_none());
+        std::fs::write(at("solid.png"), clear.bytes).unwrap();
+        assert!(mark("solid.png").is_some_and(|it| it != first));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_pictures_are_given_away() {
+        let dir = std::env::temp_dir().join(format!("battle-picture-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+        std::fs::write(at("icon.png"), crate::phone::icon::ICON).unwrap();
+        let good = load(&at("icon.png")).unwrap();
+        assert_eq!((good.kind, good.bytes.as_slice()), ("image/png", &crate::phone::icon::ICON[..]));
+        // By another name it is one too, and by the name of one a text is none.
+        std::fs::write(at("words"), crate::phone::icon::ICON).unwrap();
+        assert!(load(&at("words")).is_some());
+        for (name, bytes) in [("text.png", &b"secret"[..]), ("head.png", b"\x89PNG\r\n\x1a\nsecret"), ("a.svg", b"<svg xmlns='http://www.w3.org/2000/svg'/>"), ("a.jpg", b"\xff\xd8\xff secret"), ("empty.png", b"")] {
+            std::fs::write(at(name), bytes).unwrap();
+            assert!(load(&at(name)).is_none(), "{name}");
+        }
+        std::os::unix::fs::symlink(at("text.png"), at("link.png")).unwrap();
+        std::os::unix::fs::symlink(at("icon.png"), at("good.png")).unwrap();
+        assert!(load(&at("link.png")).is_none() && load(&at("good.png")).is_some());
+        assert!(load(&at("nothing.png")).is_none() && load(dir.to_str().unwrap()).is_none() && load("/dev/zero").is_none() && load("icon.png").is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

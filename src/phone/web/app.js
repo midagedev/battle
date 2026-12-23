@@ -1,0 +1,2298 @@
+"use strict";
+// The sessions of battle on a phone, and wherever else there is a browser: one Mac has them all, and this is a window to it. What
+// the server says is only ever put on the page as text.
+
+const $ = id => document.getElementById(id);
+
+function make(tag, name, text) {
+  const it = document.createElement(tag);
+  if (name) it.className = name;
+  if (text !== undefined) it.textContent = text;
+  return it;
+}
+
+// ---- Words: English, and Korean on a phone that is set to it. Both stand side by side where they are used.
+
+const isKorean = /^ko(-|$)/i.test(navigator.language || "");
+const t = (english, korean) => isKorean ? korean : english;
+document.documentElement.lang = isKorean ? "ko" : "en";
+if (isKorean) {
+  for (const it of document.querySelectorAll("[data-ko]")) it.textContent = it.dataset.ko;
+  for (const it of document.querySelectorAll("[data-ko-label]")) it.setAttribute("aria-label", it.dataset.koLabel);
+  for (const it of document.querySelectorAll("[data-ko-hint]")) it.placeholder = it.dataset.koHint;
+}
+
+function say(it, text, bad) {
+  it.textContent = text || "";
+  it.hidden = !text;
+  it.classList.toggle("bad", !!bad);
+}
+
+/// Which Mac this is: the first part of its name at Tailscale, which no other one there has.
+const MAC = location.hostname.split(".")[0];
+/// Room for the list beside the session, as in app.css.
+const both = matchMedia("(min-width: 700px)");
+/// A mouse, and so most likely a keyboard. A tablet with a keyboard says nothing of it.
+const hasMouse = matchMedia("(hover: hover) and (pointer: fine)");
+/// On a phone the field for the next request is folded away until one writes. Elsewhere there is room for it below the keys.
+const roomy = matchMedia("(min-width: 700px) and (min-height: 481px)");
+const folds = () => !roomy.matches && !hasMouse.matches;
+const fold = () => document.body.classList.toggle("folds", folds());
+fold();
+for (const it of [roomy, hasMouse]) it.addEventListener("change", () => { fold(); drawFoot(); });
+
+// ---- What stays on the phone: the token, drafts, and what was sent without word of what became of it.
+
+const memory = new Map();
+const store = {
+  get(key) {
+    try { return localStorage.getItem("battle." + key); } catch { return memory.get(key) ?? null; }
+  },
+  set(key, value) {
+    memory.set(key, value);
+    try { localStorage.setItem("battle." + key, value); } catch { /* full, or not allowed: this visit only */ }
+  },
+  drop(key) {
+    memory.delete(key);
+    try { localStorage.removeItem("battle." + key); } catch { /* the same */ }
+  },
+  /// For a device that is somebody else's.
+  clear() {
+    memory.clear();
+    try { for (const key of Object.keys(localStorage)) if (key.startsWith("battle.")) localStorage.removeItem(key); } catch { /* the same */ }
+  },
+};
+
+// ---- The server
+
+/// `status` 0: no answer came, and nobody knows whether the request arrived.
+class Failure extends Error {
+  constructor(status, body) { super(body.message || "status " + status); this.status = status; this.body = body; }
+}
+
+/// The name of one press of a button. The server does what comes under one name only once.
+const newName = () => [...crypto.getRandomValues(new Uint8Array(16))].map(n => n.toString(16).padStart(2, "0")).join("");
+/// Nobody knows whether it was done: no answer came, or the Mac itself can't tell.
+const unsure = error => error.status === 0 || error.body.error === "unknown";
+
+/// One request, never repeated from here. A 401 means that this phone isn't known any more.
+async function ask(method, path, body, wait = 10000) {
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(), wait);
+  const token = store.get("token");
+  const headers = {};
+  if (token) headers.Authorization = "Bearer " + token;
+  if (body) headers["Content-Type"] = "application/json";
+  try {
+    const answer = await fetch(path, {
+      method, headers, signal: stop.signal, cache: "no-store", credentials: "omit", redirect: "error",
+      body: body && JSON.stringify(body),
+    });
+    const said = await answer.json().catch(error => {
+      if (answer.ok) throw error;
+      return {};
+    });
+    if (answer.ok) return { status: answer.status, body: said };
+    if (answer.status === 401 && path !== "/api/pair") forgotten(token);
+    throw new Failure(answer.status, said);
+  } catch (error) {
+    if (error instanceof Failure) throw error;
+    throw new Failure(0, {});
+  } finally { clearTimeout(timer); }
+}
+
+/// Why the Mac didn't do it, by its word for that.
+const WHY = {
+  no_daemon: ["No sessions run on the Mac right now.", "지금 Mac에서 도는 세션이 없습니다."],
+  no_such_session: ["That session is gone.", "그 세션이 없습니다."],
+  session_ended: ["The program has ended.", "프로그램이 이미 끝났습니다."],
+  blocked: ["It is waiting for an answer. Answer that first.", "질문에 답을 기다리고 있습니다. 먼저 답해 주세요."],
+  not_ready: ["The program doesn't take text yet.", "프로그램이 아직 글을 받을 준비가 되지 않았습니다."],
+  not_seen: ["It didn't show up on the screen, so Enter wasn't pressed.", "화면에 보이지 않아 Enter를 누르지 않았습니다."],
+  not_paired: ["Check the code, and allow it on the Mac.", "코드를 확인하고 Mac에서 허락해 주세요."],
+  refused: ["The Mac doesn't let this device in.", "Mac이 이 기기를 받지 않습니다."],
+};
+function why(error) {
+  const known = WHY[error.body.error];
+  if (known) return t(...known);
+  // This one has the reason in it, as the Mac gives it.
+  if (["not_started", "not_closed"].includes(error.body.error) && error.body.message) return error.body.message;
+  return t(`The Mac answered ${error.status}.`, `Mac의 답: ${error.status}`);
+}
+
+// ---- What a session is, in words
+
+const over = s => s.exited || s.state === "exited" || s.state === "lost";
+const waits = s => s.need === "answer";
+const news = s => s.need === "look";
+/// Only the lead's row has this.
+const leads = s => typeof s.lead === "string";
+const nameOf = s => leads(s) ? t("Lead", "리드") : s.label || s.program || t("No name", "이름 없음");
+const failed = s => news(s) && (s.state === "error" || s.state === "lost");
+
+/// Coarse: nobody has to count seconds.
+function age(at) {
+  if (!at) return "";
+  const m = Math.floor((Date.now() - at) / 60000), h = Math.floor(m / 60);
+  if (m < 1) return t("now", "방금");
+  if (h < 1) return t(`${m}m`, `${m}분`);
+  if (h < 24) return t(`${h}h`, `${h}시간`);
+  return h < 48 ? t("yesterday", "어제") : t(`${Math.floor(h / 24)}d`, `${Math.floor(h / 24)}일`);
+}
+
+/// What it says at the right of its name.
+function howOf(s) {
+  const kinds = { permission: ["Permission", "허락"], question: ["Question", "질문"], auth: ["Login", "로그인"] };
+  let word = "";
+  if (waits(s)) word = been(s) ? t("Seen", "봄") : t(...kinds[s.blocked_kind] || ["Waiting", "기다림"]);
+  else if (s.state === "lost") word = t("Lost", "잃음");
+  else if (over(s)) word = t("Ended", "종료");
+  else if (news(s)) word = s.state === "error" ? t("Failed", "실패") : s.state === "quiet" ? t("No output", "출력 없음") : t("Done", "끝");
+  return [word, age(s.since)].filter(Boolean).join(" ");
+}
+
+/// The Mac's own login has this name in its files, whatever its language.
+const accountOf = name => name === "기본" ? t("Default", "기본") : name;
+const one = text => text.replace(/\s+/g, " ").trim();
+/// What the lead gave to others, counted by how those are now.
+function givenOf(s) {
+  const all = (s.given || []).map(id => sessions.find(it => it.id === id)).filter(Boolean);
+  if (!all.length) return t("No work given", "맡긴 일 없음");
+  const n = f => all.filter(f).length, done = n(s => s.state === "done"), waiting = n(s => s.state === "blocked"), bad = n(s => s.state === "error");
+  return [t(`${all.length} given`, `맡긴 일 ${all.length}`), done && t(`${done} done`, `끝남 ${done}`), waiting && t(`${waiting} waiting`, `기다림 ${waiting}`),
+    bad && t(`${bad} failed`, `실패 ${bad}`)].filter(Boolean).join(" · ");
+}
+/// The second line: what it asks, or how its last words begin, or else where it works.
+function underOf(s) {
+  if (waits(s) && s.message) return one(s.message);
+  if (news(s) && s.said) return one(s.said.replace(/\*\*|`/g, ""));
+  if (leads(s)) return givenOf(s);
+  return [s.branch || s.folder, s.account && accountOf(s.account), s.program !== "claude" && s.program].filter(Boolean).join(" · ");
+}
+
+const clock = at => new Date(at).toLocaleTimeString(t("en-US", "ko-KR"), { hour: "numeric", minute: "2-digit" });
+
+// ---- Which one calls. The person has been to a question once they had it on screen; it waits on, and never calls again.
+
+let seen = {};
+try { seen = JSON.parse(store.get("been")) || {}; } catch { /* none yet */ }
+const askOf = s => `${s.since} ${s.message || ""}`;
+const been = s => seen[s.id] === askOf(s);
+function visit(s) {
+  if (!waits(s) || been(s)) return;
+  seen[s.id] = askOf(s);
+  for (const id of Object.keys(seen)) if (!sessions.some(it => it.id === id && waits(it))) delete seen[id];
+  store.set("been", JSON.stringify(seen));
+}
+/// The Mac has them in the order in which they began to wait. The lead has a place of its own and so comes after.
+const inTurn = () => sessions ? [...sessions.filter(s => !leads(s)), ...sessions.filter(leads)] : [];
+/// The one yellow: the oldest question that the person hasn't been to.
+const calling = () => inTurn().find(s => waits(s) && !been(s));
+/// Where to go from here: to what calls, to what has ended, and last to what was left for later.
+function following() {
+  const others = inTurn().filter(s => !open || s.id !== open.id);
+  return others.find(s => waits(s) && !been(s)) || others.find(news) || others.find(waits);
+}
+
+// ---- Being connected
+
+const link = { live: false, seen: 0, bytes: 0, round: 0, stop: null, timer: 0, wait: 1000, why: "" };
+let sessions = null;
+
+function heard() {
+  link.seen = Date.now();
+  if (!link.live || link.why) { link.live = true; link.why = ""; drawLink(); }
+}
+/// `why` is the Mac's word for it when something did answer, and said that it can't.
+function lost(why) { link.live = false; link.why = why || ""; drawLink(); }
+
+/// What is on the page may be old. It says so where it always says how things are, so nothing moves.
+function drawLink() {
+  document.body.classList.toggle("away", !link.live && link.seen > 0);
+  drawHead();
+  drawAbout();
+}
+function wayOff() {
+  if (link.why && WHY[link.why]) return t(...WHY[link.why]);
+  return link.seen ? t(`Not connected. As it was at ${clock(link.seen)}`, `연결 끊김. ${clock(link.seen)}에 본 모습`)
+    : link.wait > 1000 ? t("Can't be reached. Is it awake, and Tailscale on here?", "닿지 않습니다. Mac이 깨어 있고 여기 Tailscale이 켜져 있나요?") : t("Connecting", "연결하는 중");
+}
+
+function take(now) {
+  heard();
+  if (JSON.stringify(now) === JSON.stringify(sessions)) return;
+  const before = current();
+  sessions = now;
+  for (const id of views.keys()) if (!(open && open.id === id) && !now.some(s => s.id === id)) views.delete(id);
+  const s = current();
+  if (s && !document.hidden) visit(s);
+  if (location.hash === "#/next") return route();
+  drawList();
+  drawAbout();
+  if (s && before && (s.state !== before.state || s.message !== before.message)) look();
+}
+
+/// Listens to the Mac, which first tells of all sessions. Whatever ends this begins it again, so nothing else has to.
+async function connect() {
+  clearTimeout(link.timer);
+  if (link.stop) link.stop.abort();
+  const token = store.get("token");
+  if (!token || document.hidden) return;
+  const round = ++link.round, stop = link.stop = new AbortController(), began = Date.now();
+  const first = setTimeout(() => stop.abort(), 8000);
+  link.bytes = began;
+  try {
+    const asked = [open && "session=" + encodeURIComponent(open.id), hasList() && "list=1"].filter(Boolean).join("&");
+    const answer = await fetch("/api/events" + (asked && "?" + asked), {
+      headers: { Authorization: "Bearer " + token }, signal: stop.signal, cache: "no-store", credentials: "omit", redirect: "error",
+    });
+    if (round !== link.round) return;
+    if (answer.status === 401) return forgotten(token);
+    if (!answer.ok) throw new Failure(answer.status, {});
+    const reader = answer.body.getReader(), decoder = new TextDecoder();
+    for (let rest = ""; ;) {
+      const { done, value } = await reader.read();
+      if (round !== link.round || done) break;
+      clearTimeout(first);
+      link.bytes = Date.now();
+      const lines = (rest + decoder.decode(value, { stream: true })).split("\n");
+      rest = lines.pop();
+      // An empty line only says that the other side is there.
+      for (const line of lines) if (line.trim()) told(JSON.parse(line));
+      if (link.live) link.seen = Date.now();
+    }
+  } catch { /* the question below finds out what it means */ }
+  clearTimeout(first);
+  if (round !== link.round) return;
+  // The end of a stream says nothing about the Mac. This does, and it also keeps the page going if streams don't work.
+  try {
+    const now = (await ask("GET", "/api/sessions" + (hasList() ? "?list=1" : ""), null, 6000)).body;
+    if (round !== link.round) return;
+    if (now.gauges) { gauges = now.gauges; drawGauges(); }
+    take(now.sessions);
+    look();
+  } catch (error) {
+    if (round !== link.round) return;
+    link.wait = Math.max(link.wait, 1001);
+    lost(error.body.error);
+  }
+  link.wait = Date.now() - began > 20000 ? 1000 : Math.min(link.wait * 1.6, 8000);
+  link.timer = setTimeout(connect, link.wait);
+}
+
+function told(it) {
+  if (it.type === "sessions") {
+    const away = !link.live;
+    take(it.sessions);
+    if (away) look();
+  }
+  else if (it.type === "gauges") { gauges = it.gauges; drawGauges(); }
+  else if (it.type === "down") lost(it.error);
+  else if (it.type === "screen" && open && it.session === open.id) {
+    heard();
+    if (drawsTerm()) {
+      const s = current(), turn = it.turn;
+      if (waits(s) || turn !== open.told) { open.told = turn; look(); }
+      return;
+    }
+    // While the person reads further up, what is new waits behind a button.
+    if (stuck || !open.lines.length) look(); else $("newer").hidden = false;
+  }
+}
+
+// The other side writes at least every 15 seconds; a stream that stays silent has died without saying so.
+setInterval(() => {
+  if (!document.hidden && store.get("token") && link.live && Date.now() - link.bytes > 30000) connect();
+}, 5000);
+// Ages, by the minute.
+setInterval(() => { if (!document.hidden && sessions) { drawList(); drawGauges(); drawAbout(); carry(); } }, 30000);
+
+function back() {
+  if (document.hidden) return;
+  link.wait = 1000;
+  // Nobody can say yet what happened meanwhile.
+  if (link.live && Date.now() - link.seen > 5000) lost();
+  arrange();
+  connect();
+  look();
+  carry();
+  takeOver();
+  if (store.get("token")) battlePush.sync();
+}
+document.addEventListener("visibilitychange", () => {
+  // The Mac sends no notice to a phone whose stream is open, so it must not stay open unseen.
+  if (document.hidden) { clearTimeout(looking); clearTimeout(link.timer); if (link.stop) link.stop.abort(); } else back();
+});
+addEventListener("pageshow", event => { if (event.persisted) back(); });
+addEventListener("online", back);
+addEventListener("offline", () => { if (store.get("token")) { lost(); connect(); } });
+
+// ---- The list
+
+/// What stands where, from top to bottom. It is made when the list comes on screen, those that need the person first. While it is
+/// there nothing changes its place, or a finger would meet another row than the eye chose: who begins to wait stands out where it
+/// is, and what is new comes in at the end.
+let places = null, unfolded = false, starts = { busy: false, note: "" };
+const rowOf = new Map();
+const rests = s => !waits(s) && !news(s) && (s.need !== "working" || over(s));
+
+function arrange() {
+  places = null;
+  // It may stay open for days.
+  if (sessions) for (const id of rowOf.keys()) if (/^\d/.test(id) && !sessions.some(s => s.id === id)) rowOf.delete(id);
+  drawList();
+}
+/// Beside a session the list is as on the Mac: each one has the place that it has there, and keeps it. Who comes and goes
+/// does so while nobody has a pointer or a finger on it.
+let touched = 0;
+$("list").addEventListener("pointerdown", () => { touched = Date.now(); }, { passive: true });
+const isHeld = () => $("list").matches(":hover") && hasMouse.matches || Date.now() - touched < 5000;
+const isStale = () => places.some(p => p.id && !p.lead && !sessions.some(s => s.id === p.id)) || sessions.some(s => !leads(s) && !places.some(p => p.id === s.id || p.fold && p.fold.includes(s.id)));
+
+function place() {
+  const others = sessions.filter(s => !leads(s)), lead = sessions.find(leads);
+  if (both.matches) others.sort((a, b) => a.place - b.place);
+  const urgent = both.matches ? [] : others.filter(s => waits(s) || news(s)), calm = others.filter(s => !urgent.includes(s));
+  // What was in use on the Mac until just now is what one most likely comes to go on with.
+  const last = both.matches ? -1 : calm.findIndex(s => s.on_mac && !over(s)), here = last < 0 ? null : calm.splice(last, 1)[0];
+  // With hardly any that rest there is nothing to fold away.
+  const resting = calm.filter(rests), folds = resting.length > 2 || resting.length > 0 && resting.length < others.length;
+  const all = [{ lead: true }];
+  if (lead) all[0].id = lead.id;
+  for (const s of urgent) all.push({ id: s.id });
+  if (here) all.push({ title: t("Last used on the Mac", "Mac에서 쓰던 것") }, { id: here.id });
+  const roots = new Map();
+  for (const s of calm) if (!folds || !rests(s)) roots.set(s.root, [...roots.get(s.root) || [], s]);
+  const names = [...roots.values()].map(([s]) => s.repo);
+  for (const [root, inside] of roots) {
+    const name = inside[0].repo || root;
+    all.push({ title: names.filter(n => n === name).length > 1 ? root : name, root }, ...inside.map(s => ({ id: s.id })));
+  }
+  if (folds) all.push({ fold: resting.map(s => s.id) });
+  return all;
+}
+
+function row(key, go) {
+  let it = rowOf.get(key);
+  if (it) return it;
+  it = make("button", "row");
+  const top = make("span");
+  top.append(make("span", "name"), make("span", "how"));
+  it.append(make("i"), top, make("span", "under"));
+  it.type = "button";
+  if (go) it.addEventListener("click", go);
+  if (go) rowOf.set(key, it);
+  return it;
+}
+function fill(it, look, name, how, under) {
+  it.className = "row " + look;
+  const [top, below] = it.querySelectorAll(":scope > span"), [a, b] = top.children;
+  for (const [place, text] of [[a, name], [b, how], [below, under]]) if (place.textContent !== text) place.textContent = text;
+  return it;
+}
+function lookOf(s, call) {
+  const kind = waits(s) ? "ask" + (call && call.id === s.id ? " call" : "") : failed(s) ? "look fail" : news(s) ? "look" : rests(s) ? "resting" : "working";
+  return kind + (open && open.id === s.id && both.matches ? " here" : "");
+}
+
+function drawRow(id, call) {
+  const s = sessions.find(s => s.id === id), it = row(id, () => go("#/s/" + encodeURIComponent(id)));
+  it.disabled = !s;
+  if (!s) { it.classList.add("gone"); return it; }
+  return fill(it, lookOf(s, call), nameOf(s), howOf(s), underOf(s));
+}
+
+function drawList() {
+  drawHead();
+  if (!sessions) return;
+  if (!places || both.matches && isStale() && !isHeld()) places = place();
+  const lead = sessions.find(leads), known = new Set(places.flatMap(p => p.fold || (p.id ? [p.id] : []))), call = calling();
+  if (lead) places[0].id = lead.id;
+  for (const s of sessions) if (!known.has(s.id) && !leads(s)) places.push({ id: s.id });
+  const all = [];
+  for (const p of places) {
+    if (p.title) all.push(headOf(p));
+    else if (p.fold) {
+      // Who isn't at rest any more comes out of it, and to its place at the next arranging.
+      const inside = p.fold.map(id => sessions.find(s => s.id === id)).filter(Boolean), shows = s => !rests(s) || both.matches && open && open.id === s.id;
+      const stay = inside.filter(s => !shows(s)), out = inside.filter(shows);
+      all.push(...out.map(s => drawRow(s.id, call)));
+      if (!stay.length) continue;
+      const it = fill(row("fold", () => { unfolded = !unfolded; drawList(); }), "resting", t(`Resting ${stay.length}`, `쉼 ${stay.length}`),
+        unfolded ? t("Fold", "접기") : t("Show", "펴기"), stay.map(nameOf).join(", "));
+      it.setAttribute("aria-expanded", unfolded);
+      all.push(it);
+      if (unfolded) all.push(...stay.map(s => drawRow(s.id, call)));
+    } else if (p.lead && (!lead || over(lead))) all.push(startRow());
+    else all.push(drawRow(p.id, call));
+  }
+  if (sessions.every(leads)) all.push(make("p", "quiet nothing", t("No sessions yet. Start one here, or on the Mac.", "아직 세션이 없습니다. 여기나 Mac에서 시작하세요.")));
+  const rows = $("rows"), old = [...rows.children];
+  // Rows that stay are the same ones, so that a strip moves out from where it was.
+  if (old.length !== all.length || old.some((it, n) => it !== all[n] && !(it.tagName === "H2" && all[n].tagName === "H2" && it.textContent === all[n].textContent && it.dataset.root === all[n].dataset.root))) rows.replaceChildren(...all);
+}
+
+/// The name of a project, and as on the Mac a plus for a new session in its folder.
+function headOf({ title, root }) {
+  const it = make("h2");
+  it.append(make("span", "", title));
+  if (!root) return it;
+  it.dataset.root = root;
+  const plus = make("button", "plus");
+  plus.type = "button";
+  plus.disabled = !link.live;
+  plus.setAttribute("aria-label", t(`New session in ${title}`, `${title}에 새 세션`));
+  // Whose folder it is, for the Mac. Any of its sessions will do.
+  plus.addEventListener("click", () => { const s = sessions.find(s => s.root === root); if (s) toNew({ of: s, project: true }); });
+  it.append(plus);
+  return it;
+}
+
+// ---- At its end, how much room there is to go on: the Mac's, and the limits of the account of the session that was opened last
+
+let gauges = null;
+/// The Mac says it only to who can see it.
+const hasList = () => document.body.dataset.at === "list" || both.matches;
+
+/// Until a window of a limit begins anew. Of a week only the largest unit.
+function until(at, isWeek) {
+  const m = Math.max(1, Math.ceil((at * 1000 - Date.now()) / 60000)), d = Math.floor(m / 1440), h = Math.floor(m / 60), rest = m % 60;
+  if (isWeek && d) return t(`in ${d} d`, `${d}일 뒤`);
+  if (h && (isWeek || !rest)) return t(`in ${h} h`, `${h}시간 뒤`);
+  return h ? t(`in ${h} h ${rest} min`, `${h}시간 ${rest}분 뒤`) : t(`in ${rest} min`, `${rest}분 뒤`);
+}
+
+/// Each line: what it is about, the part in use, words, and whether it runs short.
+function drawGauges() {
+  const box = $("gauges"), g = gauges;
+  box.hidden = !g;
+  if (!g) return box.replaceChildren();
+  const limits = g.limits.map((it, n) => {
+    const isWeek = it.name === "seven_day", name = (n ? "" : "Claude ") + (isWeek ? t("Week", "주간") : t("5 h", "5시간"));
+    // It can have ended since the Mac said this.
+    if (it.state === "reset" || it.resets_at * 1000 <= Date.now()) return [name, null, t("unknown since reset", "초기화 뒤 모름"), false];
+    return [name, it.used_percentage / 100, `${until(it.resets_at, isWeek)} (${Math.floor(it.used_percentage)}%${it.state === "now" ? "" : "+"})`, it.used_percentage > 90];
+  });
+  const part = (some, all) => all ? some / all : 0, percent = it => Math.round(it * 100);
+  const cpu = part(g.cpu, g.cores), memory = part(g.memory_used, g.memory), free = part(g.disk_free, g.disk);
+  const mac = [
+    ["CPU", g.cpu === null ? null : cpu, g.cpu === null ? "–" : t(`${g.cpu} cores (${percent(cpu)}%)`, `${g.cpu}코어 (${percent(cpu)}%)`), g.short_cpu],
+    [t("Memory", "메모리"), memory, `${g.memory_used} GB (${percent(memory)}%)`, g.short_memory],
+    [t("Disk", "디스크"), g.disk ? 1 - free : null, g.disk ? t(`${g.disk_free} GB free (${percent(free)}%)`, `${g.disk_free} GB 남음 (${percent(free)}%)`) : "–", g.short_disk],
+  ];
+  const lots = [limits, mac].filter(it => it.length), cells = lots.map(it => it.length * 3).join();
+  // The same views as long as there are as many lines, so that a meter goes on from where it was.
+  if (box.dataset.cells !== cells) {
+    box.dataset.cells = cells;
+    box.replaceChildren(...lots.map(lines => {
+      const it = make("div");
+      for (let n = 0; n < lines.length; n++) { it.append(make("span"), make("i"), make("span")); }
+      return it;
+    }));
+  }
+  lots.forEach((lines, lot) => lines.forEach(([what, part, said, isShort], n) => {
+    const [name, bar, words] = [...box.children[lot].children].slice(n * 3, n * 3 + 3);
+    name.textContent = what;
+    words.textContent = said;
+    name.className = words.className = isShort ? "short" : "";
+    bar.className = [isShort && "short", part === null && "none"].filter(Boolean).join(" ");
+    bar.style.setProperty("--part", Math.min(1, part || 0));
+  }));
+}
+
+function drawHead() {
+  const n = sessions ? sessions.filter(s => !leads(s) && !over(s)).length : 0, waiting = sessions ? sessions.filter(waits).length : 0;
+  $("count").textContent = sessions ? t(n === 1 ? "1 session" : `${n} sessions`, `세션 ${n}`) : "battle";
+  $("waiting").textContent = waiting ? t(`${waiting} waiting`, `기다림 ${waiting}`) : "";
+  say($("line"), link.live ? MAC : `${MAC} · ${wayOff()}`);
+  const s = open && current();
+  document.title = (waiting && link.live ? `(${waiting}) ` : "") + (s ? nameOf(s) + " · " : "") + MAC;
+  const to = !link.live ? null : following(), act = $("go");
+  act.hidden = link.live && !to;
+  act.textContent = !link.live ? t("Try again", "다시 연결") : !to ? "" : waits(to) ? t("Answer ", "답하기 · ") + nameOf(to) : t("Read ", "읽기 · ") + nameOf(to);
+  for (const it of [$("list-new"), $("list-shell"), ...document.querySelectorAll("#rows .plus")]) it.disabled = !link.live;
+  drawHere();
+}
+$("go").addEventListener("click", () => { if (link.live) goNext(); else back(); });
+function goNext() { const to = following(); if (to) go("#/s/" + encodeURIComponent(to.id)); }
+
+/// The way to the lead while none runs. Pressed twice it is still one: the Mac starts no second.
+function startRow() {
+  const it = fill(row("lead", startLead), "resting", starts.busy ? t("Starting the lead", "리드를 시작하는 중") : t("Start the lead", "리드 시작"), "",
+    starts.note || t("It hands out work and keeps the threads", "일을 나눠 맡기고 챙깁니다"));
+  it.disabled = starts.busy;
+  return it;
+}
+
+async function startLead() {
+  if (starts.busy) return;
+  starts = { busy: true, note: "" };
+  drawList();
+  try {
+    const { id } = (await ask("POST", "/api/lead", { request: newName() }, 40000)).body;
+    starts = { busy: false, note: "" };
+    if (document.body.dataset.at === "list") go("#/s/" + encodeURIComponent(id));
+  } catch (error) {
+    starts = { busy: false, note: unsure(error) ? t("No answer. Pressing again starts no second one.", "답이 없습니다. 다시 눌러도 하나만 시작됩니다.") : why(error) };
+  }
+  drawList();
+}
+
+// ---- One session
+
+/// Lines above the screen: while following, and with every step further up.
+const TAIL = 100, PAGE = 500, MOST = 2000;
+/// What is known of each session on this visit: the screen as it was shown last, and what became of the last thing sent.
+const views = new Map();
+let open = null, looking = 0;
+
+function view(id) {
+  if (!views.has(id)) views.set(id, { id, lines: [], kept: [], mark: null, since: 0, history: TAIL, turn: 0, note: null, sending: false, answering: false, queue: [], pumping: false });
+  return views.get(id);
+}
+const current = () => open && sessions && sessions.find(s => s.id === open.id);
+
+function drawAbout() {
+  if (!open) return;
+  const s = current(), strip = $("strip");
+  strip.className = !s ? "" : waits(s) ? "ask" : failed(s) ? "fail" : "";
+  $("name").textContent = s ? nameOf(s) : sessions ? t("No such session", "없는 세션") : "";
+  $("how").textContent = s ? howOf(s) : "";
+  $("under").textContent = !link.live && link.seen ? wayOff() : !s ? sessions ? t("It has been removed.", "이미 지워졌습니다.") : wayOff()
+    : waits(s) || leads(s) ? underOf(s) : [s.repo, s.branch, s.account && accountOf(s.account), s.program !== "claude" && s.program].filter(Boolean).join(" · ");
+  $("where").textContent = $("under").textContent;
+  drawHere();
+  drawFoot();
+}
+/// What is behind the name of a session: a terminal in its folder, a new session in its project, and closing it.
+function drawHere() {
+  const s = current(), it = $("here-shell");
+  $("here-new").disabled = !s || !link.live;
+  it.hidden = !s || leads(s);
+  it.disabled = !s || !link.live || opening;
+  it.textContent = !s ? "" : opening ? t("Opening", "여는 중") : t("Terminal · ", "터미널 · ") + s.folder;
+  drawClose(s);
+}
+
+const screen = $("screen");
+let stuck = true;
+const atEnd = () => screen.scrollHeight - screen.scrollTop - screen.clientHeight < 32;
+const toEnd = () => { screen.scrollTop = screen.scrollHeight; stuck = true; };
+
+/// Only a person lets go of the end, by moving up. A keyboard or a note that takes room moves things too.
+let seenTop = 0, seenSize = "";
+screen.addEventListener("scroll", () => {
+  const size = screen.scrollHeight + "/" + screen.clientHeight, same = size === seenSize, up = screen.scrollTop < seenTop;
+  seenTop = screen.scrollTop;
+  seenSize = size;
+  if (atEnd()) stuck = true; else if (same && up) stuck = false; else if (stuck) toEnd();
+  if (stuck && !$("newer").hidden) { $("newer").hidden = true; look(); }
+  if (!stuck && up && screen.scrollTop < 200 && !$("more").hidden) earlier();
+}, { passive: true });
+new ResizeObserver(() => { fits(); if (stuck) toEnd(); }).observe(screen);
+
+/// Lines stay as they are on the Mac if the person wants them so, or if there is room for all of its columns. How wide the terminal
+/// is there never changes for a page that looks at it.
+let cols = 0, wants = store.get("wide") === "1", isWide = false, letter = 0;
+function fits() {
+  if (!screen.clientWidth) return;
+  if (!letter) {
+    const it = make("span", "", "0".repeat(100));
+    $("text").append(it);
+    letter = it.getBoundingClientRect().width / 100;
+    it.remove();
+  }
+  const room = cols > 0 && cols * letter <= screen.clientWidth - 32, now = wants || room;
+  $("wide").classList.toggle("needless", room);
+  if (now === isWide) return;
+  isWide = now;
+  screen.classList.toggle("wide", now);
+  if (!open) return;
+  const lines = open.lines;
+  $("text").replaceChildren();
+  open.lines = [];
+  draw(open, lines);
+  screen.scrollLeft = 0;
+}
+
+const RULE = /^[\s│┃|╭╮╰╯┌┐└┘├┤]*[─━═╌┄\-_]{8,}[^\p{L}\p{N}]*$/u;
+const BOXED = /^(\s*[│┃]) ?(.*?)\s*[│┃]\s*$/u;
+const MARKS = /[\u2139\u2194-\u21aa\u231a\u231b\u23cf-\u23fa\u25aa-\u25fe\u2600-\u27bf](?!\ufe0f)/gu;
+const HANGING = /^\s*(?:[❯›>*•●⏺⎿└│┃-]\s+)?(?:\d+[.):]?\s+(?:[-+]\s*)?)?/u;
+const SIGNED = /^(\s*)([❯›●⏺⎿└])(?=\s)/u;
+
+/// A line for the width of a phone: a rule is cut instead of folded, and a box loses its right side. The sign in front of it is all
+/// that makes it bold or quiet: the Mac sends no colours.
+function line(text) {
+  const it = make("div");
+  const sign = SIGNED.exec(text);
+  if (sign && "❯›".includes(sign[2])) it.className = "said"; else if (sign && "⎿└".includes(sign[2])) it.className = "came";
+  if (RULE.test(text)) it.className = "rule";
+  if (!isWide) {
+    const box = BOXED.exec(text);
+    if (box) text = box[1] + " " + box[2];
+    // What is folded goes on under its own beginning, so that numbered answers stay apart.
+    const under = Math.min(HANGING.exec(text)[0].length, 14);
+    it.style.paddingLeft = under + "ch";
+    it.style.textIndent = -under + "ch";
+  }
+  // iOS draws these marks of terminal programs as pictures unless told that they are text.
+  const drawn = text => text.replace(MARKS, "$&\ufe0e");
+  // An address at the end of a full line may go on in the next, and its first half would be another one.
+  const full = [...text].reduce((n, c) => n + (c >= "\u1100" ? 2 : 1), 0) >= cols - 3, words = text => full ? [text] : linked(text);
+  if (sign) it.append(sign[1], make("b", "", drawn(sign[2])), ...words(drawn(text.slice(sign[0].length)))); else it.append(...words(drawn(text)));
+  return it;
+}
+
+/// Replaces only the lines that differ, so that a selection and the place in the text survive.
+function draw(v, lines) {
+  const old = v.lines, box = $("text");
+  let head = 0, tail = 0;
+  while (head < old.length && head < lines.length && old[head] === lines[head]) head++;
+  while (tail < old.length - head && tail < lines.length - head && old[old.length - 1 - tail] === lines[lines.length - 1 - tail]) tail++;
+  for (let n = old.length - head - tail; n > 0; n--) box.children[head].remove();
+  const fresh = document.createDocumentFragment();
+  for (const text of lines.slice(head, lines.length - tail)) fresh.append(line(text));
+  box.insertBefore(fresh, box.children[head] || null);
+  v.lines = lines;
+}
+
+const linesOf = said => (said.text || "").replace(/\s+$/, "").split("\n").map(l => l.replace(/\s+$/, ""));
+
+const OPTION = /^(\s*(?:[│┃|]\s*)?)(?:([❯›▶>*])\s*)?([1-9])[.)]\s+(\S.*)$/u;
+const HELP = /\b(enter|esc|tab|ctrl)\b/i;
+
+/// The numbered answers at the end of a question, for buttons that say what the figure means. They are the program's own lines, and
+/// a press sends the figure only if the screen is still this one. Anything that doesn't look like it beyond doubt gives none, and
+/// then there are the bare figures: they have to count up from 1, one of them has to be pointed at, and little may follow.
+function optionsOf(lines) {
+  const found = [];
+  lines.forEach((text, n) => { const it = OPTION.exec(text.replace(/\s*[│┃]\s*$/u, "")); if (it) found.push({ n, at: !!it[2], key: it[3], text: it[4], in: it[0].length - it[4].length }); });
+  let first = found.length - 1;
+  while (first > 0 && +found[first].key > 1 && +found[first - 1].key === +found[first].key - 1) first--;
+  const all = found.slice(first);
+  if (all.length < 2 || all[0].key !== "1" || all.filter(o => o.at).length !== 1) return null;
+  let end = all[0].n;
+  for (const [i, o] of all.entries()) {
+    const until = i + 1 < all.length ? all[i + 1].n : lines.length, more = [];
+    for (end = o.n + 1; end < until; end++) {
+      const text = lines[end].replace(/^(\s*)[│┃]/u, "$1 ").replace(/[│┃]\s*$/u, "").trimEnd();
+      if (text.trim() && !RULE.test(text) && text.search(/\S/) < o.in) break;
+      if (!text.trim() && i + 1 === all.length) break;
+      if (text.trim() && !RULE.test(text)) more.push(text.trim());
+    }
+    if (i + 1 < all.length && end < until) return null;
+    o.more = more.join(" ");
+    const box = /^\[(.?)\]\s*/u.exec(o.text);
+    o.is = box ? !!box[1].trim() : null;
+    if (box) o.text = o.text.slice(box[0].length);
+    o.free = /^type something/i.test(o.text);
+  }
+  const rest = lines.slice(end).filter(l => l.trim() && !RULE.test(l));
+  if (rest.length > 4) return null;
+  // The buttons say these lines.
+  return { all, from: all[0].n, lines: [...lines.slice(0, all[0].n), ...rest.filter(l => !HELP.test(l))] };
+}
+
+/// Puts a screen on the page. The mark always belongs to what the person sees.
+function show(v, said) {
+  if (v !== open) return;
+  let lines = linesOf(said);
+  if (said.cols) { cols = said.cols; fits(); }
+  const id = lines.join("\n");
+  if (id !== v.whole) {
+    v.before = v.since;
+    v.since = Date.now();
+    v.whole = id;
+  }
+  const s = current(), found = (s ? waits(s) : said.state === "blocked") ? optionsOf(lines) : null;
+  v.options = found && found.all;
+  const isTerm = drawsTerm();
+  // Its rows are those of the screen, as nothing above it was asked for.
+  glass.edge(isTerm && found && !said.history ? found.from : null);
+  if (isTerm) lines = [];
+  else if (found && !wants) { lines = found.lines; while (lines.length && !lines[lines.length - 1].trim()) lines.pop(); }
+  draw(v, lines);
+  if (!isTerm) v.kept = lines.slice(-200);
+  v.mark = said.mark;
+  $("session").classList.remove("old");
+  // What was half-written there is gone, and so is what stood against sending.
+  if (v.note && v.note.draft && "draft" in said && !said.draft) v.note = null;
+  if (stuck) toEnd();
+  drawAbout();
+}
+
+// ---- The terminal, or the words of it: for who wants them larger or read aloud, for a program that is over, and for a browser that
+// can't draw it.
+
+let asText = store.get("text") === "1";
+/// Should this browser not even take the file with the terminal in it, everything else still has to work.
+/// While one reads further up in the terminal, what is around it slides away. It comes back at the end, and for all that has to be seen.
+let reading = false;
+const drawBare = () => document.body.classList.toggle("bare", reading && folds() && !open.note && !question() && !pad.panel && !writing && !straight);
+const glass = (() => {
+  try { return battleTerm; } catch { return { begin() {}, show() {}, used() {}, edge() {}, toggle() {}, letterSize() {}, agrees: () => true, can: () => false, isOver: () => false, lends: () => false, isOwn: () => false }; }
+})();
+const links = (() => {
+  try { return battleLink; } catch { return { find: () => [], judge: () => ({ is: "no" }), go() {}, isPlain: () => false, isFile: () => false, isPicture: () => false, pictures: () => [] }; }
+})();
+function drawsTerm() {
+  const s = current();
+  return !!open && !!s && !over(s) && !asText && !open.asText && glass.can() && !glass.isOver(open.id);
+}
+/// The last picture that the session speaks of, if there is no room beside its name.
+let newest = null;
+glass.begin({
+  newest: it => { newest = it; if (open) drawFoot(); },
+  token: () => store.get("token"), forgotten: () => forgotten(store.get("token")), change: () => { if (open) { drawFoot(); if (!drawsTerm() && !open.lines.length) look(); } },
+  link: follow, picture, live: () => link.live, write: goWrite, tint, reading: is => { reading = is; if (open) drawBare(); },
+  failed(id) {
+    const v = open;
+    if (!v || v.id !== id) return;
+    v.asText = true;
+    v.lines = [];
+    note(v, { text: t("The terminal couldn't be drawn, so these are its words.", "터미널을 그리지 못해 글로 보입니다."), act: t("Try the terminal again", "터미널 다시 열기"), run: () => { note(v, null); v.asText = false; drawFoot(); } });
+    look();
+  },
+  copied(good) { if (open) { const it = { text: good ? t("Copied.", "복사했습니다.") : t("This browser doesn't let it be copied.", "이 브라우저가 복사를 막았습니다."), bad: !good }, v = open; note(v, it); setTimeout(() => { if (v.note === it) note(v, null); }, 2500); } },
+});
+/// Where it works and with which account is one press away.
+$("about").addEventListener("click", () => { $("about").setAttribute("aria-expanded", $("about").getAttribute("aria-expanded") !== "true"); closes = 0; drawHere(); });
+$("as-mac").addEventListener("click", () => { glass.toggle(); closePad(); drawFoot(); });
+for (const [id, step] of [["smaller", -1], ["larger", 1]]) $(id).addEventListener("click", () => glass.letterSize(step));
+// Safari on an iPhone zooms the page with two fingers whatever the page says, but for this.
+for (const kind of ["gesturestart", "gesturechange"]) document.addEventListener(kind, event => event.preventDefault(), { passive: false });
+$("as-text").addEventListener("click", () => {
+  const was = drawsTerm();
+  asText = was;
+  open.asText = false;
+  store.set("text", asText ? "1" : "0");
+  closePad();
+  open.lines = [];
+  $("text").replaceChildren();
+  drawFoot();
+  look();
+});
+
+/// What was pressed in the terminal or in the words of it. A page or a mail opens here. What is only on the Mac is said to be so: no
+/// press on a phone opens anything there.
+function follow({ uri, text, file, more }) {
+  const v = open, to = file ? { is: "mac" } : links.judge(uri), short = it => it.length > 200 ? it.slice(0, 160) + "…" + it.slice(-30) : it;
+  if (!v) return;
+  const copy = [t("Copy", "복사"), async () => { let good = true; try { await navigator.clipboard.writeText(uri); } catch { good = false; } note(v, { text: good ? t("Copied.", "복사했습니다.") : t("This browser doesn't let it be copied.", "이 브라우저가 복사를 막았습니다."), bad: !good }); }];
+  const close = [CLOSE, () => note(v, null)], go = (href, words) => [words, () => { links.go(href); note(v, null); }];
+  if (to.is === "mac" && links.isPicture(uri)) return picture({ url: uri, name: text });
+  if (to.is === "mac") note(v, { text: t("This is on the Mac: ", "Mac에 있는 것입니다: ") + short(uri), acts: [copy, close] });
+  else if (to.is !== "open") note(v, { text: t("Not an address that opens here: ", "여기서 열지 않는 주소입니다: ") + short(uri), acts: [copy, close] });
+  else if (more && links.judge(more).is === "open") note(v, { text: t("The address may go on in the next line: ", "주소가 다음 줄로 이어지는 듯합니다: ") + short(more), acts: [go(more, t("Open it all", "이어서 열기")), go(to.href, t("Only the first line", "첫 줄만 열기")), close] });
+  else if (links.isPlain(text, to)) links.go(to.href);
+  else note(v, { text: t("It goes to ", "가는 곳: ") + short(to.href), acts: [go(to.href, t("Open", "열기")), copy, close] });
+}
+/// A picture that the session shows or speaks of. `file` is a promise of its bytes; `lines` and `url` are for the Mac to find it by.
+async function picture({ file, lines, url, name }) {
+  const v = open, token = store.get("token");
+  if (!v) return;
+  const wait = setTimeout(() => { if (v === open) note(v, { text: t("Getting the picture…", "그림을 가져오는 중…") }); }, 400);
+  const say = (text, acts) => note(v, { text, bad: true, acts: [...acts, [t("Close", "닫기"), () => note(v, null)]] });
+  try {
+    let bytes;
+    if (file) bytes = await file;
+    else {
+      const answer = await fetch("/api/picture", { method: "POST", cache: "no-store", credentials: "omit", redirect: "error", signal: AbortSignal.timeout(30000),
+        headers: { "Authorization": "Bearer " + token, "Content-Type": "application/json" }, body: JSON.stringify(url ? { session: v.id, url } : { session: v.id, lines }) });
+      if (answer.status === 401) return forgotten(token);
+      if (answer.status === 404) {
+        const copy = [t("Copy the name", "이름 복사"), async () => { try { await navigator.clipboard.writeText(name); note(v, null); } catch { /* it stays there to be read */ } }];
+        return say(t("No picture by this name on the Mac: ", "Mac에서 이 그림을 찾지 못했습니다: ") + name, [copy]);
+      }
+      if (!answer.ok) throw new Error("status " + answer.status);
+      bytes = await answer.blob();
+    }
+    if (v !== open) return;
+    note(v, null);
+    battlePicture.show(bytes, name || t("A picture in the terminal", "터미널의 그림"));
+  } catch { say(t("The picture didn't come. Press it again.", "그림을 가져오지 못했습니다. 다시 눌러 보세요."), []); }
+  finally { clearTimeout(wait); }
+}
+/// A name of a picture in the words of the terminal. In quotes, as it may have spaces.
+function pictureLink(name, text) {
+  const it = make("a", "", text);
+  it.tabIndex = 0;
+  it.setAttribute("role", "button");
+  const act = event => { event.preventDefault(); picture({ lines: [{ before: '"', after: name + '"' }], name }); };
+  it.addEventListener("click", act);
+  it.addEventListener("keydown", event => { if (event.key === "Enter") act(event); });
+  return it;
+}
+function linkTo(uri, text) {
+  const to = links.judge(uri), it = make("a", "", text);
+  // The address is on it only if it may be opened, so that holding it down shows nothing else.
+  if (to.is === "open") it.href = to.href; else it.tabIndex = 0;
+  Object.assign(it, { target: "_blank", rel: "noopener noreferrer" });
+  const act = event => { event.preventDefault(); follow({ uri, text }); };
+  it.addEventListener("click", act);
+  it.addEventListener("keydown", event => { if (event.key === "Enter" && !it.href) act(event); });
+  return it;
+}
+/// The addresses in a text that has no other marks.
+function linked(text) {
+  const all = [];
+  let from = 0;
+  const found = [...links.find(text).map(it => ({ ...it, to: linkTo })), ...links.pictures(text).map(it => ({ ...it, to: pictureLink }))].sort((a, b) => a.start - b.start);
+  for (const { start, end, to } of found) { all.push(text.slice(from, start), to(text.slice(start, end), text.slice(start, end))); from = end; }
+  return [...all, text.slice(from)].filter(Boolean);
+}
+
+const read = v => ask("GET", `/api/read?session=${encodeURIComponent(v.id)}&history=${v.history}`);
+const noMore = said => said.history < said.asked || said.asked >= MOST;
+
+/// Reads the screen again, one reading at a time.
+async function look() {
+  clearTimeout(looking);
+  const v = open;
+  if (!v || document.hidden || !store.get("token")) return;
+  if (v.reading) { v.once = true; return; }
+  // Of what the terminal shows only a question has to be read, for its answers and its mark.
+  const isTerm = drawsTerm();
+  if (isTerm) v.history = 0; else if (stuck || !v.history) v.history = TAIL;
+  const turn = ++v.turn;
+  v.reading = true;
+  let said = null;
+  try {
+    said = (await read(v)).body;
+    heard();
+  } catch (error) {
+    if (error.status === 0 && link.live && v === open) connect();
+  }
+  v.reading = false;
+  if (v !== open) return;
+  // Something newer was put on the page meanwhile, or the person began to read further up.
+  if (said && turn === v.turn) {
+    if (isTerm || stuck || !v.lines.length) {
+      said.asked = v.history;
+      show(v, said);
+      $("more").hidden = noMore(said);
+    } else $("newer").hidden = false;
+    first(v, said.first);
+  }
+  if (v.once) { v.once = false; look(); }
+}
+
+$("newer").addEventListener("click", () => { $("newer").hidden = true; toEnd(); look(); });
+
+async function earlier() {
+  const v = open, button = $("more");
+  if (!v || button.disabled) return;
+  button.disabled = true;
+  v.history = Math.min(MOST, v.history + PAGE);
+  ++v.turn;
+  try {
+    const said = (await read(v)).body;
+    if (v !== open) return;
+    said.asked = v.history;
+    // The line that was at the top stays where it was: the same few lines are looked for in the longer text.
+    const old = v.lines, lines = linesOf(said), key = old.slice(0, 4).join("\n");
+    let at = lines.length - old.length;
+    for (let n = Math.max(0, lines.length - 4); n >= 0; n--) if (lines.slice(n, n + 4).join("\n") === key) { at = n; break; }
+    const top = screen.scrollTop, first = $("text").firstElementChild, was = first ? first.offsetTop : 0;
+    stuck = false;
+    show(v, said);
+    const now = $("text").children[Math.max(0, at)];
+    if (now) screen.scrollTop = top + now.offsetTop - was;
+    button.hidden = noMore(said);
+  } catch { /* the button is still there */ }
+  finally { button.disabled = false; }
+}
+$("more").addEventListener("click", earlier);
+
+$("wide").addEventListener("click", () => {
+  wants = !wants;
+  $("wide").setAttribute("aria-pressed", wants);
+  store.set("wide", wants ? "1" : "0");
+  const end = stuck;
+  fits();
+  if (end) toEnd();
+  look();
+});
+
+// ---- Answers and other keys
+
+/// These stop a program that works, whose screen never holds still. The Mac refuses them if a question came up.
+const STOPS = ["esc", "ctrl-c"];
+/// These only move within a question.
+const MOVES = ["up", "down", "left", "right"];
+
+const CHANGED = t("The screen changed meanwhile, so nothing was pressed. Look again, and choose.", "그사이 화면이 바뀌어 누르지 않았습니다. 다시 보고 골라 주세요.");
+
+/// `text` is an answer in the person's own words, for the field that this key opens.
+async function press(key, text) {
+  const v = open, s = current(), bare = STOPS.includes(key) && !(s && waits(s));
+  if (!v || v.answering || v.sending || !link.live || !(v.mark || bare)) return false;
+  // Nobody reads and answers that fast: a finger that was on its way when this came up.
+  // What a move of the person's own has changed needs no second look.
+  if (!bare && !(MOVES.includes(key) && v.own === v.since) && Date.now() - v.since < 400) { if (v.before && v.since - v.before > 1500) note(v, { text: CHANGED }); return false; }
+  // The mark is that of the words that were read, and the person sees the terminal. If the two never agree, the words are shown.
+  if (!bare && drawsTerm() && !glass.agrees(v.whole || "")) {
+    v.answering = true;
+    await look();
+    await new Promise(done => setTimeout(done, 350));
+    v.answering = false;
+    if (v !== open) return false;
+    if (!glass.agrees(v.whole || "")) { v.asText = true; look(); }
+    note(v, { text: CHANGED });
+    return false;
+  }
+  const body = { request: newName(), session: v.id, key };
+  if (!bare) body.mark = v.mark;
+  if (text) body.text = text;
+  v.answering = true;
+  v.chosen = key;
+  note(v, null);
+  let after = null, good = false;
+  try {
+    const said = (await ask("POST", "/api/answer", body, 20000)).body;
+    heard();
+    after = said.screen;
+    good = true;
+    if (!said.changed) note(v, { text: t("Pressed, but the screen is the same.", "눌렀지만 화면이 그대로입니다.") });
+  } catch (error) {
+    after = error.body.screen;
+    if (error.body.error === "changed") note(v, { text: CHANGED });
+    else if (error.body.error === "not_written") note(v, { text: t("Your answer didn't show up on the screen, so Enter wasn't pressed. It is still here.", "답이 화면에 보이지 않아 Enter를 누르지 않았습니다. 쓴 글은 그대로 있습니다."), bad: true });
+    else if (unsure(error)) note(v, { text: t("No answer from the Mac. Look at the screen to see whether it was pressed.", "답을 받지 못했습니다. 눌렸는지 알 수 없으니 화면을 확인하세요."), bad: true });
+    else note(v, { text: t("Not pressed. ", "누르지 못했습니다. ") + why(error), bad: true });
+  }
+  v.answering = false;
+  v.turn++;
+  // A mark is good for one answer.
+  v.mark = null;
+  // The program needs a moment to say that it goes on. Until then its last answers stay, and can't be pressed.
+  if (good) { v.settles = Date.now() + 1500; setTimeout(drawFoot, 1550); } else v.chosen = null;
+  stuck = true;
+  if (v === open) $("newer").hidden = true;
+  if (after) show(v, after);
+  if (good && MOVES.includes(key)) v.own = v.since;
+  drawFoot();
+  if (v === open) look();
+  return good;
+}
+
+/// The answers as strips to press. Made anew only if they are others, or one would vanish under a finger.
+function drawOptions(v, options, still) {
+  const box = $("options"), id = JSON.stringify(options.map(o => [o.key, o.text, o.more]));
+  if (box.shown !== id) {
+    box.shown = id;
+    box.replaceChildren(...options.map(o => {
+      const it = make("button"), words = make("span", "", o.free ? t("Answer in your own words", "직접 써서 답하기") : o.text);
+      it.type = "button";
+      if (o.more) words.append(make("small", "", o.more));
+      it.append(make("b", "", o.key), words);
+      it.addEventListener("click", () => { if (o.free) write(o.key); else press(o.key); });
+      return it;
+    }));
+    box.scrollTop = 0;
+  }
+  options.forEach((o, n) => {
+    const it = box.children[n];
+    it.disabled = still;
+    it.classList.toggle("at", o.at);
+    it.classList.toggle("chosen", still && v.chosen === o.key);
+    if (o.is !== null) it.setAttribute("aria-pressed", o.is);
+    it.firstChild.textContent = o.is === null ? o.key : o.is ? "✓" : o.key;
+  });
+}
+
+/// Nothing goes to the Mac before the answer is written: only then the key that opens its field there, the words, and Enter.
+function write(key) { open.free = key; drawFoot(); draft.focus(); }
+
+/// Whether the field for the next request has the place of the keys. It is so for as long as somebody writes or something is sent.
+let writing = false;
+/// A phone brings its keyboard only in the click itself.
+function goWrite() {
+  if (!open || question() || $("row").hidden && $("write").hidden) return;
+  if (straight) endStraight();
+  closePad();
+  writing = true;
+  drawFoot();
+  draft.focus({ preventScroll: true });
+  draft.setSelectionRange(draft.value.length, draft.value.length);
+}
+
+// ---- The keys: a row that is always the same, and what is behind Ctrl and the three dots.
+
+const LABEL = { esc: "Esc", tab: "Tab", enter: "Enter", up: "↑", down: "↓", left: "←", right: "→", home: "Home", end: "End", pgup: "PgUp", pgdn: "PgDn", backspace: "⌫", ctrl: "Ctrl", alt: "Alt", shift: "Shift" };
+const SPOKEN = { up: t("Up", "위"), down: t("Down", "아래"), left: t("Left", "왼쪽"), right: t("Right", "오른쪽"), backspace: t("Delete", "지우기"), pgup: "Page Up", pgdn: "Page Down" };
+/// Those that go on while a finger stays on them. The Mac takes no others many at a time.
+const REPEATS = [...MOVES, "pgup", "pgdn", "backspace"];
+/// By name, what each program has on its keys. Its own words for them, from its documents.
+const NAMES = {
+  claude: [
+    [t("Switch mode", "모드 바꾸기"), "⇧Tab", "shift-tab"], [t("To background", "뒤로 돌리기"), "^B", "ctrl-b"], [t("Show details", "자세히 보기"), "^O", "ctrl-o"],
+    [t("Send now", "지금 보내기"), "^X ^S", "ctrl-x", "ctrl-s"], [t("To-dos", "할 일"), "^T", "ctrl-t"], [t("Clear · rewind", "지우기 · 되감기"), "Esc Esc", "esc", "esc"]],
+  codex: [
+    [t("Switch mode", "모드 바꾸기"), "⇧Tab", "shift-tab"], [t("Queue it", "줄 세우기"), "Tab", "tab"], [t("Transcript", "지난 대화"), "^T", "ctrl-t"],
+    [t("Find earlier", "지난 글 찾기"), "^R", "ctrl-r"], [t("Edit queued", "줄 선 글 고치기"), "⇧←", "shift-left"], [t("Edit earlier", "앞 글 고치기"), "Esc Esc", "esc", "esc"]],
+};
+const LINE = {
+  a: t("to the start of the line", "줄 앞으로"), e: t("to the end of the line", "줄 끝으로"), u: t("delete to the start", "줄 앞까지 지우기"), k: t("delete to the end", "줄 끝까지 지우기"),
+  w: t("delete a word", "낱말 지우기"), y: t("put back what was deleted", "지운 것 붙이기"), p: t("earlier text", "지난 글"), n: t("later text", "다음 글"), r: t("find earlier text", "지난 글 찾기"),
+};
+const MEANS = {
+  claude: { ...LINE, c: t("stop; twice ends it", "멈추기, 두 번이면 끝"), b: t("to the background", "뒤로 돌리기"), o: t("show details", "자세히 보기"), t: t("to-dos", "할 일"), s: t("put the text aside", "글 치워 두기"),
+    j: t("new line", "줄바꿈"), g: t("to the editor", "편집기로"), l: t("draw again", "다시 그리기"), d: t("end it", "끝내기"), x: t("one more key follows", "이어서 하나 더"), z: t("suspend", "잠깐 나가기") },
+  codex: { ...LINE, c: t("stop; at rest it ends", "멈추기, 쉴 때는 끝"), t: t("transcript", "지난 대화"), o: t("copy the last answer", "마지막 답 복사"), j: t("new line", "줄바꿈"), g: t("to the editor", "편집기로"),
+    l: t("clear the screen", "화면 지우기"), d: t("delete a letter", "글자 지우기"), b: t("left", "왼쪽"), f: t("right", "오른쪽"), z: t("suspend", "잠깐 나가기") },
+  other: { ...LINE, c: t("stop", "멈추기"), d: t("end", "끝내기"), l: t("clear the screen", "화면 지우기"), b: t("left", "왼쪽"), f: t("right", "오른쪽"), z: t("suspend", "잠깐 나가기") },
+};
+const ALT = { b: t("a word back", "낱말 뒤로"), f: t("a word on", "낱말 앞으로"), d: t("delete a word", "낱말 지우기") };
+const ALT_CLAUDE = { ...ALT, p: t("model", "모델"), t: t("thinking", "생각"), o: t("fast mode", "빠른 모드") };
+
+/// `panel`: "" or "names" or "letters". A modifier is 0, 1 for the next key only, or 2 until it is pressed again.
+const pad = { panel: "", ctrl: 0, alt: 0, shift: 0, at: 0 };
+const MODIFIERS = ["ctrl", "alt", "shift"];
+function closePad() { Object.assign(pad, { panel: "", ctrl: 0, alt: 0, shift: 0 }); }
+/// Which question is there, or "".
+const question = () => { const s = current(); return s && waits(s) ? askOf(s) : ""; };
+const program = () => { const s = current(), name = s ? s.program.split("/").pop() : ""; return NAMES[name] ? name : "other"; };
+
+/// What a press does can put something else under the finger, and the click that the browser makes of the same press would land
+/// there. So nothing gets it.
+let pressed = 0;
+addEventListener("pointerdown", () => { pressed = 0; }, { capture: true, passive: true });
+for (const after of ["mousedown", "mouseup", "click"]) addEventListener(after, event => {
+  if (after === "click" && !event.detail || Date.now() - pressed > 700) return;
+  event.preventDefault();
+  event.stopPropagation();
+}, { capture: true });
+
+/// A press counts where the finger leaves, and one that slid away is none. The field that is being written in keeps the keyboard.
+function onPress(it, run, repeat) {
+  let at = null, timer = 0, ran = false, asked = "";
+  const stop = () => {
+    clearTimeout(timer);
+    // What a finger has asked for beyond what has gone, it doesn't want any more.
+    if (ran && open) open.queue = open.queue.filter(step => !step.held);
+    at = null;
+    ran = false;
+    it.classList.remove("down");
+  };
+  it.addEventListener("pointerdown", event => {
+    if (event.button || !event.isPrimary) return;
+    stop();
+    at = [event.clientX, event.clientY];
+    asked = question();
+    it.classList.add("down");
+    it.setPointerCapture(event.pointerId);
+    const again = () => {
+      if (!open || document.hidden || question() !== asked) return stop();
+      ran = true;
+      run(true);
+      timer = setTimeout(again, 80);
+    };
+    if (repeat) timer = setTimeout(again, 400);
+  });
+  it.addEventListener("pointermove", event => { if (at && Math.hypot(event.clientX - at[0], event.clientY - at[1]) > (ran ? 40 : 12)) stop(); });
+  it.addEventListener("pointerup", () => {
+    const counts = at && !ran;
+    pressed = Date.now();
+    stop();
+    if (!counts || !open) return;
+    // A question came up under the finger: the key was meant for what was there before.
+    if (question() !== asked) note(open, { text: CHANGED }); else run(false);
+  });
+  for (const end of ["pointercancel", "lostpointercapture"]) it.addEventListener(end, stop);
+  // From a keyboard, or from somebody who doesn't see the screen.
+  it.addEventListener("click", () => run(false));
+  it.addEventListener("contextmenu", event => event.preventDefault());
+  return it;
+}
+
+function button(name, text, label) {
+  const it = make("button", name, text);
+  it.type = "button";
+  if (label) it.setAttribute("aria-label", label);
+  return it;
+}
+const keyButton = key => { const it = onPress(button("key" + (/^.$/u.test(LABEL[key]) ? " sign" : ""), LABEL[key], SPOKEN[key]), held => strike(named(key), held), REPEATS.includes(key)); it.dataset.key = key; return it; };
+const modifiers = [];
+function modifierButton(key) {
+  const it = onPress(button("key", LABEL[key]), () => modify(key));
+  it.dataset.key = key;
+  modifiers.push(it);
+  return it;
+}
+
+/// Pressed twice in a row it stays.
+function modify(key) {
+  const now = Date.now();
+  pad[key] = pad[key] === 0 ? 1 : pad[key] === 1 && now - pad.at < 450 ? 2 : 0;
+  pad.at = now;
+  if (pad.ctrl || pad.alt) pad.panel = "letters"; else if (pad.panel === "letters") pad.panel = "";
+  if (pad.panel && !straight) draft.blur();
+  drawFoot();
+}
+/// The name of a key with the modifiers that are on, or that of its nearest that programs know. Those for one key are off then.
+function named(key) {
+  let { ctrl, alt, shift } = pad;
+  if (key.length === 1) { if (ctrl) shift = 0; }
+  else if (key === "enter") { alt = ctrl || alt || shift; ctrl = shift = 0; }
+  else if (key === "backspace") ctrl = shift = 0;
+  else if (key === "tab") ctrl = alt = 0;
+  else if (key === "esc") ctrl = alt = shift = 0;
+  for (const it of MODIFIERS) if (pad[it] === 1) pad[it] = 0;
+  if (pad.panel === "letters" && !pad.ctrl && !pad.alt) pad.panel = "";
+  return (ctrl ? "ctrl-" : "") + (alt ? "alt-" : "") + (shift ? "shift-" : "") + key;
+}
+
+/// A key for the session. At a question it goes as an answer does: only to the screen that the person sees.
+function strike(key, held) {
+  const v = open;
+  if (!v) return;
+  if (question()) press(key);
+  else {
+    stuck = true;
+    flush();
+    push(v, [{ key }], held);
+    glass.used();
+  }
+  drawFoot();
+}
+
+for (const key of ["1", "2", "3", "4", "5"]) {
+  const it = button("key", key);
+  it.addEventListener("click", () => press(key));
+  $("figures").append(it);
+}
+const dots = onPress(button("key sign", "⋯"), () => {
+  const was = pad.panel;
+  closePad();
+  if (was !== "names") pad.panel = "names";
+  if (!straight) draft.blur();
+  drawFoot();
+});
+/// The way to the field. What was begun there stands on it.
+const pen = button("key pen", "");
+pen.append(make("b", "", "✎\ufe0e"), make("span"));
+pen.addEventListener("click", goWrite);
+// The first two places are for writing, at a question for what moves between its parts, and for Tab and Ctrl when typing directly.
+// Nothing else changes its place.
+const usual = [keyButton("tab"), modifierButton("ctrl")], asking = [keyButton("left"), keyButton("right")];
+/// It has a part of the pen's place, so that no other key moves when it comes.
+const glimpse = button("thumb", "");
+glimpse.append(make("img"));
+glimpse.firstChild.alt = "";
+glimpse.addEventListener("click", () => { if (newest) newest.open(); });
+$("row").append(glimpse, pen, ...usual, ...asking, ...["esc", "up", "down", "enter"].map(keyButton), dots);
+// It opens a keyboard, which a phone allows only in the click itself.
+const directly = button("key long", "");
+directly.addEventListener("click", () => { if (straight) endStraight(); else goStraight(); });
+$("rest").append(...["left", "right", "home", "end", "pgup", "pgdn", "backspace"].map(keyButton), ...MODIFIERS.map(modifierButton), keyButton("tab"), directly);
+
+const letterButtons = [];
+for (const row of ["qwertyuiop", "asdfghjkl", "zxcvbnm"]) {
+  const line = make("div", "letters");
+  for (const letter of row) {
+    const it = onPress(button("", letter.toUpperCase()), () => { if (pad.ctrl || pad.alt) strike(named(letter)); });
+    it.dataset.key = letter;
+    // What it does can be read while the finger is still on it.
+    it.addEventListener("pointerdown", () => { $("hint").lastChild.textContent = letter.toUpperCase() + (it.means ? " · " + it.means : ""); });
+    letterButtons.push(it);
+    line.append(it);
+  }
+  $("letters").append(line);
+}
+{
+  const below = make("div", "keys"), close = onPress(button("key sign", "✕", t("Close", "닫기")), () => { closePad(); drawFoot(); });
+  below.append(...MODIFIERS.map(modifierButton), ...["home", "end", "backspace"].map(keyButton), close);
+  $("letters").append(below);
+}
+
+function drawPad(asked, off) {
+  const letters = pad.panel === "letters", names = pad.panel === "names", which = program();
+  pen.hidden = asked || straight || !folds();
+  for (const it of usual) it.hidden = asked || !pen.hidden;
+  glimpse.hidden = pen.hidden || !newest;
+  $("row").classList.toggle("glimpse", !glimpse.hidden);
+  if (!glimpse.hidden && glimpse.firstChild.src !== newest.url) {
+    glimpse.firstChild.src = newest.url;
+    glimpse.setAttribute("aria-label", t("Picture ", "그림 ") + newest.name);
+  }
+  const begun = one(draft.value);
+  pen.lastChild.textContent = begun.slice(0, 40) || t("Write", "쓰기");
+  pen.classList.toggle("has", !!begun);
+  pen.setAttribute("aria-label", begun ? t("Go on writing: ", "이어 쓰기: ") + begun.slice(0, 80) : t("Write", "글 쓰기"));
+  for (const it of asking) it.hidden = !asked;
+  for (const it of $("row").children) it.setAttribute("aria-disabled", off);
+  dots.textContent = names ? "✕" : "⋯";
+  dots.classList.toggle("lit", names);
+  dots.setAttribute("aria-label", names ? t("Close", "닫기") : t("More keys", "다른 키"));
+  dots.setAttribute("aria-expanded", names);
+  for (const it of modifiers) {
+    const on = pad[it.dataset.key];
+    it.classList.toggle("once", on === 1);
+    it.classList.toggle("lock", on === 2);
+    it.setAttribute("aria-pressed", on > 0);
+  }
+  $("panel").hidden = !pad.panel;
+  $("by-name").hidden = !names;
+  $("letters").hidden = !letters;
+  document.body.classList.toggle("panel", !!pad.panel);
+  if (names) {
+    const box = $("names"), id = which + asked;
+    if (box.shown !== id) {
+      box.shown = id;
+      box.replaceChildren(...(NAMES[which] || []).map(([name, keys, ...all]) => {
+        const it = onPress(button("", name), () => { for (const key of all) strike(key); });
+        it.append(make("small", "", keys));
+        // An answer is one key to one screen.
+        it.disabled = asked && all.length > 1;
+        return it;
+      }));
+    }
+    directly.textContent = straight ? t("End typing", "바로 치기 끝") : t("Type directly", "바로 치기");
+    directly.disabled = asked || off;
+  }
+  if (letters) {
+    const [on, rest] = $("hint").children, id = which + MODIFIERS.map(it => pad[it]);
+    if ($("hint").shown === id) return;
+    $("hint").shown = id;
+    const means = !pad.ctrl ? which === "claude" ? ALT_CLAUDE : ALT : pad.alt ? {} : MEANS[which];
+    on.textContent = MODIFIERS.filter(it => pad[it]).map(it => LABEL[it]).join(" + ") + " +";
+    rest.textContent = MODIFIERS.some(it => pad[it] === 2) ? t("Stays on. Press it again to let go", "잠김. 다시 누르면 풀림") : t("One letter. Hold it to see what it does", "한 글자. 누르고 있으면 뜻이 보입니다");
+    for (const it of letterButtons) {
+      it.means = means[it.dataset.key] || "";
+      it.classList.toggle("has", !!it.means);
+      it.setAttribute("aria-label", it.textContent + (it.means ? ", " + it.means : ""));
+    }
+  } else $("hint").shown = null;
+}
+
+// ---- On their way: one request at a time, so that nothing overtakes. What gathers meanwhile goes together in the next.
+
+function push(v, steps, held) {
+  if (!steps.length) return;
+  if (!link.live) return halt(v, t("Not connected, so it didn't go.", "연결이 끊겨 보내지 못했습니다."), steps);
+  if (steps.some(step => step.text)) glass.used();
+  const queue = v.queue;
+  for (const { text, key } of steps) {
+    const last = queue[queue.length - 1];
+    if (text) for (const piece of text.match(/[^]{1,1000}/gu)) {
+      const last = queue[queue.length - 1];
+      if (last && last.text && last.text.length + piece.length <= 1000) last.text += piece; else queue.push({ text: piece });
+    } else if (last && last.key === key && REPEATS.includes(key) && last.held === !!held && last.times < 50) last.times++;
+    else if (!held || queue.length < 32) queue.push({ key, times: 1, held: !!held });
+  }
+  pump(v);
+}
+
+async function pump(v) {
+  if (v.pumping) return;
+  v.pumping = true;
+  // All that one press asks for is there first.
+  await null;
+  while (v.queue.length) {
+    const some = v.queue.splice(0, 16);
+    try {
+      const steps = some.map(step => step.text ? { text: step.text } : { key: step.key, times: step.times });
+      const { done, stopped } = (await ask("POST", "/api/keys", { request: newName(), session: v.id, do: steps }, 15000)).body;
+      heard();
+      if (stopped) halt(v, stopped === "blocked" ? ASKS : why({ status: 409, body: { error: stopped } }), some.slice(done));
+    } catch (error) {
+      if (unsure(error)) halt(v, t("No answer from the Mac. Look at the screen to see what has arrived.", "답을 받지 못했습니다. 어디까지 갔는지 화면을 확인하세요."), []);
+      else halt(v, error.body.error === "blocked" ? ASKS : t("Not pressed. ", "누르지 못했습니다. ") + why(error), some);
+    }
+    if (v === open && !drawsTerm()) setTimeout(look, 40);
+  }
+  v.pumping = false;
+}
+const ASKS = t("It asks something, so what you typed stopped there.", "물음이 떠서 치던 것을 멈췄습니다.");
+
+/// Nothing more goes by itself. What was written and hasn't gone is not lost: it is in the field for the next request.
+function halt(v, text, unsent) {
+  let rest = [...unsent, ...v.queue].map(step => step.text || (step.key === "enter" ? "\n" : "")).join("");
+  v.queue = [];
+  if (v === open && straight) { rest += fresh(went, hold.value); leaveStraight(); }
+  if (v === open) closePad();
+  if (!rest.trim() && v.note && v.note.halted) { if (v === open) drawFoot(); return; }
+  if (rest.trim()) {
+    const old = store.get("draft." + v.id) || "";
+    setDraft(v, (old ? old + "\n" : "") + rest.trim());
+    text += t(" What hadn't gone is kept as a draft.", " 못 간 글은 초안으로 남겼습니다.");
+  }
+  note(v, { text, halted: true });
+  // The list may not know of the question yet.
+  ask("GET", "/api/sessions").then(it => take(it.body.sessions)).catch(() => {});
+}
+
+// ---- Typing directly. In Korean the last syllable can still turn into another, also into two, and a program that is told to
+// delete and write again may lose letters. So that one stays here, with a line under it, and only what is before it goes.
+
+const hold = $("hold");
+/// `went`: of what is in the field, what the program has.
+let straight = false, went = "", making = false, clearing = false;
+/// The dots are vowels in the making, on keyboards with ten keys; they join what is before them.
+const UNSURE = /(?:[\uac00-\ud7a3\u3131-\u314e]?[\u318d\u119e\u11a2\u00b7\u2025]+|[\u1100-\u11ff\u3131-\u318e\uac00-\ud7a3])$/u;
+
+function shared(a, b) {
+  const [x, y] = [[...a], [...b]];
+  let n = 0;
+  while (n < x.length && n < y.length && x[n] === y[n]) n++;
+  return x.slice(0, n).join("");
+}
+const fresh = (went, value) => value.slice(shared(went, value).length);
+
+/// What the program has to get when the field, of which it has `went`, now says `value`. It asks nothing of how the text came to
+/// be: keyboards tell of that in different orders, and some not at all.
+function typed(went, value, all) {
+  const same = shared(went, value), rest = value.slice(same.length), tail = all ? null : UNSURE.exec(rest), held = tail ? tail[0] : "";
+  const sure = rest.slice(0, rest.length - held.length), steps = [];
+  for (const _ of went.slice(same.length)) steps.push({ key: "backspace" });
+  sure.split("\n").forEach((text, n) => {
+    if (n) steps.push({ key: "enter" });
+    const plain = text.replace(/\p{Cc}/gu, "");
+    if (plain) steps.push({ text: plain });
+  });
+  return { steps, went: same + sure, held };
+}
+
+function settle(isMaking) {
+  if (!straight || clearing || !open) return;
+  const now = typed(went, hold.value, false);
+  went = now.went;
+  // While a syllable is in the making the field is the keyboard's. Also when none is held it may be about to write again what it
+  // has just deleted. After a space or a Latin letter it has nothing to look back at.
+  if (!isMaking && !UNSURE.test(hold.value)) hold.value = went = "";
+  drawHeld();
+  push(open, now.steps);
+}
+/// All of it goes, as a key comes next.
+function flush() {
+  if (!straight || !open) return;
+  const { steps } = typed(went, hold.value, true), v = open;
+  emptyHold();
+  push(v, steps);
+}
+/// Leaving the field is the only way to make a keyboard let go of a syllable. It is back at once, so the keyboard stays.
+function emptyHold() {
+  clearing = true;
+  const held = making && document.activeElement === hold;
+  if (held) hold.blur();
+  hold.value = went = "";
+  if (held) hold.focus({ preventScroll: true });
+  clearing = making = false;
+  drawHeld();
+}
+function drawHeld() {
+  const [before, held] = $("held").children, rest = fresh(went, hold.value);
+  before.textContent = rest ? hold.value.slice(0, -rest.length) : hold.value;
+  held.textContent = rest;
+  $("held").scrollLeft = hold.scrollLeft;
+}
+hold.addEventListener("scroll", () => { $("held").scrollLeft = hold.scrollLeft; });
+
+function goStraight() {
+  if (!open || question() || !link.live) return;
+  straight = true;
+  writing = false;
+  closePad();
+  open.side = "text";
+  stuck = true;
+  emptyHold();
+  note(open, null);
+  hold.focus({ preventScroll: true });
+  look();
+}
+function leaveStraight() { straight = false; closePad(); emptyHold(); hold.blur(); }
+function endStraight() { flush(); leaveStraight(); drawFoot(); }
+$("straight-end").addEventListener("click", endStraight);
+
+hold.addEventListener("compositionstart", () => { making = true; });
+// Some say that it is over before the last of it is in the field, so the field isn't touched yet.
+hold.addEventListener("compositionend", () => { if (clearing) return; making = false; settle(true); });
+hold.addEventListener("input", event => settle(event.isComposing));
+hold.addEventListener("click", () => { if (pad.panel) { closePad(); drawFoot(); } });
+/// More than a line is for the other field, from which it goes as one piece.
+hold.addEventListener("paste", event => {
+  const text = event.clipboardData ? event.clipboardData.getData("text/plain").replace(/\r\n?/g, "\n") : "";
+  if (text.length <= 500 && !text.includes("\n")) return;
+  event.preventDefault();
+  const v = open;
+  endStraight();
+  setDraft(v, (draft.value ? draft.value + "\n" : "") + text);
+  note(v, { text: t("What you pasted is below, to be sent as one piece.", "붙여넣은 글은 아래에 있습니다. 한 번에 보내세요.") });
+});
+/// A keyboard with real keys. Which one it is says `code`, as a Korean layout has other letters there, and `keyCode` is Enter for
+/// Ctrl+C on an iPad. A bare Enter isn't here: it comes as a new line in the field, whoever makes it.
+const HARD = { Escape: "esc", Tab: "tab", ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right", Home: "home", End: "end", PageUp: "pgup", PageDown: "pgdn" };
+hold.addEventListener("keydown", event => {
+  if (event.metaKey || event.getModifierState("AltGraph")) return;
+  const letter = /^Key[A-Z]$/.test(event.code) ? event.code[3].toLowerCase() : /^[a-z]$/i.test(event.key) ? event.key.toLowerCase() : "";
+  const is = letter && (event.ctrlKey || event.altKey) ? letter : event.isComposing ? "" : HARD[event.key] || (event.key === "Backspace" && !hold.value ? "backspace" : "")
+    || (event.key === "Enter" && (event.shiftKey || event.ctrlKey || event.altKey) ? "enter" : "");
+  if (!is) { if (event.key === "Enter" && event.repeat) event.preventDefault(); return; }
+  event.preventDefault();
+  closePad();
+  Object.assign(pad, { ctrl: +event.ctrlKey, alt: +event.altKey, shift: +event.shiftKey });
+  if (!event.repeat || REPEATS.includes(is)) strike(named(is), event.repeat); else closePad();
+});
+hold.addEventListener("keyup", () => { if (open) open.queue = open.queue.filter(step => !step.held); });
+
+// A button takes no focus from a field, and with a finger nothing here does: the keyboard would go down.
+let byFinger = false;
+addEventListener("pointerdown", event => { byFinger = event.pointerType === "touch"; }, { capture: true, passive: true });
+$("session").addEventListener("mousedown", event => {
+  if (event.target.closest("#foot button") || straight && byFinger && !event.target.closest("textarea")) event.preventDefault();
+});
+
+
+// ---- Sending
+
+const draft = $("draft");
+let composing = false, wanted = null;
+
+function fit(it) { it.style.height = "auto"; it.style.height = it.scrollHeight + "px"; }
+
+const CLOSE = t("Close", "닫기");
+/// `keep`: it is still there when one comes back to the session, as nobody knows yet whether a text arrived.
+function note(v, it) { v.note = it; if (v === open) drawFoot(); }
+
+function drawNote(it) {
+  const box = $("note");
+  if (box.shown === it) return;
+  box.shown = it;
+  say(box, it && it.text, it && it.bad);
+  const acts = !it ? [] : it.acts || (it.act ? [[it.act, it.run]] : []);
+  if (!it) return;
+  if (acts.length) {
+    const all = make("div", "acts");
+    for (const [words, run] of acts) {
+      const button = make("button", "", words);
+      button.type = "button";
+      button.addEventListener("click", run);
+      all.append(button);
+    }
+    box.append(all);
+  }
+  // The word that a session has ended goes with the session, and one that has its own way to close needs no second.
+  if (open && open.note === it && !acts.some(([words]) => words === CLOSE)) {
+    const shut = make("button", "shut", "✕");
+    shut.type = "button";
+    shut.setAttribute("aria-label", CLOSE);
+    shut.addEventListener("click", () => { if (open && open.note === it) note(open, null); });
+    box.append(shut);
+  }
+}
+
+function drawFoot() {
+  if (!open) return;
+  const s = current(), v = open, busy = v.sending || v.answering, gone = sessions && (!s || over(s));
+  const settles = Date.now() < (v.settles || 0), asked = !!s && waits(s);
+  if (v.options && asked) v.asked = v.options;
+  const options = !asked ? null : v.options || (settles || v.answering ? v.asked : null);
+  const still = busy || !link.live || !v.mark || !v.options;
+  if (!asked || options && !options.some(o => o.free && o.key === v.free)) v.free = null;
+  const free = !!v.free;
+  // Letters that were on their way to the program must not become an answer.
+  if (asked && straight) { halt(v, ASKS, []); return; }
+  if (gone && straight) leaveStraight();
+  // It has to be seen, also from behind a panel.
+  const which = question();
+  if (gone || which && which !== v.asks) closePad();
+  v.asks = which;
+  const typesHere = !gone && !free;
+  document.body.classList.toggle("straight", straight);
+  document.body.classList.toggle("free", free);
+
+  const isTerm = drawsTerm();
+  screen.hidden = isTerm;
+  $("term").hidden = !isTerm;
+  glass.show(isTerm ? v.id : null);
+
+  const to = asked ? null : following(), next = $("next");
+  const hides = !to || !link.live;
+  if (next.hidden && !hides) nextSince = Date.now();
+  next.hidden = hides;
+  if (to) {
+    next.className = lookOf(to, calling()).replace(" here", "");
+    next.firstChild.textContent = nameOf(to);
+    next.setAttribute("aria-label", t("Next: ", "다음: ") + nameOf(to) + ", " + howOf(to));
+  }
+
+  $("options").hidden = !options || free || !!pad.panel;
+  if (options) drawOptions(v, options, still);
+  $("figures").hidden = !asked || !!options || free;
+  for (const it of $("figures").children) it.disabled = busy || !link.live || !v.mark;
+  if (asked || gone || !folds()) writing = false;
+  document.body.classList.toggle("writes", writing);
+  $("row").hidden = !typesHere || writing;
+  $("straight").hidden = !straight;
+  drawPad(asked, !link.live);
+  // The keyboard makes room for the panel, and the field keeps what is written in it.
+  hold.inputMode = pad.panel ? "none" : "text";
+  $("letters-size").hidden = !isTerm;
+  $("as-mac").hidden = !isTerm || !glass.lends();
+  $("as-mac").textContent = glass.isOwn() ? t("Show at the Mac's size", "Mac 크기로 보기") : t("Fit to this screen", "이 화면 폭으로 보기");
+  $("as-text").hidden = gone || !glass.can();
+  $("as-text").textContent = isTerm ? t("Show as text", "글로 보기") : t("Show the terminal", "터미널로 보기");
+  $("wide").hidden = isTerm || $("wide").classList.contains("needless") && !wants;
+
+  const wasHidden = $("write").hidden;
+  $("write").hidden = !!gone || asked && !free || straight || !!pad.panel || folds() && !writing && !free;
+  if (wasHidden && !$("write").hidden) fit(draft);
+  $("keys").textContent = free ? "✕" : "⋯";
+  $("keys").setAttribute("aria-label", free ? t("Back to the answers", "고르는 답으로") : t("More keys", "다른 키"));
+  draft.placeholder = free ? t("Your answer", "답") : t("Write to it", "보낼 글");
+  $("send").disabled = busy || !link.live || !draft.value.trim() || free && !v.mark;
+  $("send").textContent = v.sending ? t("Sending", "보내는 중") : t("Send", "보내기");
+  draft.readOnly = v.sending;
+  $("note").classList.toggle("stays", !!gone);
+  const ended = !v.note && gone && s ? endedNote(v) : null;
+  $("note").classList.toggle("ended", !!ended);
+  drawNote(v.note || ended);
+  drawBare();
+  if (stuck) toEnd();
+}
+/// It comes where an answer was just pressed, and a second tap there wasn't meant for it.
+let nextSince = 0;
+$("next").addEventListener("click", () => { if (Date.now() - nextSince > 400) goNext(); });
+$("keys").addEventListener("click", () => {
+  if (!open) return;
+  if (open.free) open.free = null;
+  else { draft.blur(); pad.panel = "names"; }
+  drawFoot();
+});
+
+/// With the keyboard gone the keys are back. What was written is on the pen.
+draft.addEventListener("blur", () => setTimeout(foldAway, 0));
+function foldAway() {
+  if (!writing || !open || wanted || open.sending || document.activeElement === draft) return;
+  writing = false;
+  drawFoot();
+}
+draft.addEventListener("compositionstart", () => { composing = true; });
+draft.addEventListener("compositionend", () => {
+  composing = false;
+  // The last syllable is in the value only after the event that follows this one.
+  if (wanted) setTimeout(send, 0);
+});
+draft.addEventListener("input", () => {
+  if (!open) return;
+  if (draft.value) store.set("draft." + open.id, draft.value); else store.drop("draft." + open.id);
+  fit(draft);
+  drawFoot();
+});
+/// With a mouse there is a keyboard with a Shift key, and Enter sends as it does in the terminal. A keyboard on the glass has no
+/// Shift+Enter, and its Enter is easily met by a thumb: there it is a new line, and only the button sends.
+draft.addEventListener("keydown", event => {
+  if (event.isComposing || event.keyCode === 229) return;
+  if (event.key === "Escape") { event.preventDefault(); if (open.free) $("keys").click(); draft.blur(); }
+  if (event.key !== "Enter" || event.shiftKey || event.altKey || !(event.metaKey || event.ctrlKey || hasMouse.matches)) return;
+  event.preventDefault();
+  if (!event.repeat && !$("send").disabled) want();
+});
+$("write").addEventListener("submit", event => { event.preventDefault(); want(); });
+
+/// Leaving the field is what makes a keyboard finish the syllable it is on. Only then is the text read.
+function want() {
+  if (!open || open.sending || wanted) return;
+  wanted = open;
+  const held = composing;
+  draft.blur();
+  // Some keyboards tell nothing of composing, or of its end.
+  setTimeout(send, held ? 300 : 60);
+}
+
+async function send() {
+  const v = wanted;
+  wanted = null;
+  composing = false;
+  if (!v || v !== open) return;
+  if (v.free) {
+    const text = draft.value;
+    if (text.trim() && await press(v.free, text)) { v.free = null; setDraft(v, ""); }
+    drawFoot();
+  } else await deliver(v, draft.value, false);
+  // Whoever types goes on typing.
+  if (v === open && hasMouse.matches && !$("write").hidden) draft.focus(); else foldAway();
+}
+
+/// Sends once. Whatever comes of it, a second time is for the person to decide. The draft stays until it was seen to arrive.
+async function deliver(v, text, force) {
+  if (v.sending || !text.trim() || !link.live) return;
+  // The same text after silence goes under the same name, so that it can't arrive twice.
+  let sent = unanswered(v);
+  if (!sent || sent.text !== text || sent.force !== force) sent = { request: newName(), text, force };
+  v.sending = true;
+  glass.used();
+  // Kept first, in case the page is gone before the answer comes.
+  store.set("sent." + v.id, JSON.stringify(sent));
+  note(v, null);
+  const clear = { keep: true, act: t("Clear the text", "글 지우기"), run: () => { setDraft(v, ""); note(v, null); } };
+  try {
+    const { submitted } = (await ask("POST", "/api/send", { ...sent, session: v.id }, 40000)).body;
+    heard();
+    store.drop("sent." + v.id);
+    if (submitted === "observed") {
+      setDraft(v, "");
+      const done = { text: t("Sent.", "보냈습니다.") };
+      note(v, done);
+      setTimeout(() => { if (v.note === done) note(v, null); }, 4000);
+    } else if (submitted === "unconfirmed") {
+      note(v, { text: t("It may not have arrived: the screen changed, but the text may still be in the field on the Mac.", "갔는지 확실하지 않습니다. 화면은 바뀌었지만 글이 아직 Mac의 입력 칸에 있을 수 있습니다."), ...clear });
+    } else note(v, { text: t("It may not have arrived: nothing happened on the screen.", "갔는지 확실하지 않습니다. 화면에 아무 반응이 없습니다."), ...clear });
+  } catch (error) {
+    if (error.status === 0) silent(v);
+    else {
+      store.drop("sent." + v.id);
+      if (error.body.error === "unknown") note(v, { text: t("Nobody knows whether it arrived. Look at the screen; it is not sent again by itself.", "갔는지 알 수 없습니다. 화면을 확인하세요. 저절로 다시 보내지 않습니다."), bad: true, ...clear });
+      else if (error.body.error === "draft_present") {
+        note(v, { text: t("Not sent: something half-written seems to be in the session's own field.", "세션의 입력 칸에 쓰다 만 글이 있는 듯해 보내지 않았습니다."), draft: true, act: t("Send anyway", "그래도 보내기"), run: () => deliver(v, draft.value, true) });
+      } else note(v, { text: t("Not sent. ", "보내지 못했습니다. ") + why(error), bad: true });
+    }
+  }
+  v.sending = false;
+  if (v === open) { drawFoot(); look(); }
+}
+
+function unanswered(v) {
+  try { return JSON.parse(store.get("sent." + v.id)); } catch { return null; }
+}
+
+function silent(v) {
+  note(v, {
+    text: t("No answer, so it may or may not have arrived. Look at the screen. Sent again as it is, it won't go in twice.", "답을 받지 못해 갔는지 알 수 없습니다. 화면을 확인하세요. 안 갔으면 그대로 다시 보내도 두 번 들어가지 않습니다."), bad: true, keep: true,
+    act: t("Clear the text", "글 지우기"), run: () => { setDraft(v, ""); store.drop("sent." + v.id); note(v, null); },
+  });
+}
+
+/// What became of the text that a new task was given. It is kept here until it was seen to arrive.
+function first(v, said) {
+  const text = store.get("first." + v.id);
+  if (!text) return;
+  if (said && said.state === "waiting") {
+    if (!v.note) note(v, { text: t("Waiting for the program, to give it your text.", "첫 글을 넣으려고 프로그램을 기다립니다."), first: true, keep: true });
+    looking = setTimeout(look, 2000);
+    return;
+  }
+  store.drop("first." + v.id);
+  if (v.note && v.note.first) note(v, null);
+  if (said && said.state === "sent" && said.submitted === "observed") return;
+  if (!draft.value) setDraft(v, text);
+  note(v, { text: said && said.state === "not_sent" ? t("Your text didn't go in. ", "첫 글이 들어가지 않았습니다. ") + why({ status: 409, body: said }) + t(" Look at the screen, and send it below.", " 화면을 보고 아래에서 보내세요.")
+    : t("Your text may not have arrived. Look at the screen, and send it below if so.", "첫 글이 갔는지 확실하지 않습니다. 화면을 보고, 안 갔으면 아래에서 보내세요.") });
+}
+
+function setDraft(v, text) {
+  if (text) store.set("draft." + v.id, text); else store.drop("draft." + v.id);
+  if (v === open) { draft.value = text; fit(draft); drawFoot(); }
+}
+
+// ---- A new session
+
+let choices = null, starting = false, unsureRun = null;
+/// What the new one is to be: in whose folder (`of`, or with `project` in that of its repository), and whether a terminal.
+let wish = {};
+const SHELL = "shell";
+const chosen = (id, all) => all[$(id).selectedIndex] || null;
+/// The folders to choose from. The one that was wished for may be none that the Mac offers, and then it goes by the session.
+function foldersNow() {
+  const all = choices ? choices.folders : [], { of, path } = wish;
+  if (!choices || !of || all.some(f => f.path === path)) return all;
+  return [{ name: path.split("/").pop() || path, path, session: of.id, project: !!wish.project }, ...all];
+}
+const isShell = () => { const it = choices && chosen("new-program", choices.programs); return it ? it.name === SHELL : !!wish.shell; };
+
+function toNew(it) {
+  wish = it;
+  if (it.of) { wish.path = wish.pick = it.project ? it.of.root : it.of.cwd; }
+  if (location.hash === "#/new") openNew(); else go("#/new");
+}
+/// A terminal goes where the person was last: here, or else on the Mac.
+function lastSeen() {
+  const last = store.get("last.session"), all = (sessions || []).filter(s => !leads(s));
+  return all.find(s => s.id === last) || all.find(s => s.on_mac);
+}
+
+async function openNew() {
+  $("new-text").value = store.get("draft.new") || "";
+  say($("new-note"), "");
+  $("new-folder").shown = null;
+  drawNew();
+  if (hasMouse.matches) $(isShell() ? "new-go" : "new-text").focus();
+  try { choices = (await ask("GET", "/api/choices")).body; heard(); }
+  catch (error) { if (!choices) say($("new-note"), t("The Mac didn't say which folders there are. Go back, and open this again.", "폴더 목록을 받지 못했습니다. 돌아갔다가 다시 여세요."), true); }
+  drawNew();
+}
+
+function drawNew() {
+  const { accounts = [], programs = [], full_access } = choices || {}, folders = foldersNow(), box = $("new-folder");
+  if (box.shown !== choices) {
+    box.shown = choices;
+    const above = path => path.split("/").slice(-2, -1)[0] || "/", twice = name => folders.filter(f => f.name === name).length > 1;
+    for (const [id, all, is] of [["new-folder", folders, f => f.path === (wish.pick || store.get("last.folder"))], ["new-account", accounts, a => a.name === store.get("last.account")],
+      ["new-program", programs, p => p.name === (wish.shell ? SHELL : store.get("last.program"))]]) {
+      $(id).replaceChildren(...all.map(it => { const o = make("option", "", it.path && twice(it.name) ? `${it.name} (${above(it.path)})` : id === "new-account" ? accountOf(it.name) : id === "new-program" && it.name === SHELL ? t("Terminal", "터미널") : it.name); o.value = it.n; return o; }));
+      $(id).selectedIndex = all.length ? Math.max(0, all.findIndex(is)) : -1;
+      $(id).parentNode.hidden = !all.length;
+    }
+    if (choices && !folders.length) say($("new-note"), t("Open a session on the Mac once, and its folder will be here.", "Mac에서 세션을 한 번 열면 그 폴더가 여기 나옵니다."));
+  }
+  // A terminal is only opened: nothing is asked of it, and it has no account.
+  const shell = isShell();
+  $("new-title").textContent = shell ? t("New terminal", "새 터미널") : t("New session", "새 세션");
+  $("new-text").hidden = shell;
+  $("new-account").parentNode.hidden = shell || !accounts.length;
+  // Set on the Mac, and only there.
+  say($("new-mode"), full_access && !shell ? t("Runs without asking for permission, as set on the Mac.", "허락을 묻지 않고 돕니다. Mac에서 정한 대로입니다.") : "");
+  $("new-go").disabled = starting || !folders.length;
+  $("new-go").textContent = starting ? t("Starting", "시작하는 중") : shell ? t("Open", "열기") : t("Start", "시작");
+}
+$("new-program").addEventListener("change", drawNew);
+
+$("new-text").addEventListener("input", () => {
+  const text = $("new-text").value;
+  if (text) store.set("draft.new", text); else store.drop("draft.new");
+});
+$("new-text").addEventListener("keydown", event => {
+  if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); $("new-form").requestSubmit(); }
+});
+$("new-form").addEventListener("submit", event => {
+  event.preventDefault();
+  if (starting || !choices || !chosen("new-folder", foldersNow())) return;
+  starting = true;
+  if (document.activeElement) document.activeElement.blur();
+  drawNew();
+  say($("new-note"), "");
+  setTimeout(start, 60);
+});
+
+async function start() {
+  const shell = isShell(), folder = chosen("new-folder", foldersNow()), account = shell ? null : chosen("new-account", choices.accounts), program = chosen("new-program", choices.programs);
+  const text = shell ? "" : $("new-text").value, body = { list: choices.list, ...placeOf(folder), text };
+  if (account) body.account = account.n;
+  if (program) body.program = program.n;
+  store.set("last.folder", folder.path);
+  if (account) store.set("last.account", account.name);
+  // The next one is most likely an agent again. A terminal has its own button.
+  if (program && !shell) store.set("last.program", program.name);
+  // Should the list on the Mac have changed, the same is chosen again.
+  Object.assign(wish, { pick: folder.path, shell });
+  // As with sending: the same again after silence is the same task, not a second one.
+  const what = JSON.stringify(body);
+  const request = unsureRun && unsureRun.what === what ? unsureRun.request : newName();
+  unsureRun = null;
+  try {
+    const { id } = (await ask("POST", "/api/run", { request, ...body }, 40000)).body;
+    if (text) store.set("first." + id, text);
+    if (!shell) store.drop("draft.new");
+    if (location.hash === "#/new") location.replace("#/s/" + encodeURIComponent(id));
+  } catch (error) {
+    const said = error.body.error;
+    if (error.status === 0) unsureRun = { what, request };
+    if (said === "choices_changed" && error.body.choices) choices = error.body.choices;
+    say($("new-note"), error.status === 0 ? t("No answer. Look at the list to see whether it started. Pressed again as it is, it won't start twice.", "답을 받지 못했습니다. 시작됐는지 목록을 확인하세요. 그대로 다시 눌러도 두 번 시작되지 않습니다.")
+      : said === "unknown" ? t("Nobody knows whether it started. Look at the list first.", "시작됐는지 알 수 없습니다. 목록을 먼저 확인하세요.")
+      : said === "choices_changed" ? t("The folders on the Mac have changed. Choose again.", "Mac의 목록이 바뀌었습니다. 다시 골라 주세요.")
+      : t("Not started. ", "시작하지 못했습니다. ") + why(error), true);
+  }
+  starting = false;
+  drawNew();
+}
+
+const placeOf = folder => folder.session ? { session: folder.session, project: folder.project } : { folder: folder.n };
+
+/// A terminal in the folder of the session on screen, at one press. Which program that is, the Mac says.
+let opening = false, unsureShell = null;
+async function openShell() {
+  const v = open, s = current();
+  if (opening || !s) return;
+  opening = true;
+  note(v, null);
+  drawHere();
+  try {
+    const { list, programs } = (await ask("GET", "/api/choices")).body, program = programs.find(p => p.name === SHELL);
+    const body = { list, session: v.id, program: program.n }, what = JSON.stringify(body);
+    const request = unsureShell && unsureShell.what === what ? unsureShell.request : newName();
+    // Until the Mac has said what became of it, the same again is the same terminal.
+    unsureShell = { what, request };
+    const { id } = (await ask("POST", "/api/run", { request, ...body }, 40000)).body;
+    unsureShell = null;
+    if (v === open) go("#/s/" + encodeURIComponent(id));
+  } catch (error) {
+    if (error.status) unsureShell = null;
+    note(v, { text: unsure(error) ? t("No answer. Look at the list to see whether it opened.", "답을 받지 못했습니다. 열렸는지 목록을 확인하세요.") : t("Not opened. ", "열지 못했습니다. ") + why(error), bad: true });
+  }
+  opening = false;
+  drawHere();
+}
+$("here-shell").addEventListener("click", openShell);
+$("here-new").addEventListener("click", () => { const s = current(); if (s) toNew(leads(s) ? {} : { of: s, project: true }); });
+
+// ---- Closing
+
+/// When the question came up, or 0; and what the list says once after a session was closed.
+let closes = 0, left = "";
+function drawClose(s) {
+  const v = open, busy = !!v && !!v.closing, off = !s || !link.live || busy;
+  if (off || over(s)) closes = 0;
+  say($("close-ask"), closes ? closing(s) : "");
+  $("close-no").hidden = $("close-yes").hidden = !closes;
+  $("close").hidden = !!closes || !s && !busy;
+  $("close").disabled = off;
+  $("close").textContent = busy ? t("Closing", "닫는 중") : s && over(s) ? t("Remove from the list", "목록에서 치우기") : CLOSE;
+}
+/// What it is in the middle of comes first, as tarae has it.
+function closing(s) {
+  return [s.state === "working" ? t("It is working.", "작업 중입니다.") : s.state === "blocked" ? t("It waits for an answer.", "답을 기다리고 있습니다.") : "",
+    t("Closing ends the program in it.", "닫으면 도는 프로그램을 끝냅니다."),
+    s.program === "claude" ? t("The conversation stays on the Mac, under Past Sessions.", "대화는 Mac의 ‘지난 세션’에 남습니다.") : ""].filter(Boolean).join(" ");
+}
+/// The same one as long as nothing about it changes, or its button would be another one under the finger.
+function endedNote(v) {
+  const how = `${!!v.closing} ${link.live}`;
+  if (!v.ended || v.ended.how !== how) {
+    const text = v.closing ? t("Closing", "닫는 중") : t("This session has ended.", "끝난 세션입니다.");
+    v.ended = { how, text, acts: !v.closing && link.live ? [[t("Remove from the list", "목록에서 치우기"), () => closeIt(v)]] : [] };
+  }
+  return v.ended;
+}
+$("close").addEventListener("click", () => {
+  const s = current();
+  if (!s) return;
+  if (over(s)) return closeIt(open);
+  closes = Date.now();
+  drawHere();
+  $("close-no").focus({ preventScroll: true });
+});
+$("close-no").addEventListener("click", () => { closes = 0; drawHere(); });
+$("close-yes").addEventListener("click", () => { if (closes && Date.now() - closes > 400) closeIt(open); });
+
+/// The Mac waits up to 15 seconds for the program to end. It is asked once: after silence the list says what became of it.
+async function closeIt(v) {
+  if (!v || v.closing || !link.live) return;
+  v.closing = true;
+  closes = 0;
+  if (v.note) note(v, null);
+  if (v === open) { drawHere(); drawFoot(); }
+  let worktree = false, failed = null;
+  try { worktree = (await ask("POST", "/api/close", { request: newName(), session: v.id }, 30000)).body.worktree; }
+  // Gone already is what was wanted.
+  catch (error) { if (error.body.error !== "no_such_session") failed = error; }
+  v.closing = false;
+  if (failed) {
+    note(v, { text: unsure(failed) ? t("No answer. Look at the list to see whether it closed.", "답을 받지 못했습니다. 닫혔는지 목록을 확인하세요.") : t("Not closed. ", "닫지 못했습니다. ") + why(failed), bad: true, keep: true });
+    if (v === open) drawHere();
+    return;
+  }
+  for (const key of ["draft.", "sent.", "first."]) store.drop(key + v.id);
+  if (sessions) sessions = sessions.filter(s => s.id !== v.id);
+  const words = worktree ? t("Closed. Its worktree is still there. You can remove it on the Mac.", "닫았습니다. worktree는 남았습니다. Mac에서 지울 수 있습니다.") : "";
+  if (v === open) { left = words; go("#/"); }
+  else { if (document.body.dataset.at === "list") say($("left"), words); arrange(); }
+}
+
+// ---- Pairing, and leaving
+
+let pairing = false;
+
+/// The Mac doesn't know this device any more. Drafts stay: they belong to the person, not to the token.
+function forgotten(token) {
+  if (!token || token !== store.get("token")) return;
+  store.drop("token");
+  out(t("This device was removed on the Mac, or wasn't used for a month. Connect it again.", "이 기기의 연결이 해지됐거나 기한이 지났습니다. 다시 연결해 주세요."));
+}
+function out(why) {
+  battlePush.forget();
+  try { battleThumbs.forget(); } catch { /* it never came */ }
+  Object.assign(home, { secret: null, settled: false, shows: false });
+  link.round++;
+  if (link.stop) link.stop.abort();
+  clearTimeout(link.timer);
+  clearTimeout(looking);
+  Object.assign(link, { live: false, seen: 0, wait: 1000, why: "" });
+  straight = false;
+  sessions = choices = unsureRun = unsureShell = places = open = gauges = null;
+  wish = {};
+  seen = {};
+  views.clear();
+  rowOf.clear();
+  for (const id of ["rows", "text", "options", "next"]) { $(id).replaceChildren(); $(id).shown = null; }
+  draft.value = $("new-text").value = "";
+  say($("pair-why"), why);
+  drawGauges();
+  drawLink();
+  go("#/");
+  route();
+}
+
+/// Asked once more in its own place. The Mac forgets the device at once, and nothing of it stays here.
+let leaving = false;
+function drawLeave(note) {
+  say($("leave-note"), note || (leaving ? t("The Mac will ask for a code again. What you were writing here is deleted.", "다시 들어오려면 코드가 필요합니다. 여기서 쓰던 글도 지워집니다.") : ""), !!note);
+  $("leave").textContent = leaving ? t("Sign out", "나가기") : t("Sign out of this device", "이 기기에서 나가기");
+  $("leave").classList.toggle("plain", !leaving);
+  $("leave-no").hidden = !leaving;
+}
+$("leave").addEventListener("click", async () => {
+  if (!leaving) { leaving = true; return drawLeave(); }
+  try { await ask("POST", "/api/leave", {}); }
+  catch (error) {
+    if (error.status !== 401) return drawLeave(t("The Mac didn't answer, so it still knows this device. Try again, or remove it on the Mac.", "Mac이 답하지 않아 아직 등록되어 있습니다. 다시 누르거나 Mac에서 지워 주세요."));
+  }
+  leaving = false;
+  drawLeave();
+  store.clear();
+  out(t("Signed out. Nothing of it is left here.", "나갔습니다. 여기에 남은 것이 없습니다."));
+});
+$("leave-no").addEventListener("click", () => { leaving = false; drawLeave(); });
+
+// A phone set to Korean types a code on the Korean layout: the same keys, other letters. This gives the keys back.
+const INITIALS = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ", FINALS = " ㄱㄲㄳㄴㄵㄶㄷㄹㄺㄻㄼㄽㄾㄿㅀㅁㅂㅄㅅㅆㅇㅈㅊㅋㅌㅍㅎ";
+const LATIN = ("r r rt s sw sg e e f fr fa fq ft fx fv fg a q q qt t t d w w c z x v g " +
+  "k o i o j p u p h hk ho hl y n nj np nl b m ml l").split(" ");
+const jamoKey = jamo => LATIN[jamo.charCodeAt(0) - 0x3131] || "";
+
+function codeOf(text) {
+  return [...text.normalize("NFC")].map(c => {
+    const at = c.charCodeAt(0) - 0xac00;
+    if (at < 0 || at > 11171) return jamoKey(c) || c;
+    return jamoKey(INITIALS[Math.floor(at / 588)]) + LATIN[30 + Math.floor(at / 28) % 21] + jamoKey(FINALS[at % 28]);
+  }).join("").toUpperCase().replace(/[^A-Z0-9]/g, "");
+}
+$("pair-code").addEventListener("blur", () => { $("pair-code").value = codeOf($("pair-code").value); });
+
+$("pair-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  if (pairing) return;
+  const code = codeOf($("pair-code").value), name = $("pair-name").value.trim();
+  if (!code || !name) return;
+  pairing = true;
+  handed = null;
+  if (document.activeElement) document.activeElement.blur();
+  $("pair-go").disabled = true;
+  say($("pair-note"), t("Now allow it on the Mac.", "Mac에서 허락해 주세요."));
+  store.set("name", name);
+  try {
+    // No answer comes until somebody at the Mac says yes or no, for up to two minutes.
+    const said = await ask("POST", "/api/pair", { code, name }, 150000);
+    $("pair-code").value = "";
+    enter(said.body.token);
+  } catch (error) {
+    say($("pair-note"), error.status === 0 ? t("The Mac can't be reached. See that Tailscale is on here, and press again.", "Mac에 닿지 않습니다. Tailscale이 켜져 있는지 보고 다시 눌러 주세요.")
+      : t("Not connected. ", "연결하지 못했습니다. ") + why(error), true);
+  }
+  pairing = false;
+  $("pair-go").disabled = false;
+});
+
+function enter(token) {
+  store.set("token", token);
+  say($("pair-note"), "");
+  say($("pair-why"), "");
+  // The manifest that this page has read is the one for a phone that isn't in: see below.
+  if (inTab) return location.reload();
+  route();
+  connect();
+  battlePush.start(ask, drawPush);
+}
+
+// ---- The home screen. An iPhone gives an app there a storage of its own, so the token doesn't come with it. While the list is on
+// screen in the browser, its address has a secret of the Mac's in it, good for one use within a few minutes; the app opens at that
+// address and gets a token for it. It stands behind the #, so no server is told of it.
+//
+// WebKit reads a manifest once for each page, as soon as there is a link to one, and later changes mean nothing to it. One that
+// says no `start_url` starts at the address that the page has at that moment, with what is behind the #. So the link comes after
+// the secret, and a newer secret needs the page anew. Without a manifest it is the address at the time of adding: the same one.
+
+/// The browser of an iPhone or iPad, whichever: all of them are WebKit, and only there is `standalone`.
+const inTab = navigator.standalone === false && navigator.maxTouchPoints > 0;
+const isAdded = navigator.standalone === true || matchMedia("(display-mode: standalone)").matches;
+/// `until`: when the secret is too old to be offered. `settled`: there won't be one. `prompt`: Android's own way.
+const home = { secret: null, until: 0, busy: false, settled: false, shows: false, prompt: null };
+
+function linkManifest(path) {
+  if (document.querySelector("link[rel=manifest]")) return;
+  const it = make("link");
+  it.rel = "manifest";
+  it.href = path;
+  document.head.append(it);
+}
+
+/// `battle.home` is "closed" once the person has closed the hint, and "again" when they ask for it after that.
+async function carry() {
+  if (!inTab) return linkManifest("/manifest.webmanifest");
+  const said = store.get("home");
+  if (!store.get("token") || said === "closed" || home.settled) return linkManifest("/manifest.webmanifest");
+  if (home.busy || document.hidden || document.body.dataset.at !== "list") return;
+  if (home.secret) {
+    if (Date.now() > home.until) { if (!leaving) location.reload(); return; }
+    history.replaceState(null, "", "#/home/" + home.secret);
+    return linkManifest("/home.webmanifest");
+  }
+  home.busy = true;
+  try {
+    const { secret, seconds } = (await ask("POST", "/api/handover", { again: said === "again" })).body;
+    if (said === "again") store.drop("home");
+    Object.assign(home, secret ? { secret, until: Date.now() + (seconds - 60) * 1000, shows: true } : { settled: true });
+  } catch (error) {
+    // The Mac may be there later, and this is asked again then.
+    if (error.body.error === "not_paired") Object.assign(home, { settled: true, shows: true });
+  }
+  home.busy = false;
+  drawAdd();
+  if (home.secret || home.settled) carry();
+}
+
+function drawAdd() {
+  const it = $("add"), isPair = document.body.dataset.at === "pair", isShown = inTab ? isPair || home.shows : !!home.prompt;
+  if (isPair) $("pair-form").append(it); else $("list").insertBefore(it, $("list").querySelector("footer"));
+  it.hidden = !isShown || !isPair && store.get("home") === "closed";
+  $("add-steps").hidden = !inTab;
+  $("add-go").hidden = inTab;
+  $("add-no").hidden = isPair;
+  say($("add-why"), !inTab ? t("It opens there without the browser around it.", "브라우저의 막대 없이 넓게 열립니다.")
+    : isPair ? t("Connect here first and add it then, or add it first and type the code there.", "여기서 연결한 뒤 추가해도 되고, 먼저 추가해서 거기에 코드를 넣어도 됩니다.")
+    : home.secret ? t("Notices come there, and it needs no new code.", "알림이 오고, 코드를 다시 넣지 않습니다.")
+    : t("Notices come there.", "거기서는 알림이 옵니다."));
+  if (battlePush.state() === "not-home") drawPush("not-home");
+}
+function closeAdd() { store.set("home", "closed"); home.shows = false; drawAdd(); }
+$("add-no").addEventListener("click", closeAdd);
+$("add-go").addEventListener("click", async () => {
+  const it = home.prompt;
+  if (!it) return;
+  // It can be shown once.
+  home.prompt = null;
+  it.prompt();
+  if ((await it.userChoice).outcome === "accepted") closeAdd(); else drawAdd();
+});
+// A computer has its own place for this in the browser.
+if (/Android/.test(navigator.userAgent) && !isAdded) {
+  addEventListener("beforeinstallprompt", event => { event.preventDefault(); home.prompt = event; drawAdd(); });
+  addEventListener("appinstalled", closeAdd);
+}
+
+/// The secret that this page was opened with, if it is needed. The app on the home screen opens with the same one each time.
+let handed = (/^#\/home\/([0-9a-f]{64})$/.exec(location.hash) || [])[1] || null, retaking = 0;
+if (handed) history.replaceState(null, "", "#/");
+if (store.get("token")) handed = null;
+
+/// The code of the picture on the Mac, which a camera has opened. It is typed for the person, who only says yes at the Mac.
+function readCode() {
+  const code = (/^#\/pair\/([0-9A-Za-z]{8})$/.exec(location.hash) || [])[1];
+  if (!code) return;
+  // It is good once, so neither a new start nor a bookmark should have it.
+  history.replaceState(null, "", "#/");
+  if (store.get("token") || pairing) return;
+  $("pair-code").value = codeOf(code);
+  $("pair-form").requestSubmit();
+}
+
+const APART = t("An app on the Home Screen connects apart from the browser, so it needs a code of its own.", "홈 화면의 앱은 브라우저와 따로 연결하므로 코드가 따로 필요합니다.");
+const SPENT = t("The browser's connection could not be taken over. That works once, within 10 minutes, so this needs a new code.", "브라우저의 연결을 넘겨받지 못했습니다. 10분 안에 한 번만 되므로 새 코드가 필요합니다.");
+
+async function takeOver() {
+  clearTimeout(retaking);
+  if (!handed || pairing || document.hidden) return;
+  const secret = handed;
+  // Asked once: whatever is wrong with it stays wrong.
+  if (store.get("taken") === secret) { handed = null; return say($("pair-why"), SPENT); }
+  pairing = true;
+  $("pair-go").disabled = true;
+  if (!$("pair-note").textContent) say($("pair-note"), t("Connecting.", "연결하는 중입니다."));
+  let token = null;
+  try {
+    token = (await ask("POST", "/api/home", { secret })).body.token;
+    store.set("taken", secret);
+    handed = null;
+  } catch (error) {
+    if (error.body.error === "not_paired") {
+      store.set("taken", secret);
+      handed = null;
+      say($("pair-note"), "");
+      say($("pair-why"), SPENT);
+    } else if (error.body.error === "refused") say($("pair-note"), why(error), true);
+    else {
+      say($("pair-note"), t("The Mac can't be reached. See that Tailscale is on here. This goes on trying.", "Mac에 닿지 않습니다. Tailscale이 켜져 있는지 보세요. 계속 다시 해 봅니다."), true);
+      retaking = setTimeout(takeOver, 3000);
+    }
+  }
+  pairing = false;
+  $("pair-go").disabled = false;
+  if (token) enter(token);
+}
+
+// ---- Which screen
+
+function go(hash) { if (location.hash !== hash) location.hash = hash; }
+
+function route() {
+  // A notice was pressed: it says nothing of what waits, so that is found out here.
+  if (location.hash === "#/next" && sessions) {
+    const to = following();
+    return location.replace(to ? "#/s/" + encodeURIComponent(to.id) : "#/");
+  }
+  const at = location.hash, id = at.startsWith("#/s/") ? decodeURIComponent(at.slice(4)) : null;
+  const which = !store.get("token") ? "pair" : id ? "session" : at === "#/new" ? "new" : "list", before = document.body.dataset.at;
+  document.body.dataset.at = which;
+  clearTimeout(looking);
+  wanted = null;
+  if (straight) { flush(); leaveStraight(); }
+  closePad();
+  writing = false;
+  $("about").setAttribute("aria-expanded", "false");
+  closes = 0;
+  say($("left"), which === "list" ? left : "");
+  left = "";
+  if (open && open.note && !open.note.keep && open.id !== id) open.note = null;
+  open = null;
+  if (which !== "session") glass.show(null);
+  if (which === "session") {
+    const v = open = view(id), s = current();
+    // What was there last is shown at once, and can't be answered before the Mac has said that it still is so.
+    Object.assign(v, { lines: [], mark: null, history: TAIL, since: 0, before: 0, whole: null, options: null, free: null, settles: 0, asText: false, told: undefined });
+    $("text").replaceChildren();
+    draw(v, v.kept);
+    v.lines = v.kept.length ? v.lines : [];
+    $("session").classList.toggle("old", !!v.kept.length);
+    $("newer").hidden = true;
+    $("more").hidden = true;
+    stuck = true;
+    toEnd();
+    draft.value = store.get("draft." + id) || "";
+    if (!v.sending && !v.note && unanswered(v)) silent(v);
+    if (s) visit(s);
+    store.set("last.session", id);
+    drawAbout();
+    drawFoot();
+    fit(draft);
+    look();
+  } else draft.blur();
+  tint();
+  if (which === "new") openNew();
+  if (which === "pair") {
+    const agent = navigator.userAgent, kind = /iPhone|iPad|Android|Macintosh|Windows|Linux/.exec(agent);
+    // An iPad says that it is a Mac.
+    $("pair-name").value = store.get("name") || (kind ? kind[0] === "Macintosh" ? navigator.maxTouchPoints > 1 ? "iPad" : "Mac" : kind[0] : "Browser");
+    if (navigator.standalone === true && !handed && !$("pair-why").textContent) say($("pair-why"), APART);
+  }
+  // Where the list is beside the session it stays as it is. Where it comes back on screen, it is put in order.
+  if (both.matches && before !== "pair") drawList(); else arrange();
+  drawAdd();
+  carry();
+}
+addEventListener("hashchange", () => { readCode(); if (location.hash === "#/next" && !sessions) return; route(); connect(); });
+both.addEventListener("change", () => { arrange(); fits(); connect(); });
+$("list-new").addEventListener("click", () => toNew({}));
+$("list-shell").addEventListener("click", () => toNew({ of: lastSeen(), shell: true }));
+for (const id of ["back", "new-back"]) $(id).addEventListener("click", () => go("#/"));
+
+// ---- Without a mouse. Only bare keys, and only while nothing is being written: those with a command key are the browser's.
+
+addEventListener("keydown", event => {
+  if (event.metaKey || event.ctrlKey || event.altKey || event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
+  if (!store.get("token") || !sessions || event.target.closest("input, textarea, select")) return;
+  const at = document.body.dataset.at, step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+  const done = act => { event.preventDefault(); if (!event.repeat || step) act(); };
+  if (step) {
+    const ids = [...$("rows").querySelectorAll(".row")].map(it => [...rowOf].find(([, el]) => el === it)[0]).filter(id => sessions.some(s => s.id === id));
+    const here = open ? ids.indexOf(open.id) : step > 0 ? -1 : ids.length, to = ids[here + step];
+    if (to) done(() => { go("#/s/" + encodeURIComponent(to)); rowOf.get(to).scrollIntoView({ block: "nearest" }); });
+  // By its place, as a Korean layout has another letter there.
+  } else if (event.code === "KeyJ") done(goNext);
+  else if (event.code === "KeyN") done(() => toNew({}));
+  else if (at === "session" && /^[1-9]$/.test(event.key)) {
+    const o = open.options && open.options.find(o => o.key === event.key), s = current();
+    if (s && waits(s)) done(() => { if (o && o.free) write(o.key); else if (o || !open.options) press(event.key); });
+  } else if (at === "session" && event.key === "Enter" && !event.target.closest("button")) done(goWrite);
+});
+if (hasMouse.matches) {
+  $("go").title = "J";
+  $("list-new").title = "N";
+  $("next").title = "J";
+}
+
+// ---- Notices. `push.js` knows how; here is the button.
+
+const PUSH = {
+  unsupported: [t("No notices here: they come through Apple, so only in Safari and in apps from it.", "여기서는 알림이 오지 않습니다. Apple을 거치므로 Safari와 거기서 만든 앱에서만 됩니다."), ""],
+  "not-home": [t("Notices come only to the app on the Home Screen.", "알림은 홈 화면에 추가한 앱에만 옵니다."), t("How to add it", "추가하는 방법")],
+  denied: [t("Notices are blocked. Allow them for battle in Settings.", "알림이 막혀 있습니다. 설정에서 battle의 알림을 허용해 주세요."), ""],
+  off: [t("Nothing tells you here when a session needs you.", "세션이 나를 기다려도 여기서는 알 수 없습니다."), t("Turn on notices", "알림 켜기")],
+  on: [t("You get a notice when a session needs you.", "세션이 나를 기다리면 알려 줍니다."), t("Turn off notices", "알림 끄기")],
+  lost: [t("This device has dropped the notices.", "이 기기가 알림을 끊었습니다."), t("Turn on again", "알림 다시 켜기")],
+  failed: [t("Can't tell whether notices are on.", "알림 상태를 확인하지 못했습니다."), t("Try again", "다시 해 보기")],
+};
+function drawPush(state) {
+  // Not twice on one screen.
+  const [text, act] = !(state === "not-home" && !$("add").hidden) && PUSH[state] || ["", ""];
+  say($("push-note"), text);
+  $("push-act").textContent = act;
+  $("push-act").hidden = !act;
+}
+// Nothing may be waited for before `enable`: a phone only allows the question right after a press.
+$("push-act").addEventListener("click", () => {
+  if (battlePush.state() === "not-home") { store.set("home", "again"); location.reload(); }
+  else if (battlePush.state() === "on") battlePush.disable(); else battlePush.enable();
+});
+// A notice was pressed while the page was there.
+if (navigator.serviceWorker) navigator.serviceWorker.addEventListener("message", event => { if (event.data === "next") go("#/next"); });
+
+// ---- The keyboard: iOS lays it over the page and only tells `visualViewport`.
+
+let roomWas = "";
+function room(event) {
+  const seen = window.visualViewport;
+  if (!seen) return;
+  // Magnified, less of the page is seen, but no more of it is covered.
+  const scale = seen.scale > 1.01 ? seen.scale : 1, height = Math.round(seen.height * scale * 100) / 100, top = scale > 1 ? 0 : seen.offsetTop;
+  const is = height + " " + top;
+  if (is === roomWas && !event) return;
+  roomWas = is;
+  const style = document.documentElement.style;
+  style.setProperty("--height", height + "px");
+  style.setProperty("--top", top + "px");
+  document.body.classList.toggle("typing", document.documentElement.clientHeight - height > 120);
+  if (open && stuck) toEnd();
+  // In a form the field may be further down than what is left of the screen.
+  const field = document.activeElement;
+  if (event && event.type === "resize" && field && field.matches("#pair-form input")) field.scrollIntoView({ block: "center" });
+}
+
+/// iOS tells of its keyboard once, sometimes with the numbers from before it had moved, and after a while in the background not at
+/// all. So they are read again until it has come to rest, and now and then for as long as somebody writes.
+let roomLook = 0;
+function roomSoon() {
+  clearTimeout(roomLook);
+  const from = Date.now();
+  const look = () => {
+    room();
+    const writes = document.activeElement && document.activeElement.matches("input, textarea");
+    const wait = Date.now() - from < 1500 ? 100 : writes && !document.hidden ? 700 : 0;
+    if (wait) roomLook = setTimeout(look, wait);
+  };
+  look();
+}
+if (window.visualViewport) {
+  for (const event of ["resize", "scroll"]) visualViewport.addEventListener(event, it => { room(it); roomSoon(); });
+  for (const event of ["focusin", "focusout", "visibilitychange"]) document.addEventListener(event, roomSoon);
+  for (const event of ["pageshow", "orientationchange"]) window.addEventListener(event, roomSoon);
+}
+
+/// The bar of the phone above the page is as what is below it.
+function tint() {
+  const it = getComputedStyle($("session")), at = document.body.dataset.at === "session" && !both.matches;
+  const color = at && it.getPropertyValue("--back").trim() || it.getPropertyValue(at ? "--page" : "--ground").trim();
+  document.querySelector("meta[name=theme-color]").content = document.documentElement.style.background = color;
+}
+tint();
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", tint);
+
+$("wide").setAttribute("aria-pressed", wants);
+room();
+drawLink();
+route();
+connect();
+takeOver();
+readCode();
+if (store.get("token")) battlePush.start(ask, drawPush); else drawPush("");

@@ -1,0 +1,92 @@
+//! Starting a session: the one way for the window, the phone and other sessions.
+
+use crate::options::SESSION_FULL_ACCESS;
+use crate::start::Request;
+use crate::words::tr;
+use crate::{account, agent, daemon, env, restore, worktree};
+use tarae::client::Client;
+use tarae::json::Value;
+use tarae::sys::c;
+
+/// The file in a session's folder that says it was given less than full access on purpose.
+pub const ASKS: &str = "asks";
+
+/// Starts what is asked for and gives the session's id. It can take seconds, as for a worktree of a large repository.
+pub fn session(request: &Request) -> Result<String, String> {
+    // Before the worktree, so that an account that is gone doesn't leave one behind.
+    let mut env = match &request.account {
+        Some(name) => account::apply(name, env::for_sessions())?,
+        None => env::for_sessions(),
+    };
+    // Sessions call `battle` too, and it has to find the same files.
+    if let Ok(home) = std::env::var("BATTLE_HOME") { env.push(format!("BATTLE_HOME={home}")); }
+    let has_full_access = full_access(request)?;
+    let program = request.argv.first().map_or("", |it| it.as_str());
+    if !program.contains('/') && env::find(program).is_none() { return Err(env::missing(program)); }
+    let cwd = match &request.branch {
+        Some(branch) => worktree::make(&request.cwd, branch)?,
+        None => request.cwd.clone(),
+    };
+    let folder = cwd.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    let argv = if has_full_access { agent::with_full_access(request.argv.clone()) } else { request.argv.clone() };
+    let argv = agent::prepare_in(argv, request.label.as_deref().unwrap_or(folder), Some((&cwd, &env)));
+    let id = daemon::run(&argv, &cwd, request.label.as_deref(), &env);
+    // Nothing has worked in it. If that isn't so, it stays.
+    if id.is_err() && request.branch.is_some() { let _ = worktree::remove(&cwd); }
+    if let (Ok(id), Some(name)) = (&id, &request.account) { account::remember(id, name); }
+    // Also where the person has said how much themselves: what they wrote isn't kept, and it would come back with more.
+    let is_less = !agent::has_full_access(&argv) && (SESSION_FULL_ACCESS.is_on() || agent::says_itself(&argv));
+    if let (Ok(id), true) = (&id, is_less) && let Some(path) = place(id) && let Err(why) = std::fs::write(&path, "") {
+        eprintln!("battle: {}: {why}", path.display());
+    }
+    id
+}
+
+fn place(session: &str) -> Option<std::path::PathBuf> {
+    if session.is_empty() || !session.chars().all(|c| c.is_ascii_alphanumeric()) { return None; }
+    Some(tarae::home::session_dir(&tarae::home::dir().ok()?, session).join(ASKS))
+}
+
+pub fn asks(session: &str) -> bool { place(session).is_some_and(|it| it.exists()) }
+
+/// Whether to give it full access: as the person has set it, or has chosen for this one alone. A session can't give what it hasn't
+/// got, and one that isn't known has nothing.
+fn full_access(request: &Request) -> Result<bool, String> {
+    let usual = SESSION_FULL_ACCESS.is_on();
+    let Some(opener_has) = opener() else { return Ok(request.full_access.unwrap_or(usual)) };
+    if !opener_has && agent::skips(&request.argv) {
+        return Err(tr("a session without full access can't start one that doesn't ask. Leave that flag out, or let the user start it",
+            "풀 액세스가 없는 세션은 묻지 않는 세션을 열 수 없습니다. 그 인자를 빼거나 사용자가 직접 여세요").to_owned());
+    }
+    Ok(opener_has && usual && request.full_access != Some(false))
+}
+
+/// Whether the session has full access that this process runs in; `None` if a person starts it, in the app or outside of battle. As
+/// with settings that only the person may change, this is against mistakes: whoever can run programs can also run them without battle.
+fn opener() -> Option<bool> {
+    if restore::is_app() { return None; }
+    let unknown = std::env::var("TARAE_SESSION").is_ok_and(|it| !it.is_empty()).then_some(false);
+    let Some(all) = Client::connect_existing().ok().and_then(|mut it| daemon::sessions(&mut it).ok()) else { return unknown };
+    let mut pid = std::process::id() as i32;
+    for _ in 0..100 {
+        let own = all.as_array().into_iter().flatten().find(|it| {
+            it.get("pid").and_then(Value::as_u64) == Some(pid as u64) && it.get("exit").is_none_or(|exit| exit.is_null())
+        });
+        if let Some(own) = own {
+            let argv: Vec<String> = own.get("argv").and_then(Value::as_array).into_iter().flatten().filter_map(|it| it.as_str().map(|it| it.to_owned())).collect();
+            return Some(agent::has_full_access(&argv));
+        }
+        match parent(pid) { Some(above) if above > 1 => pid = above, _ => break }
+    }
+    unknown
+}
+
+fn parent(pid: i32) -> Option<i32> {
+    // SAFETY: zeroed is a valid value, and the kernel writes at most its size.
+    unsafe {
+        let mut info: c::proc_bsdinfo = std::mem::zeroed();
+        let size = std::mem::size_of::<c::proc_bsdinfo>() as i32;
+        let got = c::proc_pidinfo(pid, c::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size);
+        (got == size).then_some(info.pbi_ppid as i32)
+    }
+}

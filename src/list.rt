@@ -1,0 +1,1266 @@
+//! The sessions by repository, each at a place of its own that nothing moves it from; and which of them waits for the person.
+//!
+//! Of those that ask something, one *calls* ([`Ask::Calls`]): the one that has waited longest of those that the person hasn't
+//! been to. It goes on calling until the person has been there or it has its answer, whatever else comes. One that the person has
+//! been to waits on and never calls again. [`List::next_waiting`] goes in the same order. `docs/WHY.md` 1, 3 and 9.
+//!
+//! Once nothing waits any more, the same key leads back to where the person was when they first pressed it ([`List::go_on`]).
+//!
+//! The lead (see [`crate::meta`]) is apart from all of them: it has a fixed place, and is in no order. What it asks it asks as
+//! all others do.
+//!
+//! Nothing stays for ever: [`Shelf`] says what leaves the list by itself. That goes by what is so, and never by time alone
+//! for what the person hasn't seen or has to answer.
+
+use crate::order::{Beside, Order};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+pub struct Session {
+    pub id: String,
+    pub label: Option<String>,
+    pub program: String,
+    pub cwd: String,
+    /// `working`, `blocked`, `done`, `idle`, `error`, `quiet`, as tarae has them.
+    pub state: String,
+    /// `reported`, `osc7501` and so on: who said it.
+    pub source: String,
+    /// For `blocked`: `permission`, `question`, `auth`.
+    pub blocked_kind: Option<String>,
+    /// What it said along with its state: for `blocked`, what it asks. An agent wrote it.
+    pub message: Option<String>,
+    /// Background work under the program that still runs.
+    pub tasks: usize,
+    pub exited: bool,
+    /// Which of the person's accounts it runs as, if battle started it with one.
+    pub account: Option<String>,
+    /// Its last turn ended at a usage limit.
+    pub limit: Option<crate::quota::Reached>,
+    /// What tells it from a later one of the same number.
+    pub mark: Option<String>,
+}
+
+/// First is most urgent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Need {
+    /// It can't go on without an answer.
+    Answer,
+    /// It ended a turn, or failed, and nobody has looked since.
+    Look,
+    Working,
+    Resting,
+    Exited,
+}
+
+/// How one that asks the person something does so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ask {
+    /// The only one with the full colour.
+    Calls,
+    /// The person hasn't been there since it began to ask.
+    New,
+    Seen,
+}
+
+/// One session as a list shows it.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Line {
+    pub need: Need,
+    pub session: Session,
+    /// Since when it is so, in milliseconds since 1970; none if nobody saw it begin.
+    pub since: Option<u64>,
+    /// Only while its need is an answer.
+    pub ask: Option<Ask>,
+}
+
+/// All that the list beside the terminal goes by.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+pub struct Lines { pub all: Vec<Line>, pub lead: Option<Line>, pub shown: Option<String> }
+
+/// What a session waits for.
+#[derive(Clone, Copy, Debug)]
+struct Wait {
+    need: Need,
+    /// Its place among all that began to wait, and when that was: who waits longest is first.
+    turn: u64,
+    at: u64,
+    been: bool,
+}
+
+#[derive(Clone, Debug, Drop)]
+struct Entry {
+    session: Session,
+    unseen: bool,
+    root: String,
+    waits: Option<Wait>,
+    /// The last app knew it as one that asks: 1 if the person had been there, 2 if it was calling. Until it waits here.
+    recalled: u8,
+    /// Whether somebody saw how it came to be as it is.
+    is_known: bool,
+    /// Since when it is as it is, and when it was last on screen. In milliseconds since 1970, by the clock of `set_facts`.
+    since: u64,
+    left: u64,
+    /// Since when it had worked when it began to ask. An answer has it go on, and not begin.
+    worked: Option<u64>,
+    /// The person has ended it, so its end is no news.
+    closed: bool,
+}
+
+/// Where a session is that isn't in the list with the others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shelf {
+    /// Nothing has happened in it for a day, and nothing waits for it: one line has all of these.
+    Resting,
+    /// It ended, and the person has seen how: it is among the earlier sessions.
+    Past,
+}
+
+pub const DAY: u64 = 86_400_000;
+
+/// The person goes from one that waits to the next, by the key for that.
+#[derive(Clone, Debug, Drop)]
+struct Round {
+    /// Where they were before the first of these.
+    home: String,
+    /// Where the key has brought them. Once they are elsewhere they have gone their own way, and this is over.
+    at: String,
+}
+
+#[derive(Debug, Default, Drop)]
+pub struct List {
+    entries: Vec<Entry>,
+    /// What the person has made of it by hand.
+    order: Order,
+    shown: Option<String>,
+    /// The person isn't at the window, so what is on screen isn't seen either.
+    away: bool,
+    /// How many have begun to wait so far.
+    turns: u64,
+    /// The one that calls.
+    calls: Option<String>,
+    lead: Option<String>,
+    /// Whether what is shown was the lead when it was shown, and what was on screen before that.
+    at_lead: bool,
+    before: Option<String>,
+    round: Option<Round>,
+    now: u64,
+    /// Those that somebody waits for.
+    kept: Vec<String>,
+    /// What sessions ask the person by a task, and those with a result of one that the person made and hasn't seen.
+    asks: Vec<(String, String)>,
+    results: Vec<String>,
+    /// There was an update, so whatever is new from now on has just begun.
+    has_looked: bool,
+    /// From the last time that the app ran, until the first update.
+    known: Option<Vec<String>>,
+}
+
+/// Where the way to the lead goes from here.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub enum Way { Show(String), Start, Stay }
+
+impl List {
+    /// Takes what the daemon says now.
+    pub fn update(&mut self, sessions: Vec<Session>) {
+        let mut before = std::mem::take(&mut self.entries);
+        // The daemon may say nothing at first.
+        let known = if sessions.is_empty() { None } else { self.known.take() };
+        let is_back = known.is_some();
+        for line in known.unwrap_or_default() {
+            let words: Vec<&str> = line.split(' ').collect();
+            // An app before this one wrote seven words.
+            let (words, recalled) = match words.as_slice() { [all @ .., asked] if all.len() == 7 => (all, asked.parse().unwrap_or(0)), all => (all, 0) };
+            let [id, state, exited, tasks, unseen, since, left] = words else { continue };
+            let session = Session { id: (*id).to_owned(), state: (*state).to_owned(), exited: *exited == "1", tasks: usize::from(*tasks == "1"), ..Session::default() };
+            let time = |text: &str| text.parse::<u64>().unwrap_or(0);
+            before.push(Entry { session, unseen: *unseen == "1", root: String::new(), waits: None, recalled, is_known: true, since: time(since), left: time(left), worked: None, closed: false });
+        }
+        for session in sessions {
+            let old = before
+                .iter()
+                .position(|e| e.session.id == session.id)
+                .map(|at| before.swap_remove(at));
+            let shown = !self.away && self.shown.as_deref() == Some(&session.id);
+            let busy = |s: &Session| !s.exited && matches!(s.state.as_str(), "working" | "blocked");
+            let stopped = match &old {
+                // The end of one that never says when it is done is all that there is to see of it.
+                Some(old) => busy(&old.session) && !busy(&session) || !speaks(&old.session) && !over(&old.session) && over(&session),
+                // It came and was done while there was no app.
+                None => is_back && (over(&session) || matches!(session.state.as_str(), "done" | "error")),
+            };
+            let was_unseen = old.as_ref().is_some_and(|old| old.unseen);
+            let closed = old.as_ref().is_some_and(|old| old.closed);
+            let same = |old: &Entry| old.session.state == session.state && old.session.exited == session.exited && (old.session.tasks > 0) == (session.tasks > 0);
+            let as_before = old.as_ref().filter(|old| same(old)).map(|old| (old.since, old.is_known, old.recalled));
+            let is = |of: &Session, state: &str| !of.exited && of.state == state;
+            let worked = old.as_ref().and_then(|old| if is(&old.session, "blocked") { old.worked } else if is(&old.session, "working") && old.is_known { Some(old.since) } else { None });
+            let goes_on = worked.filter(|_| is(&session, "working")).map(|since| (since, true, 0));
+            let (since, is_known, recalled) = as_before.or(goes_on).unwrap_or((self.now, self.has_looked, 0));
+            let left = old.as_ref().map_or(0, |old| old.left);
+            let waits = old.and_then(|old| old.waits);
+            let unseen = !shown && !busy(&session) && (was_unseen || stopped) && !(closed && over(&session));
+            let root = place(&session.cwd).root;
+            self.entries.push(Entry { session, unseen, root, waits, recalled, is_known, since, left, worked, closed });
+        }
+        self.has_looked |= !self.entries.is_empty();
+        // For good, as another session may get its number.
+        if self.home().is_none() { self.round = None; }
+        self.count_waiting();
+    }
+
+    fn count_waiting(&mut self) {
+        // In the order of age, as the daemon's order means nothing.
+        self.entries.sort_by_key(|e| age(&e.session.id));
+        let needs: Vec<Need> = self.entries.iter().map(|e| self.need_of(&e.session, e.unseen)).collect();
+        let watched = self.watched().map(|id| id.to_owned());
+        let called = self.entries.iter().find(|e| e.recalled == 2).map(|e| e.session.id.clone());
+        for (entry, need) in self.entries.iter_mut().zip(needs) {
+            if need > Need::Look {
+                entry.waits = None;
+                continue;
+            }
+            if entry.waits.is_none_or(|it| it.need != need) {
+                self.turns += 1;
+                // What a task asks has begun now, whatever the session does.
+                let is_own = need != Need::Answer || entry.session.state == "blocked";
+                entry.waits = Some(Wait { need, turn: self.turns, at: if is_own { entry.since } else { self.now }, been: entry.recalled == 1 });
+                entry.recalled = 0;
+            }
+            if let Some(it) = &mut entry.waits { it.been |= watched.as_deref() == Some(&entry.session.id); }
+        }
+        let waiting = |id: &str| self.entries.iter().any(|e| e.session.id == id && e.waits.is_some_and(|it| it.need == Need::Answer && !it.been));
+        if !self.calls.as_deref().is_some_and(&waiting) {
+            self.calls = called.filter(|id| waiting(id)).or_else(|| self.asking(false).into_iter().next().map(|id| id.to_owned()));
+        }
+    }
+
+    /// Those that ask, the lead too, and that the person has `been` to or not; who has waited longest is first.
+    fn asking(&self, been: bool) -> Vec<&str> {
+        let mut all: Vec<(u64, u64, &str)> = self.entries.iter().filter_map(|e| {
+            let it = e.waits.filter(|it| it.need == Need::Answer && it.been == been)?;
+            Some((it.at, it.turn, e.session.id.as_str()))
+        }).collect();
+        all.sort();
+        all.into_iter().map(|it| it.2).collect()
+    }
+
+    fn line(&self, e: &Entry) -> Line {
+        let ask = e.waits.filter(|it| it.need == Need::Answer)
+            .map(|it| if it.been { Ask::Seen } else if self.calls.as_deref() == Some(&e.session.id) { Ask::Calls } else { Ask::New });
+        let at = e.waits.map_or(e.since, |it| it.at);
+        let is_known = e.is_known || at != e.since;
+        Line { need: self.need_of(&e.session, e.unseen), session: e.session.clone(), since: is_known.then_some(at), ask }
+    }
+
+    /// For the list beside the terminal.
+    pub fn lines(&self) -> Lines {
+        Lines {
+            all: self.in_order().into_iter().map(|e| self.line(e)).collect(),
+            lead: self.entries.iter().find(|e| self.is_lead(&e.session.id)).map(|e| self.line(e)),
+            shown: self.shown.clone(),
+        }
+    }
+
+    /// Whether the person is away from the window. A turn that ends meanwhile is news even if it is on screen.
+    pub fn set_away(&mut self, away: bool) {
+        if away && !self.away { self.leave(); }
+        self.away = away;
+        if let (false, Some(id)) = (away, self.shown.clone()) {
+            self.show(&id);
+        }
+    }
+
+    fn leave(&mut self) {
+        for e in &mut self.entries { if self.shown.as_deref() == Some(&e.session.id) { e.left = self.now; } }
+    }
+
+    /// When the person was last at a session that they aren't at now.
+    pub fn left(&self, id: &str) -> Option<u64> {
+        self.entries.iter().find(|e| e.session.id == id).map(|e| e.left).filter(|left| *left > 0 && self.watched() != Some(id))
+    }
+
+    /// The time alone, before `show` and `set_away`, which note when the person left.
+    pub fn set_now(&mut self, now: u64) { self.now = now; }
+
+    /// The time, and which sessions somebody waits for. Before `update`.
+    pub fn set_facts(&mut self, now: u64, kept: Vec<String>) { self.now = now; self.kept = kept; }
+
+    /// The questions and results of tasks, each at the session whose row says so.
+    pub fn set_notes(&mut self, asks: Vec<(String, String)>, results: Vec<String>) {
+        if (&self.asks, &self.results) == (&asks, &results) { return; }
+        (self.asks, self.results) = (asks, results);
+        self.count_waiting();
+    }
+
+    /// The session that the person looks at now.
+    pub fn watched(&self) -> Option<&str> { if self.away { None } else { self.shown() } }
+
+    /// While it works it may have had its answer in its terminal; if not, it asks again at the end of the turn.
+    fn need_of(&self, session: &Session, unseen: bool) -> Need {
+        let need = need(session, unseen);
+        if need == Need::Working { return need; }
+        if self.asks.iter().any(|(id, _)| *id == session.id) { return Need::Answer; }
+        if self.results.contains(&session.id) && self.watched() != Some(&session.id) { need.min(Need::Look) } else { need }
+    }
+
+    /// What `memory` gave the last time. Without it nothing counts as news at first.
+    pub fn recall(&mut self, known: Option<Vec<String>>) { self.known = known; }
+
+    /// A line for each session, with what the next start of the app has to know of it. Its first word is the id.
+    pub fn memory(&self) -> Vec<String> {
+        self.entries.iter().map(|e| {
+            // One on screen is seen now. By the hour, as this is written down whenever it changes.
+            let left = if self.shown() == Some(&e.session.id) { e.left.max(self.now - self.now % 3_600_000) } else { e.left };
+            let on = |is: bool| u8::from(is);
+            let asks = e.waits.filter(|it| it.need == Need::Answer);
+            let asked = match asks { None => e.recalled, Some(it) if it.been => 1, Some(_) if self.calls.as_deref() == Some(&e.session.id) => 2, Some(_) => 0 };
+            format!("{} {} {} {} {} {} {left} {asked}", e.session.id, e.session.state, on(e.session.exited), on(e.session.tasks > 0), on(e.unseen), e.since)
+        }).collect()
+    }
+
+    pub fn running(&self) -> usize { self.entries.iter().filter(|e| !over(&e.session)).count() }
+
+    /// The person ends this one, and needs no news of that.
+    pub fn close(&mut self, id: &str) {
+        if let Some(e) = self.entries.iter_mut().find(|e| e.session.id == id) { e.closed = true; }
+        if self.home().is_none() { self.round = None; }
+    }
+
+    /// Those that nothing has happened in for so long, and that nobody waits for or looks at.
+    pub fn at_rest(&self, long: u64) -> Vec<String> {
+        self.entries.iter().filter(|e| self.need_of(&e.session, e.unseen) == Need::Resting && e.session.tasks == 0 && self.now >= e.since.max(e.left).saturating_add(long))
+            .map(|e| e.session.id.clone()).collect()
+    }
+
+    fn shelf(&self, e: &Entry) -> Option<Shelf> {
+        let need = self.need_of(&e.session, e.unseen);
+        if need <= Need::Look || self.shown() == Some(&e.session.id) || self.is_lead(&e.session.id) { return None; }
+        if over(&e.session) { return Some(Shelf::Past); }
+        let rests = need == Need::Resting && e.session.tasks == 0 && !self.kept.contains(&e.session.id);
+        (rests && self.now >= e.since.max(e.left).saturating_add(DAY)).then_some(Shelf::Resting)
+    }
+
+    /// Those that are in the list no more, or only in its last line.
+    pub fn shelved(&self, at: Shelf) -> Vec<String> {
+        self.entries.iter().filter(|e| self.shelf(e) == Some(at)).map(|e| e.session.id.clone()).collect()
+    }
+
+    pub fn is_past(&self, id: &str) -> bool { self.entries.iter().any(|e| e.session.id == id && self.shelf(e) == Some(Shelf::Past)) }
+
+    /// The first in the list, or else one that rests.
+    fn first(&self) -> Option<&str> {
+        let (past, resting) = (self.shelved(Shelf::Past), self.shelved(Shelf::Resting));
+        let all: Vec<&str> = self.ordered().into_iter().map(|(_, s)| s.id.as_str()).collect();
+        let is_in = |all: &[String], id: &str| all.iter().any(|it| it == id);
+        all.iter().find(|id| !is_in(&past, id) && !is_in(&resting, id)).or_else(|| all.iter().find(|id| is_in(&resting, id))).copied()
+    }
+
+    /// Which session is the lead.
+    pub fn set_lead(&mut self, id: Option<String>) { self.lead = id; }
+
+    /// The lead's session, also one that has ended.
+    pub fn lead(&self) -> Option<(Need, &Session)> {
+        let entry = self.entries.iter().find(|e| self.is_lead(&e.session.id))?;
+        Some((self.need_of(&entry.session, entry.unseen), &entry.session))
+    }
+
+    fn is_lead(&self, id: &str) -> bool { self.lead.as_deref() == Some(id) }
+
+    /// To the lead; and from there `back` to what was on screen before, if that is asked for.
+    pub fn way_to_lead(&self, back: bool) -> Way {
+        let Some((need, lead)) = self.lead() else { return Way::Start };
+        // How it ended is shown once, if nobody has seen it.
+        if over(lead) && need != Need::Look { return Way::Start; }
+        if self.shown() != Some(&lead.id) { return Way::Show(lead.id.clone()); }
+        match self.origin() {
+            Some(id) if back => Way::Show(id.to_owned()),
+            _ => Way::Stay,
+        }
+    }
+
+    fn origin(&self) -> Option<&str> {
+        let before = self.before.as_deref().filter(|id| self.get(id).is_some() && !self.is_lead(id));
+        before.or_else(|| self.first())
+    }
+
+    /// What to show when the session on screen is gone. After the lead that is the next lead, if there is one.
+    pub fn instead(&self) -> Option<&str> {
+        let lead = self.lead().map(|(_, s)| s.id.as_str());
+        if self.at_lead { lead.or_else(|| self.origin()) } else { self.first().or(lead) }
+    }
+
+    pub fn show(&mut self, id: &str) {
+        let is_lead = self.is_lead(id);
+        if is_lead && !self.at_lead { self.before = self.shown.clone(); }
+        self.at_lead = is_lead;
+        // The one that they were at is gone, and the app shows another in its place: that is no way of their own.
+        let is_replaced = self.shown().is_some_and(|it| self.get(it).is_none());
+        self.round = self.round.take().filter(|it| it.home != id && (it.at == id || is_replaced)).map(|it| Round { at: id.to_owned(), ..it });
+        // Looking at one that rests is a sign that it is wanted.
+        if !self.away { self.leave(); }
+        self.shown = Some(id.to_owned());
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.session.id == id) {
+            entry.unseen = false;
+        }
+        self.count_waiting();
+    }
+
+    pub fn shown(&self) -> Option<&str> {
+        self.shown.as_deref()
+    }
+
+    pub fn get(&self, id: &str) -> Option<&Session> {
+        let entry = self.entries.iter().find(|e| e.session.id == id)?;
+        Some(&entry.session)
+    }
+
+    fn in_order(&self) -> Vec<&Entry> {
+        let mut all: Vec<&Entry> = self.entries.iter().filter(|e| !self.is_lead(&e.session.id)).collect();
+        let own = &self.order;
+        all.sort_by_cached_key(|e| (own.of_project(&e.root), base(&e.root).to_lowercase(), e.root.clone(), own.of_session(e.session.mark.as_deref()), age(&e.session.id)));
+        all
+    }
+
+    pub fn set_order(&mut self, order: Order) { self.order = order; }
+
+    /// Whether the person has moved anything.
+    pub fn is_by_hand(&self) -> bool { !self.order.is_empty() }
+
+    /// Each project with the marks of its sessions, from top to bottom.
+    pub fn there(&self) -> Vec<(String, Vec<String>)> {
+        let mut all: Vec<(String, Vec<String>)> = Vec::new();
+        for e in self.in_order() {
+            if all.last().is_none_or(|it| it.0 != e.root) { all.push((e.root.clone(), Vec::new())); }
+            if let (Some((_, marks)), Some(mark)) = (all.last_mut(), &e.session.mark) { marks.push(mark.clone()); }
+        }
+        all
+    }
+
+    /// Puts a session beside another one of its project, both by their ids. Does nothing for one of another project.
+    pub fn put_session(&self, order: &mut Order, id: &str, beside: &Beside) -> bool {
+        let of = |id: &str| self.entries.iter().find(|e| e.session.id == id && !self.is_lead(id)).and_then(|e| Some((e.root.as_str(), e.session.mark.clone()?)));
+        let (Beside::Before(other) | Beside::After(other)) = beside;
+        let (Some((root, own)), Some((its, other))) = (of(id), of(other)) else { return false };
+        if root != its { return false; }
+        let beside = if matches!(beside, Beside::Before(_)) { Beside::Before(other) } else { Beside::After(other) };
+        let shown = self.there().into_iter().find(|it| it.0 == root).map(|it| it.1.clone()).unwrap_or_default();
+        order.put_session(&shown, &own, &beside)
+    }
+
+    /// Puts a project beside another one, both by their roots.
+    pub fn put_project(&self, order: &mut Order, root: &str, beside: &Beside) -> bool {
+        let shown: Vec<String> = self.there().into_iter().map(|it| it.0.clone()).collect();
+        order.put_project(&shown, root, beside)
+    }
+
+    /// All but the lead, as the list has them from top to bottom: by repository, and there by age, but for what the person has
+    /// moved. Nothing that happens to a session changes this.
+    pub fn ordered(&self) -> Vec<(Need, &Session)> {
+        self.in_order().into_iter().map(|e| (self.need_of(&e.session, e.unseen), &e.session)).collect()
+    }
+
+    /// The same, but first those that wait, in the order in which to go to them. For lists that have no places to remember.
+    pub fn urgent(&self) -> Vec<(Need, &Session)> {
+        let (waiting, mut all) = (self.waiting(), self.ordered());
+        // The others stay in their order.
+        all.sort_by_key(|(_, s)| waiting.iter().position(|id| *id == s.id).unwrap_or(usize::MAX));
+        all
+    }
+
+    /// The one that calls, the others that the person hasn't been to, news, and those that they have been to; each from the
+    /// longest wait on.
+    fn waiting(&self) -> Vec<&str> {
+        let calls = self.calls.as_deref();
+        let mut all: Vec<&str> = calls.into_iter().chain(self.asking(false).into_iter().filter(|id| Some(*id) != calls)).collect();
+        let mut news: Vec<(u64, &str)> = self.entries.iter().filter(|e| !self.is_lead(&e.session.id))
+            .filter_map(|e| e.waits.filter(|it| it.need == Need::Look).map(|it| (it.turn, e.session.id.as_str()))).collect();
+        news.sort();
+        all.extend(news.into_iter().map(|it| it.1));
+        all.extend(self.asking(true));
+        all
+    }
+
+    /// The same, in the parts that the list shows.
+    pub fn sections(&self) -> Vec<Section> { sections(self.lines().all.clone()) }
+
+    /// The one to go to next. Among those that the person has been to it goes round.
+    pub fn next_waiting(&self) -> Option<&str> {
+        let seen = self.asking(true);
+        let here = seen.iter().position(|id| Some(*id) == self.shown());
+        let after = here.and_then(|at| seen.get((at + 1) % seen.len()).copied());
+        self.waiting().into_iter().filter(|id| Some(*id) != self.shown()).find(|id| !seen.contains(id))
+            .or(after).or(seen.first().copied()).filter(|id| Some(*id) != self.shown())
+    }
+
+    /// Where the person was before they went to those that wait, if they have gone nowhere else since and it still runs.
+    fn home(&self) -> Option<&str> {
+        let home = self.round.as_ref()?.home.as_str();
+        self.entries.iter().any(|e| e.session.id == home && !e.closed && !over(&e.session)).then_some(home)
+    }
+
+    /// Where [`List::go_on`] leads now: to the next one that waits, or if there is none, back.
+    pub fn next_stop(&self) -> Option<&str> { self.next_waiting().or_else(|| self.home()) }
+
+    /// The person goes on from here. It is for the caller to [`List::show`] that one.
+    pub fn go_on(&mut self) -> Option<String> {
+        let at = self.next_stop()?.to_owned();
+        let home = self.home().or(self.shown()).map(|it| it.to_owned());
+        self.round = home.map(|home| Round { home, at: at.clone() });
+        Some(at)
+    }
+}
+
+/// A repository or folder with its sessions.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Section { pub title: String, pub root: String, pub rows: Vec<Line> }
+
+/// Splits rows that are in the order of [`List::ordered`].
+pub fn sections(rows: Vec<Line>) -> Vec<Section> {
+    let mut all: Vec<Section> = Vec::new();
+    for row in rows {
+        let root = place(&row.session.cwd).root;
+        match all.iter_mut().find(|s| s.root == root) {
+            Some(section) => section.rows.push(row),
+            None => all.push(Section { title: base(&root).to_owned(), root, rows: vec![row] }),
+        }
+    }
+    // Two folders of one name are told apart by the folder above.
+    let titles: Vec<String> = all.iter().map(|s| s.title.clone()).collect();
+    for section in &mut all {
+        if titles.iter().filter(|t| **t == section.title).count() > 1 {
+            let above = Path::new(section.root.as_str()).parent();
+            let above = above.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+            section.title = format!("{} — {}", section.title, base(&above));
+        }
+    }
+    all
+}
+
+/// The list from top to bottom: its sections, and those that rest, which are one line below them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+pub struct Layout { pub sections: Vec<Section>, pub resting: Vec<Line> }
+
+pub fn layout(rows: Vec<Line>, past: &[String], at_rest: &[String]) -> Layout {
+    let (mut open, mut resting) = (Vec::new(), Vec::new());
+    for row in rows {
+        if at_rest.contains(&row.session.id) { resting.push(row); } else if !past.contains(&row.session.id) { open.push(row); }
+    }
+    Layout { sections: sections(open), resting }
+}
+
+/// The one `by` places from `current` in `ids`; nothing beyond the ends. Without a current one, the first or the last.
+pub fn step(ids: &[String], current: Option<&str>, by: isize) -> Option<String> {
+    let here = current.and_then(|current| ids.iter().position(|id| id == current));
+    let to = match here {
+        Some(at) => at.checked_add_signed(by)?,
+        None if by < 0 => ids.len().checked_sub(1)?,
+        None => 0,
+    };
+    ids.get(to).cloned()
+}
+
+/// Where a folder is, as git's files say. Nothing is run for it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+pub struct Place {
+    /// The repository, the same for all its worktrees; or the folder itself where there is none.
+    pub root: String,
+    /// The branch, or the start of the commit that is checked out without one. None outside of a repository.
+    pub branch: Option<String>,
+    /// It is a worktree beside the repository's first one.
+    pub linked: bool,
+    /// The folder's path below the checkout, if it isn't the checkout itself.
+    pub below: Option<String>,
+}
+
+pub fn place(cwd: &str) -> Place {
+    for above in Path::new(cwd).ancestors() {
+        let dot = above.join(".git");
+        let own = above.to_string_lossy().into_owned();
+        let (root, linked, git) = if dot.is_dir() {
+            (own.clone(), false, dot)
+        } else if let Some(git) = pointed_at(&dot, above) {
+            let path = git.to_string_lossy().into_owned();
+            match path.rfind("/worktrees/") {
+                Some(end) => {
+                    let common = &path[..end];
+                    (common.strip_suffix("/.git").unwrap_or(common).to_owned(), true, git)
+                }
+                // A submodule.
+                None => (own.clone(), false, git),
+            }
+        } else {
+            continue;
+        };
+        let head = std::fs::read_to_string(git.join("HEAD")).unwrap_or_default();
+        let head = head.trim();
+        let branch = match head.strip_prefix("ref: refs/heads/") {
+            Some(name) => Some(name.to_owned()),
+            None => head.get(..7).filter(|_| !head.starts_with("ref:")).map(|commit| commit.to_owned()),
+        };
+        let below = cwd.strip_prefix(own.as_str()).unwrap_or("").trim_matches('/');
+        let below = if below.is_empty() { None } else { Some(below.to_owned()) };
+        return Place { root, branch, linked, below };
+    }
+    Place { root: cwd.to_owned(), ..Place::default() }
+}
+
+/// What a `.git` that is a file points at.
+fn pointed_at(dot: &Path, above: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(dot).ok()?;
+    Some(above.join(text.trim().strip_prefix("gitdir:")?.trim()))
+}
+
+/// Whether no program runs in it any more.
+pub fn over(session: &Session) -> bool { session.exited || matches!(session.state.as_str(), "exited" | "lost") }
+
+/// Whether it says by itself that it is done, so that the end of the program says nothing more.
+fn speaks(session: &Session) -> bool { matches!(session.state.as_str(), "done" | "idle" | "error") }
+
+/// The last part of a path.
+pub fn base(path: &str) -> &str {
+    let last = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    if last.is_empty() { "/" } else { last }
+}
+
+/// The ids are numbers that count up.
+fn age(id: &str) -> u64 {
+    id.parse().unwrap_or(u64::MAX)
+}
+
+fn need(session: &Session, unseen: bool) -> Need {
+    match session.state.as_str() {
+        _ if session.exited && unseen => Need::Look,
+        _ if session.exited => Need::Exited,
+        "blocked" => Need::Answer,
+        _ if unseen => Need::Look,
+        "working" => Need::Working,
+        _ => Need::Resting,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(id: &str, state: &str) -> Session {
+        Session {
+            id: id.into(),
+            state: state.into(),
+            ..Session::default()
+        }
+    }
+    fn order(list: &List) -> Vec<(Need, &str)> {
+        list.ordered()
+            .into_iter()
+            .map(|(need, s)| (need, s.id.as_str()))
+            .collect()
+    }
+
+    fn urgent(list: &List) -> Vec<(Need, &str)> { list.urgent().into_iter().map(|(need, s)| (need, s.id.as_str())).collect() }
+
+    #[test]
+    fn nothing_moves_a_session() {
+        let mut list = List::default();
+        list.update(vec![session("1", "quiet"), session("2", "working"), session("10", "blocked")]);
+        assert_eq!(order(&list), [(Need::Resting, "1"), (Need::Working, "2"), (Need::Answer, "10")]);
+        assert_eq!(urgent(&list), [(Need::Answer, "10"), (Need::Resting, "1"), (Need::Working, "2")]);
+        assert_eq!(list.next_waiting(), Some("10"));
+    }
+
+    #[test]
+    fn a_turn_that_ends_unseen_waits_until_it_is_looked_at() {
+        let mut list = List::default();
+        list.update(vec![session("1", "working"), session("2", "working")]);
+        list.show("1");
+        list.update(vec![session("1", "done"), session("2", "quiet")]);
+        assert_eq!(order(&list), [(Need::Resting, "1"), (Need::Look, "2")]);
+        // Still so after another word from the daemon, and over once it was shown.
+        list.update(vec![session("1", "done"), session("2", "quiet")]);
+        assert_eq!(list.next_waiting(), Some("2"));
+        list.show("2");
+        assert_eq!(list.next_waiting(), None);
+    }
+
+    #[test]
+    fn a_session_that_was_quiet_all_along_is_not_news() {
+        let mut list = List::default();
+        list.update(vec![session("1", "quiet")]);
+        list.update(vec![session("1", "quiet")]);
+        assert_eq!(list.next_waiting(), None);
+    }
+
+    #[test]
+    fn a_blocked_program_that_ends_needs_no_answer() {
+        let mut list = List::default();
+        list.update(vec![session("1", "blocked")]);
+        let ended = Session {
+            exited: true,
+            ..session("1", "blocked")
+        };
+        list.update(vec![ended]);
+        assert_eq!(order(&list), [(Need::Look, "1")]);
+    }
+
+    fn at(id: &str, state: &str, cwd: &str) -> Session {
+        Session { cwd: cwd.into(), ..session(id, state) }
+    }
+    fn titles(all: &[Section]) -> Vec<(&str, Vec<&str>)> {
+        all.iter().map(|s| (s.title.as_str(), s.rows.iter().map(|it| it.session.id.as_str()).collect())).collect()
+    }
+    fn line(id: &str, state: &str, cwd: &str) -> Line { Line { need: Need::Resting, session: at(id, state, cwd), since: None, ask: None } }
+
+    #[test]
+    fn sessions_are_by_folder_and_do_not_move_with_their_state() {
+        let mut list = List::default();
+        let all = |three: &str| vec![
+            at("3", three, "/no/zeta"), at("2", "quiet", "/no/alpha"), at("1", "working", "/no/zeta"), at("4", "blocked", "/no/alpha"),
+        ];
+        list.update(all("idle"));
+        let wanted = [("alpha", vec!["2", "4"]), ("zeta", vec!["1", "3"])];
+        assert_eq!(titles(&list.sections()), wanted);
+        list.update(all("working"));
+        assert_eq!(titles(&list.sections()), wanted);
+    }
+
+    #[test]
+    fn the_person_moves_sessions_and_projects_and_they_stay_there() {
+        use crate::order::{Beside::{After, Before}, Order};
+        let one = |id: &str, cwd: &str| Session { mark: Some(format!("1.{id}")), ..at(id, "idle", cwd) };
+        let all = || vec![one("1", "/no/zeta"), one("2", "/no/alpha"), one("3", "/no/zeta"), one("4", "/no/zeta"), one("5", "/no/mid")];
+        let mut list = List::default();
+        let mut order = Order::default();
+        let said = |list: &List| list.sections().iter().map(|s| format!("{}:{}", s.title, s.rows.iter().map(|it| it.session.id.as_str()).collect::<Vec<_>>().join(","))).collect::<Vec<_>>().join(" ");
+        list.update(all());
+        assert_eq!(said(&list), "alpha:2 mid:5 zeta:1,3,4");
+        // Not into another project, nor beside itself or nobody.
+        for (id, to) in [("1", "2"), ("1", "1"), ("1", "9"), ("9", "1")] { assert!(!list.put_session(&mut order, id, &After(to.to_owned()))); }
+        assert!(order.is_empty() && !list.is_by_hand());
+        assert!(list.put_session(&mut order, "4", &Before("1".to_owned())));
+        list.set_order(order.clone());
+        assert_eq!(said(&list), "alpha:2 mid:5 zeta:4,1,3");
+        assert!(list.put_project(&mut order, "/no/zeta", &Before("/no/alpha".to_owned())));
+        list.set_order(order.clone());
+        assert!(list.is_by_hand());
+        assert_eq!(said(&list), "zeta:4,1,3 alpha:2 mid:5");
+        // What happens to them moves nothing, and what is new is the last, in its project and of the projects.
+        list.update(all().into_iter().map(|it| Session { state: "blocked".to_owned(), ..it }).chain([one("6", "/no/aaa"), one("7", "/no/zeta")]).collect());
+        assert_eq!(said(&list), "zeta:4,1,3,7 alpha:2 mid:5 aaa:6");
+        assert!(order.settle(&list.there(), 9));
+        list.set_order(order.clone());
+        assert_eq!(said(&list), "zeta:4,1,3,7 alpha:2 mid:5 aaa:6");
+        assert_eq!(list.next_waiting(), Some("1"));
+        // Started again as number 8.
+        order.pass("1.4", "1.8");
+        list.set_order(order.clone());
+        list.update(all().into_iter().filter(|it| it.id != "4").chain([one("8", "/no/zeta"), one("7", "/no/zeta")]).collect());
+        assert_eq!(said(&list), "zeta:8,1,3,7 alpha:2 mid:5");
+        // Another one of the same number is a new one.
+        list.update(vec![one("1", "/no/zeta"), Session { mark: Some("2.8".to_owned()), ..one("8", "/no/zeta") }]);
+        assert_eq!(said(&list), "zeta:1,8");
+        // The lead is in no order.
+        list.set_lead(Some("1".to_owned()));
+        assert!(!list.put_session(&mut order, "1", &After("8".to_owned())) && list.there() == [("/no/zeta".to_owned(), vec!["2.8".to_owned()])]);
+    }
+
+    #[test]
+    fn who_waits_longest_is_first_and_going_on_visits_each_in_that_order() {
+        let mut list = List::default();
+        list.update(vec![session("1", "working"), session("2", "blocked"), session("3", "working"), session("4", "working")]);
+        list.update(vec![session("1", "blocked"), session("2", "blocked"), session("3", "done"), session("4", "working")]);
+        assert_eq!(urgent(&list), [(Need::Answer, "2"), (Need::Answer, "1"), (Need::Look, "3"), (Need::Working, "4")]);
+        // Looking at a question doesn't answer it. After all else it goes round among those.
+        for id in ["2", "1", "3", "2", "1", "2"] {
+            assert_eq!(list.next_waiting(), Some(id));
+            list.show(id);
+        }
+        list.show("4");
+        assert_eq!(list.next_waiting(), Some("2"));
+    }
+
+    // ---- The one that calls
+
+    fn calls(list: &List) -> String {
+        let all = list.lines();
+        let of = |ask: Ask| all.all.iter().chain(&all.lead).filter(|it| it.ask == Some(ask)).map(|it| it.session.id.as_str()).collect::<Vec<_>>().join(" ");
+        assert!(!of(Ask::Calls).contains(' '));
+        format!("{}/{}/{}", of(Ask::Calls), of(Ask::New), of(Ask::Seen))
+    }
+    /// So many sessions, of which these ask.
+    fn some(count: usize, asking: &[usize]) -> Vec<Session> {
+        (1..=count).map(|n| session(&n.to_string(), if asking.contains(&n) { "blocked" } else { "working" })).collect()
+    }
+
+    #[test]
+    fn one_calls_until_the_person_goes_there() {
+        let mut list = List::default();
+        list.update(some(12, &[]));
+        list.show("12");
+        assert!(calls(&list) == "//" && list.next_waiting().is_none());
+        list.update(some(12, &[7]));
+        assert_eq!(calls(&list), "7//");
+        // Ten more come, and it stays.
+        list.update(some(12, &[7, 3]));
+        list.update(some(12, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]));
+        assert_eq!(calls(&list), "7/1 2 3 4 5 6 8 9 10/");
+        assert_eq!(list.next_waiting(), Some("7"));
+        // Gone there: the oldest of the others calls, and this one never again.
+        list.show("7");
+        assert_eq!(calls(&list), "3/1 2 4 5 6 8 9 10/7");
+        // Another one than the one that calls: that one goes on.
+        list.show("9");
+        assert_eq!(calls(&list), "3/1 2 4 5 6 8 10/7 9");
+        // Answered elsewhere.
+        list.update(some(12, &[1, 2, 4, 5, 6, 7, 8, 9, 10]));
+        assert_eq!(calls(&list), "1/2 4 5 6 8 10/7 9");
+        for id in ["1", "2", "4", "5", "6", "8", "10"] {
+            assert_eq!(list.next_waiting(), Some(id));
+            list.show(id);
+        }
+        assert!(calls(&list).starts_with("//") && list.next_waiting() == Some("7"));
+        // What asks again after an answer is a new question.
+        list.update(some(12, &[]));
+        assert_eq!(calls(&list), "//");
+        list.update(some(12, &[7]));
+        assert_eq!(calls(&list), "7//");
+        let ended = some(12, &[7]).into_iter().map(|s| if s.id == "7" { Session { exited: true, ..s } } else { s }).collect();
+        list.update(ended);
+        assert!(calls(&list) == "//" && list.next_waiting() == Some("7"));
+    }
+
+    /// The key is pressed: where it leads.
+    fn press(list: &mut List) -> String {
+        let to = list.go_on();
+        assert!(to.is_none() || to.as_deref() != list.shown());
+        if let Some(id) = &to { list.show(id); }
+        to.unwrap_or_default()
+    }
+
+    #[test]
+    fn once_all_have_their_answer_the_key_leads_back() {
+        let mut list = List::default();
+        list.update(some(6, &[2, 4, 5]));
+        list.show("1");
+        assert_eq!(press(&mut list), "2");
+        list.update(some(6, &[4, 5]));
+        assert_eq!(press(&mut list), "4");
+        // One more asks meanwhile, and comes before the way back.
+        list.update(some(6, &[5, 6]));
+        assert_eq!(press(&mut list), "5");
+        list.update(some(6, &[6]));
+        assert!(list.next_stop() == Some("6") && press(&mut list) == "6");
+        list.update(some(6, &[]));
+        // Nothing goes back by itself.
+        assert!(list.shown() == Some("6") && list.next_waiting().is_none() && list.next_stop() == Some("1"));
+        assert_eq!(press(&mut list), "1");
+        // That was all.
+        assert!(press(&mut list).is_empty() && list.shown() == Some("1"));
+        // The next time begins where the person is then.
+        list.show("3");
+        list.update(some(6, &[2]));
+        assert_eq!(press(&mut list), "2");
+        list.update(some(6, &[]));
+        assert_eq!(press(&mut list), "3");
+    }
+
+    #[test]
+    fn news_is_on_the_way_too_and_one_without_an_answer_leads_back() {
+        let mut list = List::default();
+        list.update(some(4, &[2]));
+        list.show("1");
+        let all = |two: &str| vec![session("1", "working"), session("2", two), session("3", "done"), session("4", "working")];
+        list.update(all("blocked"));
+        assert_eq!([press(&mut list), press(&mut list)].join(" "), "2 3");
+        // That one still asks, so the key goes there first, and then back.
+        assert_eq!([press(&mut list), press(&mut list), press(&mut list)].join(" "), "2 1 2");
+        list.update(all("working"));
+        assert_eq!([press(&mut list), press(&mut list)].join(" "), "1 ");
+    }
+
+    #[test]
+    fn who_goes_another_way_does_not_come_back() {
+        let begun = || {
+            let mut list = List::default();
+            list.update(some(5, &[2, 3]));
+            list.show("1");
+            press(&mut list);
+            list.update(some(5, &[3]));
+            list
+        };
+        let ends = |list: &mut List| { list.update(some(5, &[])); press(list) };
+        assert_eq!(ends(&mut begun()), "1");
+        // To any other one, even if that is the next one, or if they come back to where the key had brought them.
+        for way in [vec!["4"], vec!["3"], vec!["1"], vec!["4", "2"], vec!["1", "2"]] {
+            let mut list = begun();
+            for id in &way { list.show(id); }
+            assert!(ends(&mut list).is_empty(), "{way:?}");
+        }
+        // From there on it is where they went.
+        let mut list = begun();
+        list.show("4");
+        assert_eq!(press(&mut list), "3");
+        assert_eq!(ends(&mut list), "4");
+        // The one that they are at already, another app and the way back from it are no other way.
+        let mut list = begun();
+        list.show("2");
+        list.set_away(true);
+        list.set_away(false);
+        assert_eq!(ends(&mut list), "1");
+        // The lead and back is.
+        let mut list = begun();
+        list.set_lead(Some("5".to_owned()));
+        for _ in 0..2 { if let Way::Show(id) = list.way_to_lead(true) { list.show(&id); } }
+        assert!(list.shown() == Some("2") && ends(&mut list).is_empty());
+    }
+
+    #[test]
+    fn the_lead_can_be_where_the_person_was() {
+        let mut list = List::default();
+        list.set_lead(Some("5".to_owned()));
+        list.update(some(5, &[2]));
+        list.show("5");
+        assert_eq!(press(&mut list), "2");
+        list.update(some(5, &[]));
+        assert_eq!(press(&mut list), "5");
+    }
+
+    #[test]
+    fn where_the_person_was_can_ask_itself() {
+        let mut list = List::default();
+        list.update(some(4, &[2, 3]));
+        list.show("1");
+        assert_eq!(press(&mut list), "2");
+        list.update(some(4, &[1, 3]));
+        assert_eq!([press(&mut list), press(&mut list)].join(" "), "3 1");
+        // It was one of those that wait. With its answer the key does nothing.
+        list.update(some(4, &[]));
+        assert!(press(&mut list).is_empty());
+        // Gone on from there, it is the way back again.
+        list.update(some(4, &[1]));
+        list.update(some(4, &[1, 4]));
+        assert_eq!(press(&mut list), "4");
+        list.update(some(4, &[]));
+        assert_eq!(press(&mut list), "1");
+    }
+
+    #[test]
+    fn one_that_was_closed_is_no_way_back() {
+        let begun = || {
+            let mut list = List::default();
+            list.update(some(4, &[2]));
+            list.show("1");
+            press(&mut list);
+            list
+        };
+        let without = |id: &str| some(4, &[]).into_iter().filter(|it| it.id != id).collect::<Vec<Session>>();
+        // Off the list, and then another one of its number.
+        let mut list = begun();
+        list.update(without("1"));
+        assert!(list.next_stop().is_none());
+        list.update(some(4, &[]));
+        assert!(press(&mut list).is_empty());
+        // Ended by the person, whether or not that is over yet.
+        let mut list = begun();
+        list.close("1");
+        list.update(some(4, &[]));
+        assert!(press(&mut list).is_empty());
+        // Ended by itself: that is news, and seen once.
+        let mut list = begun();
+        let ended = |list: &mut List| list.update(some(4, &[]).into_iter().map(|it| if it.id == "1" { Session { exited: true, ..it } } else { it }).collect());
+        ended(&mut list);
+        assert_eq!([press(&mut list), press(&mut list)].join(" "), "1 2");
+        ended(&mut list);
+        assert_eq!(press(&mut list), "");
+        // The one that they were at is gone, and the app shows another one. They still come back.
+        let mut list = begun();
+        list.update(without("2"));
+        list.show("3");
+        assert_eq!(press(&mut list), "1");
+        // Unless that is where they were.
+        let mut list = begun();
+        list.update(without("2"));
+        list.show("1");
+        assert!(press(&mut list).is_empty());
+        // The next app doesn't know of it.
+        let mut next = List::default();
+        next.recall(Some(begun().memory()));
+        next.update(some(4, &[]));
+        next.show("2");
+        assert!(press(&mut next).is_empty());
+    }
+
+    #[test]
+    fn of_forty_one_calls() {
+        let mut list = List::default();
+        let all: Vec<usize> = (1..=40).collect();
+        list.update(some(40, &all));
+        assert!(calls(&list).starts_with("1/2 3 "));
+        let mut order = Vec::new();
+        for _ in 0..40 {
+            let id = list.next_waiting().unwrap().to_owned();
+            list.show(&id);
+            order.push(id.parse::<usize>().unwrap());
+            calls(&list);
+        }
+        assert!(order == all && list.next_waiting() == Some("1"));
+    }
+
+    #[test]
+    fn what_is_asked_on_screen_is_seen_unless_the_person_is_away() {
+        let mut list = List::default();
+        list.update(some(2, &[]));
+        list.show("1");
+        list.update(some(2, &[1]));
+        assert_eq!(calls(&list), "//1");
+        list.update(some(2, &[]));
+        list.set_away(true);
+        list.update(some(2, &[1]));
+        assert_eq!(calls(&list), "1//");
+        list.set_away(false);
+        assert_eq!(calls(&list), "//1");
+    }
+
+    #[test]
+    fn the_next_app_knows_who_called_and_where_the_person_was() {
+        let mut list = List::default();
+        list.recall(None);
+        for (now, asking) in [(1000, vec![3]), (2000, vec![3, 1]), (3000, vec![3, 1, 2]), (4000, vec![3, 1, 2, 4])] {
+            list.set_facts(now, Vec::new());
+            list.update(some(5, &asking));
+        }
+        list.show("3");
+        list.show("5");
+        // 1 is the oldest now, so 2 calls only because it did.
+        list.show("1");
+        assert_eq!(calls(&list), "2/4/1 3");
+        let known = list.memory();
+        let mut next = List::default();
+        next.set_facts(9000, Vec::new());
+        next.recall(Some(known.clone()));
+        next.update(some(6, &[1, 2, 3, 4, 6]));
+        assert_eq!(calls(&next), "2/4 6/1 3");
+        let since = |list: &List, id: &str| list.lines().all.iter().find(|it| it.session.id == id).and_then(|it| it.since);
+        // Nobody saw 6 begin.
+        assert!(since(&next, "2") == Some(3000) && since(&next, "6").is_none());
+        // As the app before this one wrote it.
+        let old = known.iter().map(|it| it.rsplit_once(' ').unwrap().0.to_owned()).collect();
+        let mut next = List::default();
+        next.recall(Some(old));
+        next.update(some(5, &[1, 2, 3, 4]));
+        assert_eq!(calls(&next), "3/1 2 4/");
+    }
+
+    #[test]
+    fn an_answer_has_it_go_on_with_what_it_did() {
+        let mut list = List::default();
+        let mut then = |now: u64, state: &str| { list.set_facts(now, Vec::new()); list.update(vec![session("1", state)]); list.lines().all[0].since };
+        then(1000, "quiet");
+        assert_eq!([then(2000, "working"), then(5000, "blocked"), then(9000, "working"), then(11000, "done"), then(12000, "working")],
+            [Some(2000), Some(5000), Some(2000), Some(11000), Some(12000)]);
+    }
+
+    #[test]
+    fn when_the_person_left_is_known() {
+        let mut list = List::default();
+        list.set_now(1000);
+        list.update(some(3, &[]));
+        list.show("1");
+        assert!(list.left("1").is_none() && list.left("2").is_none());
+        list.set_now(5000);
+        list.show("2");
+        assert_eq!(list.left("1"), Some(5000));
+        list.set_now(6000);
+        list.set_away(true);
+        list.set_now(9000);
+        assert_eq!((list.left("2"), list.left("1")), (Some(6000), Some(5000)));
+        // What comes on screen while nobody looks isn't being looked at.
+        list.show("1");
+        assert_eq!(list.left("1"), Some(5000));
+    }
+
+    #[test]
+    fn a_turn_that_ends_while_the_person_is_away_is_news_until_the_return() {
+        let mut list = List::default();
+        list.update(vec![session("1", "working")]);
+        list.show("1");
+        list.set_away(true);
+        list.update(vec![session("1", "done")]);
+        assert_eq!(order(&list), [(Need::Look, "1")]);
+        list.set_away(false);
+        assert_eq!(order(&list), [(Need::Resting, "1")]);
+    }
+
+    #[test]
+    fn folders_of_one_name_are_told_apart() {
+        let rows = vec![line("1", "", "/no/x/api"), line("2", "", "/no/y/api")];
+        assert_eq!(titles(&sections(rows)), [("api — x", vec!["1"]), ("api — y", vec!["2"])]);
+    }
+
+    #[test]
+    fn steps_stop_at_the_ends() {
+        let ids = ["a".to_owned(), "b".to_owned()];
+        assert_eq!(step(&ids, Some("a"), 1).as_deref(), Some("b"));
+        assert_eq!(step(&ids, Some("b"), 1), None);
+        assert_eq!(step(&ids, Some("a"), -1), None);
+        assert_eq!(step(&ids, None, 1).as_deref(), Some("a"));
+        assert_eq!(step(&ids, None, -1).as_deref(), Some("b"));
+        assert_eq!(step(&[], None, -1), None);
+    }
+
+    #[test]
+    fn the_lead_is_in_no_order_and_the_way_there_leads_back() {
+        let mut list = List::default();
+        let all = |lead: &str| vec![session("1", "working"), session("2", lead), session("3", "blocked")];
+        list.update(all("working"));
+        assert_eq!(list.way_to_lead(true), Way::Start);
+        list.set_lead(Some("2".to_owned()));
+        assert_eq!(order(&list), [(Need::Working, "1"), (Need::Answer, "3")]);
+        list.show("1");
+        assert_eq!(list.way_to_lead(true), Way::Show("2".to_owned()));
+        list.show("2");
+        assert_eq!((list.way_to_lead(true), list.way_to_lead(false)), (Way::Show("1".to_owned()), Way::Stay));
+        // It has no place in the order when it is blocked either, but it asks as the others do.
+        list.show("1");
+        list.update(all("blocked"));
+        assert_eq!(list.lead().map(|(need, _)| need), Some(Need::Answer));
+        assert_eq!(list.next_waiting(), Some("3"));
+        assert_eq!(calls(&list), "3/2/");
+        list.show("3");
+        assert_eq!((calls(&list).as_str(), list.next_waiting()), ("2//3", Some("2")));
+        list.show("1");
+        // What was on screen before is gone.
+        list.show("2");
+        list.update(vec![session("2", "idle"), session("3", "blocked")]);
+        assert_eq!(list.way_to_lead(true), Way::Show("3".to_owned()));
+        list.update(vec![session("2", "idle")]);
+        assert_eq!(list.way_to_lead(true), Way::Stay);
+        assert_eq!(list.instead(), Some("2"));
+    }
+
+    #[test]
+    fn a_lead_that_ended_is_looked_at_once_and_followed_by_the_next() {
+        let mut list = List::default();
+        let ended = || Session { exited: true, ..session("2", "working") };
+        list.set_lead(Some("2".to_owned()));
+        list.update(vec![session("1", "idle"), session("2", "working")]);
+        list.show("1");
+        list.update(vec![session("1", "idle"), ended()]);
+        assert_eq!(list.way_to_lead(true), Way::Show("2".to_owned()));
+        list.show("2");
+        assert_eq!(list.way_to_lead(true), Way::Start);
+        list.set_lead(Some("4".to_owned()));
+        list.update(vec![session("1", "idle"), session("4", "quiet")]);
+        assert_eq!(list.instead(), Some("4"));
+        list.show("4");
+        assert_eq!(list.way_to_lead(true), Way::Show("1".to_owned()));
+    }
+
+    fn shelf(list: &List, id: &str) -> Option<Shelf> { [Shelf::Past, Shelf::Resting].into_iter().find(|at| list.shelved(*at).iter().any(|it| it == id)) }
+    fn has_all(list: &List) -> bool { list.shelved(Shelf::Past).is_empty() && list.shelved(Shelf::Resting).is_empty() }
+    fn ended(id: &str, state: &str) -> Session { Session { exited: true, ..session(id, state) } }
+
+    #[test]
+    fn one_that_ended_leaves_once_it_was_seen() {
+        let mut list = List::default();
+        list.set_facts(1000, Vec::new());
+        list.update(vec![session("1", "working"), session("2", "working"), session("3", "idle"), session("4", "quiet"), session("5", "quiet")]);
+        list.show("1");
+        list.close("5");
+        list.update(vec![session("1", "working"), ended("2", "working"), ended("3", "idle"), ended("4", "quiet"), ended("5", "quiet")]);
+        // What 3 had to say was seen before, and 5 was ended by the person. A month changes nothing for the others.
+        list.set_facts(30 * DAY, Vec::new());
+        assert!(shelf(&list, "2").is_none() && shelf(&list, "4").is_none());
+        assert!(shelf(&list, "3") == Some(Shelf::Past) && shelf(&list, "5") == Some(Shelf::Past));
+        list.show("2");
+        assert!(shelf(&list, "2").is_none());
+        list.show("1");
+        assert!(shelf(&list, "2") == Some(Shelf::Past) && list.is_past("2"));
+        // It can still be found and shown.
+        list.show("2");
+        assert!(shelf(&list, "2").is_none() && list.ordered().len() == 5);
+    }
+
+    #[test]
+    fn one_that_rests_for_a_day_is_folded_until_there_is_news() {
+        let mut list = List::default();
+        let all = |two: &str| vec![session("1", "working"), session("2", two), Session { tasks: 1, ..session("3", "idle") }, session("4", "idle"),
+            session("5", "blocked")];
+        list.set_facts(1000, vec!["4".to_owned()]);
+        list.update(all("idle"));
+        list.set_facts(999 + DAY, vec!["4".to_owned()]);
+        assert!(has_all(&list));
+        // Not the one that works, nor one with a command in the background, given work, or a question.
+        list.set_facts(1000 + 9 * DAY, vec!["4".to_owned()]);
+        assert!(list.shelved(Shelf::Resting) == vec!["2".to_owned()] && list.shelved(Shelf::Past).is_empty());
+        list.show("2");
+        assert!(has_all(&list));
+        list.show("1");
+        assert!(has_all(&list));
+        list.set_facts(1000 + 10 * DAY, vec!["4".to_owned()]);
+        assert!(shelf(&list, "2") == Some(Shelf::Resting));
+        list.update(all("working"));
+        list.update(all("done"));
+        assert!(shelf(&list, "2").is_none());
+        list.set_facts(1000 + 90 * DAY, vec!["4".to_owned()]);
+        assert!(shelf(&list, "2").is_none() && list.next_waiting() == Some("5"));
+    }
+
+    #[test]
+    fn a_question_or_result_of_a_task_is_at_its_session() {
+        let mut list = List::default();
+        list.set_facts(1000, Vec::new());
+        list.update(vec![session("1", "idle"), session("2", "working"), session("3", "idle"), ended("4", "done")]);
+        list.show("1");
+        let ask = |ids: &[&str]| ids.iter().map(|id| ((*id).to_owned(), "?".to_owned())).collect::<Vec<(String, String)>>();
+        list.set_notes(ask(&["2", "4"]), vec!["3".to_owned(), "1".to_owned()]);
+        // The one that works says nothing yet. The one on screen is being looked at.
+        assert!(order(&list) == vec![(Need::Resting, "1"), (Need::Working, "2"), (Need::Look, "3"), (Need::Answer, "4")]);
+        list.set_facts(1000 + 90 * DAY, Vec::new());
+        assert!(has_all(&list) && list.next_waiting() == Some("4"));
+        list.update(vec![session("1", "idle"), session("2", "idle"), session("3", "idle"), ended("4", "done")]);
+        assert!(order(&list).iter().filter(|(need, _)| *need == Need::Answer).count() == 2);
+        list.set_notes(Vec::new(), Vec::new());
+        assert!(list.is_past("4"));
+    }
+
+    #[test]
+    fn what_was_not_seen_is_known_to_the_next_app() {
+        let mut list = List::default();
+        list.recall(None);
+        list.update(vec![session("1", "done"), ended("2", "done")]);
+        // The first time there is nothing to compare with.
+        assert!(list.next_waiting().is_none());
+        list.update(vec![session("1", "working"), ended("2", "done"), session("3", "working")]);
+        list.update(vec![session("1", "done"), ended("2", "done"), session("3", "working")]);
+        let known = list.memory();
+        let mut list = List::default();
+        list.recall(Some(known));
+        list.update(vec![session("1", "done"), ended("2", "done"), ended("3", "working"), session("4", "done"), session("5", "idle")]);
+        let news: Vec<&str> = order(&list).into_iter().filter(|(need, _)| *need == Need::Look).map(|(_, id)| id).collect();
+        assert_eq!(news.join(" "), "1 3 4");
+        assert!(shelf(&list, "2") == Some(Shelf::Past));
+        // What is only among the earlier ones isn't what the app begins with.
+        let mut list = List::default();
+        list.update(vec![ended("1", "done"), session("2", "idle")]);
+        assert_eq!(list.instead(), Some("2"));
+    }
+
+    #[test]
+    fn a_worktree_belongs_to_its_repository() {
+        let top = std::env::temp_dir().join(format!("battle-place-{}", std::process::id()));
+        let (repo, tree) = (top.join("repo"), top.join("tree"));
+        let git = repo.join(".git/worktrees/tree");
+        std::fs::create_dir_all(&git).unwrap();
+        std::fs::create_dir_all(repo.join("web")).unwrap();
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(git.join("HEAD"), "0123456789abcdef\n").unwrap();
+        std::fs::write(tree.join(".git"), format!("gitdir: {}\n", git.display())).unwrap();
+        let first = place(&repo.join("web").to_string_lossy());
+        let second = place(&tree.to_string_lossy());
+        let _ = std::fs::remove_dir_all(&top);
+        assert_eq!((first.branch.as_deref(), first.linked, first.below.as_deref()), (Some("main"), false, Some("web")));
+        assert_eq!((second.branch.as_deref(), second.linked, second.below.as_deref()), (Some("0123456"), true, None));
+        assert_eq!(first.root, second.root);
+        assert_eq!(first.root, repo.to_string_lossy());
+    }
+}

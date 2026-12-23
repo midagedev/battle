@@ -1,0 +1,556 @@
+//! What keeps the list of sessions, the tasks and the worktrees from filling up. Each kind has its own rules beside its data:
+//! `List::shelved`, `Book::sweep` in `task.rt`, and [`can_go`] here. This file finds out what they go by: when a
+//! session has changed, and otherwise once an hour. Nothing runs or wakes up in between.
+//!
+//! Sessions and tasks only leave a list. A folder is removed only after the person has said yes, and after another look.
+
+use crate::list::{self, List, Shelf};
+use crate::sidebar::{self, Question};
+use crate::talk::{self, Party};
+use crate::worktree::{self, Verdict};
+use crate::task::{self, State, Task};
+use crate::options::{RECENT_FOLDERS, REPOSITORIES};
+use crate::words::{plural, tr};
+use crate::{charge, daemon, meta, order, say};
+use std::fs;
+use std::os::darwin::process::Command;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::lang::rust::native::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tarae::sys::c;
+
+const HOUR: u64 = 3_600_000;
+const SOON: u64 = 600_000;
+
+// ---- The clock
+
+static AHEAD: AtomicU64 = AtomicU64::new(0);
+
+/// In milliseconds since 1970.
+pub fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_millis() as u64) + AHEAD.load(Ordering::Relaxed)
+}
+
+/// Puts the clock of all that is here forward. Only for tests.
+pub fn ahead(by: u64) { AHEAD.fetch_add(by, Ordering::Relaxed); }
+
+// ---- What is known
+
+#[derive(Drop)]
+struct Known {
+    changed: Option<fn()>,
+    /// When to look at everything again, and not only at what is cheap.
+    due: u64,
+    /// A thread looks, and has to once more.
+    looks: bool,
+    again: bool,
+    stamp: Option<(u64, i64, i64)>,
+    tasks: Vec<Task>,
+    /// Results that were on screen: the task, and what it was then.
+    seen: Vec<(u64, u64)>,
+    kept: Vec<String>,
+    /// The tasks with something for the person, each with an empty id where a session is no more.
+    notes: Vec<Task>,
+    folders: usize,
+    /// From the list, for the thread: which sessions are past, which others have rested for a week, and how many run.
+    past: Vec<String>,
+    resting: Vec<String>,
+    running: usize,
+    /// Whether the list has been given what was written, and what was written last.
+    recalled: bool,
+    written: String,
+    /// What is to be asked, or what went wrong, for the main thread.
+    offer: Option<Offer>,
+    wrong: Option<String>,
+    is_busy: bool,
+}
+
+static KNOWN: Mutex<Known> = Mutex::new(Known {
+    changed: None, due: 0, looks: false, again: false, stamp: None, tasks: Vec::new(), seen: Vec::new(), kept: Vec::new(), notes: Vec::new(), folders: 0, past: Vec::new(), resting: Vec::new(), running: 0,
+    recalled: false, written: String::new(), offer: None, wrong: None, is_busy: false,
+});
+
+fn with<R>(f: impl FnOnce(&mut Known) -> R) -> R { f(&mut KNOWN.lock()) }
+
+/// Whose row has each question: that of who asks, or of who gave the task if the first one has ended, or the lead's. It is with the
+/// one that ended if there is nobody else.
+fn rows(notes: &[Task], runs: impl Fn(&str) -> bool + Drop, lead: Option<&str>) -> Vec<(String, String)> {
+    notes.iter().filter(|it| it.state == State::Asking).filter_map(|it| {
+        let at = [Some(it.owner.id.as_str()), Some(it.by.id.as_str()), lead].into_iter().flatten().find(|id| !id.is_empty() && runs(id)).unwrap_or(&it.owner.id);
+        if at.is_empty() { None } else { Some((at.to_owned(), it.question.clone())) }
+    }).collect()
+}
+
+/// `changed` is called, on another thread, whenever the list has to be shown again.
+pub fn begin(changed: fn()) {
+    with(|it| it.changed = Some(changed));
+    check();
+}
+
+/// Looks for what has changed, on a thread of its own. Does nothing before `begin`.
+pub fn check() {
+    let Some(changed) = with(|it| {
+        it.again = true;
+        it.changed.filter(|_| !std::mem::replace(&mut it.looks, true))
+    }) else { return };
+    std::thread::spawn(move || {
+        while with(|it| { it.looks = std::mem::take(&mut it.again); it.looks }) {
+            let is_due = with(|it| now() >= it.due);
+            if is_due {
+                with(|it| it.due = u64::MAX);
+                let next = now() + sweep();
+                // It may have been put forward meanwhile.
+                with(|it| it.due = it.due.min(next));
+            }
+            for (number, was) in with(|it| std::mem::take(&mut it.seen)) {
+                if let Err(why) = task::saw(number, was) { eprintln!("battle: a result: {why}"); }
+            }
+            if take_tasks() || is_due { changed(); }
+        }
+    });
+}
+
+/// Reads the tasks if they are others than at the last look, and says whether the list has to show something else.
+fn take_tasks() -> bool {
+    let new = task::stamp();
+    let (old, mut tasks) = with(|it| (it.stamp, std::mem::take(&mut it.tasks)));
+    if old != Some(new) {
+        let Ok(all) = task::all() else { with(|it| it.stamp = None); return false };
+        tasks = all;
+    }
+    // A number is used again.
+    let id = |it: &Party| if talk::mark(&it.id).as_ref() == Some(&it.mark) { it.id.clone() } else { String::new() };
+    let (mut kept, mut notes) = (charge::waited_for(), Vec::new());
+    for it in &tasks {
+        if it.state == State::Done || !it.has_owner() { continue; }
+        let from = id(&it.owner);
+        // What a session gave to another is for that session to look at.
+        let is_result = it.state == State::Review && it.is_by_person() && it.seen == 0 && !from.is_empty();
+        let asks = it.state == State::Asking && (from.is_empty() || task::heard_there(it) != Ok(true));
+        if is_result || asks {
+            let mut note = it.clone();
+            note.owner.id = from.clone();
+            note.by.id = id(&it.by);
+            notes.push(note);
+        }
+        if matches!(it.state, State::Doing | State::Asking) && !from.is_empty() { kept.push(from); }
+    }
+    with(|it| {
+        let is_new = it.kept != kept || it.notes != notes;
+        (it.kept, it.notes, it.tasks, it.stamp) = (kept, notes, tasks, Some(new));
+        is_new
+    })
+}
+
+/// Looks at tasks and folders, and gives how long the next look can wait. Without the daemon's answer nothing is taken as gone.
+pub fn sweep() -> u64 {
+    let Ok(sessions) = daemon::list() else { return SOON };
+    let there = task::parties(&sessions);
+    let long = with(|it| it.resting.clone());
+    let resting = there.iter().filter(|it| long.contains(&it.id)).cloned().collect();
+    let all = task::all().unwrap_or_default();
+    let merged = all.iter().filter(|it| matches!(it.state, State::Asking | State::Review))
+        .filter(|it| worktree::Spot::from_text(&it.spot).is_some_and(|spot| worktree::is_merged(&spot) == Ok(true))).map(|it| (it.number, it.changed)).collect();
+    if let Err(why) = task::sweep(&task::Facts { now: now(), there, seat: meta::seat(), resting, merged }) { eprintln!("battle: tasks: {why}"); }
+    let folders = folders().len();
+    with(|it| it.folders = folders);
+    if task::all().unwrap_or_default().iter().any(|it| it.gone != 0) { SOON } else { HOUR }
+}
+
+/// One session goes on as another, with its tasks and what it has given to others.
+pub fn pass(from: &Party, to: &Party) {
+    for done in [task::pass(from, to), charge::pass(from, to)] { if let Err(why) = done { eprintln!("battle: a session that goes on: {why}"); } }
+}
+
+// ---- The list of sessions
+
+/// Before `List::update`: the time, who is waited for, and at the first time what the last app knew.
+pub fn prepare(list: &mut List) {
+    if !with(|it| std::mem::replace(&mut it.recalled, true)) { list.recall(read()); }
+    let kept = with(|it| it.kept.clone());
+    list.set_facts(now(), kept);
+}
+
+/// Before `sidebar::show`: what is in the list, and what is only in a line of it.
+pub fn look(list: &mut List) {
+    let (kept, notes) = with(|it| (it.kept.clone(), it.notes.clone()));
+    list.set_facts(now(), kept);
+    let lead = meta::id();
+    let asks = rows(&notes, |id| list.get(id).is_some_and(|it| !list::over(it)), lead.as_deref());
+    order::follow(list, now());
+    list.set_notes(asks.clone(), notes.iter().filter(|it| it.state == State::Review).map(|it| it.owner.id.clone()).collect());
+    for it in &notes {
+        if it.state != State::Review || list.watched() != Some(&it.owner.id) { continue; }
+        with(|known| {
+            for note in &mut known.notes { if note.number == it.number { note.state = State::Done; } }
+            known.seen.push((it.number, it.changed));
+        });
+    }
+    write(list.memory());
+    let past = list.shelved(Shelf::Past);
+    let folders = with(|it| {
+        let running = list.running();
+        // One has ended, so its tasks and its folder may be free.
+        if running < it.running || past.iter().any(|id| !it.past.contains(id)) { it.due = 0; }
+        it.running = running;
+        it.past = past.clone();
+        it.resting = list.at_rest(task::WEEK);
+        it.folders
+    });
+    sidebar::shelve(past, list.shelved(Shelf::Resting), asks, folders);
+    check();
+}
+
+fn path() -> Option<String> {
+    let home = tarae::home::dir().and_then(fs::canonicalize).ok()?;
+    Some(format!("{}/tidy.txt", home.to_str()?))
+}
+
+/// The lines of `List::memory`, each with the session's mark before it. None if no app has run here before. Of a session whose
+/// number is another's by now nothing is known.
+fn read() -> Option<Vec<String>> {
+    let text = fs::read_to_string(path()?.as_str()).ok()?;
+    let mut all = Vec::new();
+    for line in text.lines() {
+        let Some((mark, rest)) = line.split_once(' ') else { continue };
+        if talk::mark(rest.split(' ').next().unwrap_or("")).as_deref() == Some(mark) { all.push(rest.to_owned()); }
+    }
+    Some(all)
+}
+
+fn write(memory: Vec<String>) {
+    // As it is before the daemon has said anything.
+    if memory.is_empty() { return; }
+    let mut text = String::new();
+    for line in &memory {
+        text.push_str(&format!("{} {line}\n", talk::mark(line.split(' ').next().unwrap_or("")).unwrap_or_default()));
+    }
+    if with(|it| it.written == text) { return; }
+    let Some(path) = path() else { return };
+    match talk::write_private(&path, &text) {
+        Ok(()) => with(|it| it.written = text),
+        Err(why) => eprintln!("battle: what was seen: {why}"),
+    }
+}
+
+// ---- Folders
+
+/// Whether a worktree that battle made may be offered. `lives` says that a session or any other program is in it. One that was
+/// made a moment ago may be waiting for its session.
+pub fn can_go(verdict: &Verdict, lives: bool, age: u64) -> bool { *verdict == Verdict::Safe && !lives && age >= SOON }
+
+fn is_in(path: &str, folder: &str) -> bool { path.strip_prefix(folder).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) }
+
+fn real(path: &str) -> String {
+    fs::canonicalize(path).ok().and_then(|it| it.to_str().map(|it| it.to_owned())).unwrap_or_else(|| path.to_owned())
+}
+
+/// Where the sessions in the list and all programs of this user are. None if that can't be found out.
+fn taken() -> Option<Vec<String>> {
+    let past = with(|it| it.past.clone());
+    let mut all: Vec<String> = daemon::list().ok()?.into_iter().filter(|it| !it.exited || !past.contains(&it.id)).map(|it| real(&it.cwd)).collect();
+    all.extend(programs()?);
+    Some(all)
+}
+
+/// The folders that programs are in, also those that no session of ours has started.
+fn programs() -> Option<Vec<String>> {
+    // `proc_vnodepathinfo`: the folder's path is 1024 bytes after a `vnode_info`, and then the same for the root.
+    const FOLDER: i32 = 9;
+    const SIZE: usize = 2352;
+    const PATH: usize = 152;
+    let mut ids = vec![0i32; 16384];
+    // SAFETY: the kernel writes at most as many bytes as it is told there are.
+    let count = unsafe { c::proc_listallpids(ids.as_mut_ptr().cast(), (ids.len() * 4) as i32) };
+    if count <= 0 || count as usize >= ids.len() { return None; }
+    let mut all = Vec::new();
+    for id in &ids[..count as usize] {
+        let mut info = [0u8; SIZE];
+        // SAFETY: as above. Another user's program gives nothing.
+        let got = unsafe { c::proc_pidinfo(*id, FOLDER, 0, info.as_mut_ptr().cast(), SIZE as i32) };
+        if got != SIZE as i32 { continue; }
+        let path = &info[PATH..PATH + 1024];
+        let end = path.iter().position(|b| *b == 0).unwrap_or(0);
+        if end > 1 { all.push(String::from_utf8_lossy(&path[..end]).into_owned()); }
+    }
+    // This one is among them, or the shape of the answer is another one.
+    let own = std::env::current_dir().ok()?;
+    all.contains(&real(own.to_str()?)).then_some(all)
+}
+
+fn age(path: &str) -> u64 {
+    let made = fs::metadata(format!("{path}/.git")).and_then(|it| it.modified()).ok().and_then(|it| it.duration_since(UNIX_EPOCH).ok());
+    made.map_or(0, |made| now().saturating_sub(made.as_millis() as u64))
+}
+
+/// The worktrees that battle made and that nobody would miss, in the repositories that it has made any in, and in those of
+/// the sessions and of the folders that were used last.
+pub fn folders() -> Vec<String> {
+    let Some(taken) = taken() else { return Vec::new() };
+    let mut near = REPOSITORIES.list();
+    near.extend(RECENT_FOLDERS.list());
+    for it in daemon::list().unwrap_or_default() { near.push(it.cwd.clone()); }
+    let (mut roots, mut all): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    for folder in near {
+        let root = list::place(&folder).root;
+        // Only a repository, or a bare one.
+        if roots.contains(&root) || !(Path::new(format!("{root}/.git").as_str()).exists() || Path::new(format!("{root}/refs").as_str()).is_dir()) { continue; }
+        for it in worktree::list(&root).unwrap_or_default() {
+            if it.gone || all.contains(&it.path) { continue; }
+            let own = real(&it.path);
+            let (lives, age) = (taken.iter().any(|path| is_in(path, &own)), age(&it.path));
+            // What costs nothing goes first.
+            if can_go(&Verdict::Safe, lives, age) && can_go(&worktree::check(&it.path).unwrap_or(Verdict::NotOurs), lives, age) { all.push(it.path.clone()); }
+        }
+        roots.push(root);
+    }
+    all
+}
+
+/// What the person is asked: which folders, and how large each is in KB.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Offer { pub folders: Vec<String>, pub sizes: Vec<u64> }
+
+fn size(kilobytes: u64) -> String {
+    match kilobytes {
+        0..=1023 => format!("{kilobytes}KB"),
+        1024..=1_048_575 => format!("{}MB", kilobytes / 1024),
+        _ => format!("{:.1}GB", kilobytes as f64 / 1_048_576.0),
+    }
+}
+
+/// Looks once more, and measures.
+pub fn offer() -> Offer {
+    let folders = folders();
+    let sizes = folders.iter().map(|it| {
+        let said = Command::new("/usr/bin/du").args(&["-sk", "--", it]).output();
+        said.ok().and_then(|out| String::from_utf8_lossy(&out.stdout).split_whitespace().next().and_then(|it| it.parse().ok())).unwrap_or(0)
+    }).collect();
+    Offer { folders, sizes }
+}
+
+pub fn question(offer: &Offer) -> Question {
+    const MOST: usize = 10;
+    let count = offer.folders.len();
+    let all: u64 = offer.sizes.iter().sum();
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut lines: Vec<String> = offer.folders.iter().zip(&offer.sizes).take(MOST).map(|(it, kilobytes)| {
+        let branch = list::place(it).branch.map(|it| format!(" · {it}")).unwrap_or_default();
+        format!("{}{branch} · {}", sidebar::tilde(it, &home), size(*kilobytes))
+    }).collect();
+    if count > MOST { lines.push(say!(("and {} more", "외 {}개"), count - MOST)); }
+    let folders = plural(count, "folder", "folders");
+    Question {
+        title: say!(("Delete {count} {folders} that nothing needs? ({})", "정리할 폴더 {count}개를 지울까요? ({})"), size(all)),
+        body: say!(("battle made these worktrees, no session uses them, and nothing in them is uncommitted or committed only there. The branches stay. \
+            Conversations that were had in these folders can't be gone on with.\n\n{}",
+            "battle이 만든 worktree인데 쓰는 세션이 없고, 커밋 안 한 것도 여기에만 있는 커밋도 없습니다. 브랜치는 남습니다. \
+            그 폴더에서 하던 대화는 이어 갈 수 없습니다.\n\n{}"), lines.join("\n")),
+        button: tr("Delete", "폴더 지우기").to_owned(),
+    }
+}
+
+/// Removes those that still can go, each after another look, and says which could not.
+pub fn clear(offer: &Offer) -> Result<(), String> {
+    let mut wrong = Vec::new();
+    for it in &offer.folders {
+        let own = real(it);
+        let lives = taken().is_none_or(|all| all.iter().any(|path| is_in(path, &own)));
+        let done = if lives { Err(tr("A program has begun to use it.", "그사이 쓰는 프로그램이 생겼습니다.").to_owned()) } else { worktree::remove_folder(it) };
+        if let Err(why) = done { wrong.push(format!("{it}: {why}")); }
+    }
+    if wrong.is_empty() { Ok(()) } else { Err(wrong.join("\n")) }
+}
+
+/// The person pressed the line about folders. What follows takes a while, so the question comes later, through `woken`.
+pub fn press() {
+    if with(|it| std::mem::replace(&mut it.is_busy, true)) { return; }
+    std::thread::spawn(|| {
+        let offer = offer();
+        with(|it| it.offer = Some(offer));
+        sidebar::wake();
+    });
+}
+
+/// On the main thread, after `sidebar::wake`.
+pub fn woken() {
+    let (offer, wrong) = with(|it| (it.offer.take(), it.wrong.take()));
+    if let Some(why) = wrong { crate::app::complain(tr("Some folders could not be deleted", "지우지 못한 폴더가 있습니다"), &why); }
+    let Some(offer) = offer else { return };
+    let count = offer.folders.len();
+    if count == 0 || !sidebar::agrees(&question(&offer)) {
+        let changed = with(|it| { it.is_busy = false; it.folders = count; it.changed });
+        if let Some(changed) = changed { changed(); }
+        return;
+    }
+    std::thread::spawn(move || {
+        let done = clear(&offer);
+        let left = folders().len();
+        let changed = with(|it| { it.is_busy = false; it.folders = left; it.wrong = done.err(); it.changed });
+        sidebar::wake();
+        if let Some(changed) = changed { changed(); }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::list::{layout, Need, Session, DAY};
+    use crate::task::{Act, Book, Facts, New};
+
+    #[test]
+    fn tidy_takes_only_a_folder_that_nobody_needs() {
+        assert!(can_go(&Verdict::Safe, false, SOON));
+        assert!(!can_go(&Verdict::Safe, true, DAY) && !can_go(&Verdict::Safe, false, SOON - 1));
+        assert!(!can_go(&Verdict::Keep(vec!["x".to_owned()]), false, DAY) && !can_go(&Verdict::NotOurs, false, DAY));
+        assert!(is_in("/a/b", "/a/b") && is_in("/a/b/c", "/a/b") && !is_in("/a/bc", "/a/b"));
+    }
+
+    #[test]
+    fn tidy_puts_a_question_where_somebody_is() {
+        let who = |id: &str| Party { id: id.to_owned(), mark: "m".to_owned(), name: String::new() };
+        let ask = |from: &str, by: &str| {
+            let mut book = Book::default();
+            let mut it = book.add(&New { title: "일".to_owned(), ..New::default() }, &who(by)).unwrap();
+            (it.state, it.owner, it.question) = (State::Asking, who(from), "?".to_owned());
+            it
+        };
+        let at = |it: Task, there: &'static [&'static str], lead: Option<&str>| rows(&[it], move |id| there.contains(&id), lead).first().map(|(id, _)| id.clone()).unwrap_or_default();
+        assert!(at(ask("2", "1"), &["1", "2", "9"], Some("9")) == "2");
+        assert!(at(ask("2", "1"), &["1", "9"], Some("9")) == "1" && at(ask("", "1"), &["1"], None) == "1");
+        assert!(at(ask("2", ""), &["9"], Some("9")) == "9");
+        assert!(at(ask("2", ""), &[], None) == "2" && at(ask("", ""), &[], None).is_empty());
+    }
+
+    #[test]
+    fn tidy_sees_where_programs_are() {
+        let own = real(std::env::current_dir().unwrap().to_str().unwrap());
+        assert!(programs().is_some_and(|all| all.contains(&own)));
+    }
+
+    #[test]
+    fn tidy_question_says_what_goes() {
+        crate::words::set_korean(true);
+        let one = |n: usize| format!("/x/app-{n}");
+        let it = question(&Offer { folders: (0..12).map(|n| one(n)).collect(), sizes: vec![700_000; 12] });
+        assert!(it.title == "정리할 폴더 12개를 지울까요? (8.0GB)", "{}", it.title);
+        assert!(it.body.contains("/x/app-0 · 683MB") && it.body.ends_with("외 2개"));
+    }
+
+    /// The same numbers each time.
+    #[derive(Drop)]
+    struct Dice(u64);
+    impl Dice {
+        fn roll(&mut self, sides: u64) -> u64 {
+            self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) % sides
+        }
+    }
+
+    fn party(id: &str) -> Party { Party { id: id.to_owned(), mark: format!("m{id}"), name: String::new() } }
+
+    /// Fifteen sessions, ten tasks and five worktrees a day. Most end, or are left lying. The person looks at most of what is
+    /// new, forgets some for good, and answers some questions.
+    #[test]
+    fn tidy_month_does_not_fill_the_list() {
+        let mut dice = Dice(20);
+        let start = now();
+        let (mut list, mut book) = (List::default(), Book::default());
+        let mut sessions: Vec<Session> = Vec::new();
+        let mut trees: Vec<(Verdict, String)> = Vec::new();
+        // What the person never got to: these have to be there on every later day.
+        let (mut unread, mut unanswered, mut results): (Vec<String>, Vec<u64>, Vec<u64>) = (Vec::new(), Vec::new(), Vec::new());
+        let mut rows = Vec::new();
+        for day in 0..30u64 {
+            let time = |hours: u64| start + day * DAY + hours * HOUR;
+            let first = sessions.len();
+            list.set_facts(time(0), Vec::new());
+            for n in 0..15 {
+                let id = (day * 15 + n + 1).to_string();
+                sessions.push(Session { id: id.clone(), program: "claude".to_owned(), cwd: format!("/none/r{}", n % 4), state: "working".to_owned(), ..Session::default() });
+            }
+            list.update(sessions.clone());
+            let there: Vec<Party> = sessions.iter().filter(|it| !it.exited).map(|it| party(&it.id)).collect();
+            let mut merged = Vec::new();
+            for n in 0..10u64 {
+                let who = party(&sessions[first + n as usize].id);
+                let by = if n < 5 { who.clone() } else { Party::default() };
+                let number = book.add(&New { title: format!("일 {day}.{n}"), ..New::default() }, &by).unwrap().number;
+                // One in five is never begun.
+                if n % 5 == 4 { continue; }
+                book.act(number, &Act::Take, &who, &there, None).unwrap();
+                match n {
+                    5 => {
+                        book.act(number, &Act::Ask("어느 쪽?".to_owned(), Vec::new()), &who, &there, None).unwrap();
+                        // Two questions of the month are left open, and their sessions stay.
+                        if day == 4 || day == 11 { unanswered.push(number); } else { book.act(number, &Act::Answer("왼쪽".to_owned()), &Party::default(), &there, None).unwrap(); }
+                    }
+                    6 | 7 => {
+                        book.act(number, &Act::Done("커밋".to_owned()), &who, &there, None).unwrap();
+                        let at = book.tasks.iter().position(|it| it.number == number).unwrap();
+                        if n == 6 { merged.push((number, book.tasks[at].changed)); }
+                        else if day % 10 == 3 { results.push(number); }
+                        else { book.tasks[at].seen = time(8); }
+                    }
+                    _ => {}
+                }
+            }
+            // By the evening one still works, two rest for good, and the others have ended.
+            for n in 0..15 {
+                let one = &mut sessions[first + n];
+                one.state = if n == 14 { "working".to_owned() } else { "done".to_owned() };
+                let is_asker = n == 5 && (day == 4 || day == 11);
+                one.exited = n < 12 && !is_asker;
+            }
+            // Yesterday's last one is done, and some of those that rest end.
+            for one in sessions[..first].iter_mut() {
+                one.state = "done".to_owned();
+                if !unanswered.iter().any(|n| book.tasks.iter().any(|it| it.number == *n && it.owner.id == one.id)) && dice.roll(4) == 0 { one.exited = true; }
+            }
+            list.set_facts(time(9), Vec::new());
+            list.update(sessions.clone());
+            let news: Vec<String> = list.ordered().into_iter().filter(|(need, _)| *need == Need::Look).map(|(_, it)| it.id.clone()).collect();
+            for id in news {
+                if unread.contains(&id) { continue; }
+                // Four of the month are never looked at.
+                if day % 7 == 2 && !unread.iter().any(|it| it.parse::<usize>().unwrap() > first) { unread.push(id); } else { list.show(&id); }
+            }
+            // The morning after: something else is on screen, and all rules have run.
+            let working = sessions[first + 14].id.clone();
+            list.show(&working);
+            let there: Vec<Party> = sessions.iter().filter(|it| !it.exited).map(|it| party(&it.id)).collect();
+            let resting: Vec<Party> = list.at_rest(task::WEEK).iter().map(|id| party(id)).collect();
+            for hours in [10, 11, 23] { book.sweep(&Facts { now: time(hours), there: there.clone(), seat: None, resting: resting.clone(), merged: merged.clone() }); }
+            let kept: Vec<String> = book.tasks.iter().filter(|it| matches!(it.state, State::Doing | State::Asking)).map(|it| it.owner.id.clone()).collect();
+            list.set_facts(time(23), kept);
+            list.update(sessions.clone());
+
+            for n in 0..5 {
+                let verdict = if dice.roll(5) == 0 { Verdict::Keep(vec!["커밋 안 함".to_owned()]) } else { Verdict::Safe };
+                trees.push((verdict, sessions[first + n].id.clone()));
+            }
+            // Once a week the person presses the line.
+            let goes = |it: &(Verdict, String)| can_go(&it.0, !list.is_past(&it.1), DAY);
+            let folders = trees.iter().filter(|it| goes(it)).count();
+            if day % 7 == 6 { trees.retain(|it| !goes(it)); }
+
+            let shown = layout(list.lines().all.clone(), &list.shelved(Shelf::Past), &list.shelved(Shelf::Resting));
+            let lines = shown.sections.iter().map(|it| it.rows.len() + 1).sum::<usize>() + usize::from(!shown.resting.is_empty()) + usize::from(folders > 0);
+            let open = book.tasks.iter().filter(|it| it.state != State::Done).count();
+            println!("day {:2}: {lines:2} lines, {:2} rest, {open:2} open tasks, {folders:2} folders, {} sessions in all", day + 1, shown.resting.len(), sessions.len());
+            rows.push((lines, open));
+            for id in &unread {
+                assert!(shown.sections.iter().any(|it| it.rows.iter().any(|it| it.session.id == *id && it.need == Need::Look)), "day {day}: {id} was not read");
+            }
+            let is = |number: &u64, state: State| book.tasks.iter().any(|it| it.number == *number && it.state == state);
+            assert!(unanswered.iter().all(|it| is(it, State::Asking)) && results.iter().all(|it| is(it, State::Review)), "day {day}");
+        }
+        assert!(unread.len() >= 4 && unanswered.len() == 2 && results.len() == 3);
+        // What was left for the person is all that may be more.
+        let ((early, early_tasks), (late, late_tasks)) = (rows[2], rows[29]);
+        println!("day 3: {early} lines, day 30: {late} lines, of which {} were left unread", unread.len());
+        assert!(late <= early + unread.len() + unanswered.len() + 2, "{early} to {late}");
+        assert!(late_tasks <= rows[9].1 + unanswered.len() + results.len(), "{early_tasks} to {late_tasks}");
+    }
+}

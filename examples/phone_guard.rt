@@ -1,0 +1,168 @@
+//! Pairing between two processes: this one is the Mac's app, and it starts itself again as `battle phone` with a phone at it.
+#![dialect(Rust)]
+use battle::drive;
+use battle::phone::http::Request;
+use battle::phone::{devices, guard};
+use std::io::{BufRead, BufReader, Write};
+use std::os::darwin::process::{Child, ChildStdout, Command, Stdio};
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+const HOST: &str = "mac.example.test:8443";
+const ME: &str = "user@example.com";
+
+fn main() -> ExitCode { drive::main(body) }
+
+fn body(words: &[String]) -> bool {
+    match words.first() { Some(word) if word == "phone" => phone(words.len() > 1), _ => app() }
+}
+
+fn request(token: Option<&str>) -> Request {
+    let mut headers = vec![("host", HOST.to_owned()), ("tailscale-user-login", ME.to_owned()), ("origin", format!("https://{HOST}"))];
+    if let Some(token) = token { headers.push(("authorization", format!("Bearer {token}"))); }
+    let headers = headers.into_iter().map(|(name, value)| (name.to_owned(), value)).collect();
+    Request { method: "POST".to_owned(), headers, ..Request::default() }
+}
+
+/// Says `refused`, or the token, then `in` while it gets in and `out` once it doesn't.
+/// With `home` it is the app on the home screen, which took over from the browser, that goes in and out.
+fn phone(home: bool) -> bool {
+    let mut code = String::new();
+    let _ = std::io::stdin().read_line(&mut code);
+    let config = guard::Config { host: HOST.to_owned() };
+    let say = |text: &str| { println!("{text}"); let _ = std::io::stdout().flush(); };
+    let Ok(login) = guard::outer(&request(None), &config) else { say("outer"); return false };
+    let mut token = match devices::pair(code.trim(), "시험 폰", &login) {
+        Ok(token) => token,
+        Err(_) => { say("refused"); return true; }
+    };
+    if home {
+        let device = guard::check(&request(Some(&token)), &config).expect("not in");
+        let Ok(devices::Handed::Secret(secret)) = devices::hand(&device, false) else { say("refused"); return true };
+        if !matches!(devices::take(&secret, "other@example.test"), Ok(None)) { say("another person"); return true; }
+        token = devices::take(&secret, &login).ok().flatten().unwrap_or_default();
+    }
+    say(&token);
+    let mut was_in = false;
+    loop {
+        let is_in = guard::check(&request(Some(&token)), &config).is_ok();
+        if is_in && !was_in { say("in"); }
+        if !is_in { say("out"); return true; }
+        was_in = true;
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[derive(Drop)]
+struct Phone { child: Child, says: BufReader<ChildStdout> }
+
+impl Phone {
+    fn start(code: &str) -> Phone { Phone::start_as(code, &["phone"]) }
+    fn start_as(code: &str, words: &[&str]) -> Phone {
+        let me = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        let mut child = Command::new(&me).args(words).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let _ = input.write_all(format!("{code}\n").as_bytes());
+        let says = BufReader::new(child.stdout.take().unwrap());
+        Phone { child, says }
+    }
+    fn hear(&mut self) -> String {
+        let mut line = String::new();
+        let _ = self.says.read_line(&mut line);
+        line.trim().to_owned()
+    }
+    fn end(mut self) { let _ = self.child.wait(); }
+}
+
+fn until(done: impl Fn() -> bool + Drop) -> bool {
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(5) {
+        if done() { return true; }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+/// Pairs one and waits until it is in.
+fn paired() -> (Phone, String, String) {
+    let mut phone = Phone::start(&devices::offer().unwrap());
+    until(|| devices::waiting().len() == 1);
+    let id = devices::waiting()[0].id.clone();
+    devices::allow(&id, true).unwrap();
+    let token = phone.hear();
+    phone.hear();
+    (phone, id, token)
+}
+
+fn app() -> bool {
+    let mut good = true;
+    let mut say = |name: &str, is_so: bool| { println!("{} {name}", if is_so { "ok    " } else { "FAILED" }); good &= is_so; };
+    let state = std::path::PathBuf::from(std::env::var_os("BATTLE_HOME").unwrap()).join("phone/state");
+
+    let code = devices::offer().unwrap();
+    let phones: Vec<Phone> = (0..4).map(|_| Phone::start(&code)).collect();
+    say("one of four with the same code waits", until(|| devices::waiting().len() == 1));
+    std::thread::sleep(Duration::from_millis(500));
+    say("and no more than one", devices::waiting().len() == 1);
+    let one = devices::waiting()[0].clone();
+    say("its name and login are shown", one.name == "시험 폰" && one.login == ME);
+    say("nobody is in before the yes", devices::all().is_empty() && !devices::is_live(&one.id));
+    devices::allow(&one.id, true).unwrap();
+    let mut tokens = Vec::new();
+    for mut phone in phones {
+        let answer = phone.hear();
+        if answer == "refused" { phone.end(); } else { tokens.push((phone, answer)); }
+    }
+    say("one token, three refused", tokens.len() == 1 && tokens[0].1.len() == 64);
+    let (mut phone, token) = tokens.remove(0);
+    say("the token gets in", phone.hear() == "in" && devices::is_live(&one.id));
+    let text = std::fs::read_to_string(&state).unwrap();
+    say("neither token nor code is in the file", !text.contains(&token) && !text.contains(&code));
+
+    let started = Instant::now();
+    devices::revoke(&one.id).unwrap();
+    let out = phone.hear() == "out";
+    let took = started.elapsed();
+    say(&format!("revoked here, out there after {} ms", took.as_millis()), out && took < Duration::from_secs(1));
+    say("and not live", !devices::is_live(&one.id));
+    phone.end();
+
+    let mut phone = Phone::start_as(&devices::offer().unwrap(), &["phone", "home"]);
+    until(|| devices::waiting().len() == 1);
+    devices::allow(&devices::waiting()[0].id, true).unwrap();
+    say("the app on the home screen is in, as the same phone", phone.hear().len() == 64 && phone.hear() == "in" && devices::all().len() == 1 && devices::live().len() == 2);
+    devices::revoke(&devices::all()[0].id).unwrap();
+    say("and out with it", phone.hear() == "out" && devices::live().is_empty());
+    phone.end();
+
+    let mut phone = Phone::start(&devices::offer().unwrap());
+    until(|| devices::waiting().len() == 1);
+    devices::allow(&devices::waiting()[0].id, false).unwrap();
+    say("a no", phone.hear() == "refused" && devices::all().is_empty());
+    phone.end();
+
+    // Wrong ones from five processes at once: each is counted.
+    let code = devices::offer().unwrap();
+    let wrong = if code == "22222222" { "33333333" } else { "22222222" };
+    let phones: Vec<Phone> = (0..5).map(|_| Phone::start(wrong)).collect();
+    for mut phone in phones { phone.hear(); phone.end(); }
+    let mut phone = Phone::start(&code);
+    say("five wrong at once end the code", phone.hear() == "refused" && devices::waiting().is_empty());
+    phone.end();
+
+    let (mut phone, _, _) = paired();
+    std::fs::write(&state, b"battle-phone 1\n").unwrap();
+    say("a damaged file puts everyone out", phone.hear() == "out" && devices::trouble().is_some());
+    phone.end();
+    devices::revoke_all().unwrap();
+    say("and starting anew mends it", devices::trouble().is_none() && devices::all().is_empty());
+
+    let (mut phone, _, _) = paired();
+    let mut waits = Phone::start(&devices::offer().unwrap());
+    until(|| devices::waiting().len() == 1);
+    devices::revoke_all().unwrap();
+    say("all out, and who waits too", phone.hear() == "out" && waits.hear() == "refused");
+    phone.end();
+    waits.end();
+    good
+}

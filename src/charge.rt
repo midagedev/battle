@@ -1,0 +1,461 @@
+//! What one session has given to another: who waits to hear of whom. The list shows it, and the carrier of `talk` tells of it.
+//!
+//! The telling is a note in the mailbox, which its reader finds with the next request of its person. A session is woken for
+//! it only where the person has set [`crate::options::LEAD_WAKE`].
+//!
+//! The carrier in the daemon calls this, so nothing here may panic.
+
+use crate::talk::{self, Party};
+use std::fs::{self, OpenOptions};
+use std::os::unix::fs::OpenOptionsExt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tarae::json::{self, Value};
+
+/// A session that another one started, or asked to hear of.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Charge {
+    /// The session that has the work.
+    pub session: String,
+    /// The one that gave it.
+    pub by: String,
+}
+
+/// Those whose two sessions are both still the ones that were meant: a number is used again.
+pub fn all() -> Vec<Charge> {
+    let is_same = |it: &Party| talk::mark(&it.id).as_ref() == Some(&it.mark);
+    load().given.iter().filter(|it| !(it.once && it.over) && is_same(&it.session) && is_same(&it.by))
+        .map(|it| Charge { session: it.session.id.clone(), by: it.by.id.clone() }).collect()
+}
+
+/// The sessions that somebody asked to hear of once, or whose turn isn't told yet.
+pub fn waited_for() -> Vec<String> {
+    load().given.iter().filter(|it| !it.over && (it.once || it.stirred != 0) && talk::mark(&it.session.id).as_ref() == Some(&it.session.mark)).map(|it| it.session.id.clone()).collect()
+}
+
+/// A session goes on as another, as the next lead does: that one hears from now on of what `from` had given.
+pub fn pass(from: &Party, to: &Party) -> Result<(), String> {
+    let mut book = load();
+    if !book.pass(from, to) { return Ok(()); }
+    let path = path().ok_or("no folder")?.replace("charges.json", "lock");
+    let lock = OpenOptions::new().write(true).create(true).mode(0o600).open(path.as_str()).map_err(|e| format!("{path}: {e}"))?;
+    // As `Mailbox::hold` in `talk.rt`.
+    lock.lock().map_err(|e| format!("the mailbox: {e}"))?;
+    book = load();
+    book.pass(from, to);
+    save(&book)
+}
+
+/// Whether notes for this session are kept back, as it was woken too often. Its person's next request ends that.
+pub fn is_held(by: &str) -> bool {
+    load().leads.iter().any(|it| it.held && it.who.id == by && talk::mark(by).as_ref() == Some(&it.who.mark))
+}
+
+const MOST_IN_AN_HOUR: usize = 6;
+const MOST_IN_A_DAY: usize = 60;
+const HOUR: u64 = 3_600_000;
+
+// ---- The clock. Not a setting: only a test goes faster.
+
+/// How long somebody has to be stuck before it is told.
+static STUCK: AtomicU64 = AtomicU64::new(60_000);
+/// How long the end of a turn may wait for others, before it wakes somebody.
+static BUNDLE: AtomicU64 = AtomicU64::new(600_000);
+/// Between two looks.
+static TICK: AtomicU64 = AtomicU64::new(2_000);
+
+pub fn hurry(stuck: u64, bundle: u64, tick: u64) {
+    STUCK.store(stuck, Ordering::Relaxed);
+    BUNDLE.store(bundle, Ordering::Relaxed);
+    TICK.store(tick, Ordering::Relaxed);
+}
+pub fn tick() -> u64 { TICK.load(Ordering::Relaxed) }
+
+/// After a letter arrived, until a rest is taken for the end of its turn even if no work was seen.
+const SETTLE: u64 = 3_000;
+
+// ---- The file.
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+pub struct Given {
+    pub session: Party,
+    pub by: Party,
+    /// For one note only.
+    pub once: bool,
+    /// There is nothing more to tell.
+    pub over: bool,
+    /// It was just started, and hasn't said anything of itself.
+    fresh: bool,
+    /// How it was at the last look, and since when.
+    state: String,
+    since: u64,
+    /// When the turn began whose end is to be told; 0 for none.
+    stirred: u64,
+    worked: bool,
+    /// The trouble that was told already.
+    told: String,
+    /// As the session's hooks count them.
+    turns: u64,
+    /// The last note about it, and whether that was of trouble.
+    note: u64,
+    urgent: bool,
+}
+
+/// Somebody who gave work.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+struct Lead {
+    who: Party,
+    /// When it was woken for notes.
+    sent: Vec<u64>,
+    held: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+pub struct Book {
+    pub given: Vec<Given>,
+    leads: Vec<Lead>,
+    /// Work that still goes on, and whose giver is gone. It waits for the next one.
+    left: Vec<Given>,
+}
+
+fn path() -> Option<String> { Some(format!("{}/mail/charges.json", tarae::home::dir().ok()?.to_str()?)) }
+
+pub fn load() -> Book { path().and_then(|path| fs::read_to_string(path.as_str()).ok()).and_then(|it| Book::from_json(&it)).unwrap_or_default() }
+
+/// Only while the mailbox is held.
+pub fn save(book: &Book) -> Result<(), String> {
+    let path = path().ok_or("no folder")?;
+    let mut book = book.clone();
+    book.keep_left(&load(), |it| talk::mark(&it.id).as_ref() == Some(&it.mark));
+    if book.given.is_empty() && book.left.is_empty() {
+        // So that there is nothing to look at any more.
+        return match fs::remove_file(path.as_str()) { Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()), _ => Ok(()) };
+    }
+    talk::write_private(&path, &book.to_json())
+}
+
+impl Book {
+    fn to_json(&self) -> String {
+        let given = |all: &[Given]| Value::Array(all.iter().map(|it| Value::object([
+            ("session", it.session.to_value()), ("by", it.by.to_value()), ("once", it.once.into()), ("over", it.over.into()),
+            ("fresh", it.fresh.into()), ("state", (&it.state).into()), ("since", it.since.into()), ("stirred", it.stirred.into()),
+            ("worked", it.worked.into()), ("told", (&it.told).into()), ("turns", it.turns.into()), ("note", it.note.into()),
+            ("urgent", it.urgent.into()),
+        ])).collect());
+        let leads: Vec<Value> = self.leads.iter().map(|it| Value::object([
+            ("who", it.who.to_value()), ("sent", Value::Array(it.sent.iter().map(|n| Value::from(*n)).collect())), ("held", it.held.into()),
+        ])).collect();
+        Value::object([("given", given(&self.given)), ("leads", Value::Array(leads)), ("left", given(&self.left))]).to_string()
+    }
+
+    fn from_json(text: &str) -> Option<Book> {
+        let it = json::parse(text).ok()?;
+        let on = |it: &Value, key: &str| it.get(key).and_then(Value::as_bool) == Some(true);
+        let number = |it: &Value, key: &str| it.get(key).and_then(Value::as_u64).unwrap_or(0);
+        let word = |it: &Value, key: &str| it.get(key).and_then(Value::as_str).unwrap_or("").to_owned();
+        let given = |all: &[Value]| -> Vec<Given> { all.iter().filter_map(|it| Some(Given {
+                session: Party::from_value(it.get("session")?), by: Party::from_value(it.get("by")?), once: on(it, "once"),
+                over: on(it, "over"), fresh: on(it, "fresh"), state: word(it, "state"), since: number(it, "since"),
+                stirred: number(it, "stirred"), worked: on(it, "worked"), told: word(it, "told"), turns: number(it, "turns"),
+                note: number(it, "note"), urgent: on(it, "urgent"),
+            })).collect() };
+        Some(Book {
+            given: given(it.get("given")?.as_array()?),
+            left: it.get("left").and_then(Value::as_array).map(|all| given(all)).unwrap_or_default(),
+            leads: it.get("leads")?.as_array()?.iter().filter_map(|it| Some(Lead {
+                who: Party::from_value(it.get("who")?), held: on(it, "held"),
+                sent: it.get("sent")?.as_array()?.iter().filter_map(Value::as_u64).collect(),
+            })).collect(),
+        })
+    }
+
+    /// `started`: that one started it, and hears of it until it ends. Otherwise it is for once. `turns` are those that have ended.
+    pub fn add(&mut self, by: &Party, session: &Party, started: bool, turns: u64) {
+        if let Some(old) = self.given.iter_mut().find(|it| it.by.is(by) && it.session.is(session)) {
+            // Who started it hears of it anyway.
+            if !old.once { return; }
+            if !old.over { return; }
+        }
+        self.given.retain(|it| !(it.by.is(by) && it.session.is(session)));
+        self.given.push(Given { session: session.clone(), by: by.clone(), once: !started, fresh: started, turns, ..Given::default() });
+    }
+
+    /// Who hears of work goes from the book only when the work is over or its giver is gone. The latter is kept here, for as long
+    /// as the session with the work is there.
+    fn keep_left(&mut self, before: &Book, is_there: impl Fn(&Party) -> bool + Drop) {
+        for it in before.given.iter().filter(|it| !it.over && !it.once) {
+            let has = |all: &[Given]| all.iter().any(|own| own.by.is(&it.by) && own.session.is(&it.session));
+            if !has(&self.given) && !has(&self.left) { self.left.push(it.clone()); }
+        }
+        self.left.retain(|it| is_there(&it.session));
+    }
+
+    fn pass(&mut self, from: &Party, to: &Party) -> bool {
+        let mut any = false;
+        for mut it in std::mem::take(&mut self.left) {
+            // The note was for the one before.
+            (it.note, it.urgent) = (0, false);
+            let to = if it.by.is(from) { &mut self.given } else { &mut self.left };
+            to.push(it);
+        }
+        for it in &mut self.given { if it.by.is(from) { it.by = to.clone(); any = true; } }
+        any
+    }
+
+    /// Whether `by` started it, which is what gives a say over it.
+    pub fn has_started(&self, by: &Party, session: &Party) -> bool {
+        self.given.iter().any(|it| !it.once && it.by.is(by) && it.session.is(session))
+    }
+
+    /// A letter came to it: the end of that turn is worth telling, even if it is too short to be seen.
+    pub fn stir(&mut self, session: &Party, now: u64) -> bool {
+        let mut any = false;
+        for it in self.given.iter_mut().filter(|it| it.session.is(session) && !it.over) {
+            it.stirred = now;
+            it.worked = false;
+            it.fresh = false;
+            any = true;
+        }
+        any
+    }
+
+    /// Its person is there: it may be woken again.
+    pub fn is_attended(&mut self, who: &Party) -> bool {
+        let before = self.leads.len();
+        self.leads.retain(|it| !it.who.is(who));
+        self.leads.len() != before
+    }
+
+    /// Whether `by` may be woken now for the notes that wait for it, the oldest of which is from `oldest`. Counts it if so.
+    pub fn may_wake(&mut self, by: &Party, oldest: u64, now: u64) -> bool {
+        let mut mine = self.given.iter().filter(|it| it.by.is(by));
+        let is_urgent = mine.clone().any(|it| it.note != 0 && it.urgent);
+        let is_busy = mine.any(|it| !it.over && (it.state == "working" || it.stirred != 0 && it.told.is_empty()));
+        if !is_urgent && is_busy && now < oldest.saturating_add(BUNDLE.load(Ordering::Relaxed)) { return false; }
+        if !self.leads.iter().any(|it| it.who.is(by)) { self.leads.push(Lead { who: by.clone(), ..Lead::default() }); }
+        let Some(lead) = self.leads.iter_mut().find(|it| it.who.is(by)) else { return false };
+        lead.sent.retain(|time| time.saturating_add(24 * HOUR) > now);
+        lead.held = lead.sent.len() >= MOST_IN_A_DAY || lead.sent.iter().filter(|time| time.saturating_add(HOUR) > now).count() >= MOST_IN_AN_HOUR;
+        if !lead.held { lead.sent.push(now); }
+        !lead.held
+    }
+}
+
+// ---- What there is to tell.
+
+/// How a session is at one look.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+pub struct Seen {
+    /// tarae's word, or `ended`; `done` also while only commands in the background go on.
+    pub state: String,
+    /// For `blocked`: what it asks.
+    pub detail: String,
+    pub silent: u64,
+    /// How many turns have ended, if its hooks say so.
+    pub turns: u64,
+    /// For `working`: for how long nothing has shown it, if that is long; see `pace.rt`.
+    pub still: Option<u64>,
+}
+
+/// What was told of one that came to a stand.
+const STILL: &str = "still";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum News {
+    None,
+    /// The last note isn't true any more.
+    Better,
+    /// It ended a turn, or can't go on.
+    Tell,
+}
+
+impl Given {
+    /// Takes a look at the session. `reported` says whether it wrote to its giver itself since that time.
+    pub fn look(&mut self, seen: &Seen, now: u64, reported: impl Fn(u64) -> bool + Drop) -> News {
+        if self.over { return News::None; }
+        let stuck = STUCK.load(Ordering::Relaxed);
+        let state = if seen.detail.is_empty() { seen.state.clone() } else { format!("{} {}", seen.state, seen.detail) };
+        if state != self.state { self.state = state; self.since = now; }
+        if seen.turns > self.turns {
+            self.turns = seen.turns;
+            self.worked = true;
+            if self.stirred == 0 { self.stirred = now; }
+        }
+        match seen.state.as_str() {
+            "ended" => { self.over = true; self.urgent = true; News::Tell }
+            "working" => {
+                self.begin(now);
+                if seen.still.is_some() {
+                    if self.told == STILL { return News::None; }
+                    self.told = STILL.to_owned();
+                    return self.tell(true);
+                }
+                self.told.clear();
+                if self.note != 0 && self.urgent { self.urgent = false; News::Better } else { News::None }
+            }
+            "blocked" => {
+                self.begin(now);
+                if self.told == self.state || now < self.since.saturating_add(stuck) { return News::None; }
+                self.told = self.state.clone();
+                self.tell(true)
+            }
+            "done" | "idle" | "error" => {
+                self.fresh = false;
+                self.told.clear();
+                if self.stirred == 0 || !self.worked && now < self.stirred.saturating_add(SETTLE) { return News::None; }
+                let has_reported = reported(self.stirred);
+                self.stirred = 0;
+                self.worked = false;
+                if !has_reported { return self.tell(seen.state == "error"); }
+                if self.once { self.over = true; }
+                News::None
+            }
+            // It says nothing of itself. That much can be told, and not more.
+            _ => {
+                if self.stirred == 0 && !self.fresh || seen.silent < stuck || now < self.since.saturating_add(stuck) { return News::None; }
+                self.fresh = false;
+                self.stirred = 0;
+                self.tell(true)
+            }
+        }
+    }
+
+    fn begin(&mut self, now: u64) {
+        self.fresh = false;
+        self.worked = true;
+        if self.stirred == 0 { self.stirred = now; }
+    }
+
+    fn tell(&mut self, urgent: bool) -> News {
+        self.urgent = urgent;
+        if self.once { self.over = true; }
+        News::Tell
+    }
+
+    pub fn noted(&mut self, note: u64) { self.note = note; }
+    pub fn note(&self) -> u64 { self.note }
+    /// For how long it has been as it is.
+    pub fn age(&self, now: u64) -> u64 { now.saturating_sub(self.since) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn who(id: &str) -> Party { Party { id: id.to_owned(), mark: format!("1.{id}"), name: String::new() } }
+    fn seen(state: &str) -> Seen { Seen { state: state.to_owned(), ..Seen::default() } }
+    fn given(started: bool) -> Given {
+        let mut book = Book::default();
+        book.add(&who("1"), &who("2"), started, 0);
+        book.given[0].clone()
+    }
+    fn no(_: u64) -> bool { false }
+
+    #[test]
+    fn a_turn_is_told_once() {
+        let mut it = given(true);
+        // It came up, and nobody has asked it for anything.
+        assert!(it.look(&seen("idle"), 1_000, no) == News::None && it.look(&seen("idle"), 100_000, no) == News::None);
+        assert!(it.look(&seen("working"), 101_000, no) == News::None);
+        assert!(it.look(&seen("done"), 102_000, no) == News::Tell && it.look(&seen("done"), 900_000, no) == News::None);
+        // Too short to be seen, but its hooks counted it.
+        assert!(it.look(&Seen { turns: 1, ..seen("done") }, 901_000, no) == News::Tell);
+        assert!(it.look(&seen("working"), 902_000, no) == News::None);
+        assert!(it.look(&seen("done"), 903_000, |since| since == 902_000) == News::None);
+        assert!(it.look(&seen("ended"), 904_000, no) == News::Tell && it.look(&seen("ended"), 905_000, no) == News::None);
+    }
+
+    #[test]
+    fn a_letter_makes_a_turn() {
+        let mut book = Book::default();
+        book.add(&who("1"), &who("2"), true, 0);
+        assert!(book.stir(&who("2"), 1_000) && !book.stir(&who("3"), 1_000));
+        let it = &mut book.given[0];
+        assert!(it.look(&seen("idle"), 1_500, no) == News::None && it.look(&seen("idle"), 4_100, no) == News::Tell);
+    }
+
+    #[test]
+    fn trouble_is_told_when_it_lasts() {
+        let mut it = given(true);
+        let asks = |what: &str| Seen { detail: what.to_owned(), ..seen("blocked") };
+        assert!(it.look(&asks("a"), 1_000, no) == News::None && it.look(&asks("a"), 60_000, no) == News::None);
+        // Another question, another minute.
+        assert!(it.look(&asks("b"), 61_000, no) == News::None && it.look(&asks("b"), 121_000, no) == News::Tell);
+        it.noted(5);
+        assert!(it.look(&asks("b"), 900_000, no) == News::None);
+        assert!(it.look(&seen("working"), 901_000, no) == News::Better && it.look(&seen("working"), 902_000, no) == News::None);
+        assert!(it.look(&seen("done"), 903_000, no) == News::Tell);
+        // One that says it works, and has come to a stand.
+        let mut it = given(true);
+        let stands = |ms: u64| Seen { still: Some(ms), ..seen("working") };
+        assert!(it.look(&seen("working"), 1_000, no) == News::None && it.look(&stands(660_000), 700_000, no) == News::Tell);
+        it.noted(6);
+        assert!(it.look(&stands(700_000), 740_000, no) == News::None && it.look(&seen("working"), 750_000, no) == News::Better);
+        assert!(it.look(&stands(660_000), 1_500_000, no) == News::Tell);
+        // One that never says how it is.
+        let mut it = given(true);
+        let quiet = |silent: u64| Seen { silent, ..seen("quiet") };
+        assert!(it.look(&quiet(500), 1_000, no) == News::None && it.look(&quiet(70_000), 70_000, no) == News::Tell);
+        assert!(it.look(&quiet(200_000), 200_000, no) == News::None);
+    }
+
+    #[test]
+    fn a_watch_is_for_once() {
+        let mut it = given(false);
+        assert!(it.look(&seen("done"), 1_000, no) == News::None && it.look(&seen("working"), 2_000, no) == News::None);
+        assert!(it.look(&seen("done"), 3_000, no) == News::Tell && it.over);
+        assert!(it.look(&seen("ended"), 4_000, no) == News::None);
+    }
+
+    #[test]
+    fn work_whose_giver_is_gone_waits_for_the_next() {
+        let mut book = Book::default();
+        for id in ["2", "3", "4"] { book.add(&who("1"), &who(id), true, 0); }
+        book.add(&who("5"), &who("2"), false, 0);
+        book.given[1].over = true;
+        let before = book.clone();
+        // As the carrier leaves it when 1 and 5 are gone.
+        book.given.clear();
+        book.keep_left(&before, |it| it.id != "4");
+        assert!(book.left.len() == 1 && book.left[0].session.id == "2");
+        assert!(Book::from_json(&book.to_json()) == Some(book.clone()));
+        assert!(!book.pass(&who("5"), &who("9")) && book.pass(&who("1"), &who("9")));
+        assert!(book.left.is_empty() && book.has_started(&who("9"), &who("2")));
+    }
+
+    #[test]
+    fn a_lead_is_not_woken_too_often() {
+        let mut book = Book::default();
+        for id in ["2", "3"] { book.add(&who("1"), &who(id), true, 0); }
+        book.given[1].look(&seen("working"), 1_000, no);
+        // One still works: the end of the other waits for it, for ten minutes.
+        assert!(!book.may_wake(&who("1"), 1_000, 2_000) && book.may_wake(&who("1"), 1_000, 601_000));
+        book.given[0].urgent = true;
+        book.given[0].noted(1);
+        for n in 1..6 { assert!(book.may_wake(&who("1"), 1, 601_000 + n)); }
+        assert!(!book.may_wake(&who("1"), 1, 602_000) && book.leads[0].held);
+        assert!(book.may_wake(&who("1"), 1, 602_000 + HOUR) && !book.leads[0].held);
+        assert!(book.is_attended(&who("1")) && book.leads.is_empty());
+        let copy = Book::from_json(&book.to_json());
+        assert!(copy == Some(book));
+    }
+
+    /// The daemon reads this file every few seconds. A number in it that is out of all bounds must not end it.
+    #[test]
+    fn a_file_with_a_time_beyond_all_times() {
+        let mut book = Book::default();
+        book.add(&who("1"), &who("2"), true, 0);
+        book.may_wake(&who("1"), 1, 5);
+        let most = u64::MAX.to_string();
+        let mut it = json::parse(&book.to_json()).unwrap();
+        for key in ["since", "stirred", "turns", "note"] {
+            if let Value::Array(all) = &mut it["given"] { all[0][key] = u64::MAX.into(); }
+        }
+        if let Value::Array(all) = &mut it["leads"] { all[0]["sent"] = Value::Array(vec![u64::MAX.into()]); }
+        assert!(it.to_string().contains(&most));
+        let mut book = Book::from_json(&it.to_string()).unwrap();
+        book.may_wake(&who("1"), u64::MAX, 5);
+        for state in ["working", "blocked", "done", "idle", "", "ended"] {
+            book.given[0].look(&Seen { state: state.to_owned(), silent: u64::MAX, turns: u64::MAX, ..Seen::default() }, 5, |_| false);
+        }
+    }
+}

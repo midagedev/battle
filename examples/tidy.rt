@@ -1,0 +1,419 @@
+//! What leaves by itself, with folders, sessions and a list of its own: `tools/drive.sh tidy [DIR]`. All repositories are made
+//! here. `tidy merges` tries what counts as merged, and `tidy app [DIR]` the whole app, with a line to press and a question.
+#![dialect(Rust)]
+use battle::list::{List, Session, Shelf, DAY};
+use battle::mac::objc::*;
+use battle::sidebar::{self, Act, Question};
+use battle::talk::Party;
+use battle::task::{self, New, State};
+use battle::{daemon, drive, env, meta, tidy, worktree};
+use std::os::darwin::process::{Command, Stdio};
+use std::path::Path;
+use std::process::ExitCode;
+use std::lang::rust::native::sync::Mutex;
+
+fn main() -> ExitCode { drive::main(body) }
+
+const SOON: u64 = 11 * 60_000;
+
+static ASKED: Mutex<Vec<Question>> = Mutex::new(Vec::new());
+fn agree(question: &Question) -> bool { ASKED.lock().push(question.clone()); true }
+fn refuse(question: &Question) -> bool { ASKED.lock().push(question.clone()); false }
+fn act(_: Act) {}
+
+fn body(words: &[String]) -> bool {
+    let in_app = words.first().is_some_and(|it| it == "app");
+    let dir = words.get(usize::from(in_app)).cloned().unwrap_or_else(|| "/tmp".to_owned());
+    let mut it = Try { good: true, dir, count: 0 };
+    if in_app { app(&mut it); } else if words.first().is_some_and(|it| it == "merges") { merges(&mut it); } else { folders(&mut it); tasks(&mut it); lines(&mut it); }
+    it.good
+}
+
+#[derive(Drop)]
+struct Try { good: bool, dir: String, count: usize }
+
+fn sh(folder: &str, script: &str) -> String {
+    let out = Command::new("/bin/sh").args(&["-ec", script]).current_dir(folder).stderr(Stdio::inherit()).output();
+    match out {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+        _ => { println!("WRONG  the script itself: {script}"); std::process::exit(1) }
+    }
+}
+
+fn run(folder: &str, words: &[&str], label: &str) -> String {
+    let words: Vec<String> = words.iter().map(|it| (*it).to_owned()).collect();
+    match daemon::run(&words, folder, Some(label), &env::for_sessions()) {
+        Ok(id) => id,
+        Err(why) => { println!("WRONG  no session: {why}"); std::process::exit(1) }
+    }
+}
+
+fn until(done: impl Fn() -> bool + Drop) -> bool {
+    for _ in 0..100 {
+        if done() { return true; }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    false
+}
+fn has_ended(id: &str) -> bool { daemon::list().unwrap_or_default().iter().any(|it| it.id == id && it.exited) }
+
+impl Try {
+    fn check(&mut self, what: &str, is: bool) {
+        println!("{} {what}", if is { "ok    " } else { "WRONG " });
+        self.good &= is;
+    }
+
+    /// One whose `main` is on a remote, and that ignores `.env`.
+    fn repository(&mut self) -> String {
+        self.count += 1;
+        let at = format!("{}/r{}", std::env::var("TARAE_HOME").unwrap(), self.count);
+        sh("/tmp", &format!("mkdir -p {at}; git init -q --bare -b main {at}/remote.git; git init -q -b main {at}/app"));
+        let app = format!("{at}/app");
+        sh(&app, "git config user.name t; git config user.email t@example.invalid; git config commit.gpgsign false
+            echo 1 > a; echo 1 > b; printf '.env\\n' > .gitignore; git add .; git commit -qm first
+            git remote add origin ../remote.git; git push -q origin main; git remote set-head origin main");
+        app
+    }
+
+    fn tree(&mut self, app: &str, branch: &str, script: &str) -> String {
+        match worktree::make(app, branch) {
+            Ok(path) => { sh(&path, script); path }
+            Err(why) => { println!("WRONG  make {branch}: {why}"); std::process::exit(1) }
+        }
+    }
+}
+
+// ---- Whether work was merged
+
+fn merges(t: &mut Try) {
+    let work = "echo 2 > b; git commit -qam one; echo 3 > c; git add c; git commit -qm two";
+    let is = |spot: &worktree::Spot| worktree::is_merged(spot);
+    for (what, work, merge, wanted) in [
+        ("a merge", work, "git merge -q --no-ff -m m x", true),
+        ("a merge that only moves the branch", work, "git merge -q x", true),
+        ("a squash", work, "git merge -q --squash x; git commit -qm s", true),
+        ("a squash with more after it", work, "git merge -q --squash x; git commit -qm s; echo 9 > a; git commit -qam later", true),
+        ("a merge that was only fetched", work, "git push -q origin x:main; git fetch -q", true),
+        ("with refs in one file", work, "git merge -q x; git pack-refs --all", true),
+        ("nothing", work, "true", false),
+        ("another commit", work, "echo 9 > a; git commit -qam later", false),
+        ("half of it", work, "git cherry-pick x~1 >/dev/null", false),
+        ("a branch without work", "true", "echo 9 > a; git commit -qam later", false),
+    ] {
+        let app = t.repository();
+        let path = t.tree(&app, "x", work);
+        let spot = worktree::spot(&path).unwrap_or_default();
+        let before = is(&spot);
+        sh(&app, merge);
+        let after = is(&spot);
+        t.check(&format!("{what}: {}", if wanted { "merged" } else { "not merged" }), before == Ok(false) && after == Ok(wanted));
+        let left = sh(&app, "git count-objects -v | head -1; git status --porcelain");
+        t.check("  and the repository is as it was", { let _ = is(&spot); sh(&app, "git count-objects -v | head -1; git status --porcelain") == left });
+        t.check("  nothing is known on the main branch itself", worktree::spot(&app).is_none());
+    }
+}
+
+// ---- Folders
+
+fn folders(t: &mut Try) {
+    let app = t.repository();
+    let mut stay: Vec<(&str, String)> = Vec::new();
+    let clean = t.tree(&app, "clean", "true");
+    let pushed = t.tree(&app, "올림", "echo 2 > b; git commit -qam mine; git push -q origin 올림");
+    let late = t.tree(&app, "late", "true");
+    let quiet = t.tree(&app, "quiet", "true");
+    stay.push(("a change that isn't committed", t.tree(&app, "s1", "echo 2 > b")));
+    stay.push(("a new file", t.tree(&app, "s2", "echo 2 > new")));
+    stay.push(("a commit that is nowhere else", t.tree(&app, "s3", "echo 2 > b; git commit -qam mine")));
+    stay.push(("a stash", t.tree(&app, "s4", "echo 2 > b; git stash -q")));
+    stay.push(("an ignored .env", t.tree(&app, "s5", "echo KEY=1 > .env")));
+    let busy = t.tree(&app, "s6", "mkdir -p sub");
+    let _ = run(&format!("{busy}/sub"), &["/bin/cat"], "돈다");
+    stay.push(("a session that runs in it", busy));
+    let other = t.tree(&app, "s7", "true");
+    let mut program = Command::new("/bin/sleep").args(&["300"]).current_dir(&other).spawn().unwrap();
+    stay.push(("a program of somebody else in it", other));
+    let own = format!("{}-own", app);
+    sh(&app, &format!("git worktree add -q -b own {own} main"));
+    stay.push(("a worktree that the person made", own));
+    let mods = t.repository();
+    sh(&mods, "git -c protocol.file.allow=always submodule --quiet add ../remote.git mod; git commit -qm mod; git push -q origin main");
+    stay.push(("a submodule", t.tree(&mods, "s8", "git -c protocol.file.allow=always submodule --quiet update --init")));
+    // It ended, but the list still has it.
+    let seen = run(&quiet, &["/bin/sh", "-c", "exit 0"], "끝남");
+    t.check("(it ended)", until({ let seen = seen.clone(); move || has_ended(&seen) }));
+
+    let found = || tidy::folders();
+    t.check("nothing that was made a moment ago", found().is_empty());
+    tidy::ahead(SOON);
+    let all = found();
+    for (what, path) in &stay { t.check(&format!("stays: {what}"), Path::new(path.as_str()).is_dir() && !all.contains(path)); }
+    t.check("stays: one whose session is still in the list", !all.contains(&quiet));
+    let mut list = List::default();
+    list.update(daemon::list().unwrap());
+    tidy::look(&mut list);
+    let all = found();
+    t.check("goes: a clean one, one whose commits are on the remote, and one whose session is past",
+        all.len() == 4 && [&clean, &pushed, &late, &quiet].iter().all(|it| all.contains(*it)));
+
+    let offer = tidy::offer();
+    let question = tidy::question(&offer);
+    println!("{}\n{}\n[{}]", question.title, question.body, question.button);
+    t.check("the question names each with its branch and its size", question.title.contains("4 ") && question.body.contains("올림") && offer.sizes.iter().all(|it| *it > 0));
+    // While the question is there.
+    sh(&late, "echo 2 > b");
+    let said = tidy::clear(&offer);
+    t.check("one that has changed since stays, and it is said", said.is_err_and(|why| why.contains(&late) && !why.contains(&clean)) && Path::new(late.as_str()).is_dir());
+    t.check("the others are gone", [&clean, &pushed, &quiet].iter().all(|it| !Path::new(it.as_str()).exists()));
+    t.check("their branches are not", ["clean", "올림", "quiet"].iter().all(|it| !sh(&app, &format!("git for-each-ref refs/heads/{it}")).is_empty()));
+    t.check("and what had to stay is there", stay.iter().all(|(_, path)| Path::new(path.as_str()).is_dir()) && found().is_empty());
+    let _ = program.kill();
+    let _ = program.wait();
+}
+
+// ---- Tasks
+
+fn tasks(t: &mut Try) {
+    let app = t.repository();
+    let path = t.tree(&app, "work", "echo 2 > b; git commit -qam mine");
+    let one = run(&path, &["/bin/cat"], "일꾼");
+    let two = run("/tmp", &["/bin/cat"], "사라질 세션");
+    let there = task::there().unwrap();
+    let who = |id: &str| there.iter().find(|it| it.id == id).cloned().unwrap();
+    let person = Party::default();
+    let new = |title: &str| New { title: title.to_owned(), ..New::default() };
+    let give = |by: &Party, to: &Party| { let n = task::add(&new("일"), by).unwrap().number; task::act(n, &task::Act::Take, to, None).unwrap(); n };
+    let (merged, asked, own, left) = (give(&person, &who(&one)), give(&person, &who(&one)), give(&who(&two), &who(&two)), give(&person, &who(&two)));
+    task::act(merged, &task::Act::Done("커밋".to_owned()), &who(&one), None).unwrap();
+    task::act(asked, &task::Act::Ask("합칠까요?".to_owned(), Vec::new()), &who(&one), None).unwrap();
+    let alone = task::add(&new("아무도 안 함"), &person).unwrap().number;
+    let get = |n: u64| task::all().unwrap().into_iter().find(|it| it.number == n).unwrap();
+    tidy::sweep();
+    t.check("nothing leaves at first", get(merged).state == State::Review && get(asked).state == State::Asking);
+    sh(&app, "git merge -q --squash work; git commit -qm s");
+    let _ = daemon::end(&two);
+    until(move || has_ended(&two));
+    tidy::sweep();
+    t.check("the result and the question are over once the branch is merged", [merged, asked].iter().all(|n| get(*n).down == "merged"));
+    t.check("a task of a session that ended a moment ago waits for it", get(left).state == State::Doing);
+    tidy::ahead(SOON);
+    tidy::sweep();
+    t.check("after ten minutes it is nobody's, and the session's own is off the list",
+        get(left).state == State::Waiting && !get(left).has_owner() && get(own).down == "session" && get(alone).state == State::Waiting);
+    tidy::ahead(8 * DAY);
+    tidy::sweep();
+    t.check("after a week what nobody touched is off the list", get(alone).down == "untouched" && get(left).down == "untouched");
+    task::act(alone, &task::Act::Reopen(String::new()), &person, None).unwrap();
+    t.check("and it can be brought back", get(alone).state == State::Waiting && get(alone).why_down().is_none());
+}
+
+// ---- The list
+
+#[derive(Drop)]
+struct Stage { app: Id, window: Id, side: Id, list: List }
+
+const HEIGHT: f64 = 620.0;
+
+unsafe extern "C" {
+    #[link_name = "objc_msgSend"]
+    fn new_mouse(to: Id, sel: Sel, kind: usize, at: Point, flags: usize, time: f64, window: isize, context: Id,
+        number: isize, clicks: isize, pressure: f32) -> Id;
+}
+
+fn click(window: Id, x: f64, y: f64) {
+    for kind in [1, 2] {
+        // SAFETY: an event of our own for our own window.
+        unsafe {
+            let event = new_mouse(class("NSEvent\0"),
+                sel("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:\0"),
+                kind, Point { x, y }, 0, 0.0, get_int(window, sel("windowNumber\0")), NIL, 0, 1, 1.0);
+            send_id(window, sel("sendEvent:\0"), event);
+        }
+    }
+}
+
+/// The lines as VoiceOver has them, from top to bottom, with the middle of each in the window.
+fn said(view: Id, all: &mut Vec<(String, f64)>) {
+    // SAFETY: views of ours, on the main thread.
+    unsafe {
+        if get_flag(view, sel("isHidden\0")) { return; }
+        let label = send(view, sel("accessibilityLabel\0"));
+        if !label.is_null() {
+            let area = convert_rect(view, sel("convertRect:toView:\0"), get_rect(view, sel("bounds\0")), NIL);
+            all.push((text_of(label), area.origin.y + area.size.h / 2.0));
+        }
+        let below = send(view, sel("subviews\0"));
+        for at in 0..get_int(below, sel("count\0")) { said(send_int(below, sel("objectAtIndex:\0"), at), all); }
+    }
+}
+fn place_of(view: Id, words: &str) -> Option<f64> {
+    let mut all = Vec::new();
+    said(view, &mut all);
+    all.iter().find(|(text, _)| text.starts_with(words)).map(|(_, y)| *y)
+}
+
+impl Stage {
+    fn show(&mut self, sessions: Vec<Session>, asks: &[(&str, &str)], folders: usize, now: u64) {
+        self.list.set_facts(now, Vec::new());
+        self.list.update(sessions);
+        self.refresh(asks, folders);
+    }
+    fn refresh(&mut self, asks: &[(&str, &str)], folders: usize) {
+        let asks: Vec<(String, String)> = asks.iter().map(|(id, text)| ((*id).to_owned(), (*text).to_owned())).collect();
+        self.list.set_notes(asks.clone(), Vec::new());
+        sidebar::shelve(self.list.shelved(Shelf::Past), self.list.shelved(Shelf::Resting), asks, folders);
+        sidebar::show(self.list.lines(), meta::look(&self.list));
+        pump(self.app, 0.05);
+    }
+    fn picture(&self, dir: &str, name: &str) {
+        for (look, word) in [("NSAppearanceNameAqua", "light"), ("NSAppearanceNameDarkAqua", "dark")] {
+            // SAFETY: our window.
+            let content = unsafe {
+                send_id(self.window, sel("setAppearance:\0"), send_id(class("NSAppearance\0"), sel("appearanceNamed:\0"), string(look)));
+                send(self.window, sel("contentView\0"))
+            };
+            pump(self.app, 0.1);
+            if !picture(content, &format!("{dir}/tidy-{name}-{word}.png")) { println!("no picture: {name}"); }
+        }
+    }
+}
+
+fn some(count: usize, state: impl Fn(usize) -> &'static str + Drop) -> Vec<Session> {
+    (1..=count).map(|n| Session {
+        id: n.to_string(), label: Some(format!("작업 {n}")), program: "claude".to_owned(), cwd: format!("/none/{}", ["battle", "gadak", "tarae"][n % 3]),
+        state: if state(n) == "exited" { "done" } else { state(n) }.to_owned(), source: "reported".to_owned(), exited: state(n) == "exited", ..Session::default()
+    }).collect()
+}
+
+fn lines(t: &mut Try) {
+    let dir = t.dir.clone();
+    battle::options::LANGUAGE.set("ko");
+    battle::words::set_korean(true);
+    // SAFETY: the main thread; a window behind the others.
+    let (app, window, side) = unsafe {
+        let app = send(class("NSApplication\0"), sel("sharedApplication\0"));
+        send_int(app, sel("setActivationPolicy:\0"), 1);
+        send(app, sel("finishLaunching\0"));
+        let window = new_window(send(class("NSWindow\0"), sel("alloc\0")), sel("initWithContentRect:styleMask:backing:defer:\0"), rect(60.0, 60.0, 320.0, HEIGHT), 15, 2, false);
+        let side = sidebar::create(rect(0.0, 0.0, 320.0, HEIGHT), act);
+        send_id(send(window, sel("contentView\0")), sel("addSubview:\0"), side);
+        send_id(window, sel("orderBack:\0"), NIL);
+        (app, window, side)
+    };
+    let mut it = Stage { app, window, side, list: List::default() };
+    let before = |n: usize| match n { 1..=3 => "working", 4 => "blocked", 5..=16 => "idle", _ => "exited" };
+    it.show(some(40, before), &[], 0, DAY);
+    it.list.show("1");
+    it.refresh(&[], 0);
+    let ids = || (1..60).filter_map(|n| sidebar::nth(n)).collect::<Vec<String>>().join(" ");
+    let seen = |what: &str| place_of(side, what).is_some();
+    pump(app, 4.5);
+    let first = ids();
+    t.check("those that ended and were seen are not in the list, and there are no lines for nothing", first.split(' ').count() == 16 && !seen("쉼") && !seen("정리할"));
+    it.show(some(40, before), &[("6", "어느 쪽으로 할까요?")], 5, 3 * DAY);
+    t.check("what leaves keeps its place at first", ids() == first);
+    pump(app, 4.5);
+    t.check("after a day those at rest are one line", ids().split(' ').count() == 5);
+    t.check("with the folders at the bottom", seen("쉼 11") && seen("정리할 폴더 5"));
+    t.check("one that asks by a task is among those that wait", seen("작업 6, 답 필요, “어느 쪽으로 할까요?”"));
+    let last = ids();
+    let end = last.rsplit(' ').next().unwrap().to_owned();
+    it.list.show(&end);
+    it.refresh(&[("6", "어느 쪽으로 할까요?")], 5);
+    t.check("the arrows end where the list does", sidebar::next().is_none());
+    it.picture(&dir, "folded");
+    click(window, 60.0, place_of(side, "쉼 11").unwrap_or(0.0));
+    pump(app, 0.1);
+    t.check("a click unfolds them, and the arrows go on there", ids().split(' ').count() == 16 && sidebar::next().is_some());
+    it.picture(&dir, "unfolded");
+    click(window, 60.0, place_of(side, "쉼 11").unwrap_or(0.0));
+    let news = |n: usize| if n == 7 { "blocked" } else { before(n) };
+    it.show(some(40, news), &[("6", "어느 쪽으로 할까요?")], 0, 3 * DAY);
+    t.check("one with news is back at once", ids().split(' ').any(|id| id == "7") && seen("쉼 10") && !seen("정리할"));
+    it.show(some(1, |_| "working"), &[], 0, 3 * DAY);
+    it.picture(&dir, "one");
+}
+
+// ---- The whole app
+
+fn app(t: &mut Try) {
+    let app = t.repository();
+    let clean = t.tree(&app, "clean", "true");
+    let kept = t.tree(&app, "kept", "echo 2 > b");
+    tidy::ahead(SOON);
+    sidebar::ask_with(refuse);
+    let first = run(&app, &["/bin/cat"], "하나");
+    let two = run("/tmp", &["/bin/cat"], "둘");
+    let three = run("/tmp", &["/bin/cat"], "셋");
+    let who = task::there().unwrap().into_iter().find(|it| it.id == two).unwrap();
+    let n = task::add(&New { title: "확인".to_owned(), ..New::default() }, &Party::default()).unwrap().number;
+    task::act(n, &task::Act::Take, &who, None).unwrap();
+    task::act(n, &task::Act::Done("커밋".to_owned()), &who, None).unwrap();
+    let it = drive::Driver::open();
+    // SAFETY: our window.
+    let content = unsafe { send(it.window, sel("contentView\0")) };
+    let y = move |words: &'static str| place_of(content, words);
+    t.check("the line about a folder comes", it.until(15.0, move || y("정리할 폴더 1").is_some()));
+    it.wait(0.3);
+    it.picture(&format!("{}/tidy-app.png", t.dir));
+    click(it.window, 60.0, y("정리할 폴더 1").unwrap_or(0.0));
+    t.check("a click asks", it.until(10.0, || ASKED.lock().len() == 1));
+    it.wait(0.5);
+    t.check("a no removes nothing", Path::new(clean.as_str()).is_dir());
+    sidebar::ask_with(agree);
+    click(it.window, 60.0, y("정리할 폴더 1").unwrap_or(0.0));
+    let gone = clean.clone();
+    t.check("a yes removes it", it.until(10.0, move || !Path::new(gone.as_str()).exists()) && Path::new(kept.as_str()).is_dir());
+    t.check("and the line goes too", it.until(10.0, move || y("정리할").is_none()));
+
+    // An agent that does something with a task changes its own state too, and that is when the app looks. These say nothing, so
+    // `tidy::check` is called for them.
+    // The result of a task of the person's is news at its session, once.
+    let new = || y("둘, 조용함, 아직 안 봄").is_some();
+    t.check("a result is news at its session", y("할 일").is_none() && new());
+    it.key("j", 38, drive::CMD);
+    t.check("which is over once it was seen", it.until(8.0, move || task::all().unwrap().iter().any(|it| it.number == n && it.seen > 0) && y("둘, 조용함, 아직 안 봄").is_none()));
+    it.key("1", 18, drive::CMD);
+    it.wait(0.3);
+    let asker = task::there().unwrap().into_iter().find(|it| it.id == three).unwrap();
+    let n = task::add(&New { title: "물음".to_owned(), ..New::default() }, &Party::default()).unwrap().number;
+    task::act(n, &task::Act::Take, &asker, None).unwrap();
+    task::act(n, &task::Act::Ask("어느 쪽?".to_owned(), Vec::new()), &asker, None).unwrap();
+    tidy::check();
+    t.check("a question is at the session that asks", it.until(8.0, move || y("셋, 답 필요, “어느 쪽?”").is_some()));
+    it.wait(0.3);
+    it.picture(&format!("{}/tidy-app-asks.png", t.dir));
+    task::act(n, &task::Act::Answer("왼쪽".to_owned()), &Party::default(), None).unwrap();
+    tidy::check();
+    t.check("until it is answered", it.until(8.0, move || y("셋, 답 필요").is_none()));
+
+    // The person answers in the session itself: what the hook leaves there says so.
+    let place = format!("{}/sessions/{three}/battle.json", std::env::var("TARAE_HOME").unwrap());
+    let hook = |request: &str, seal: &str| std::fs::write(&place, format!("{{\"task\":\"{request}\",\"seal\":\"{seal}\"}}")).unwrap();
+    hook("일해 줘", "s1");
+    task::act(n, &task::Act::Ask("또 어느 쪽?".to_owned(), Vec::new()), &asker, None).unwrap();
+    tidy::check();
+    t.check("it asks again", it.until(8.0, move || y("셋, 답 필요, “또 어느 쪽?”").is_some()));
+    hook("편지", "s2");
+    tidy::check();
+    it.wait(3.0);
+    t.check("a letter is no answer", y("셋, 답 필요").is_some());
+    let _ = task::act(n, &task::Act::Ask("또 어느 쪽?".to_owned(), Vec::new()), &asker, None);
+    hook("왼쪽으로", "s2");
+    tidy::check();
+    t.check("a request of the person's is", it.until(8.0, move || y("셋, 답 필요").is_none() && task::all().unwrap().iter().any(|it| it.number == n && it.state == State::Doing)));
+
+    // Of one that ends while another is on screen the end is news; and it leaves once it was seen.
+    let _ = daemon::end(&two);
+    t.check("the end of one is news", it.until(5.0, move || y("둘, 종료됨, 아직 안 봄").is_some()));
+    let (order, id) = (|| (1..9).filter_map(|n| sidebar::nth(n)).collect::<Vec<String>>(), two.clone());
+    it.key("j", 38, drive::CMD);
+    it.wait(0.3);
+    it.key("1", 18, drive::CMD);
+    it.wait(0.3);
+    if order().first() == Some(&id) { it.key("2", 19, drive::CMD); }
+    t.check("once seen it leaves the list", it.until(8.0, move || !order().contains(&id)));
+    t.check("and it is still there to be found", has_ended(&two) && !has_ended(&first));
+    let file = std::fs::read_to_string(format!("{}/tidy.txt", std::env::var("TARAE_HOME").unwrap())).unwrap_or_default();
+    t.check("what was seen is written down", file.lines().any(|line| line.split(' ').nth(1) == Some(two.as_str()) && line.split(' ').nth(3) == Some("1") && line.split(' ').nth(5) == Some("0")));
+}

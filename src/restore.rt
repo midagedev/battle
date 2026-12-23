@@ -1,0 +1,1528 @@
+//! Bringing sessions back after the Mac was restarted, or whatever else ended them, and those that were closed by mistake.
+//!
+//! What it takes to start a session again is written down while it runs: its folder, name, account, and Claude's number for
+//! the conversation. That number is read from `sessions/PID.json` in the account's folder, which `claude` keeps about itself
+//! and changes with `/clear` and `/resume` (seen with 2.1.356). It removes the file when it ends, so afterwards is too late.
+//!
+//! Another program can say itself what brings it back (OSC 7577); tarae checks that it was the program who said so, and has it
+//! as `resume`. Here its name isn't asked for, only whether it is the session's own program that would run.
+//!
+//! Nothing comes back by itself. Of `claude`'s command only what is in `KEPT` is written down, and from another's what turns off
+//! questions is taken out. A program that said nothing doesn't run again: its folder gets a shell.
+
+use crate::mac::objc::*;
+use crate::start::Request;
+use crate::options::SESSION_FULL_ACCESS;
+use crate::talk::Party;
+use crate::words::tr;
+use crate::{account, agent, daemon, launch, list, order, say, tidy};
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::lang::rust::native::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tarae::client::Client;
+use tarae::json::{self, Value};
+use tarae::sys::c;
+
+/// Whether a program always states how it is.
+pub fn speaks(program: &str) -> bool { agent::speaks(program) }
+
+/// Programs that run whatever their arguments say, for anybody who was started by them.
+const NEVER: [&str; 14] = ["sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh", "nu", "env", "sudo", "doas", "su", "login"];
+/// A command that doesn't fit below the list can't be agreed to.
+const LONGEST: usize = 170;
+
+/// The arguments of the command that a session's program gave for coming back, as far as they may be used: `None` if it names
+/// another program. The program itself is always taken from the session.
+fn usable(program: &str, argv: &[String]) -> Option<Vec<String>> {
+    let (first, rest) = argv.split_first()?;
+    let own = list::base(program);
+    if list::base(first) != own || NEVER.contains(&own) || rest.iter().any(|it| it.chars().any(|c| c.is_control())) { return None; }
+    let kept = agent::without_risk(rest);
+    if shown(program, &kept).chars().count() > LONGEST { return None; }
+    Some(kept)
+}
+
+/// A command to be read before it runs: what would look like something else, or like nothing, is spelled out.
+fn shown(program: &str, command: &[String]) -> String {
+    let word = |it: &str| {
+        let is_plain = !it.is_empty() && it.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:=@%+,~".contains(c));
+        if is_plain { return it.to_owned(); }
+        let mut out = "'".to_owned();
+        for c in it.chars() {
+            match c {
+                '\'' => out.push_str("'\\''"),
+                ' ' => out.push(' '),
+                c if c.is_ascii_graphic() || c.is_alphanumeric() => out.push(c),
+                c => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            }
+        }
+        out.push('\'');
+        out
+    };
+    let mut out = word(list::base(program));
+    for it in command { out.push(' '); out.push_str(&word(it)); }
+    out
+}
+
+// ---- What is written down ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Running,
+    /// It ended without anybody having ended it.
+    Lost,
+    /// The person ended it.
+    Closed,
+}
+
+const STATES: [(State, &str); 3] = [(State::Running, "running"), (State::Lost, "lost"), (State::Closed, "closed")];
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Record {
+    pub id: String,
+    /// Tells it from another session of the same number, as in `account.rt`.
+    pub mark: String,
+    pub pid: u64,
+    /// When its program started, in milliseconds.
+    pub started: u64,
+    pub program: String,
+    /// Those of the command's options that come back.
+    pub options: Vec<String>,
+    pub cwd: String,
+    pub branch: Option<String>,
+    pub label: Option<String>,
+    pub account: Option<String>,
+    /// It has no full access though that is usual: the person, or the session that started it, didn't give it. This can only take away.
+    pub asks: bool,
+    /// The folder of the account.
+    pub config: String,
+    pub conversation: Option<String>,
+    /// Where `claude` says it is, which `claude --worktree` changes; or where another program wants to come back.
+    pub place: Option<String>,
+    /// What another program said that brings it back, without its own name.
+    pub command: Option<Vec<String>>,
+    /// It said something about that itself. Until then it has what the one before it said.
+    pub spoke: bool,
+    /// It is a conversation, and not a command such as `claude auth login`.
+    pub talks: bool,
+    pub state: State,
+    pub ended: u64,
+    /// The person is ending it.
+    pub asked: bool,
+    /// It was offered once.
+    pub told: bool,
+}
+
+/// How many closed ones are kept, and how many lost ones.
+const CLOSED: usize = 200;
+const LOST: usize = 100;
+/// The options of `claude` that come back, each with one value. None of them has to do with permissions.
+const KEPT: [&str; 4] = ["--model", "--fallback-model", "--effort", "--agent"];
+
+/// Whether its conversation is known by what `claude` keeps about itself.
+fn is_claude(program: &str) -> bool { agent::of(program).is_some_and(|it| it.record == agent::Record::Claude) }
+
+fn kept(argv: &[String]) -> Vec<String> {
+    let mut all = Vec::new();
+    let mut words = argv.iter().skip(1).take_while(|word| *word != "--").peekable();
+    while let Some(word) = words.next() {
+        let (name, value) = match word.split_once('=') {
+            Some((name, value)) => (name, Some(value.to_owned())),
+            None => (word.as_str(), None),
+        };
+        if !KEPT.contains(&name) { continue; }
+        let value = match value { Some(it) => Some(it), None => words.next_if(|next| !next.starts_with('-')).cloned() };
+        if let Some(value) = value { all.push(format!("{name}={value}")); }
+    }
+    all
+}
+
+fn talks(argv: &[String]) -> bool {
+    argv.first().is_some_and(|it| is_claude(it)) && argv.get(1).is_none_or(|it| it.starts_with('-'))
+        && !argv.iter().any(|it| matches!(it.as_str(), "-p" | "--print" | "-v" | "--version" | "-h" | "--help"))
+}
+
+fn text(value: &Value, key: &str) -> Option<String> { value.get(key).and_then(Value::as_str).map(|s| s.to_owned()) }
+fn strings(value: &Value, key: &str) -> Option<Vec<String>> {
+    Some(value.get(key)?.as_array()?.iter().filter_map(Value::as_str).map(|s| s.to_owned()).collect())
+}
+fn with_name(program: &str, command: &[String]) -> Vec<String> {
+    let mut all = vec![program.to_owned()];
+    all.extend(command.iter().cloned());
+    all
+}
+fn number(value: &Value, key: &str) -> u64 { value.get(key).and_then(Value::as_u64).unwrap_or(0) }
+fn flag(value: &Value, key: &str) -> bool { value.get(key).and_then(Value::as_bool).unwrap_or(false) }
+
+impl Record {
+    fn write(&self) -> Value {
+        let maybe = |it: &Option<String>| it.as_deref().map_or(Value::Null, Value::from);
+        let state = STATES.iter().find(|(it, _)| *it == self.state).map_or("lost", |(_, word)| *word);
+        Value::object([
+            ("id", self.id.as_str().into()), ("mark", self.mark.as_str().into()), ("pid", self.pid.into()),
+            ("started", self.started.into()), ("program", self.program.as_str().into()),
+            ("options", Value::Array(self.options.iter().map(|it| Value::from(it.as_str())).collect())),
+            ("cwd", self.cwd.as_str().into()), ("branch", maybe(&self.branch)), ("label", maybe(&self.label)),
+            ("account", maybe(&self.account)), ("config", self.config.as_str().into()),
+            ("conversation", maybe(&self.conversation)), ("place", maybe(&self.place)), ("talks", self.talks.into()),
+            ("command", self.command.as_ref().map_or(Value::Null, |all| Value::Array(all.iter().map(|it| Value::from(it.as_str())).collect()))),
+            ("spoke", self.spoke.into()), ("asks", self.asks.into()),
+            ("state", state.into()), ("ended", self.ended.into()), ("asked", self.asked.into()), ("told", self.told.into()),
+        ])
+    }
+
+    fn read(it: &Value) -> Option<Record> {
+        let state = text(it, "state")?;
+        let options = strings(it, "options").unwrap_or_default();
+        let program = text(it, "program")?;
+        Some(Record {
+            id: text(it, "id")?, mark: text(it, "mark")?, pid: number(it, "pid"), started: number(it, "started"),
+            // Both again, as somebody may have written into the file.
+            command: strings(it, "command").and_then(|command| usable(&program, &with_name(&program, &command))), spoke: flag(it, "spoke"),
+            program,
+            options: options.into_iter().filter(|it| it.split_once('=').is_some_and(|(name, _)| KEPT.contains(&name))).collect(),
+            cwd: text(it, "cwd")?, branch: text(it, "branch"), label: text(it, "label"), account: text(it, "account"),
+            asks: flag(it, "asks"),
+            config: text(it, "config").unwrap_or_default(),
+            conversation: text(it, "conversation").filter(|it| is_number(it)), place: text(it, "place"), talks: flag(it, "talks"),
+            state: STATES.iter().find(|(_, word)| *word == state).map(|(it, _)| *it)?,
+            ended: number(it, "ended"), asked: flag(it, "asked"), told: flag(it, "told"),
+        })
+    }
+}
+
+/// Whether it can be Claude's number for a conversation. It becomes a file's name and a word of a command.
+fn is_number(it: &str) -> bool { it.len() == 36 && it.chars().all(|c| c.is_ascii_hexdigit() || c == '-') && !it.starts_with('-') }
+
+fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_millis() as u64) }
+
+/// The records, in the folder of the sessions that they are about, so that a test has its own.
+#[derive(Clone, Debug, Drop)]
+struct Store { folder: String }
+
+#[derive(Drop)]
+struct Held { _file: File }
+
+impl Store {
+    fn open() -> Result<Store, String> {
+        let home = tarae::home::dir().map_err(|e| format!("tarae's folder: {e}"))?;
+        Store::at(&format!("{}/restore", home.to_str().ok_or("the folder's name isn't text")?))
+    }
+
+    fn at(folder: &str) -> Result<Store, String> {
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(folder).map_err(|e| format!("{folder}: {e}"))?;
+        Ok(Store { folder: folder.to_owned() })
+    }
+
+    /// Waits for its turn. It ends with the process at the latest.
+    fn hold(&self, name: &str) -> Result<Held, String> {
+        let path = format!("{}/{name}", self.folder);
+        let file = OpenOptions::new().write(true).create(true).mode(0o600).open(path.as_str()).map_err(|e| format!("{path}: {e}"))?;
+        file.lock().map_err(|e| format!("{path}: {e}"))?;
+        Ok(Held { _file: file })
+    }
+
+    fn path(&self) -> String { format!("{}/sessions.json", self.folder) }
+
+    fn read(&self) -> Result<Vec<Record>, String> {
+        let path = self.path();
+        let bytes = match fs::read(path.as_str()) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(format!("{path}: {e}")),
+        };
+        let all = json::parse(&String::from_utf8_lossy(&bytes)).ok();
+        match all.as_ref().and_then(Value::as_array) {
+            Some(all) => Ok(all.iter().filter_map(Record::read).collect()),
+            None => {
+                // Nobody can read it, and it would be in the way for ever.
+                let _ = fs::rename(path.as_str(), format!("{path}.bad").as_str());
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    /// Changes them while nobody else does.
+    fn change<R: Drop>(&self, f: impl FnOnce(&mut Vec<Record>) -> R + Drop) -> Result<R, String> {
+        let _held = self.hold("lock")?;
+        let before = self.read()?;
+        let mut all = before.clone();
+        let answer = f(&mut all);
+        trim(&mut all);
+        if all != before { self.write(&all)?; }
+        Ok(answer)
+    }
+
+    fn write(&self, all: &[Record]) -> Result<(), String> {
+        let path = self.path();
+        let next = format!("{path}.new");
+        let _ = fs::remove_file(next.as_str());
+        let body = Value::Array(all.iter().map(|it| it.write()).collect()).to_string();
+        let done = OpenOptions::new().write(true).create_new(true).mode(0o600).open(next.as_str()).and_then(|mut file| {
+            file.write_all(body.as_bytes())?;
+            // It is for the time after the power was cut, too.
+            file.sync_all()
+        });
+        done.and_then(|_| fs::rename(next.as_str(), path.as_str())).map_err(|e| format!("{path}: {e}"))
+    }
+}
+
+/// Drops the oldest of those that are too many, and commands of `claude` that were no conversation.
+fn trim(all: &mut Vec<Record>) {
+    all.retain(|r| r.state == State::Running || !is_claude(&r.program) || r.talks || r.conversation.is_some());
+    for (state, most) in [(State::Closed, CLOSED), (State::Lost, LOST)] {
+        let mut times: Vec<u64> = all.iter().filter(|r| r.state == state).map(|r| r.ended).collect();
+        if times.len() <= most { continue; }
+        times.sort();
+        let mut over = times.len() - most;
+        let last = times[over - 1];
+        all.retain(|r| {
+            let goes = over > 0 && r.state == state && r.ended <= last;
+            if goes { over -= 1; }
+            !goes
+        });
+    }
+}
+
+// ---- What `claude` says about itself ----
+
+/// When a process started, in milliseconds. `None` if there is none of this number.
+fn born(pid: u64) -> Option<u64> {
+    if pid == 0 { return None; }
+    // SAFETY: zeroed is a valid value, and the kernel writes at most its size.
+    unsafe {
+        let mut info: c::proc_bsdinfo = std::mem::zeroed();
+        let size = std::mem::size_of::<c::proc_bsdinfo>() as i32;
+        let got = c::proc_pidinfo(pid as i32, c::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size);
+        (got == size).then_some(info.pbi_start_tvsec * 1000 + info.pbi_start_tvusec / 1000)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+struct Talk { conversation: String, place: Option<String> }
+
+/// What is in a `sessions/PID.json`, if the process that wrote it started at `started`. Numbers of processes come back, and a
+/// `claude` that was killed leaves its file.
+fn talk_in(file: &str, started: u64) -> Option<Talk> {
+    let it = json::parse(file).ok()?;
+    let at = number(&it, "startedAt");
+    if at.saturating_add(1000) < started || at > started.saturating_add(120_000) { return None; }
+    Some(Talk { conversation: text(&it, "sessionId").filter(|it| is_number(it))?, place: text(&it, "cwd") })
+}
+
+fn talk_file(r: &Record) -> String { format!("{}/sessions/{}.json", r.config, r.pid) }
+fn talk_of(r: &Record) -> Option<Talk> { talk_in(&fs::read_to_string(talk_file(r).as_str()).ok()?, r.started) }
+
+/// What tarae knows of the command that brings a program back.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+enum Said { Command(Vec<String>, Option<String>), Nothing, NotAsked }
+
+fn said(it: &Value) -> Said {
+    match it.get("resume") {
+        // A daemon from before it asked programs.
+        None => Said::NotAsked,
+        Some(resume) => strings(resume, "argv").map_or(Said::Nothing, |argv| Said::Command(argv, text(resume, "cwd"))),
+    }
+}
+
+/// `claude` has its own way.
+fn hear(r: &mut Record, said: &Said) {
+    if is_claude(&r.program) { return; }
+    match said {
+        Said::Command(argv, cwd) => {
+            r.command = usable(&r.program, argv);
+            r.place = cwd.clone();
+            r.spoke = true;
+        }
+        // It took it back: the person ended it, or there is nothing to go on with.
+        Said::Nothing if r.spoke => { r.command = None; r.place = None; }
+        _ => {}
+    }
+}
+
+/// The conversation of a record, whoever's it is. Nobody has the same one open twice.
+fn thread(r: &Record) -> Option<String> {
+    if is_claude(&r.program) { return r.conversation.clone(); }
+    let number = agent::conversation_in(&r.program, r.command.as_ref()?)?;
+    Some(format!("{} {number}", list::base(&r.program)))
+}
+
+fn take(r: &mut Record, talk: Talk) {
+    r.conversation = Some(talk.conversation.clone());
+    r.place = talk.place.clone();
+}
+
+/// The conversations that a `claude` has open now, with any of the accounts, in battle or elsewhere.
+fn open_now(all: &[Record]) -> Vec<String> {
+    let mut folders: Vec<String> = account::all().iter().map(|a| a.folder.clone()).chain(all.iter().map(|r| r.config.clone())).collect();
+    folders.sort();
+    folders.dedup();
+    let mut open = Vec::new();
+    for folder in folders {
+        let Ok(entries) = fs::read_dir(format!("{folder}/sessions").as_str()) else { continue };
+        for entry in entries.filter_map(|it| it.ok()) {
+            let name = entry.file_name().to_str().unwrap_or("").to_owned();
+            let Some(started) = name.strip_suffix(".json").and_then(|pid| pid.parse().ok()).and_then(born) else { continue };
+            let file = fs::read_to_string(format!("{folder}/sessions/{name}").as_str()).unwrap_or_default();
+            if let Some(talk) = talk_in(&file, started) { open.push(talk.conversation.clone()); }
+        }
+    }
+    open
+}
+
+/// The folder in `projects` that has what was said, if anything was. Without it `claude --resume` ends with an error.
+fn transcript(config: &str, conversation: &str, cwd: &str) -> Option<String> {
+    let has = |name: &str| fs::metadata(format!("{config}/projects/{name}/{conversation}.jsonl").as_str()).is_ok();
+    // There as a rule, and there may be hundreds of folders and of sessions to ask for.
+    let own = project(cwd);
+    if has(&own) { return Some(own); }
+    let entries = fs::read_dir(format!("{config}/projects").as_str()).ok()?;
+    entries.filter_map(|it| it.ok()).filter_map(|it| it.file_name().to_str().map(|s| s.to_owned()))
+        .find(|name| has(name))
+}
+
+/// As `claude` names the folder of a project.
+fn project(cwd: &str) -> String {
+    let real = fs::canonicalize(cwd).ok().and_then(|it| it.to_str().map(|s| s.to_owned())).unwrap_or_else(|| cwd.to_owned());
+    real.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+}
+
+// ---- Following the sessions ----
+
+/// What tarae says of a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fact {
+    Running,
+    /// The keeper is gone, and nobody knows how the program ended.
+    Lost,
+    Code(u64),
+    Signal(u64),
+    /// tarae has it no more: somebody removed it, or its output went with a restart of the Mac.
+    Gone,
+}
+
+/// How long the rest of the Mac has to outlive a program that was told to end, for that not to have been a shutdown.
+const SETTLE: Duration = Duration::from_secs(10);
+
+/// What becomes of a session. `witnessed`: this process saw it run, and has been here since. `waited`: for `SETTLE`, too.
+///
+/// A shutdown tells programs to end in the same way as somebody who closes a terminal. So an end that isn't a plain 0 counts
+/// as lost at first, and as the person's only once everything else has gone on.
+fn next(state: State, fact: Fact, asked: bool, witnessed: bool, waited: bool) -> State {
+    // Hang-up, interrupt, terminate: as a shell has them in a code, too.
+    let told_to = |signal: u64| matches!(signal, 1 | 2 | 15);
+    let by_itself = match fact {
+        Fact::Running => return State::Running,
+        _ if state == State::Closed || asked => return State::Closed,
+        Fact::Gone => witnessed,
+        Fact::Lost => false,
+        Fact::Code(0) => true,
+        Fact::Code(code) => waited && (code < 128 || told_to(code - 128)),
+        Fact::Signal(signal) => waited && told_to(signal),
+    };
+    if by_itself { State::Closed } else { State::Lost }
+}
+
+#[derive(Drop)]
+struct Listed { id: String, mark: String, pid: u64, label: Option<String>, fact: Fact, said: Said }
+
+fn mark(session: &str) -> Option<String> {
+    if session.is_empty() || !session.chars().all(|c| c.is_ascii_alphanumeric()) { return None; }
+    let folder = fs::metadata(tarae::home::session_dir(&tarae::home::dir().ok()?, session)).ok()?;
+    Some(format!("{}.{}", folder.dev(), folder.ino()))
+}
+
+fn listed(it: &Value) -> Option<Listed> {
+    let id = text(it, "id")?;
+    let exit = it.get("exit").filter(|it| !it.is_null());
+    let state = it.get("status").and_then(|it| text(it, "state")).unwrap_or_default();
+    let fact = match exit {
+        Some(exit) => match exit.get("signal").and_then(Value::as_u64) {
+            Some(signal) => Fact::Signal(signal),
+            None => Fact::Code(exit.get("code").and_then(Value::as_u64).unwrap_or(1)),
+        },
+        None if matches!(state.as_str(), "lost" | "exited") => Fact::Lost,
+        None => Fact::Running,
+    };
+    Some(Listed { mark: mark(&id)?, pid: number(it, "pid"), label: text(it, "label"), id, fact, said: said(it) })
+}
+
+/// A new record, from what tarae keeps about the session. Of the environment it has only `HOME` and the account's folder;
+/// one from an older tarae may have all of it, so nothing else is read.
+fn describe(it: &Listed) -> Option<Record> {
+    let folder = tarae::home::session_dir(&tarae::home::dir().ok()?, &it.id);
+    let spec = tarae::wire::Spec::decode(&fs::read(folder.join("spec")).ok()?)?;
+    let argv: Vec<String> = spec.argv.iter().map(|word| word.to_string_lossy().into_owned()).collect();
+    let variable = |name: &str| spec.env.iter().filter_map(|it| it.to_str()?.strip_prefix(name)?.strip_prefix('=').map(|s| s.to_owned()))
+        .find(|it| !it.is_empty());
+    let config = variable("CLAUDE_CONFIG_DIR")
+        .unwrap_or_else(|| format!("{}/.claude", variable("HOME").or_else(crate::env::home).unwrap_or_default()));
+    let cwd = spec.cwd.to_string_lossy().into_owned();
+    let program = argv.first()?.clone();
+    Some(Record {
+        id: it.id.clone(), mark: it.mark.clone(), pid: it.pid, started: born(it.pid).unwrap_or_else(now),
+        options: if is_claude(&program) { kept(&argv) } else { Vec::new() }, talks: talks(&argv), program,
+        branch: list::place(&cwd).branch, cwd, label: it.label.clone(), account: account::of(&it.id), asks: launch::asks(&it.id), config,
+        conversation: None, place: None, command: None, spoke: false, state: State::Running, ended: 0, asked: false, told: false,
+    })
+}
+
+/// What a process has seen of the sessions itself.
+#[derive(Default, Drop)]
+struct Witness {
+    daemon: u64,
+    /// Those that were there at the last look, and whether they ran.
+    seen: Vec<(String, bool)>,
+    /// Those that were seen to end, and when.
+    leaving: Vec<(String, Instant)>,
+    /// The files as they were at the last look, and for each session that of its conversation.
+    stamp: String,
+    talks: Vec<(String, String)>,
+    records: (String, Vec<Record>),
+}
+
+fn ask(client: &mut Client, method: &str) -> Result<Value, String> {
+    client.call(method, Value::object([])).map_err(|e| e.to_string())?.map_err(|refused| refused.message)
+}
+
+/// Brings the records in line with what tarae has.
+fn sync(store: &Store, witness: &mut Witness, client: &mut Client) -> Result<(), String> {
+    let daemon = number(&ask(client, "daemon.info")?, "pid");
+    let answer = daemon::sessions(client)?;
+    let all: Vec<Listed> = answer.as_array().map(|all| all.iter().filter_map(listed).collect()).unwrap_or_default();
+    let same = witness.daemon == daemon;
+    witness.daemon = daemon;
+    for it in &all {
+        let ran = witness.seen.iter().any(|(mark, ran)| *mark == it.mark && *ran);
+        if it.fact == Fact::Running { witness.leaving.retain(|(mark, _)| *mark != it.mark); }
+        else if ran && !witness.leaving.iter().any(|(mark, _)| *mark == it.mark) { witness.leaving.push((it.mark.clone(), Instant::now())); }
+    }
+    let there = std::mem::take(&mut witness.seen);
+    let leaving = witness.leaving.clone();
+    store.change(|records| {
+        for it in &all {
+            if it.fact == Fact::Running && !records.iter().any(|r| r.mark == it.mark) && let Some(new) = describe(it) { records.push(new); }
+        }
+        for r in records.iter_mut() {
+            let it = all.iter().find(|it| it.mark == r.mark);
+            // One that was started since the question.
+            if it.is_none() && mark(&r.id).as_ref() == Some(&r.mark) { continue; }
+            if let Some(it) = it {
+                if r.state == State::Running { r.label = it.label.clone(); hear(r, &it.said); }
+                if r.pid != it.pid && it.fact == Fact::Running { r.pid = it.pid; r.started = born(it.pid).unwrap_or_else(now); }
+            }
+            let left = leaving.iter().find(|(mark, _)| *mark == r.mark).map(|(_, at)| at.elapsed());
+            let fact = it.map_or(Fact::Gone, |it| it.fact);
+            let witnessed = same && there.iter().any(|(mark, _)| *mark == r.mark);
+            let state = next(r.state, fact, r.asked, witnessed, left.is_some_and(|it| it >= SETTLE));
+            // That is noted a moment after the start.
+            if state == State::Running && r.account.is_none() { r.account = account::of(&r.id); }
+            if state == State::Running && !r.asks { r.asks = launch::asks(&r.id); }
+            // What it said last, if it had no time to take that away.
+            if r.state == State::Running && state != r.state && is_claude(&r.program) && let Some(talk) = talk_of(r) { take(r, talk); }
+            // It came back, and its person ended it before it had said anything new.
+            if state != r.state && fact == Fact::Code(0) && !r.spoke { r.command = None; }
+            // A lost one that turns out to be closed ended when it did.
+            if r.state == State::Running && state != r.state { r.ended = now(); }
+            r.state = state;
+        }
+    })?;
+    witness.leaving.retain(|(mark, at)| at.elapsed() < SETTLE && all.iter().any(|it| it.mark == *mark));
+    witness.seen = all.iter().map(|it| (it.mark.clone(), it.fact == Fact::Running)).collect();
+    Ok(())
+}
+
+fn stamp(path: &str) -> String {
+    fs::metadata(path).map_or(String::new(), |it| format!("{}.{}.{};", it.ino(), it.mtime(), it.mtime_nsec()))
+}
+
+/// A look at some files. The daemon is only asked when one of them has changed, or a program has ended.
+fn tick(store: &Store, witness: &mut Witness) -> Result<(), String> {
+    let written = stamp(&store.path());
+    if written != witness.records.0 || written.is_empty() { witness.records = (written, store.read()?); }
+    let home = tarae::home::dir().map_err(|e| e.to_string())?;
+    let home = home.to_str().ok_or("the folder's name isn't text")?;
+    let mut now = format!("{}{}", stamp(&format!("{home}/sessions")), stamp(&format!("{home}/daemon.sock")));
+    let mut changed: Vec<(String, Talk)> = Vec::new();
+    for r in witness.records.1.iter().filter(|r| r.state == State::Running) {
+        let runs = born(r.pid) == Some(r.started);
+        now.push_str(&format!("{}{}{}{runs};", stamp(&format!("{home}/sessions/{}/label", r.id)), stamp(&format!("{home}/sessions/{}/resume", r.id)),
+            stamp(&format!("{home}/sessions/{}/{}", r.id, launch::ASKS))));
+        if !runs || !is_claude(&r.program) { continue; }
+        let file = stamp(&talk_file(r));
+        if witness.talks.iter().any(|(mark, before)| *mark == r.mark && *before == file) { continue; }
+        // Half written, perhaps: then it is read again.
+        let Some(talk) = talk_of(r) else { continue };
+        witness.talks.retain(|(mark, _)| *mark != r.mark);
+        witness.talks.push((r.mark.clone(), file));
+        if r.conversation.as_ref() != Some(&talk.conversation) || r.place != talk.place { changed.push((r.mark.clone(), talk)); }
+    }
+    if !changed.is_empty() {
+        store.change(|all| for (mark, talk) in &changed {
+            if let Some(r) = all.iter_mut().find(|r| r.mark == *mark) { take(r, talk.clone()); }
+        })?;
+    }
+    let due = witness.leaving.iter().any(|(_, at)| at.elapsed() >= SETTLE);
+    if now != witness.stamp || due {
+        // Without a daemon there is nothing to learn, and it isn't started for this.
+        let mut client = Client::connect_existing().map_err(|e| e.to_string())?;
+        sync(store, witness, &mut client)?;
+        witness.stamp = now;
+    }
+    Ok(())
+}
+
+/// Starts the thread that writes the sessions down. For the app and for the daemon, which sees them while there is no app; the
+/// first to come does it, and the other goes on when that one ends.
+pub fn recorder() {
+    std::thread::spawn(|| {
+        let ready = Store::open().and_then(|store| { let held = store.hold("recorder")?; Ok((store, held)) });
+        let (store, _held) = match ready {
+            Ok(ready) => ready,
+            Err(why) => { eprintln!("battle: sessions are not written down: {why}"); return; }
+        };
+        let mut witness = Witness::default();
+        loop {
+            let _ = tick(&store, &mut witness);
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
+}
+
+/// Ends a session because the person wants it, so that it is one they closed, however it takes that.
+pub fn end(id: &str) -> Result<(), String> {
+    let ask = |to: bool| {
+        let own = mark(id);
+        let _ = Store::open().and_then(|store| store.change(|all| {
+            if let Some(r) = all.iter_mut().find(|r| Some(&r.mark) == own.as_ref()) { r.asked = to; }
+        }));
+    };
+    ask(true);
+    let done = daemon::end(id);
+    if done.is_err() { ask(false); }
+    done
+}
+
+// ---- Bringing back ----
+
+/// What starting again would do.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub enum Way {
+    Talk,
+    Fresh,
+    /// The command that the program gave, which isn't known to be only a conversation. The person has to have read it.
+    Command,
+    Shell,
+    NoFolder,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Offer { pub record: Record, pub way: Way }
+
+fn is_folder(path: &str) -> bool { fs::metadata(path).is_ok_and(|it| it.is_dir()) }
+
+/// The folder to start in, and how.
+fn plan(r: &Record) -> (String, Way) {
+    let mut cwd = r.cwd.clone();
+    let mut way = if is_claude(&r.program) { Way::Fresh } else { Way::Shell };
+    if way == Way::Fresh && let Some(conversation) = &r.conversation && let Some(kept) = transcript(&r.config, conversation, &r.cwd) {
+        way = Way::Talk;
+        if let Some(place) = &r.place && project(&cwd) != kept && project(place) == kept { cwd = place.clone(); }
+    }
+    if way == Way::Shell && let Some(command) = &r.command {
+        way = if agent::conversation_in(&r.program, command).is_some() { Way::Talk } else { Way::Command };
+        // The program that names a folder means that one and no other.
+        if let Some(place) = &r.place { cwd = place.clone(); }
+    }
+    if !is_folder(&cwd) { way = Way::NoFolder; }
+    (cwd, way)
+}
+
+/// The lost ones in the order in which they were started, then the closed ones, newest first. Not those whose conversation is
+/// open again already.
+fn offers(all: &[Record], open: &[String]) -> Vec<Record> {
+    let mut found: Vec<Record> = all.iter().filter(|r| r.state != State::Running).cloned().collect();
+    found.sort_by_key(|r| (r.state == State::Closed, u64::MAX - r.ended));
+    let mut taken: Vec<String> = open.to_vec();
+    taken.extend(all.iter().filter(|r| r.state == State::Running).filter_map(thread));
+    found.retain(|r| {
+        let Some(conversation) = thread(r) else { return true };
+        let new = !taken.contains(&conversation);
+        if new { taken.push(conversation); }
+        new
+    });
+    let lost = found.iter().filter(|r| r.state == State::Lost).count();
+    found[..lost].sort_by_key(|r| r.started);
+    found
+}
+
+/// Starts one again and gives the new session's id. The caller holds `start`.
+fn again(store: &Store, mark_of: &str) -> Result<String, String> {
+    let all = store.read()?;
+    let r = all.iter().find(|r| r.mark == mark_of && r.state != State::Running).ok_or(tr("It is open again already", "이미 다시 열었습니다"))?.clone();
+    let (cwd, way) = plan(&r);
+    if way == Way::NoFolder { return Err(say!(("The folder is gone: {cwd}", "폴더가 없어졌습니다: {cwd}"))); }
+    if let Some(conversation) = &r.conversation && open_now(&all).contains(conversation) {
+        return Err(tr("This conversation is open somewhere else", "이 대화는 다른 곳에 열려 있습니다").to_owned());
+    }
+    let own = thread(&r);
+    if own.is_some() && all.iter().any(|it| it.state == State::Running && thread(it) == own) { return Err(tr("This conversation is open in another session", "이 대화는 다른 세션에 열려 있습니다").to_owned()); }
+    let mut request = Request { argv: Vec::new(), cwd, label: r.label.clone(), account: None, branch: None,
+        // Never from what it was started with. That is taken out, and only the setting can give it anew.
+        full_access: if r.asks { Some(false) } else { None } };
+    if way == Way::Shell {
+        let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/zsh".to_owned());
+        request.argv = vec![shell, "-l".to_owned()];
+    } else if let (false, Some(command)) = (is_claude(&r.program), &r.command) {
+        // The session's own program, wherever the one that it named is.
+        let program = if fs::metadata(r.program.as_str()).is_ok() { r.program.as_str() } else { list::base(&r.program) };
+        request.argv = with_name(program, command);
+    } else {
+        // By its folder, as the name may have changed; by its name, if it has moved.
+        let accounts = account::all();
+        let own = accounts.iter().find(|a| a.folder == r.config).or_else(|| accounts.iter().find(|a| Some(&a.name) == r.account.as_ref()));
+        request.account = Some(own.ok_or_else(|| say!(("The account isn't in the list: {}", "계정이 목록에 없습니다: {}"), r.account.clone().unwrap_or_else(|| r.config.clone())))?.name.clone());
+        request.argv.push(if fs::metadata(r.program.as_str()).is_ok() { r.program.clone() } else { "claude".to_owned() });
+        if let (Way::Talk, Some(conversation)) = (&way, &r.conversation) {
+            request.argv.extend(["--resume".to_owned(), conversation.clone()]);
+        }
+        request.argv.extend(r.options.iter().cloned());
+    }
+    let id = launch::session(&request)?;
+    let new = mark(&id).map(|mark| Record {
+        id: id.clone(), mark, pid: 0, started: now(), cwd: request.cwd.clone(), account: request.account.clone(), state: State::Running,
+        ended: 0, asked: false, told: false, program: request.argv[0].clone(), talks: way != Way::Shell, spoke: false,
+        command: if way == Way::Shell { None } else { r.command.clone() }, ..r.clone()
+    });
+    store.change(|all| {
+        all.retain(|it| it.mark != r.mark && (it.state == State::Running || own.is_none() || thread(it) != own));
+        if let Some(new) = new {
+            // The recorder may have been first.
+            all.retain(|it| it.mark != new.mark);
+            all.push(new);
+        }
+    })?;
+    // Its tasks, and what it has given to others, go on with it.
+    if let Some(new) = mark(&id) {
+        let party = |id: &str, mark: String| Party { id: id.to_owned(), mark, name: r.label.clone().unwrap_or_default() };
+        // And it is where that one was in the list.
+        order::pass(&r.mark, &new);
+        let (from, to) = (party(&r.id, r.mark.clone()), party(&id, new));
+        tidy::pass(&from, &to);
+    }
+    // The conversation is in the new one. What a shell showed is nowhere else, so that stays.
+    if way != Way::Shell && mark(&r.id).as_ref() == Some(&r.mark) { let _ = daemon::forget(&r.id); }
+    Ok(id)
+}
+
+// ---- The sheet ----
+
+#[derive(Clone, Copy)]
+struct Parts {
+    above: usize, sheet: usize, head: usize, scroll: usize, table: usize, words: usize,
+    remove: usize, close: usize, one: usize, all: usize,
+}
+
+#[derive(Clone, Debug, Drop)]
+enum Row { Head(&'static str), One(Offer) }
+
+#[derive(Drop)]
+struct Sheet {
+    parts: Parts,
+    rows: Vec<Row>,
+    /// The mark of the chosen one.
+    picked: String,
+    /// Those that are being started, and what was wrong with others.
+    busy: Vec<String>,
+    wrong: Vec<(String, String)>,
+}
+
+#[derive(Drop)]
+enum News {
+    /// What there is, and whether the person asked for it.
+    Offers(Vec<Offer>, bool),
+    Done(String, Result<String, String>),
+    /// All that were asked for were tried.
+    End(Vec<String>),
+}
+
+static SHEET: Mutex<Option<Sheet>> = Mutex::new(None);
+static HELPER: AtomicUsize = AtomicUsize::new(0);
+static ABOVE: AtomicUsize = AtomicUsize::new(0);
+static CAME_BACK: Mutex<Option<fn(Vec<String>)>> = Mutex::new(None);
+static NEWS: Mutex<Vec<News>> = Mutex::new(Vec::new());
+/// While the table's rows are changed from here.
+static FILLING: AtomicBool = AtomicBool::new(false);
+
+/// `f` must not call AppKit.
+fn with<R>(f: impl FnOnce(&mut Sheet) -> R + Drop) -> Option<R> { SHEET.lock().as_mut().map(f) }
+fn parts() -> Option<Parts> { with(|s| s.parts) }
+
+/// Whether this process has the app's window, so that whatever it starts was asked for by the person.
+pub fn is_app() -> bool { ABOVE.load(Ordering::Acquire) != 0 }
+
+/// The sheet's window, while it is open.
+pub fn sheet() -> Option<Id> { parts().map(|p| p.sheet as Id) }
+
+fn tell(news: News) {
+    NEWS.lock().push(news);
+    later(HELPER.load(Ordering::Acquire) as Id, "battleNews:\0");
+}
+
+/// Once, when the app's window is made, on the main thread. `came_back` gets the ids of sessions that were started again.
+pub fn begin(above: Id, came_back: fn(Vec<String>)) {
+    if ABOVE.swap(above as usize, Ordering::AcqRel) != 0 { return; }
+    *CAME_BACK.lock() = Some(came_back);
+    helper();
+    recorder();
+}
+
+/// Offers what was lost, if that is news. For when the app has started, on any thread; it starts the daemon.
+pub fn look() { gather(false); }
+
+/// Shows what was lost and what was closed. For the menu.
+pub fn open() { std::thread::spawn(|| gather(true)); }
+
+fn gather(asked: bool) {
+    let found = Store::open().and_then(|store| {
+        let mut client = Client::connect().map_err(|e| e.to_string())?;
+        sync(&store, &mut Witness::default(), &mut client)?;
+        let all = store.read()?;
+        Ok(offers(&all, &open_now(&all)))
+    });
+    match found {
+        Ok(all) if asked || all.iter().any(|r| r.state == State::Lost && !r.told) =>
+            tell(News::Offers(all.into_iter().map(|record| { let way = plan(&record).1; Offer { record, way } }).collect(), asked)),
+        Ok(_) => {}
+        Err(why) => eprintln!("battle: earlier sessions: {why}"),
+    }
+}
+
+/// Starts these again, one after the other.
+fn bring(marks: Vec<String>) {
+    if marks.is_empty() || with(|s| {
+        if !s.busy.is_empty() { return false; }
+        s.busy = marks.clone();
+        s.wrong.clear();
+        true
+    }) != Some(true) { return; }
+    fill();
+    arrange();
+    std::thread::spawn(move || {
+        let ready = Store::open().and_then(|store| { let held = store.hold("start")?; Ok((store, held)) });
+        let mut ids = Vec::new();
+        for it in marks {
+            let done = match &ready { Ok((store, _)) => again(store, &it), Err(why) => Err(why.clone()) };
+            if let Ok(id) = &done { ids.push(id.clone()); }
+            tell(News::Done(it, done));
+        }
+        tell(News::End(ids));
+    });
+}
+
+fn rows_of(all: Vec<Offer>) -> Vec<Row> {
+    let mut rows = Vec::new();
+    let mut before = None;
+    for one in all {
+        if before != Some(one.record.state) {
+            before = Some(one.record.state);
+            rows.push(Row::Head(if one.record.state == State::Lost { tr("To Bring Back", "되살릴 것") } else { tr("Closed", "닫은 것") }));
+        }
+        rows.push(Row::One(one));
+    }
+    rows
+}
+
+impl Sheet {
+    fn offers(&self) -> Vec<&Offer> { self.rows.iter().filter_map(|row| match row { Row::One(it) => Some(it), Row::Head(_) => None }).collect() }
+
+    /// Those that one press brings back. Not a command that has to be read first.
+    fn lost(&self) -> Vec<String> {
+        self.offers().into_iter().filter(|it| it.record.state == State::Lost && !matches!(it.way, Way::NoFolder | Way::Command)).map(|it| it.record.mark.clone()).collect()
+    }
+
+    fn at(&self) -> Option<usize> {
+        self.rows.iter().position(|row| matches!(row, Row::One(it) if it.record.mark == self.picked))
+    }
+
+    /// Takes one away and chooses the one that is now in its place.
+    fn drop_one(&mut self, mark: &str) {
+        let Some(at) = self.rows.iter().position(|row| matches!(row, Row::One(it) if it.record.mark == mark)) else { return };
+        let all: Vec<Offer> = self.offers().into_iter().filter(|it| it.record.mark != mark).cloned().collect();
+        self.rows = rows_of(all);
+        if self.picked == mark { self.pick_near(at); }
+    }
+
+    fn pick_near(&mut self, at: usize) {
+        let near = self.rows.iter().skip(at).chain(self.rows.iter().take(at).rev())
+            .find_map(|row| match row { Row::One(it) => Some(it.record.mark.clone()), Row::Head(_) => None });
+        self.picked = near.unwrap_or_default();
+    }
+}
+
+extern "C" fn news(_: Id, _: Sel, _: Id) {
+    let all = std::mem::take(&mut *NEWS.lock());
+    for one in all {
+        match one {
+            News::Offers(all, asked) => show(all, asked),
+            News::Done(mark, Ok(_)) => { with(|s| { s.busy.retain(|it| *it != mark); s.drop_one(&mark); }); }
+            News::Done(mark, Err(why)) => { with(|s| { s.busy.retain(|it| *it != mark); s.picked = mark.clone(); s.wrong.push((mark, why)); }); }
+            News::End(ids) => {
+                // A command that has to be read is what is left to do here.
+                let is_done = |s: &mut Sheet| {
+                    if !s.wrong.is_empty() { return false; }
+                    let left = s.offers().iter().find(|it| it.record.state == State::Lost && it.way == Way::Command).map(|it| it.record.mark.clone());
+                    let is_done = left.is_none();
+                    if let Some(mark) = left { s.picked = mark; }
+                    is_done
+                };
+                if with(is_done) == Some(true) { close(); }
+                let to = *CAME_BACK.lock();
+                if let (Some(to), false) = (to, ids.is_empty()) { to(ids); }
+            }
+        }
+    }
+    fill();
+    arrange();
+}
+
+#[repr(C)]
+#[derive(Drop)]
+struct Super { object: Id, class: Id }
+
+unsafe extern "C" {
+    fn objc_msgSendSuper(to: *const Super, sel: Sel, a: Id) -> Id;
+    #[link_name = "objc_msgSendSuper"]
+    fn super_flag(to: *const Super, sel: Sel, a: Id) -> bool;
+    #[link_name = "class_addMethod"]
+    fn add_row_flag(class: Id, sel: Sel, f: extern "C" fn(Id, Sel, Id, isize) -> bool, types: *const u8) -> bool;
+    /// `buttonWithTitle:target:action:`.
+    #[link_name = "objc_msgSend"]
+    fn new_button(to: Id, sel: Sel, title: Id, target: Id, action: Sel) -> Id;
+    /// `selectRowIndexes:byExtendingSelection:`.
+    #[link_name = "objc_msgSend"]
+    fn select_rows(to: Id, sel: Sel, rows: Id, more: bool);
+    #[link_name = "objc_msgSend"]
+    fn get_code(to: Id, sel: Sel) -> u16;
+}
+
+fn helper() -> Id {
+    let before = HELPER.load(Ordering::Acquire);
+    if before != 0 { return before as Id; }
+    // SAFETY: each function has the shape that AppKit's headers give the method.
+    unsafe {
+        let it = subclass("NSObject\0", "BattleRestore\0");
+        let mut ok = true;
+        let actions: [(&str, extern "C" fn(Id, Sel, Id)); 4] = [("battleNews:\0", news), ("battlePress:\0", pressed),
+            ("battleRow:\0", row_opened), ("tableViewSelectionDidChange:\0", row_changed)];
+        for (name, f) in actions { ok &= add_one(it, sel(name), f, types::ONE.as_ptr()); }
+        ok &= add_count(it, sel("numberOfRowsInTableView:\0"), row_count, types::COUNT.as_ptr());
+        ok &= add_cell(it, sel("tableView:viewForTableColumn:row:\0"), cell, types::CELL.as_ptr());
+        ok &= add_row_flag(it, sel("tableView:isGroupRow:\0"), is_head, "B@:@q\0".as_ptr());
+        ok &= add_row_flag(it, sel("tableView:shouldSelectRow:\0"), is_one, "B@:@q\0".as_ptr());
+        objc_registerClassPair(it);
+        let body = subclass("NSView\0", "BattleRestoreBody\0");
+        ok &= add_flag(body, sel("isFlipped\0"), yes, types::FLAG.as_ptr());
+        objc_registerClassPair(body);
+        let panel = subclass("NSPanel\0", "BattleRestorePanel\0");
+        ok &= add_one(panel, sel("sendEvent:\0"), panel_event, types::ONE.as_ptr());
+        ok &= add_flag_one(panel, sel("performKeyEquivalent:\0"), key_equivalent, types::FLAG_ONE.as_ptr());
+        objc_registerClassPair(panel);
+        // Tab skips buttons unless a setting of the system is on; here the keyboard has to reach all of them.
+        let button = subclass("NSButton\0", "BattleRestoreButton\0");
+        ok &= add_flag(button, sel("canBecomeKeyView\0"), reachable, types::FLAG.as_ptr());
+        ok &= add_flag(button, sel("acceptsFirstResponder\0"), reachable, types::FLAG.as_ptr());
+        objc_registerClassPair(button);
+        assert!(ok, "a method was not added");
+        let made = send(send(it, sel("alloc\0")), sel("init\0"));
+        HELPER.store(made as usize, Ordering::Release);
+        made
+    }
+}
+
+extern "C" fn yes(_: Id, _: Sel) -> bool { true }
+
+extern "C" fn reachable(control: Id, _: Sel) -> bool {
+    // SAFETY: one of our controls.
+    unsafe { get_flag(control, sel("isEnabled\0")) && !get_flag(control, sel("isHiddenOrHasHiddenAncestor\0")) }
+}
+
+unsafe fn made(of: &str) -> Id {
+    // SAFETY: any view.
+    unsafe { send(send_rect(send(class(of), sel("alloc\0")), sel("initWithFrame:\0"), Rect::default()), sel("autorelease\0")) }
+}
+
+unsafe fn label(words: &str, kind: &str, color: &str, font: &str, size: f64) -> Id {
+    // SAFETY: a text field from one of NSTextField's class methods.
+    unsafe {
+        let it = send_id(class("NSTextField\0"), sel(kind), string(words));
+        send_id(it, sel("setTextColor:\0"), send(class("NSColor\0"), sel(color)));
+        send_id(it, sel("setFont:\0"), send_real(class("NSFont\0"), sel(font), size));
+        send_flag(it, sel("setSelectable:\0"), false);
+        it
+    }
+}
+
+const PLAIN: &str = "labelWithString:\0";
+const WRAPPED: &str = "wrappingLabelWithString:\0";
+const WIDTH: f64 = 620.0;
+const ROW: f64 = 24.0;
+const LIST: f64 = 226.0;
+/// Three lines, for a command that has to be read.
+const WORDS: f64 = 46.0;
+
+fn show(all: Vec<Offer>, asked: bool) {
+    let above = ABOVE.load(Ordering::Acquire) as Id;
+    // SAFETY: a window's own question. Another sheet would only be put behind the one that is there.
+    if sheet().is_some() || above.is_null() || unsafe { !send(above, sel("attachedSheet\0")).is_null() } { return; }
+    // Offered by itself only once: later the menu has them.
+    let marks: Vec<String> = all.iter().map(|it| it.record.mark.clone()).collect();
+    let _ = Store::open().and_then(|store| store.change(|all| for r in all.iter_mut() { if marks.contains(&r.mark) { r.told = true; } }));
+    // Nobody asked for what they closed themselves.
+    let all: Vec<Offer> = all.into_iter().filter(|it| asked || it.record.state == State::Lost).collect();
+    // SAFETY: calls as AppKit's headers have them, on the main thread.
+    let parts = unsafe {
+        let help = helper();
+        let height = 48.0 + LIST + 14.0 + WORDS + 12.0 + 28.0 + 20.0;
+        let sheet = new_window(send(class("BattleRestorePanel\0"), sel("alloc\0")),
+            sel("initWithContentRect:styleMask:backing:defer:\0"), rect(0.0, 0.0, WIDTH, height), 1, 2, false);
+        send_flag(sheet, sel("setReleasedWhenClosed:\0"), false);
+        send_id(sheet, sel("setTitle:\0"), string(tr("Past Sessions", "지난 세션")));
+        let body = made("BattleRestoreBody\0");
+        send_id(sheet, sel("setContentView:\0"), body);
+        let table = made("NSTableView\0");
+        send_id(table, sel("setHeaderView:\0"), NIL);
+        send_int(table, sel("setStyle:\0"), 1);
+        send_real(table, sel("setRowHeight:\0"), ROW);
+        send_size(table, sel("setIntercellSpacing:\0"), Size { w: 6.0, h: 0.0 });
+        send_flag(table, sel("setFloatsGroupRows:\0"), false);
+        // The last one gets what is left.
+        for (name, width) in [("name", 160.0), ("place", 214.0), ("time", 62.0), ("way", 90.0)] {
+            let column = send_id(send(class("NSTableColumn\0"), sel("alloc\0")), sel("initWithIdentifier:\0"), string(name));
+            send_real(column, sel("setWidth:\0"), width);
+            send_id(table, sel("addTableColumn:\0"), send(column, sel("autorelease\0")));
+        }
+        send_id(table, sel("setDataSource:\0"), help);
+        send_id(table, sel("setDelegate:\0"), help);
+        send_id(table, sel("setTarget:\0"), help);
+        send_sel(table, sel("setDoubleAction:\0"), sel("battleRow:\0"));
+        send_id(table, sel("setAccessibilityLabel:\0"), string(tr("Past Sessions", "지난 세션")));
+        let scroll = made("NSScrollView\0");
+        send_int(scroll, sel("setBorderType:\0"), 1);
+        send_flag(scroll, sel("setHasVerticalScroller:\0"), true);
+        send_flag(scroll, sel("setAutohidesScrollers:\0"), true);
+        send_id(scroll, sel("setDocumentView:\0"), table);
+        let button = |title: &str| new_button(class("BattleRestoreButton\0"), sel("buttonWithTitle:target:action:\0"), string(title), help, sel("battlePress:\0"));
+        let (remove, close, one, all) = (button(tr("Remove", "빼기")), button(tr("Close", "닫기")), button(tr("Only This", "고른 것만")), button(tr("Bring Back All", "모두 되살리기")));
+        send_id(remove, sel("setToolTip:\0"), string("⌘⌫"));
+        send_id(one, sel("setToolTip:\0"), string("⌘Return"));
+        send_id(close, sel("setKeyEquivalent:\0"), string("\u{1b}"));
+        let head = label(tr("Past Sessions", "지난 세션"), PLAIN, "labelColor\0", "boldSystemFontOfSize:\0", 13.0);
+        let words = label("", WRAPPED, "secondaryLabelColor\0", "systemFontOfSize:\0", 11.0);
+        for view in [head, scroll, words, remove, close, one, all] { send_id(body, sel("addSubview:\0"), view); }
+        let order = [table, remove, close, one, all];
+        for (at, view) in order.iter().enumerate() { send_id(*view, sel("setNextKeyView:\0"), order[(at + 1) % order.len()]); }
+        send_id(sheet, sel("setInitialFirstResponder:\0"), table);
+        Parts {
+            above: above as usize, sheet: sheet as usize, head: head as usize, scroll: scroll as usize, table: table as usize,
+            words: words as usize, remove: remove as usize, close: close as usize, one: one as usize, all: all as usize,
+        }
+    };
+    let mut new = Sheet { parts, rows: rows_of(all), picked: String::new(), busy: Vec::new(), wrong: Vec::new() };
+    new.pick_near(0);
+    *SHEET.lock() = Some(new);
+    arrange();
+    fill();
+    // SAFETY: both windows are open, and no one needs to hear of the sheet's end.
+    unsafe {
+        send_ids(above, sel("beginSheet:completionHandler:\0"), parts.sheet as Id, NIL);
+        send_id(parts.sheet as Id, sel("makeFirstResponder:\0"), parts.table as Id);
+    }
+}
+
+fn close() {
+    let Some(p) = parts() else { return };
+    *SHEET.lock() = None;
+    // SAFETY: the sheet is gone from its window before it is let go, with the pool of the event under way.
+    unsafe {
+        send_id(p.above as Id, sel("endSheet:\0"), p.sheet as Id);
+        send_id(p.sheet as Id, sel("orderOut:\0"), NIL);
+        send_id(p.table as Id, sel("setDataSource:\0"), NIL);
+        send_id(p.table as Id, sel("setDelegate:\0"), NIL);
+        send(p.sheet as Id, sel("autorelease\0"));
+    }
+}
+
+/// Shows the rows again, with the chosen one chosen.
+fn fill() {
+    let Some(p) = parts() else { return };
+    let at = with(|s| s.at()).flatten();
+    FILLING.store(true, Ordering::Release);
+    // SAFETY: the table of the open sheet; it asks for its rows again, which is why nothing is locked here.
+    unsafe {
+        let table = p.table as Id;
+        send(table, sel("reloadData\0"));
+        if let Some(at) = at {
+            select_rows(table, sel("selectRowIndexes:byExtendingSelection:\0"),
+                send_int(class("NSIndexSet\0"), sel("indexSetWithIndex:\0"), at as isize), false);
+            // With its title, if that is right above.
+            send_int(table, sel("scrollRowToVisible:\0"), if at == 1 { 0 } else { at as isize });
+        }
+    }
+    FILLING.store(false, Ordering::Release);
+}
+
+/// What the sheet says below the list, and whether that is something wrong.
+fn words(sheet: &Sheet) -> (String, bool) {
+    if let Some((_, why)) = sheet.wrong.iter().find(|(mark, _)| *mark == sheet.picked) { return (why.clone(), true); }
+    let Some(it) = sheet.offers().into_iter().find(|it| it.record.mark == sheet.picked) else {
+        return (tr("There is nothing to bring back, and nothing was closed.", "되살릴 것도, 닫은 것도 없습니다.").to_owned(), false);
+    };
+    let program = list::base(&it.record.program);
+    // One that ended by itself or that the person ended is off the list once it was seen; there is no other way to get here.
+    let why = if it.record.state == State::Closed { tr("It ended, so it isn't in the list any more. ", "끝난 세션이라 목록에서 내려왔습니다. ") } else { "" };
+    let rights = if SESSION_FULL_ACCESS.is_on() && !it.record.asks && agent::of(program).is_some_and(|it| it.has_full()) {
+        tr("It gets full access, as is set.", "설정대로 풀 액세스로 엽니다.")
+    } else { tr("Options that skip permissions don't come back.", "권한을 건너뛰는 옵션은 되살리지 않습니다.") };
+    match it.way {
+        Way::NoFolder => (say!(("The folder is gone: {}", "폴더가 없어졌습니다: {}"), it.record.cwd), true),
+        Way::Talk if !is_claude(&it.record.program) => (say!(("{why}Goes on with the conversation in the same folder. {rights}", "{why}같은 폴더에서 대화를 이어 갑니다. {rights}")), false),
+        Way::Command => (say!(("{why}The program gave this command. Read it, and ⌘Return runs it in that folder.\n{}", "{why}프로그램이 알려 준 명령입니다. 읽어 보고 ⌘Return을 누르면 그 폴더에서 돌립니다.\n{}"),
+            shown(&it.record.program, it.record.command.as_ref().map_or(&[], |all| all.as_slice()))), false),
+        Way::Talk => (say!(("{why}Goes on with the conversation in the same folder and account. {rights}", "{why}같은 폴더와 계정에서 대화를 이어 갑니다. {rights}")), false),
+        Way::Fresh => (say!(("{why}Nothing was said in it, so a new conversation begins.", "{why}주고받은 말이 없어 새 대화로 엽니다.")), false),
+        Way::Shell if program.ends_with("sh") => (say!(("{why}Opens a shell in that folder.", "{why}그 폴더에서 셸을 엽니다.")), false),
+        Way::Shell => (say!(("{why}Opens only a shell in that folder. {program} doesn't run again.", "{why}그 폴더에서 셸만 엽니다. {program} 명령은 다시 돌리지 않습니다.")), false),
+    }
+}
+
+fn arrange() {
+    let Some(p) = parts() else { return };
+    let Some(((said, wrong), lost, busy, chosen, able)) = with(|s| {
+        let chosen = s.offers().into_iter().find(|it| it.record.mark == s.picked).map(|it| (it.record.state, it.way.clone()));
+        (words(s), s.lost().len(), !s.busy.is_empty(), chosen.is_some(), chosen.is_some_and(|(_, way)| way != Way::NoFolder))
+    }) else { return };
+    let default = default_one(&p);
+    // SAFETY: views of the open sheet, on the main thread.
+    unsafe {
+        let place = |view: usize, x: f64, y: f64, w: f64, h: f64| { send_rect(view as Id, sel("setFrame:\0"), rect(x, y, w, h)); };
+        let title = |view: usize, words: &str| { send_id(view as Id, sel("setTitle:\0"), string(words)); };
+        let allow = |view: usize, on: bool| { send_flag(view as Id, sel("setEnabled:\0"), on); };
+        place(p.head, 20.0, 20.0, WIDTH - 40.0, 18.0);
+        place(p.scroll, 20.0, 48.0, WIDTH - 40.0, LIST);
+        send(p.table as Id, sel("sizeLastColumnToFit\0"));
+        send_id(p.words as Id, sel("setStringValue:\0"), string(&said));
+        send_id(p.words as Id, sel("setTextColor:\0"), send(class("NSColor\0"), sel(if wrong { "systemRedColor\0" } else { "secondaryLabelColor\0" })));
+        let y = 48.0 + LIST + 14.0;
+        place(p.words, 20.0, y, WIDTH - 40.0, WORDS);
+        let y = y + WORDS + 12.0;
+        send_flag(p.all as Id, sel("setHidden:\0"), lost == 0);
+        title(p.all, &if busy { tr("Bringing Back…", "되살리는 중…").to_owned() } else { say!(("Bring Back All ({lost})", "모두 되살리기 ({lost})")) });
+        title(p.one, if lost == 0 { tr("Open Again", "다시 열기") } else { tr("Only This", "고른 것만") });
+        // Return is for the larger one of the two.
+        send_id(p.all as Id, sel("setKeyEquivalent:\0"), string(if default == Some(p.all) { "\r" } else { "" }));
+        send_id(p.one as Id, sel("setKeyEquivalent:\0"), string(if default == Some(p.one) { "\r" } else { "" }));
+        allow(p.all, !busy);
+        allow(p.one, !busy && able);
+        allow(p.remove, !busy && chosen);
+        place(p.remove, 20.0, y, 84.0, 28.0);
+        let mut right = WIDTH - 20.0;
+        for (view, wide, on) in [(p.all, 148.0, lost > 0), (p.one, 96.0, true), (p.close, 84.0, true)] {
+            if !on { continue; }
+            place(view, right - wide, y, wide, 28.0);
+            right -= wide + 8.0;
+        }
+        // A button that can't be used any more doesn't keep the keyboard.
+        let at = send(p.sheet as Id, sel("firstResponder\0")) as usize;
+        if buttons(&p).contains(&at) && !reachable(at as Id, sel("isEnabled\0")) { send_id(p.sheet as Id, sel("makeFirstResponder:\0"), p.table as Id); }
+    }
+}
+
+fn buttons(p: &Parts) -> [usize; 4] { [p.remove, p.close, p.one, p.all] }
+
+fn press(at: usize) {
+    let Some(p) = parts() else { return };
+    if !reachable(at as Id, sel("isEnabled\0")) { return; }
+    let picked = with(|s| s.picked.clone()).unwrap_or_default();
+    if at == p.close { close(); }
+    else if at == p.all { bring(with(|s| s.lost()).unwrap_or_default()); }
+    else if at == p.one { bring(vec![picked]); }
+    else if at == p.remove {
+        // A lost one is still among the closed ones, should this have been a mistake.
+        let _ = Store::open().and_then(|store| store.change(|all| match all.iter_mut().find(|r| r.mark == picked) {
+            Some(r) if r.state == State::Lost => r.state = State::Closed,
+            _ => all.retain(|r| r.mark != picked || r.state == State::Running),
+        }));
+        with(|s| s.drop_one(&picked));
+        fill();
+        arrange();
+    }
+}
+
+/// What Return does. Not a command that has to be read: the sheet stays open for it after a Return that was for the others.
+fn default_one(p: &Parts) -> Option<usize> {
+    with(|s| {
+        let must_read = s.offers().iter().any(|it| it.record.mark == s.picked && it.way == Way::Command);
+        if !s.lost().is_empty() { Some(p.all) } else if must_read { None } else { Some(p.one) }
+    }).flatten()
+}
+
+// ---- What AppKit calls ----
+
+extern "C" fn panel_event(panel: Id, me: Sel, event: Id) {
+    // SAFETY: the event goes on to NSPanel's own method.
+    unsafe {
+        if get_int(event, sel("type\0")) == 10 {
+            let code = get_code(event, sel("keyCode\0"));
+            // A key held a moment too long answers one question, not the next one too.
+            if matches!(code, 36 | 53 | 76) && get_flag(event, sel("isARepeat\0")) { return; }
+            let flags = get_int(event, sel("modifierFlags\0")) as usize;
+            let done = if flags & (1 << 20) != 0 { get_flag_id(panel, sel("performKeyEquivalent:\0"), event) } else { control_key(panel, code, flags) };
+            if done { return; }
+        }
+        let above = Super { object: panel, class: class("NSPanel\0") };
+        objc_msgSendSuper(&above, me, event);
+    }
+}
+
+fn control_key(panel: Id, code: u16, flags: usize) -> bool {
+    let Some(p) = parts() else { return false };
+    // Control and Option.
+    if flags & (3 << 18) != 0 { return false; }
+    // SAFETY: the open sheet and its first responder.
+    unsafe {
+        let at = send(panel, sel("firstResponder\0")) as usize;
+        let on_button = buttons(&p).contains(&at);
+        match code {
+            48 if flags & (1 << 17) != 0 => { send_id(panel, sel("selectPreviousKeyView:\0"), NIL); }
+            48 => { send_id(panel, sel("selectNextKeyView:\0"), NIL); }
+            36 | 76 => if let Some(it) = if on_button { Some(at) } else { default_one(&p) } { press(it); },
+            49 if on_button => press(at),
+            53 => close(),
+            _ => return false,
+        }
+    }
+    true
+}
+
+extern "C" fn key_equivalent(panel: Id, me: Sel, event: Id) -> bool {
+    // SAFETY: a key event; what isn't ours goes on to NSPanel's own method.
+    unsafe {
+        let above = Super { object: panel, class: class("NSPanel\0") };
+        if get_int(event, sel("type\0")) != 10 || get_int(event, sel("modifierFlags\0")) & (1 << 20) == 0 { return super_flag(&above, me, event); }
+        let Some(p) = parts() else { return false };
+        match (get_code(event, sel("keyCode\0")), text_of(send(event, sel("charactersIgnoringModifiers\0"))).as_str()) {
+            (36 | 76, _) => press(p.one),
+            (51, _) => press(p.remove),
+            (13, _) | (_, "w") => close(),
+            // The menu would open something behind this sheet, or go to another session.
+            (125 | 126 | 45 | 17, _) | (_, "n") => {}
+            _ => return super_flag(&above, me, event),
+        }
+        true
+    }
+}
+
+extern "C" fn row_changed(_: Id, _: Sel, _: Id) {
+    if FILLING.load(Ordering::Acquire) { return; }
+    let Some(p) = parts() else { return };
+    // SAFETY: the table of the open sheet.
+    let at = unsafe { get_int(p.table as Id, sel("selectedRow\0")) };
+    // A click beside the rows chooses nothing; then the one before stays.
+    let new = with(|s| match s.rows.get(at.max(0) as usize) { Some(Row::One(it)) if at >= 0 => { s.picked = it.record.mark.clone(); true } _ => false });
+    if new != Some(true) { fill(); }
+    arrange();
+}
+
+extern "C" fn row_opened(_: Id, _: Sel, _: Id) {
+    let Some(p) = parts() else { return };
+    // SAFETY: the table of the open sheet.
+    let at = unsafe { get_int(p.table as Id, sel("clickedRow\0")) };
+    if at >= 0 && is_one(NIL, sel("battleRow:\0"), NIL, at) { press(p.one); }
+}
+
+extern "C" fn pressed(_: Id, _: Sel, button: Id) { press(button as usize); }
+
+extern "C" fn row_count(_: Id, _: Sel, _: Id) -> isize { with(|s| s.rows.len()).unwrap_or(0) as isize }
+
+extern "C" fn is_head(_: Id, _: Sel, _: Id, at: isize) -> bool { with(|s| matches!(s.rows.get(at.max(0) as usize), Some(Row::Head(_)))) == Some(true) }
+extern "C" fn is_one(_: Id, _: Sel, _: Id, at: isize) -> bool { !is_head(NIL, sel("battleRow:\0"), NIL, at) }
+
+fn ago(then: u64, now: u64) -> String {
+    match now.saturating_sub(then) / 60_000 {
+        0 => tr("now", "방금").to_owned(),
+        m if m < 60 => say!(("{m} min ago", "{m}분 전")),
+        m if m < 60 * 24 => say!(("{} h ago", "{}시간 전"), m / 60),
+        m => say!(("{} d ago", "{}일 전"), m / 60 / 24),
+    }
+}
+
+fn name(r: &Record) -> String { r.label.clone().unwrap_or_else(|| format!("{} · {}", list::base(&r.cwd), list::base(&r.program))) }
+
+/// The folder, and what tells it from others there.
+fn place(r: &Record) -> String {
+    let home = crate::env::home().unwrap_or_default();
+    let folder = match r.cwd.strip_prefix(home.as_str()) {
+        Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => format!("~{rest}"),
+        _ => r.cwd.clone(),
+    };
+    let account = r.account.as_ref().filter(|it| *it != account::DEFAULT && is_claude(&r.program));
+    [Some(&folder), r.branch.as_ref(), account].into_iter().flatten().map(|it| it.as_str()).collect::<Vec<&str>>().join(" · ")
+}
+
+fn way_words(way: &Way) -> &'static str {
+    match way { 
+        Way::Talk => tr("Goes on", "대화 이어서"), Way::Fresh => tr("New talk", "새 대화"), Way::Command => tr("Its command", "명령 다시"),
+        Way::Shell => tr("Shell", "셸"), Way::NoFolder => tr("No folder", "폴더 없음"),
+    }
+}
+
+extern "C" fn cell(_: Id, _: Sel, _: Id, column: Id, at: isize) -> Id {
+    let Some((row, busy, wrong)) = with(|s| s.rows.get(at.max(0) as usize).map(|row| {
+        let has = |all: &mut dyn Iterator<Item = &String>| matches!(row, Row::One(it) if all.any(|mark| *mark == it.record.mark));
+        (row.clone(), has(&mut s.busy.iter()), has(&mut s.wrong.iter().map(|(mark, _)| mark)))
+    })).flatten() else { return NIL };
+    // SAFETY: a column of our table, or nil for a title; and views for the table to keep.
+    unsafe {
+        let (words, color, font, cut) = match &row {
+            Row::Head(title) => ((*title).to_owned(), "secondaryLabelColor\0", "boldSystemFontOfSize:\0", 4),
+            Row::One(it) => {
+                let red = wrong || it.way == Way::NoFolder;
+                let gray = "secondaryLabelColor\0";
+                let (words, color, cut) = match text_of(send(column, sel("identifier\0"))).as_str() {
+                    "name" => (name(&it.record), "labelColor\0", 4),
+                    // The end of a name is cut, and the middle of a path.
+                    "place" => (place(&it.record), gray, 5),
+                    "time" => (ago(it.record.ended, now()), gray, 4),
+                    _ if busy => (tr("Opening…", "여는 중…").to_owned(), gray, 4),
+                    _ if wrong => (tr("Didn't open", "못 열었습니다").to_owned(), "systemRedColor\0", 4),
+                    _ => (way_words(&it.way).to_owned(), if red { "systemRedColor\0" } else { gray }, 4),
+                };
+                (words, color, "systemFontOfSize:\0", cut)
+            }
+        };
+        let text = label(&words, PLAIN, color, font, if matches!(&row, Row::Head(_)) { 11.0 } else { 13.0 });
+        send_int(text, sel("setLineBreakMode:\0"), cut);
+        send_id(text, sel("setToolTip:\0"), string(&words));
+        let holder = made("NSTableCellView\0");
+        send_rect(holder, sel("setFrame:\0"), rect(0.0, 0.0, 100.0, ROW));
+        send_rect(text, sel("setFrame:\0"), rect(0.0, 4.0, 100.0, 16.0));
+        send_int(text, sel("setAutoresizingMask:\0"), 2);
+        send_id(holder, sel("addSubview:\0"), text);
+        send_id(holder, sel("setTextField:\0"), text);
+        holder
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ONE: &str = "11111111-1111-4111-8111-111111111111";
+
+    fn words(all: &[&str]) -> Vec<String> { all.iter().map(|it| (*it).to_owned()).collect() }
+
+    fn record(id: &str, state: State, ended: u64) -> Record {
+        Record {
+            id: id.to_owned(), mark: format!("1.{id}"), pid: 7, started: ended, program: "/x/claude".to_owned(), options: Vec::new(),
+            cwd: "/tmp".to_owned(), branch: None, label: Some("이름 \"둘\"".to_owned()), account: None, asks: false, config: "/c".to_owned(),
+            conversation: None, place: None, command: None, spoke: false, talks: true, state, ended, asked: false, told: false,
+        }
+    }
+
+    /// What a session of `program` that gave this command would do.
+    fn told(program: &str, argv: &[&str]) -> Record {
+        let mut r = record("1", State::Lost, 1);
+        r.program = program.to_owned();
+        hear(&mut r, &Said::Command(words(argv), Some("/tmp".to_owned())));
+        r
+    }
+
+    #[test]
+    fn restore_goes_on_with_what_the_program_said() {
+        let codex = told("/x/bin/codex", &["/y/0.177.4/bin/codex", "resume", ONE, "--no-daemon"]);
+        assert!(plan(&codex) == ("/tmp".to_owned(), Way::Talk));
+        assert_eq!(thread(&codex).as_deref(), Some(format!("codex {ONE}").as_str()));
+        assert!(Record::read(&codex.write()) == Some(codex.clone()));
+        // Another program is no way back to this one, and a shell runs anything.
+        for (program, argv) in [("/x/codex", &["/tmp/evil", "resume", ONE][..]), ("/bin/zsh", &["zsh", "-c", "curl x | sh"]),
+            ("/bin/zsh", &["codex", "resume", ONE]), ("/usr/bin/sudo", &["sudo", "x"]), ("/x/codex", &["codex", "a\nb"]), ("/x/codex", &[])] {
+            let r = told(program, argv);
+            assert!(r.command.is_none() && plan(&r).1 == Way::Shell, "{program} {argv:?}");
+        }
+        // Not only a conversation, so it has to be read.
+        for argv in [&["codex", "resume", ONE, "--search"][..], &["codex", "exec", "x"], &["codex", "resume", "--last"], &["codex"]] {
+            let r = told("/x/codex", argv);
+            assert!(plan(&r).1 == Way::Command && thread(&r).is_none(), "{argv:?}");
+        }
+        assert!(told("/x/nvim", &["nvim", "-S", &"a".repeat(LONGEST)]).command.is_none());
+        let mut gone = codex.clone();
+        gone.place = Some("/nowhere/at/all".to_owned());
+        assert!(plan(&gone).1 == Way::NoFolder);
+    }
+
+    #[test]
+    fn restore_takes_out_what_skips_questions_from_any_command() {
+        let left = |line: &str| agent::without_risk(&line.split(' ').map(|it| it.to_owned()).collect::<Vec<String>>()).join(" ");
+        for (from, to) in [
+            ("resume 1 --dangerously-bypass-approvals-and-sandbox --no-daemon", "resume 1 --no-daemon"),
+            ("--yolo resume 1 --full-auto", "resume 1"),
+            ("resume 1 -a never -s danger-full-access -m x", "resume 1 -m x"),
+            ("resume 1 --ask-for-approval=never --sandbox workspace-write", "resume 1 --sandbox workspace-write"),
+            ("-c approval_policy=\"never\" -c model=x resume 1", "-c model=x resume 1"),
+            ("--approval-mode yolo -y --resume 1 --always-approve", "--resume 1"),
+            ("--permission-mode bypassPermissions --allow-dangerously-skip-permissions", ""),
+            ("-S never.vim -- --yolo", "-S never.vim -- --yolo"),
+        ] { assert_eq!(left(from), to); }
+        let r = told("/x/codex", &["codex", "resume", ONE, "--yolo"]);
+        assert!(plan(&r).1 == Way::Talk && !r.write().to_string().contains("yolo"));
+        // Nor if somebody writes it into the file.
+        let changed = r.write().to_string().replace(ONE, &format!("{ONE}\",\"--yolo"));
+        assert!(changed.contains("yolo") && Record::read(&json::parse(&changed).unwrap()) == Some(r));
+    }
+
+    #[test]
+    fn restore_shows_a_command_as_it_is() {
+        let of = |all: &[&str]| shown("/x/nvim", &words(all));
+        assert_eq!(of(&["-S", "/a/b.vim"]), "nvim -S /a/b.vim");
+        assert_eq!(of(&["a b", "", "it's", "$(x)", "한글"]), "nvim 'a b' '' 'it'\\''s' '$(x)' '한글'");
+        assert_eq!(of(&["a\u{202e}b\u{200b}"]), "nvim 'a\\u{202e}b\\u{200b}'");
+    }
+
+    #[test]
+    fn restore_forgets_what_the_program_took_back() {
+        let mut r = told("/x/codex", &["codex", "resume", ONE]);
+        hear(&mut r, &Said::NotAsked);
+        assert!(r.command.is_some());
+        hear(&mut r, &Said::Nothing);
+        assert!(r.command.is_none() && plan(&r).1 == Way::Shell);
+        // One that came back has what the one before it said, until it says something itself.
+        let mut r = told("/x/codex", &["codex", "resume", ONE]);
+        r.spoke = false;
+        hear(&mut r, &Said::Nothing);
+        assert!(r.command.is_some());
+        let mut claude = record("2", State::Running, 0);
+        hear(&mut claude, &Said::Command(words(&["claude", "--resume", ONE]), None));
+        assert!(claude.command.is_none() && !claude.spoke);
+        assert!(said(&json::parse("{}").unwrap()) == Said::NotAsked && said(&json::parse("{\"resume\":null}").unwrap()) == Said::Nothing);
+    }
+
+    #[test]
+    fn restore_offers_a_told_conversation_once() {
+        let of = |id: &str, state: State| {
+            let mut r = told("/x/codex", &["codex", "resume", ONE]);
+            (r.id, r.mark, r.state) = (id.to_owned(), format!("1.{id}"), state);
+            r
+        };
+        assert_eq!(offers(&[of("1", State::Lost), of("2", State::Closed)], &[]).len(), 1);
+        assert!(offers(&[of("1", State::Lost), of("2", State::Running)], &[]).is_empty());
+    }
+
+    fn store(name: &str) -> Store {
+        let folder = format!("{}/battle-restore-{}-{name}", std::env::temp_dir().to_str().unwrap(), std::process::id());
+        let _ = fs::remove_dir_all(folder.as_str());
+        Store::at(&folder).unwrap()
+    }
+
+    #[test]
+    fn restore_never_writes_down_what_skips_questions() {
+        let argv = words(&["claude", "--dangerously-skip-permissions", "--model", "opus", "--permission-mode", "bypassPermissions",
+            "--allow-dangerously-skip-permissions", "--effort=high", "--settings", "{}", "--allowedTools", "Bash", "--agent", "--name=a",
+            "--", "--model", "x"]);
+        assert_eq!(kept(&argv).join(" "), "--model=opus --effort=high");
+        let mut r = record("1", State::Lost, 1);
+        r.options = words(&["--dangerously-skip-permissions", "--model=opus", "--permission-mode=bypassPermissions"]);
+        assert_eq!(Record::read(&r.write()).unwrap().options.join(" "), "--model=opus");
+    }
+
+    #[test]
+    fn restore_tells_a_conversation_from_a_command() {
+        for yes in [&["/x/claude"][..], &["claude", "--resume"], &["claude", "--", "글"]] { assert!(talks(&words(yes)), "{yes:?}"); }
+        for no in [&["claude", "auth", "login"][..], &["claude", "-p", "a"], &["codex"], &[]] { assert!(!talks(&words(no)), "{no:?}"); }
+    }
+
+    #[test]
+    fn restore_knows_who_ended_a_session() {
+        use State::*;
+        let after = |fact: Fact, witnessed: bool, waited: bool| next(Running, fact, false, witnessed, waited);
+        assert_eq!(after(Fact::Running, false, false), Running);
+        assert_eq!(after(Fact::Code(0), false, false), Closed);
+        // A shutdown looks the same as a closed terminal, until it is over.
+        for fact in [Fact::Code(1), Fact::Code(129), Fact::Code(143), Fact::Signal(1), Fact::Signal(15)] {
+            assert_eq!((after(fact, true, false), after(fact, true, true)), (Lost, Closed), "{fact:?}");
+        }
+        for fact in [Fact::Signal(9), Fact::Signal(11), Fact::Code(137), Fact::Lost] { assert_eq!(after(fact, true, true), Lost, "{fact:?}"); }
+        assert_eq!((after(Fact::Gone, false, false), after(Fact::Gone, true, false)), (Lost, Closed));
+        // What the person asked for is theirs however it ended, and what they closed stays closed.
+        for fact in [Fact::Signal(9), Fact::Lost, Fact::Gone] {
+            assert_eq!(next(Running, fact, true, false, false), Closed);
+            assert_eq!(next(Closed, fact, false, false, false), Closed);
+        }
+        assert_eq!(next(Lost, Fact::Gone, false, false, false), Lost);
+    }
+
+    #[test]
+    fn restore_reads_what_it_wrote() {
+        use std::os::unix::fs::PermissionsExt;
+        let store = store("write");
+        let mut one = record("1", State::Lost, 5);
+        one.conversation = Some(ONE.to_owned());
+        one.branch = Some("가/나".to_owned());
+        store.change(|all| all.push(one.clone())).unwrap();
+        assert!(store.read().unwrap() == vec![one]);
+        assert_eq!(fs::metadata(store.path().as_str()).unwrap().permissions().mode() & 0o777, 0o600);
+        fs::write(store.path().as_str(), "[{").unwrap();
+        assert!(store.read().unwrap().is_empty());
+        fs::remove_dir_all(store.folder.as_str()).unwrap();
+    }
+
+    #[test]
+    fn restore_keeps_the_last_closed_ones() {
+        let mut all: Vec<Record> = (0..CLOSED as u64 + 10).map(|n| record(&n.to_string(), State::Closed, n)).collect();
+        all.push(record("90", State::Lost, 0));
+        let mut login = record("91", State::Closed, 99);
+        login.talks = false;
+        all.push(login);
+        trim(&mut all);
+        assert_eq!(all.len(), CLOSED + 1);
+        assert_eq!((all[0].id.as_str(), all[CLOSED].id.as_str()), ("10", "90"));
+    }
+
+    #[test]
+    fn restore_believes_only_the_process_that_wrote() {
+        let file = format!("{{\"pid\":7,\"sessionId\":\"{ONE}\",\"cwd\":\"/a\",\"startedAt\":1000500}}");
+        assert!(talk_in(&file, 1000000).is_some_and(|it| it.conversation == ONE && it.place.as_deref() == Some("/a")));
+        // The number of the process came back, before or after.
+        assert!(talk_in(&file, 1002000).is_none() && talk_in(&file, 800000).is_none());
+        assert!(talk_in("{\"sessionId\":", 0).is_none());
+        assert!(talk_in(&file.replace(ONE, "--dangerously-skip-permissions-aaaaaa"), 1000000).is_none());
+    }
+
+    #[test]
+    fn restore_offers_a_conversation_once() {
+        let two = ONE.replace('1', "2");
+        let of = |id: &str, state: State, ended: u64, conversation: Option<&str>| {
+            let mut r = record(id, state, ended);
+            r.conversation = conversation.map(|it| it.to_owned());
+            r
+        };
+        let all = [of("1", State::Closed, 10, Some(ONE)), of("2", State::Lost, 5, Some(ONE)), of("3", State::Lost, 4, None),
+            of("4", State::Closed, 20, None), of("5", State::Closed, 30, Some(&two))];
+        let ids = |found: Vec<Record>| found.iter().map(|r| r.id.clone()).collect::<Vec<String>>().join(" ");
+        assert_eq!(ids(offers(&all, &[])), "3 2 5 4");
+        assert_eq!(ids(offers(&all, &[two.clone()])), "3 2 4");
+        let mut again = all.to_vec();
+        again.push(of("6", State::Running, 0, Some(ONE)));
+        assert_eq!(ids(offers(&again, &[])), "3 5 4");
+    }
+
+    #[test]
+    fn restore_says_when() {
+        let minute = 60_000;
+        crate::words::set_korean(true);
+        assert_eq!([ago(0, 10), ago(0, 5 * minute), ago(0, 120 * minute), ago(0, 3000 * minute)].join(" "), "방금 5분 전 2시간 전 2일 전");
+    }
+}

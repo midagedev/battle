@@ -1,0 +1,364 @@
+//! Pictures that a program shows in the terminal: with kitty's graphics protocol, sixel, or iTerm2's `File=`.
+//!
+//! The terminal knows where they are and has their bytes, which can be anything. What a file says about its size is
+//! checked before the system decodes it.
+
+use crate::mac::objc::*;
+use crate::mac::text::{CFRelease, CGContextClipToRect, CGContextRestoreGState, CGContextSaveGState};
+use crate::paint::Look;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::lang::rust::native::sync::{Arc, Mutex};
+use yeoul::{Image, ImageFormat, Placement, Term};
+
+/// The most bytes of pictures for each terminal, as in the daemon, so that both let the same ones go.
+pub const LIMIT: usize = 32 << 20;
+/// A picture in a file with more pixels isn't shown. Decoding it would take a second and more than 160 MB.
+const MOST_PIXELS: u64 = 40_000_000;
+/// A decoded one is made smaller than this on its longer side, which is more than a screen has.
+const LONGEST: u32 = 4096;
+/// The most bytes of decoded pictures.
+const ROOM: usize = 128 << 20;
+
+type Release = extern "C" fn(Id, *const u8, usize);
+
+unsafe extern "C" {
+    fn CGDataProviderCreateWithData(info: Id, data: *const u8, size: usize, release: Release) -> Id;
+    fn CGColorSpaceCreateWithName(name: Id) -> Id;
+    fn CGImageCreate(width: usize, height: usize, bits: usize, bits_all: usize, row: usize, space: Id, info: u32, from: Id,
+        decode: *const f64, smooth: bool, intent: i32) -> Id;
+    fn CGImageGetWidth(image: Id) -> usize;
+    fn CGImageGetHeight(image: Id) -> usize;
+    fn CGImageGetBytesPerRow(image: Id) -> usize;
+    fn CGContextDrawImage(context: Id, area: Rect, image: Id);
+    fn CGContextTranslateCTM(context: Id, x: f64, y: f64);
+    fn CGContextScaleCTM(context: Id, x: f64, y: f64);
+    fn CGContextSetInterpolationQuality(context: Id, quality: i32);
+    fn CGContextGetClipBoundingBox(context: Id) -> Rect;
+    fn CGImageSourceCreateWithDataProvider(from: Id, options: Id) -> Id;
+    fn CGImageSourceGetType(source: Id) -> Id;
+    fn CGImageSourceCopyPropertiesAtIndex(source: Id, index: usize, options: Id) -> Id;
+    fn CGImageSourceCreateImageAtIndex(source: Id, index: usize, options: Id) -> Id;
+    fn CGImageSourceCreateThumbnailAtIndex(source: Id, index: usize, options: Id) -> Id;
+}
+
+/// Has a terminal keep pictures. `cell` is `cell_pixels`.
+pub fn enable(term: &mut Term, cell: (u16, u16)) {
+    term.set_image_limit(LIMIT);
+    term.set_cell_size(cell.0, cell.1);
+}
+
+/// The size of a cell in the screen's pixels, for `enable` and for the daemon.
+pub fn cell_pixels(look: &Look) -> (u16, u16) {
+    let pixels = |points: f64| (points * look.scale).round().clamp(1.0, 1000.0) as u16;
+    (pixels(look.cell.w), pixels(look.cell.h))
+}
+
+static EXPECTED: AtomicU32 = AtomicU32::new(0);
+
+/// Remembers the cells of the window, for sessions that start before a window shows them: a program such as Claude Code
+/// asks once, in its first moments, whether pictures work.
+pub fn expect_cell(cell: (u16, u16)) { EXPECTED.store(u32::from(cell.0) << 16 | u32::from(cell.1), Ordering::Relaxed); }
+
+/// What `expect_cell` was last told, or two zeros, which the daemon takes for not known.
+pub fn expected_cell() -> (u16, u16) {
+    let both = EXPECTED.load(Ordering::Relaxed);
+    ((both >> 16) as u16, both as u16)
+}
+
+/// The pictures on screen, copied from the terminal so that its lock isn't held while they are drawn. The bytes are shared.
+#[derive(Clone, Debug, Default, Drop)]
+pub struct Pictures { places: Vec<Placement>, scroll: isize, cols: usize, rows: usize }
+
+/// Those in the rows on screen, `scroll` lines up from the newest.
+pub fn copy(term: &Term, scroll: usize) -> Pictures {
+    let (scroll, rows) = (scroll as isize, term.rows());
+    Pictures { places: term.pictures(-scroll..rows as isize - scroll), scroll, cols: term.cols(), rows }
+}
+
+fn same(a: &Placement, b: &Placement) -> bool {
+    Arc::ptr_eq(&a.image, &b.image) && (a.line, a.col, a.rows, a.cols, a.z) == (b.line, b.col, b.rows, b.cols, b.z)
+        && (a.x, a.y, a.width, a.height) == (b.x, b.y, b.width, b.height)
+        && (a.source.x, a.source.y, a.source.width, a.source.height) == (b.source.x, b.source.y, b.source.width, b.source.height)
+}
+
+/// What to draw again because of pictures that came, went or moved, for a view that draws only the rows that changed.
+pub fn changed_areas(old: &Pictures, new: &Pictures, look: &Look) -> Vec<Rect> {
+    let mut areas = Vec::new();
+    for (these, those) in [(old, new), (new, old)] {
+        for (index, place) in these.places.iter().enumerate() {
+            // The order says which is on top, so one that changed its turn counts as another.
+            let still = these.scroll == those.scroll && those.places.get(index).is_some_and(|it| same(it, place));
+            if !still { areas.push(these.area(place, look)); }
+        }
+    }
+    areas
+}
+
+impl Pictures {
+    pub fn is_empty(&self) -> bool { self.places.is_empty() }
+
+    fn area(&self, place: &Placement, look: &Look) -> Rect {
+        let (x, y) = (look.pad + place.col as f64 * look.cell.w, look.pad + (place.line + self.scroll) as f64 * look.cell.h);
+        rect(x, y, place.cols as f64 * look.cell.w, place.rows as f64 * look.cell.h)
+    }
+}
+
+/// Draws those that belong under the text, in a view that counts from the top. Call it before the text, and `draw_over`
+/// after it.
+pub fn draw_under(context: Id, pictures: &Pictures, look: &Look) {
+    draw_if(context, pictures, look, |z| z < 0);
+}
+
+pub fn draw_over(context: Id, pictures: &Pictures, look: &Look) {
+    draw_if(context, pictures, look, |z| z >= 0);
+}
+
+fn draw_if(context: Id, pictures: &Pictures, look: &Look, wanted: fn(i32) -> bool) {
+    let mut cache = CACHE.lock();
+    cache.trim();
+    if pictures.is_empty() { return; }
+    // SAFETY: a context that AppKit gave. What is saved here is restored below.
+    unsafe {
+        let dirty = CGContextGetClipBoundingBox(context);
+        CGContextSaveGState(context);
+        CGContextClipToRect(context, rect(look.pad, look.pad, pictures.cols as f64 * look.cell.w, pictures.rows as f64 * look.cell.h));
+        for place in &pictures.places {
+            let area = pictures.area(place, look);
+            if !wanted(place.z) || !touch(area, dirty) { continue; }
+            let picture = cache.find(&place.image);
+            if picture == 0 { continue; }
+            let (w, h) = (place.width * look.cell.w, place.height * look.cell.h);
+            let shown = rect(area.origin.x + place.x * look.cell.w, area.origin.y + place.y * look.cell.h, w, h);
+            // The whole picture, of which `shown` is the part from the source.
+            let (across, down) = (w / f64::from(place.source.width), h / f64::from(place.source.height));
+            let (left, top) = (shown.origin.x - f64::from(place.source.x) * across, shown.origin.y - f64::from(place.source.y) * down);
+            let (width, height) = (f64::from(place.image.width) * across, f64::from(place.image.height) * down);
+            CGContextSaveGState(context);
+            CGContextClipToRect(context, area);
+            CGContextClipToRect(context, shown);
+            // One pixel for each of its own needs no smoothing.
+            let exact = |size: f64| (size * look.scale - 1.0).abs() < 0.001;
+            CGContextSetInterpolationQuality(context, if exact(across) && exact(down) { 1 } else { 3 });
+            CGContextTranslateCTM(context, left, top + height);
+            CGContextScaleCTM(context, 1.0, -1.0);
+            CGContextDrawImage(context, rect(0.0, 0.0, width, height), picture as Id);
+            CGContextRestoreGState(context);
+        }
+        CGContextRestoreGState(context);
+    }
+}
+
+fn touch(a: Rect, b: Rect) -> bool {
+    a.origin.x < b.origin.x + b.size.w && b.origin.x < a.origin.x + a.size.w
+        && a.origin.y < b.origin.y + b.size.h && b.origin.y < a.origin.y + a.size.h
+}
+
+// ---- Decoded pictures.
+
+/// The cache's hold on a picture. The system can have a share in it for as long as it has the decoded one, also of a file.
+/// So whether anybody else still has the picture is seen from the count of the `Image`.
+#[derive(Drop)]
+struct Held(Arc<Image>);
+
+#[derive(Drop)]
+struct Entry {
+    held: Arc<Held>,
+    /// A CGImage, or 0 for one that can't be shown, so that it isn't tried again each time.
+    picture: usize,
+    bytes: usize,
+}
+
+/// The one that was used last comes last.
+#[derive(Drop)]
+struct Cache { entries: Vec<Entry>, bytes: usize }
+
+static CACHE: Mutex<Cache> = Mutex::new(Cache { entries: Vec::new(), bytes: 0 });
+
+impl Cache {
+    fn find(&mut self, image: &Arc<Image>) -> usize {
+        if let Some(at) = self.entries.iter().position(|it| Arc::ptr_eq(&it.held.0, image)) {
+            let entry = self.entries.remove(at);
+            let picture = entry.picture;
+            self.entries.push(entry);
+            return picture;
+        }
+        let entry = decode(image);
+        let picture = entry.picture;
+        self.bytes += entry.bytes;
+        self.entries.push(entry);
+        // Not the new one, which is about to be drawn.
+        while self.bytes > ROOM && self.entries.len() > 1 { self.forget(0); }
+        picture
+    }
+
+    /// Lets those go that no terminal has any more.
+    fn trim(&mut self) {
+        for index in (0..self.entries.len()).rev() {
+            if Arc::strong_count(&self.entries[index].held.0) == 1 { self.forget(index); }
+        }
+    }
+
+    fn forget(&mut self, index: usize) {
+        let entry = self.entries.remove(index);
+        self.bytes -= entry.bytes;
+        // SAFETY: made by `decode`, and only this had it.
+        if entry.picture != 0 { unsafe { CFRelease(entry.picture as Id); } }
+    }
+}
+
+extern "C" fn release(info: Id, _: *const u8, _: usize) {
+    // SAFETY: from `provider`, which gave this one away.
+    drop(unsafe { Arc::from_raw(info as *const Held) });
+}
+
+/// The bytes of the picture, without a copy.
+fn provider(held: &Arc<Held>) -> Id {
+    let (data, size) = (held.0.data.as_ptr(), held.0.data.len());
+    // SAFETY: the bytes stay where they are until `release`, as nothing changes an image.
+    unsafe { CGDataProviderCreateWithData(Arc::into_raw(Arc::clone(held)) as Id, data, size, release) }
+}
+
+fn decode(image: &Arc<Image>) -> Entry {
+    let held = Arc::new(Held(Arc::clone(image)));
+    let picture = match image.format {
+        ImageFormat::Rgb => pixels(&held, 3),
+        ImageFormat::Rgba => pixels(&held, 4),
+        ImageFormat::Png => file(&held, "public.png"),
+        ImageFormat::Jpeg => file(&held, "public.jpeg"),
+        ImageFormat::Gif => file(&held, "com.compuserve.gif"),
+    };
+    let raw = matches!(image.format, ImageFormat::Rgb | ImageFormat::Rgba);
+    // SAFETY: a CGImage.
+    let decoded = if raw || picture.is_null() { 0 } else { unsafe { CGImageGetBytesPerRow(picture) * CGImageGetHeight(picture) } };
+    Entry { held, picture: picture as usize, bytes: decoded }
+}
+
+fn pixels(held: &Arc<Held>, channels: usize) -> Id {
+    let image = &held.0;
+    let (width, height) = (image.width as usize, image.height as usize);
+    if width == 0 || height == 0 || image.data.len() < width * height * channels { return NIL; }
+    // SAFETY: there are as many bytes as the sizes say. No alpha is 0, and one at the end that wasn't multiplied is 3.
+    unsafe {
+        let from = provider(held);
+        let space = CGColorSpaceCreateWithName(string("kCGColorSpaceSRGB"));
+        let info = if channels == 4 { 3 } else { 0 };
+        let picture = CGImageCreate(width, height, 8, 8 * channels, width * channels, space, info, from, NIL as *const f64, true, 0);
+        CFRelease(space);
+        CFRelease(from);
+        picture
+    }
+}
+
+/// The first picture in a file that has to be of this `kind`.
+fn file(held: &Arc<Held>, kind: &str) -> Id {
+    let image = &held.0;
+    if u64::from(image.width) * u64::from(image.height) > MOST_PIXELS { return NIL; }
+    // SAFETY: what is made here is released here, but for the picture. The names are the values of ImageIO's constants.
+    unsafe {
+        let from = provider(held);
+        let source = CGImageSourceCreateWithDataProvider(from, NIL);
+        CFRelease(from);
+        if source.is_null() { return NIL; }
+        let picture = if text_of(CGImageSourceGetType(source)) == kind { first(source, image) } else { NIL };
+        CFRelease(source);
+        picture
+    }
+}
+
+/// # Safety
+/// `source` is a CGImageSource.
+unsafe fn first(source: Id, image: &Image) -> Id {
+    // SAFETY: as the caller says; the dictionaries belong to the pool or are released.
+    unsafe {
+        // What the system reads as its size has to be what was checked.
+        let about = CGImageSourceCopyPropertiesAtIndex(source, 0, NIL);
+        if about.is_null() { return NIL; }
+        let side = |name: &str| {
+            let number = send_id(about, sel("objectForKey:\0"), string(name));
+            if number.is_null() { 0 } else { get_int(number, sel("integerValue\0")) }
+        };
+        let good = (side("PixelWidth"), side("PixelHeight")) == (image.width as isize, image.height as isize);
+        CFRelease(about);
+        if !good { return NIL; }
+        let options = send(class("NSMutableDictionary\0"), sel("dictionary\0"));
+        let set = |name: &str, value: isize| {
+            let number = send_int(class("NSNumber\0"), sel("numberWithInteger:\0"), value);
+            send_ids(options, sel("setObject:forKey:\0"), number, string(name));
+        };
+        // Now, and not each time it is drawn.
+        set("kCGImageSourceShouldCacheImmediately", 1);
+        if image.width.max(image.height) <= LONGEST { return CGImageSourceCreateImageAtIndex(source, 0, options); }
+        set("kCGImageSourceCreateThumbnailFromImageAlways", 1);
+        set("kCGImageSourceThumbnailMaxPixelSize", LONGEST as isize);
+        CGImageSourceCreateThumbnailAtIndex(source, 0, options)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 3 by 2, all red.
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg==";
+
+    fn terminal(input: &str) -> Term {
+        let mut term = Term::new(20, 6, 100);
+        enable(&mut term, (8, 16));
+        term.feed(input.as_bytes());
+        term
+    }
+
+    fn size(term: &Term) -> Option<(usize, usize)> {
+        let pictures = copy(term, 0);
+        let entry = decode(&pictures.places[0].image);
+        if entry.picture == 0 { return None; }
+        // SAFETY: from `decode`.
+        unsafe {
+            let size = (CGImageGetWidth(entry.picture as Id), CGImageGetHeight(entry.picture as Id));
+            CFRelease(entry.picture as Id);
+            Some(size)
+        }
+    }
+
+    #[test]
+    fn pixels_and_files_are_decoded() {
+        assert_eq!(size(&terminal("\x1b_Ga=T,f=24,s=2,v=1;AAAAAAAA\x1b\\")), Some((2, 1)));
+        assert_eq!(size(&terminal("\x1b_Ga=T,f=32,s=1,v=2;AAAAAAAAAAA=\x1b\\")), Some((1, 2)));
+        assert_eq!(size(&terminal(&format!("\x1b_Ga=T,f=100;{PNG}\x1b\\"))), Some((3, 2)));
+        assert_eq!(size(&terminal("\x1bPq#1~~~\x1b\\")), Some((3, 6)));
+    }
+
+    #[test]
+    fn a_file_that_lies_is_not_shown() {
+        // Only a header, of 9,999 by 9,999.
+        let huge = "iVBORw0KGgoAAAANSUhEUgAAJw8AACcPCAIAAAA=";
+        assert_eq!(size(&terminal(&format!("\x1b_Ga=T,f=100;{huge}\x1b\\"))), None);
+        // One that ends in the middle.
+        assert_eq!(size(&terminal("\x1b]1337;File=inline=1:iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAA=\x07")), None);
+    }
+
+    #[test]
+    fn the_cache_lets_go() {
+        let mut cache = Cache { entries: Vec::new(), bytes: 0 };
+        let mut term = terminal(&format!("\x1b_Ga=T,f=24,s=2,v=1;AAAAAAAA\x1b\\\x1b_Ga=T,f=100;{PNG}\x1b\\"));
+        for place in &copy(&term, 0).places { cache.find(&place.image); }
+        cache.trim();
+        assert_eq!(cache.entries.len(), 2);
+        assert!(cache.bytes >= 18);
+        term.feed(b"\x1bc");
+        cache.trim();
+        assert_eq!((cache.entries.len(), cache.bytes), (0, 0));
+    }
+
+    #[test]
+    fn what_to_draw_again() {
+        let look = Look::scaled("Menlo", 13.0, 2.0);
+        let mut term = terminal("\r\n\x1b_Ga=T,f=24,s=2,v=1,c=3,r=2;AAAAAAAA\x1b\\");
+        let before = copy(&term, 0);
+        assert_eq!(changed_areas(&before, &copy(&term, 0), &look).len(), 0);
+        term.feed(b"\x1b_Ga=d\x1b\\");
+        let areas = changed_areas(&before, &copy(&term, 0), &look);
+        assert_eq!(areas.len(), 1);
+        assert_eq!((areas[0].origin.y, areas[0].size.h), (look.pad + look.cell.h, 2.0 * look.cell.h));
+    }
+}

@@ -1,0 +1,809 @@
+//! Draws a terminal. It changes nothing: what to draw is copied first, so the terminal's lock isn't held while drawing.
+//!
+//! Every cell starts at a whole pixel, and characters go where their cell is, whatever the font says about their width.
+//! A row never draws beyond itself, so that rows can be drawn again one by one.
+
+use crate::boxes::{self, Shape, Step};
+use crate::image::{self, Pictures};
+use crate::letters::{self, Letters, Problem};
+use crate::mac::objc::{Id, NIL, Point, Rect, class, get_real, rect, sel, send};
+use crate::mac::text::{self, Cell, Faces};
+use crate::select::Selection;
+use crate::theme::{self, Terminal, contrast};
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::lang::rust::native::sync::{Arc, Mutex};
+use yeoul::{Attrs, CellWidth, Color, CursorShape, Slot, Term};
+
+type Rgb = (u8, u8, u8);
+
+/// Where the palette has the colours that aren't numbered.
+const FORE: usize = 256;
+const BACK: usize = 257;
+const CURSOR: usize = 258;
+
+/// Fonts, the size of a cell, and colours.
+#[derive(Clone, Debug, Drop)]
+pub struct Look {
+    pub cell: Cell,
+    /// Room around the text.
+    pub pad: f64,
+    /// The theme's colours. [`Look::dye`] changes them.
+    pub back: Rgb,
+    pub fore: Rgb,
+    colors: Terminal,
+    /// The contrast that text has at least, or 1 for the colours as they are.
+    least: f64,
+    /// How much of its colour faint text keeps, over what is behind it.
+    faint: f64,
+    /// Colours with what is behind them, and what is taken instead if they have too little contrast.
+    clearer: Arc<Mutex<HashMap<(Rgb, Rgb), Rgb>>>,
+    /// Pixels of the screen for each point.
+    pub scale: f64,
+    pub size: f64,
+    /// What it was made of.
+    pub letters: Letters,
+    /// Which fonts couldn't be used.
+    pub problems: Vec<Problem>,
+    /// Where the line through text is, from the top of a cell.
+    strike: f64,
+    faces: Arc<Mutex<Faces>>,
+    /// The boxes that were drawn so far, by `box_place`.
+    shapes: Arc<Mutex<Vec<Option<Arc<Shape>>>>>,
+}
+
+impl Look {
+    /// For the main screen. A window on another one needs `on`.
+    pub fn new(name: &str, size: f64) -> Look { Look::main(&Letters { name: name.to_owned(), size, ..Letters::default() }) }
+
+    pub fn main(letters: &Letters) -> Look {
+        // SAFETY: a screen or nil, which answers 0.
+        let scale = unsafe { get_real(send(class("NSScreen\0"), sel("mainScreen\0")), sel("backingScaleFactor\0")) };
+        Look::of(letters, if scale > 0.0 { scale } else { 2.0 })
+    }
+
+    pub fn scaled(name: &str, size: f64, scale: f64) -> Look {
+        Look::of(&Letters { name: name.to_owned(), size, ..Letters::default() }, scale)
+    }
+
+    pub fn of(letters: &Letters, scale: f64) -> Look {
+        let (letters, mut problems) = (letters.within(), Vec::new());
+        let (font, korean) = letters::fonts(&letters, &mut problems);
+        let cell = text::cell_at(font, scale, letters.leading / 100.0, letters.tracking);
+        // As far above the baseline as in a row of the usual height.
+        let usual = text::cell_at(font, scale, 1.12, 0.0).base;
+        let strike = cell.base - usual + (usual * 0.68 * scale).round() / scale;
+        let faces = Faces::new(font, korean, cell, scale, letters.tracking, letters.korean_width.map(|it| it / 100.0));
+        // SAFETY: both are ours, and `faces` retains what it needs.
+        unsafe { text::CFRelease(font); if let Some(korean) = korean { text::CFRelease(korean); } }
+        let colors = theme::terminal(true);
+        Look {
+            cell, pad: PAD, back: colors.back, fore: colors.fore, colors, least: 1.0, faint: faint(&colors), clearer: Arc::default(),
+            scale, size: letters.size, letters, problems, strike,
+            faces: Arc::new(Mutex::new(faces)), shapes: Arc::new(Mutex::new(vec![None; BOXES])),
+        }
+    }
+
+    /// The same for a screen with another number of pixels for each point.
+    pub fn on(&self, scale: f64) -> Look {
+        if scale == self.scale { return self.clone(); }
+        let mut it = Look { pad: self.pad, ..Look::of(&self.letters, scale) };
+        it.dye(self.colors, self.least);
+        it
+    }
+
+    /// Puts other colours on, and gives whether they are others. Text gets at least the contrast `least`. A new one has
+    /// those of the theme for the dark.
+    pub fn dye(&mut self, colors: Terminal, least: f64) -> bool {
+        if self.colors == colors && self.least == least { return false; }
+        (self.back, self.fore, self.colors, self.least) = (colors.back, colors.fore, colors, least);
+        (self.faint, self.clearer) = (faint(&colors), Arc::default());
+        true
+    }
+
+    /// The colour of text on `back`, or one that can be read there if it was asked for that.
+    fn readable(&self, ink: Rgb, back: Rgb) -> Rgb {
+        if self.least <= 1.0 { return ink; }
+        if let Some(known) = self.clearer.lock().get(&(ink, back)) { return *known; }
+        // Towards the end that has more room, and no further than it needs.
+        let end = if contrast(WHITE, back) >= contrast(BLACK, back) { WHITE } else { BLACK };
+        let (mut near, mut far) = (0.0, 1.0);
+        if contrast(ink, back) >= self.least { far = 0.0; }
+        for _ in 0..8 {
+            let half = (near + far) / 2.0;
+            if half > 0.0 && contrast(mix(end, ink, half), back) < self.least { near = half; } else { far = half; }
+        }
+        let found = mix(end, ink, far);
+        let mut known = self.clearer.lock();
+        // A picture drawn with text has a colour for each cell.
+        if known.len() > 4096 { known.clear(); }
+        known.insert((ink, back), found);
+        found
+    }
+
+    /// How much of its two columns a Korean character really takes, in percent: `korean_width` if the row is high enough.
+    pub fn korean_width(&self) -> f64 { self.faces.lock().filled() * 100.0 }
+
+    /// Columns and rows that fit.
+    pub fn fit(&self, w: f64, h: f64) -> (u16, u16) {
+        let count = |room: f64, one: f64| ((room - 2.0 * self.pad) / one).floor().clamp(2.0, 1000.0) as u16;
+        (count(w, self.cell.w), count(h, self.cell.h))
+    }
+
+    /// The corner of a cell, from the top left of the view.
+    pub fn at(&self, col: usize, row: usize) -> (f64, f64) {
+        (self.pad + col as f64 * self.cell.w, self.pad + row as f64 * self.cell.h)
+    }
+
+    /// How thick a line is, in pixels.
+    fn line(&self) -> f64 { (self.size * self.scale / 14.0).round().max(1.0) }
+}
+
+const WHITE: Rgb = (0xff, 0xff, 0xff);
+const BLACK: Rgb = (0, 0, 0);
+/// Around the text, where nobody has set another.
+pub const PAD: f64 = 8.0;
+
+/// Half, as long as faint text can still be read. On white that takes a little more.
+fn faint(of: &Terminal) -> f64 {
+    let mut part = 0.5;
+    while part < 1.0 && contrast(mix(of.fore, of.back, part), of.back) < 4.5 { part += 0.02; }
+    part.min(1.0)
+}
+
+/// The cursor where the program doesn't choose one, which is 0, 1 or 2 as in [`Pointer`], and 4 if it may blink.
+static CURSOR_STYLE: AtomicU8 = AtomicU8::new(4);
+
+/// Sets the cursor for programs that don't choose one: `block`, `bar` or `underline`. Unless it `blinks`, none does.
+pub fn use_cursor(shape: &str, blinks: bool) {
+    CURSOR_STYLE.store(match shape { "underline" => 1, "bar" => 2, _ => 0 } | if blinks { 4 } else { 0 }, Ordering::Relaxed);
+}
+
+/// A colour as a number, which is quicker to compare: 0 for the default one, or its kind in the highest byte.
+fn number(color: Color) -> u32 {
+    match color {
+        Color::Default => 0,
+        Color::Indexed(index) => 1 << 24 | u32::from(index),
+        Color::Rgb(r, g, b) => 2 << 24 | u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b),
+    }
+}
+
+/// Columns up to `end` that look the same.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Run { end: usize, fore: u32, back: u32, under: u32, attrs: u16, link: bool }
+
+impl Run {
+    fn has(&self, attrs: Attrs) -> bool { self.attrs & attrs.bits() != 0 }
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+struct Line {
+    /// One for each column up to the last that isn't blank. The second half of a wide one is `NEXT`.
+    chars: Vec<char>,
+    /// The columns whose cells have more characters than one, with all of them.
+    clusters: Vec<(usize, String)>,
+    runs: Vec<Run>,
+}
+
+const NEXT: char = '\0';
+
+impl Line {
+    fn char(&self, col: usize) -> char { self.chars.get(col).copied().unwrap_or(' ') }
+    fn columns(&self, col: usize) -> usize { if self.char(col + 1) == NEXT { 2 } else { 1 } }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pointer { Block, Underline, Bar }
+
+/// The rows on screen, `scroll` lines up from the newest.
+#[derive(Clone, Debug, Drop)]
+pub struct Frame {
+    rows: Vec<Line>,
+    cols: usize,
+    scroll: usize,
+    cursor: Option<(usize, usize)>,
+    /// Where the cursor is even if the program hides it, as what is being composed goes there.
+    caret: Option<(usize, usize)>,
+    pointer: Pointer,
+    blinks: bool,
+    /// What the program set, or the terminal has from its host.
+    colors: Vec<Option<Rgb>>,
+    pictures: Pictures,
+}
+
+impl Frame {
+    /// Whether the cursor is to blink. Nothing here does it.
+    pub fn blinks(&self) -> bool { self.blinks && self.cursor.is_some() }
+    pub fn hide_cursor(&mut self) { self.cursor = None; }
+    /// The row where what is being composed goes, if it is on screen.
+    pub fn caret_row(&self) -> Option<usize> { self.caret.map(|at| at.1) }
+}
+
+pub fn copy(term: &Term, scroll: usize) -> Frame {
+    let cols = term.cols();
+    let mut rows = Vec::with_capacity(term.rows());
+    let mut text = String::new();
+    for row in 0..term.rows() {
+        let (mut chars, mut clusters, mut runs) = (Vec::new(), Vec::new(), Vec::new());
+        if let Some(line) = term.row(row as isize - scroll as isize) {
+            // Most rows are short, and reading a cell takes longer than copying the text. No character has more than two columns.
+            text.clear();
+            line.push_text(&mut text);
+            for cell in line.cells().take(2 * text.len()) {
+                // A part of a picture, which `pictures` has.
+                if cell.ch == '\u{10eeee}' { chars.push(' '); continue; }
+                if !cell.marks().is_empty() {
+                    let mut text = String::new();
+                    text.push(cell.ch);
+                    text.extend(cell.marks());
+                    clusters.push((chars.len(), text));
+                }
+                chars.push(if matches!(cell.width, CellWidth::Continuation) { NEXT } else { cell.ch });
+            }
+            while chars.last() == Some(&' ') && clusters.last().is_none_or(|it| it.0 + 1 < chars.len()) { chars.pop(); }
+            for (columns, pen) in line.runs() {
+                runs.push(Run {
+                    end: columns.end, fore: number(pen.fg), back: number(pen.bg), under: number(pen.underline),
+                    attrs: pen.attrs.bits(), link: !pen.link.is_none(),
+                });
+            }
+        }
+        rows.push(Line { chars, clusters, runs });
+    }
+    let mut colors: Vec<Option<Rgb>> = (0..=255).map(|index| term.color(Slot::Indexed(index))).collect();
+    colors.extend([term.color(Slot::Foreground), term.color(Slot::Background), term.color(Slot::Cursor)]);
+    let at = term.cursor();
+    // Scrolled up a little, it can still be on screen.
+    let row = at.row + scroll;
+    let shown = term.modes().cursor_visible && row < rows.len();
+    let style = term.cursor_style();
+    let usual = CURSOR_STYLE.load(Ordering::Relaxed);
+    let pointer = match (style.map(|style| style.shape), usual & 3) {
+        (Some(CursorShape::Underline), _) | (None, 1) => Pointer::Underline,
+        (Some(CursorShape::Bar), _) | (None, 2) => Pointer::Bar,
+        _ => Pointer::Block,
+    };
+    let col = at.col.min(cols.saturating_sub(1));
+    Frame {
+        rows, cols, scroll, cursor: if shown { Some((col, row)) } else { None }, pointer,
+        caret: if row < term.rows() { Some((col, row)) } else { None },
+        blinks: usual & 4 != 0 && style.is_none_or(|style| style.blinking), colors, pictures: image::copy(term, scroll),
+    }
+}
+
+/// The rows of `new` that look different from those of `old`, those next to each other as one range. All of them if the
+/// size or the colours are different.
+pub fn changed(old: &Frame, new: &Frame) -> Vec<Range<usize>> {
+    let count = new.rows.len();
+    if old.cols != new.cols || old.rows.len() != count || old.colors != new.colors { return vec![0..count]; }
+    let pointer = |frame: &Frame, row: usize| {
+        (frame.cursor.filter(|at| at.1 == row).map(|at| (at.0, frame.pointer, frame.blinks)), frame.caret.filter(|at| at.1 == row))
+    };
+    let mut found: Vec<Range<usize>> = Vec::new();
+    for row in 0..count {
+        if old.rows[row] == new.rows[row] && pointer(old, row) == pointer(new, row) { continue; }
+        match found.last_mut() {
+            Some(last) if last.end == row => last.end = row + 1,
+            _ => found.push(row..row + 1),
+        }
+    }
+    found
+}
+
+/// What to draw again in a view of these `bounds` after `old`, for `setNeedsDisplayInRect:`. What an input method is
+/// composing and the selection aren't in a frame: if one of them changed, draw all.
+pub fn changed_areas(old: &Frame, new: &Frame, look: &Look, bounds: Rect) -> Vec<Rect> {
+    let rows = changed(old, new);
+    if rows.first().is_some_and(|rows| *rows == (0..new.rows.len())) { return vec![bounds]; }
+    let mut areas = image::changed_areas(&old.pictures, &new.pictures, look);
+    areas.extend(rows.iter().map(|rows| rect(0.0, look.at(0, rows.start).1, bounds.size.w, rows.len() as f64 * look.cell.h)));
+    areas
+}
+
+/// `part` of `top` over `bottom`.
+fn mix(top: Rgb, bottom: Rgb, part: f64) -> Rgb {
+    let one = |top: u8, bottom: u8| (f64::from(bottom) + (f64::from(top) - f64::from(bottom)) * part).round() as u8;
+    (one(top.0, bottom.0), one(top.1, bottom.1), one(top.2, bottom.2))
+}
+
+/// The 256 colours, and those of text, of what is behind it, and of the cursor.
+fn palette(set: &[Option<Rgb>], own: &Terminal) -> Vec<Rgb> {
+    let level = |step: usize| if step == 0 { 0 } else { 55 + 40 * step as u8 };
+    let given = |index: usize| set.get(index).copied().flatten();
+    let fore = given(FORE).unwrap_or(own.fore);
+    (0..=CURSOR).map(|index| given(index).unwrap_or_else(|| match index {
+        0..=15 => own.ansi[index],
+        16..=231 => { let n = index - 16; (level(n / 36), level(n / 6 % 6), level(n % 6)) }
+        232..=255 => { let grey = 8 + 10 * (index - 232) as u8; (grey, grey, grey) }
+        BACK => own.back,
+        // Not a cursor for another background than the one that the program made.
+        CURSOR => own.cursor.filter(|_| given(BACK).is_none()).unwrap_or(fore),
+        _ => fore,
+    })).collect()
+}
+
+fn real(palette: &[Rgb], number: u32, default: usize) -> Rgb {
+    match number >> 24 {
+        0 => palette[default],
+        1 => palette[(number & 255) as usize],
+        _ => ((number >> 16) as u8, (number >> 8) as u8, number as u8),
+    }
+}
+
+/// The colours of the text and of what is behind it.
+fn inks(palette: &[Rgb], run: &Run, faint: f64) -> (Rgb, Rgb) {
+    let mut fore = run.fore;
+    // Bold text in one of the first eight colours has the bright one, as programs have expected since xterm.
+    if run.has(Attrs::BOLD) && fore >> 24 == 1 && fore & 255 < 8 { fore += 8; }
+    let (fore, back) = (real(palette, fore, FORE), real(palette, run.back, BACK));
+    let (fore, back) = if run.has(Attrs::INVERSE) { (back, fore) } else { (fore, back) };
+    (if run.has(Attrs::DIM) { mix(fore, back, faint) } else { fore }, back)
+}
+
+const BOXES: usize = 160 + 256 + 64 + 256;
+
+/// Where the shape of a box is kept.
+fn box_place(c: char) -> usize {
+    match u32::from(c) {
+        code @ 0x2500..=0x259f => (code - 0x2500) as usize,
+        code @ 0x2800..=0x28ff => 160 + (code - 0x2800) as usize,
+        code @ 0xe0b0..=0xe0ef => 416 + (code - 0xe0b0) as usize,
+        code => 480 + (code & 255) as usize,
+    }
+}
+
+/// Glyphs of one font and colour, drawn by one call.
+#[derive(Drop)]
+struct Batch { font: u16, ink: Rgb, glyphs: Vec<u16>, at: Vec<Point> }
+
+#[derive(Drop)]
+struct Painter<'a> {
+    context: Id,
+    look: &'a Look,
+    faces: &'a mut Faces,
+    shapes: &'a mut Vec<Option<Arc<Shape>>>,
+    palette: Vec<Rgb>,
+    /// How big a pixel is.
+    pixel: f64,
+    /// How thick a line is, in points.
+    line: f64,
+    batches: Vec<Batch>,
+    /// The blocks that are still to be drawn, in the colour `block_ink`.
+    blocks: Vec<Rect>,
+    block_ink: Rgb,
+    /// How far letters are from the left side of their cells.
+    aside: f64,
+    /// Whether signs that belong together may be drawn as one, except at the column `apart`.
+    joins: bool,
+    apart: Option<usize>,
+}
+
+/// Draws into a view that counts from the top. `marked` is what the input method is composing, at the cursor.
+pub fn paint(context: Id, frame: &Frame, look: &Look, dirty: Rect, selection: Option<Selection>, marked: &str, focused: bool) {
+    let palette = palette(&frame.colors, &look.colors);
+    text::fill(context, palette[BACK], dirty);
+    image::draw_under(context, &frame.pictures, look);
+    let (mut faces, mut shapes) = (look.faces.lock(), look.shapes.lock());
+    faces.trim();
+    text::upright(context);
+    let aside = faces.aside();
+    let mut painter = Painter {
+        context, look, faces: &mut *faces, shapes: &mut *shapes, palette, pixel: 1.0 / look.scale, line: look.line() / look.scale,
+        batches: Vec::new(), blocks: Vec::new(), block_ink: look.fore,
+        aside, joins: look.letters.ligatures && look.letters.tracking == 0.0, apart: None,
+    };
+    for (row, line) in frame.rows.iter().enumerate() {
+        let (x, y) = look.at(0, row);
+        if y >= dirty.origin.y + dirty.size.h || y + look.cell.h <= dirty.origin.y { continue; }
+        let selected = selection.map(|it| it.columns(row as isize - frame.scroll as isize, frame.cols)).unwrap_or(0..0);
+        let cursor = if marked.is_empty() { frame.cursor } else { frame.caret }.filter(|at| at.1 == row).map(|at| at.0);
+        if line.chars.is_empty() && line.runs.len() < 2 && line.runs.iter().all(|run| run.back == 0 && run.attrs == 0 && !run.link)
+            && selected.is_empty() && cursor.is_none() { continue; }
+        text::clip(context, rect(x, y, frame.cols as f64 * look.cell.w, look.cell.h));
+        painter.behind(line, y, &selected, frame.cols);
+        painter.apart = cursor;
+        painter.cells(line, 0..frame.cols, y, None);
+        match cursor {
+            Some(col) if !marked.is_empty() => painter.draft(marked, col, y, frame.cols),
+            Some(col) => painter.cursor(line, col, y, frame.pointer, focused),
+            None => {}
+        }
+        text::unclip(context);
+    }
+    image::draw_over(context, &frame.pictures, look);
+}
+
+/// Lights cells of the screen, by row, over what is drawn there. As under the pointer that is lighter in the dark and darker in the light,
+/// which a selection leaves no room above. `much` goes from 1 to 0.
+pub fn light(context: Id, look: &Look, cells: &[(usize, Range<usize>)], much: f64) {
+    const MOST: f64 = 0.24;
+    if cells.is_empty() { return; }
+    let areas: Vec<Rect> = cells.iter().map(|(row, columns)| {
+        let (x, y) = look.at(columns.start, *row);
+        rect(x, y, columns.len() as f64 * look.cell.w, look.cell.h)
+    }).collect();
+    text::color_part(context, look.fore, MOST * much);
+    text::fill_all(context, &areas);
+}
+
+impl Painter<'_> {
+    fn x(&self, col: usize) -> f64 { self.look.pad + col as f64 * self.look.cell.w }
+
+    fn area(&self, columns: &Range<usize>, y: f64) -> Rect {
+        rect(self.x(columns.start), y, columns.len() as f64 * self.look.cell.w, self.look.cell.h)
+    }
+
+    /// Everything that isn't text, as a slanted character can reach into the next run.
+    fn behind(&mut self, line: &Line, y: f64, selected: &Range<usize>, cols: usize) {
+        let mut selected = selected.clone();
+        if !selected.is_empty() {
+            // Both halves of a wide character or none.
+            if line.char(selected.start) == NEXT { selected.start = selected.start.saturating_sub(1); }
+            if line.char(selected.end) == NEXT { selected.end += 1; }
+            text::fill(self.context, self.look.colors.selected, self.area(&selected, y));
+        }
+        let (ground, mut start) = (self.palette[BACK], 0);
+        for run in &line.runs {
+            let columns = start..run.end.min(cols);
+            start = columns.end;
+            if run.back == 0 && !run.has(Attrs::INVERSE) { continue; }
+            let back = inks(&self.palette, run, self.look.faint).1;
+            if back == ground { continue; }
+            text::fill(self.context, back, self.area(&columns, y));
+            // Dark text on a light ground has to stay readable while it is selected.
+            let both = columns.start.max(selected.start)..columns.end.min(selected.end);
+            if both.start < both.end { text::fill(self.context, mix(self.look.colors.selected, back, 0.5), self.area(&both, y)); }
+        }
+    }
+
+    /// The text in `columns` with its lines, all in the colour `ink` if there is one.
+    fn cells(&mut self, line: &Line, columns: Range<usize>, y: f64, ink: Option<Rgb>) {
+        let mut start = 0;
+        for run in &line.runs {
+            let (from, to) = (start.max(columns.start), run.end.min(columns.end));
+            start = run.end;
+            if from >= to || run.has(Attrs::HIDDEN) { continue; }
+            // What is drawn out of blocks keeps its colours: they are a picture, or a line that is meant to be faint.
+            let (plain, fore) = match ink {
+                Some(ink) => (ink, ink),
+                None => { let (ink, back) = inks(&self.palette, run, self.look.faint); (ink, self.look.readable(ink, back)) }
+            };
+            self.text(line, from, to, y, usize::from(run.attrs & 1) | usize::from(run.attrs >> 1 & 2), fore, plain);
+            if run.link || run.attrs != 0 { self.lines(run, from..to, y, fore, ink.is_some()); }
+        }
+        self.flush();
+    }
+
+    fn text(&mut self, line: &Line, from: usize, to: usize, y: f64, style: usize, ink: Rgb, plain: Rgb) {
+        let base = y + self.look.cell.base;
+        let mut cluster = line.clusters.partition_point(|it| it.0 < from);
+        // The batch for this style of the font itself, which is nearly always the next one's too.
+        let mut own = usize::MAX;
+        // Up to where signs were drawn as one, and up to where they were looked at.
+        let (mut drawn, mut seen) = (from, from);
+        for col in from..to.min(line.chars.len()) {
+            let c = line.chars[col];
+            if col < drawn { continue; }
+            let more = line.clusters.get(cluster).is_some_and(|it| it.0 == col);
+            if more {
+                cluster += 1;
+                let made = self.faces.cluster(&line.clusters[cluster - 1].1, style, line.columns(col));
+                text::color(self.context, ink);
+                text::draw_cluster(self.context, made, self.x(col), base);
+                continue;
+            }
+            if c == ' ' || c == NEXT { continue; }
+            if self.joins && col >= seen && c.is_ascii_punctuation() {
+                let signs = self.signs(line, col, to);
+                seen = col + signs.len();
+                // A longer one is a line across the screen.
+                if let Some(made) = if (2..=8).contains(&signs.len()) { self.faces.joined(&signs, style) } else { None } {
+                    text::color(self.context, ink);
+                    text::draw_cluster(self.context, made, self.x(col), base);
+                    drawn = seen;
+                    continue;
+                }
+            }
+            if c.is_ascii() {
+                let glyph = self.faces.ascii(c, style);
+                if glyph != 0 {
+                    if own == usize::MAX { own = self.batch(style as u16, ink); }
+                    let batch = &mut self.batches[own];
+                    batch.glyphs.push(glyph);
+                    batch.at.push(Point { x: self.look.pad + col as f64 * self.look.cell.w + self.aside, y: -base });
+                    continue;
+                }
+            }
+            if boxes::is_box(c) { self.shape(c, self.x(col), y, plain); continue; }
+            let glyph = self.faces.glyph(c, style, line.columns(col));
+            let at = Point { x: self.x(col) + glyph.dx, y: -(base + glyph.dy) };
+            let batch = self.batch(glyph.font, ink);
+            self.batches[batch].glyphs.push(glyph.glyph);
+            self.batches[batch].at.push(at);
+        }
+    }
+
+    /// The signs from `col` that nothing separates. The cursor does, so that the one below it can be read.
+    fn signs(&self, line: &Line, col: usize, to: usize) -> String {
+        (col..to.min(line.chars.len())).take_while(|&at| {
+            at == col || line.chars[at].is_ascii_punctuation() && self.apart != Some(at) && self.apart != Some(col)
+                && line.clusters.iter().all(|it| it.0 != at)
+        }).map(|at| line.chars[at]).collect()
+    }
+
+    fn batch(&mut self, font: u16, ink: Rgb) -> usize {
+        // Not all of them: a row can have a colour for each cell.
+        let first = self.batches.len().saturating_sub(8);
+        if let Some(at) = self.batches[first..].iter().position(|it| it.font == font && it.ink == ink) { return first + at; }
+        self.batches.push(Batch { font, ink, glyphs: Vec::new(), at: Vec::new() });
+        self.batches.len() - 1
+    }
+
+    fn flush(&mut self) {
+        for batch in &self.batches {
+            text::color(self.context, batch.ink);
+            self.faces.draw(self.context, batch.font, &batch.glyphs, &batch.at);
+        }
+        self.batches.clear();
+        self.flush_blocks();
+    }
+
+    fn flush_blocks(&mut self) {
+        if self.blocks.is_empty() { return; }
+        text::color(self.context, self.block_ink);
+        text::fill_all(self.context, &self.blocks);
+        self.blocks.clear();
+    }
+
+    fn shape(&mut self, c: char, x: f64, y: f64, ink: Rgb) {
+        let (cell, pixel) = (self.look.cell, self.pixel);
+        let place = box_place(c);
+        let shape = match &self.shapes[place] {
+            Some(shape) => shape.clone(),
+            None => {
+                let whole = |it: f64| (it * self.look.scale).round() as i32;
+                let made = Arc::new(boxes::shape(c, whole(cell.w), whole(cell.h), whole(self.line)));
+                self.shapes[place] = Some(made.clone());
+                made
+            }
+        };
+        match &*shape {
+            Shape::Blocks(blocks) => {
+                if self.block_ink != ink { self.flush_blocks(); self.block_ink = ink; }
+                for b in blocks {
+                    let area = rect(x + f64::from(b.left) * pixel, y + f64::from(b.top) * pixel,
+                        f64::from(b.right - b.left) * pixel, f64::from(b.bottom - b.top) * pixel);
+                    // A long line is one block.
+                    if let Some(last) = self.blocks.last_mut() {
+                        if last.origin.y == area.origin.y && last.size.h == area.size.h
+                            && (last.origin.x + last.size.w - area.origin.x).abs() < 0.01 {
+                            last.size.w += area.size.w;
+                            continue;
+                        }
+                    }
+                    self.blocks.push(area);
+                }
+            }
+            Shape::Shade(part) => {
+                text::color_part(self.context, ink, *part);
+                text::fill_all(self.context, &[rect(x, y, cell.w, cell.h)]);
+            }
+            Shape::Path { steps, width } => text::path(self.context, steps, *width, ink, x, y, pixel),
+        }
+    }
+
+    /// Lines below, through and above the text. `own` is whether `ink` goes before the underline's own colour.
+    fn lines(&mut self, run: &Run, columns: Range<usize>, y: f64, ink: Rgb, own: bool) {
+        let area = self.area(&columns, y);
+        let line = self.line;
+        if run.link || run.has(Attrs::ANY_UNDERLINE) {
+            let color = if own || run.under == 0 { ink } else { real(&self.palette, run.under, FORE) };
+            self.underline(run.attrs, area, color);
+        }
+        let across = |at: f64| rect(area.origin.x, y + at, area.size.w, line);
+        if run.has(Attrs::STRIKETHROUGH) {
+            text::fill(self.context, ink, across(self.look.strike));
+        }
+        if run.has(Attrs::OVERLINE) { text::fill(self.context, ink, across(0.0)); }
+    }
+
+    fn underline(&mut self, attrs: u16, area: Rect, ink: Rgb) {
+        let (cell, line, pixel) = (self.look.cell, self.line, self.pixel);
+        let has = |kind: Attrs| attrs & kind.bits() != 0;
+        let (left, right, bottom) = (area.origin.x, area.origin.x + area.size.w, area.origin.y + cell.h);
+        let top = (area.origin.y + cell.base + line + (line / pixel / 2.0).floor() * pixel).min(bottom - line);
+        if has(Attrs::CURLY_UNDERLINE) {
+            // Each cell has one wave, so that the runs of a word join.
+            let middle = (top + line / 2.0).min(bottom - 1.75 * line);
+            let (w, high) = (cell.w, 2.0 * line);
+            let mut steps = vec![Step::Move(left, middle)];
+            let mut x = left;
+            while x < right - 0.01 {
+                steps.push(Step::Curve(x + w * 0.18, middle - high, x + w * 0.32, middle - high, x + w / 2.0, middle));
+                steps.push(Step::Curve(x + w * 0.68, middle + high, x + w * 0.82, middle + high, x + w, middle));
+                x += w;
+            }
+            text::path(self.context, &steps, line, ink, 0.0, 0.0, 1.0);
+            return;
+        }
+        text::color(self.context, ink);
+        let across = |at: f64| rect(left, at, area.size.w, line);
+        if has(Attrs::DOUBLE_UNDERLINE) {
+            let upper = top.min(bottom - 3.0 * line);
+            text::fill_all(self.context, &[across(upper), across(upper + 2.0 * line)]);
+        } else if has(Attrs::UNDERLINE) {
+            text::fill_all(self.context, &[across(top)]);
+        } else {
+            // Dots, also for a link that has no line of its own. The dashes of a cell are half of it, so they go on evenly.
+            let dashed = has(Attrs::DASHED_UNDERLINE);
+            let step = if dashed { cell.w } else { 2.0 * line };
+            let long = if dashed { (cell.w / 2.0 / pixel).round() * pixel } else { line };
+            let mut parts = Vec::new();
+            let mut x = left;
+            while x < right - 0.01 {
+                parts.push(rect(x, top, long.min(right - x), line));
+                x += step;
+            }
+            text::fill_all(self.context, &parts);
+        }
+    }
+
+    fn cursor(&mut self, line: &Line, col: usize, y: f64, pointer: Pointer, focused: bool) {
+        let col = if line.char(col) == NEXT && col > 0 { col - 1 } else { col };
+        let columns = col..col + line.columns(col);
+        let area = self.area(&columns, y);
+        let (x, w, h, thin) = (area.origin.x, area.size.w, area.size.h, self.line);
+        let ink = self.palette[CURSOR];
+        text::color(self.context, ink);
+        if !focused {
+            text::fill_all(self.context, &[rect(x, y, w, thin), rect(x, y + h - thin, w, thin),
+                rect(x, y + thin, thin, h - 2.0 * thin), rect(x + w - thin, y + thin, thin, h - 2.0 * thin)]);
+            return;
+        }
+        match pointer {
+            Pointer::Bar => text::fill_all(self.context, &[rect(x, y, self.bar(), h)]),
+            Pointer::Underline => text::fill_all(self.context, &[rect(x, y + h - 2.0 * thin, w, 2.0 * thin)]),
+            Pointer::Block => {
+                text::clip(self.context, area);
+                text::fill_all(self.context, &[area]);
+                self.cells(line, columns, y, Some(self.palette[BACK]));
+                text::unclip(self.context);
+            }
+        }
+    }
+
+    fn bar(&self) -> f64 { ((self.look.cell.w / 6.0) / self.pixel).round().max(1.0) * self.pixel }
+
+    /// Text that isn't in the terminal yet, over the cells, with a line below it and the cursor after it.
+    fn draft(&mut self, text: &str, col: usize, y: f64, cols: usize) {
+        let (start, parts) = place_draft(text, col, cols);
+        let end = start + parts.iter().map(|part| part.1).sum::<usize>();
+        let area = self.area(&(start..end), y);
+        let ink = self.palette[FORE];
+        text::fill(self.context, self.palette[BACK], area);
+        let base = y + self.look.cell.base;
+        let mut at = start;
+        text::color(self.context, ink);
+        for (part, columns) in &parts {
+            let made = self.faces.cluster(part, 0, *columns);
+            text::draw_cluster(self.context, made, self.x(at), base);
+            at += columns;
+        }
+        self.underline(Attrs::UNDERLINE.bits(), area, ink);
+        let bar = self.bar();
+        let x = self.x(end).min(self.x(cols) - bar);
+        text::fill(self.context, self.palette[CURSOR], rect(x, y, bar, self.look.cell.h));
+    }
+}
+
+/// The column where a draft starts and its characters with their columns. It starts further left if there is no room up to
+/// the end of the row, and if even all of the row isn't enough, its beginning isn't shown.
+fn place_draft(text: &str, col: usize, cols: usize) -> (usize, Vec<(String, usize)>) {
+    let mut parts: Vec<(String, usize)> = Vec::new();
+    for c in text.chars() {
+        let columns = yeoul::char_width(c);
+        match parts.last_mut() {
+            Some(last) if columns == 0 => last.0.push(c),
+            _ => parts.push((String::from(c), columns.max(1))),
+        }
+    }
+    let mut count: usize = parts.iter().map(|part| part.1).sum();
+    while count > cols { count -= parts.remove(0).1; }
+    (col.min(cols - count), parts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(text: &str) -> Frame {
+        let mut term = Term::new(20, 5, 100);
+        term.feed(text.as_bytes());
+        copy(&term, 0)
+    }
+
+    #[test]
+    fn only_rows_that_changed() {
+        let old = frame("one\r\ntwo\r\nthree\x1b[5;1H");
+        assert_eq!(changed(&old, &old.clone()), []);
+        // The colour of a letter, a mark, and the cursor, which is in two rows.
+        assert_eq!(changed(&old, &frame("one\r\n\x1b[31mt\x1b[0mwo\r\nthree\x1b[5;1H")), [1..2]);
+        assert_eq!(changed(&old, &frame("one\r\ntwo\u{301}\r\nthree\x1b[5;1H")), [1..2]);
+        assert_eq!(changed(&old, &frame("one\r\ntwo\r\nthree\x1b[1;1H")), [0..1, 4..5]);
+        assert_eq!(changed(&old, &frame("one\r\n2\r\n3\x1b[5;1H")), [1..3]);
+        // The shape of the cursor, and a colour that every row can have.
+        assert_eq!(changed(&old, &frame("one\r\ntwo\r\nthree\x1b[5;1H\x1b[6 q")), [4..5]);
+        // One that begins to blink looks the same, but has to be drawn for the view to see it.
+        assert_eq!(changed(&frame("one\x1b[2 q"), &frame("one\x1b[1 q")), [0..1]);
+        assert_eq!(changed(&old, &frame("one\r\ntwo\r\nthree\x1b[5;1H\x1b]4;1;#ff0000\x07")), [0..5]);
+    }
+
+    fn inks_of(text: &str) -> (Rgb, Rgb) {
+        let frame = frame(text);
+        inks(&palette(&frame.colors, &theme::DARK), &frame.rows[0].runs[0], 0.5)
+    }
+
+    #[test]
+    fn colours() {
+        let (fore, back, ansi) = (theme::DARK.fore, theme::DARK.back, theme::DARK.ansi);
+        assert_eq!(inks_of("a"), (fore, back));
+        assert_eq!(inks_of("\x1b[7ma"), (back, fore));
+        assert_eq!(inks_of("\x1b[31;44ma"), (ansi[1], ansi[4]));
+        assert_eq!(inks_of("\x1b[1;31ma"), (ansi[9], back));
+        assert_eq!(inks_of("\x1b[2ma"), (mix(fore, back, 0.5), back));
+        assert_eq!(inks_of("\x1b[38;5;196;48;5;244ma"), ((255, 0, 0), (128, 128, 128)));
+        assert_eq!(inks_of("\x1b[38;2;1;2;3ma"), ((1, 2, 3), back));
+        assert_eq!(inks_of("\x1b]4;1;#102030\x07\x1b[31ma"), ((0x10, 0x20, 0x30), back));
+        assert_eq!(inks_of("\x1b]11;#ffffff\x07a"), (fore, (255, 255, 255)));
+    }
+
+    #[test]
+    fn faint_text_and_the_least_contrast_can_be_read() {
+        for it in crate::themes::KEPT {
+            let own = it.terminal;
+            assert!(contrast(mix(own.fore, own.back, faint(&own)), own.back) >= 4.5, "{}", it.name);
+            let mut look = Look::scaled("Menlo", 13.0, 2.0);
+            look.dye(own, 1.0);
+            assert_eq!(look.readable(own.back, own.back), own.back);
+            assert!(!look.dye(own, 1.0) && look.dye(own, 4.5) && look.back == own.back);
+            for ink in own.ansi.into_iter().chain([own.back, own.fore, WHITE, BLACK]) {
+                for back in own.ansi.into_iter().chain([own.back]) {
+                    // Twice, as the second is remembered.
+                    for _ in 0..2 { assert!(contrast(look.readable(ink, back), back) >= 4.5, "{} {ink:?} {back:?}", it.name); }
+                }
+            }
+            // What can be read already stays as it is.
+            assert_eq!(look.readable(own.fore, own.back), own.fore);
+        }
+    }
+
+    #[test]
+    fn a_cursor_that_the_program_does_not_choose() {
+        use_cursor("bar", true);
+        assert!(frame("a").pointer == Pointer::Bar && frame("a").blinks());
+        assert!(frame("a\x1b[4 q").pointer == Pointer::Underline && !frame("a\x1b[4 q").blinks());
+        use_cursor("underline", false);
+        assert!(frame("a").pointer == Pointer::Underline && !frame("a").blinks() && !frame("a\x1b[1 q").blinks());
+        use_cursor("block", true);
+        assert!(frame("a").pointer == Pointer::Block && frame("a\x1b[0 q").blinks());
+    }
+
+    #[test]
+    fn a_draft_stays_in_the_row() {
+        let start = |text: &str, col: usize| { let (at, parts) = place_draft(text, col, 10); (at, parts.len()) };
+        assert_eq!(start("\u{d55c}", 3), (3, 1));
+        assert_eq!(start("\u{d55c}", 9), (8, 1));
+        assert_eq!(start("\u{d55c}\u{ae00}\u{d55c}\u{ae00}\u{d55c}\u{ae00}", 9), (0, 5));
+        // Parts of a syllable that come one by one share its cells.
+        assert_eq!(start("\u{1112}\u{1161}\u{11ab}", 0), (0, 1));
+    }
+
+    #[test]
+    fn boxes_have_places_of_their_own() {
+        let mut seen = vec![false; BOXES];
+        for c in (0x2500..0x1fc00).filter_map(char::from_u32).filter(|c| boxes::is_box(*c)) {
+            assert!(!std::mem::replace(&mut seen[box_place(c)], true));
+        }
+    }
+}

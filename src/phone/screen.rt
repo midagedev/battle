@@ -1,0 +1,435 @@
+//! `GET /api/screen`: a session as its program draws it, for the terminal of the phone's page, and `POST /api/screen`, by which
+//! the phone says how large its terminal is and how far it has come. The bytes are in `docs/ref/phone-api.md`.
+//!
+//! The phone is a guest of tarae's: it borrows the size of the session, and tarae returns it once the connection here is gone,
+//! whether this process ended it or died. So all that this has to do is to notice that a phone has left. A phone that lost its
+//! network says nothing of that, and what stands between may hold the connection for minutes. So the phone has to say every few
+//! seconds that it is there.
+
+use crate::phone::api::{self, Answer};
+use crate::phone::devices::{self, Device};
+use crate::phone::drawn::{self, Drawn, Watch};
+use crate::phone::http::{Reply, Request};
+use crate::phone::picture::Picture;
+use crate::theme::{self, Terminal};
+use crate::{daemon as sessions, history, themes};
+use crate::options::THEME_CONTRAST;
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::lang::rust::native::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tarae::json::{self, Value};
+use tarae::wire::{self, Parsed, from_client, to_client};
+
+/// A frame of our own beside those of tarae: a JSON object about the stream, and again when the colours of the Mac change.
+const ABOUT: u8 = 0x40;
+/// Nothing, so that the phone knows that somebody is there.
+const HERE: u8 = 0x41;
+
+/// Bytes on their way that the phone hasn't seen. More only fills what is between, and all of it would be shown late.
+const MOST_AHEAD: u64 = 512 << 10;
+/// With so few left it gets the picture as it is by then. The phone says how far it is every 64 KB, so not fewer than that.
+const FEW_AHEAD: u64 = 96 << 10;
+/// Of the terminals that are said anew because of what a program draws, so many bytes in a second at most.
+const REDRAWN: u64 = 1 << 20;
+/// A frame of ours has no more than that.
+const PART: usize = 256 << 10;
+/// A phone says something at least every 10 seconds.
+const SILENCE: Duration = Duration::from_secs(25);
+const MOST_LINES: u64 = 10_000;
+/// Of one phone. A second one is there while the first hasn't noticed yet that it is over.
+const MOST_OF_ONE: usize = 2;
+
+#[derive(Drop)]
+struct Open {
+    name: String,
+    device: String,
+    /// To the daemon. Frames go out whole, so there is one writer at a time.
+    daemon: Mutex<UnixStream>,
+    /// Bytes that the phone has worked off, and when it said so last, in milliseconds after `began`.
+    got: AtomicU64,
+    heard: AtomicU64,
+    began: Instant,
+    over: AtomicBool,
+    /// Whether the daemon can lend the size.
+    lends: bool,
+    /// The pictures in what the phone was told of its terminal.
+    drawn: Mutex<Vec<Arc<Drawn>>>,
+}
+
+impl Open {
+    fn tell(&self, kind: u8, payload: &[u8]) -> bool {
+        let mut out = Vec::new();
+        wire::frame(kind, payload, &mut out);
+        self.daemon.lock().write_all(&out).is_ok()
+    }
+
+    fn silent(&self) -> Duration { self.began.elapsed().saturating_sub(Duration::from_millis(self.heard.load(Ordering::Acquire))) }
+}
+
+static ALL: Mutex<Vec<Arc<Open>>> = Mutex::new(Vec::new());
+
+/// In the list for as long as it is open.
+struct Entry(Arc<Open>);
+
+impl Entry {
+    fn new(open: Open) -> Entry {
+        let open = Arc::new(open);
+        let mut all = ALL.lock();
+        let of_it: Vec<Arc<Open>> = all.iter().filter(|it| it.device == open.device && !it.over.load(Ordering::Acquire)).cloned().collect();
+        for old in of_it.iter().rev().skip(MOST_OF_ONE - 1) { old.over.store(true, Ordering::Release); }
+        all.push(Arc::clone(&open));
+        Entry(open)
+    }
+}
+
+impl Drop for Entry {
+    fn drop(&mut self) { ALL.lock().retain(|it| !Arc::ptr_eq(it, &self.0)); }
+}
+
+/// Columns and rows. `Some((0, 0))`: those of the Mac. `None`: no terminal is so large or small.
+fn size(cols: u64, rows: u64) -> Option<(u16, u16)> {
+    if (cols, rows) == (0, 0) || (20..=400).contains(&cols) && (4..=200).contains(&rows) { Some((cols as u16, rows as u16)) } else { None }
+}
+
+fn pair((cols, rows): (u16, u16)) -> [u8; 4] { let ([a, b], [c, d]) = (cols.to_le_bytes(), rows.to_le_bytes()); [a, b, c, d] }
+
+/// Whether the Mac's terminals are dark now. The programs were told so, and chose their colours for that.
+fn dark() -> bool {
+    let told = tarae::home::dir().ok().and_then(|home| std::fs::read_to_string(home.join("colors")).ok());
+    told.is_none_or(|text| !text.trim_end().ends_with("light"))
+}
+
+/// What the phone draws with.
+fn about(name: &str, is_dark: bool, lends: bool, cell: &Value) -> Vec<u8> {
+    let [light, dark] = themes::sources();
+    if !theme::wears(&light, &dark) { theme::wear(light, dark); }
+    let it: Terminal = theme::terminal(is_dark);
+    let ansi = it.ansi.iter().map(|one| themes::hex(*one).into()).collect();
+    Value::object([
+        ("stream", name.into()), ("lends", lends.into()), ("dark", is_dark.into()), ("contrast", THEME_CONTRAST.get().into()),
+        // Of the Mac, in pixels: it says how many cells a picture takes.
+        ("cell", cell.into()),
+        ("back", themes::hex(it.back).into()), ("fore", themes::hex(it.fore).into()), ("selected", themes::hex(it.selected).into()),
+        ("cursor", themes::hex(it.cursor.unwrap_or(it.fore)).into()), ("ansi", Value::Array(ansi)),
+    ]).to_string().into_bytes()
+}
+
+/// Follows a session until the phone is gone, or isn't `known` any more, or the program has ended.
+pub fn stream(request: &Request, reply: &mut Reply<'_>, device: &Device, headers: &[(&str, &str)], known: &dyn Fn() -> bool) -> Result<(), Answer> {
+    let id = request.param("session").ok_or_else(|| api::bad("session is needed"))?;
+    let number = |name: &str| match request.param(name) { None => Ok(0), Some(text) => text.parse::<u64>().map_err(|_| api::bad("not a number")) };
+    let lines = number("history")?.min(MOST_LINES);
+    let mut size = size(number("cols")?, number("rows")?).ok_or_else(|| api::bad("no terminal has that size"))?;
+    let had = match request.param("had") { None => None, Some(_) => Some(number("had")?) };
+    let mut client = api::connect()?;
+    let it = api::about(&mut client, id)?;
+    if api::has_ended(&it) { return Err(api::refusal("session_ended")); }
+    // A terminal that the Mac has open for a moment is in no list, and is nobody else's.
+    if !sessions::list_from(&mut client).is_ok_and(|all| all.iter().any(|one| one.id == id)) { return Err(api::refusal("no_such_session")); }
+    // The phone comes back by itself, having had the size so many milliseconds ago. Who used the session on the Mac since then keeps it.
+    if let (Some(had), Some(used)) = (had, it["used"].as_u64()) {
+        if used > history::now().saturating_sub(had) { size = (0, 0); }
+    }
+    // An older daemon would give the session the size of the phone and leave it so. There the phone only looks.
+    let lends = api::ask(&mut client, "daemon.info", Value::object([]))?["guests"].as_bool() == Some(true);
+    let mut params = Value::object([("session", id.into()), ("history", lines.max(1).into()), ("images", true.into())]);
+    if lends {
+        params["guest"] = true.into();
+        if size != (0, 0) {
+            params["cols"] = u64::from(size.0).into();
+            params["rows"] = u64::from(size.1).into();
+        }
+    } else {
+        params["read_only"] = true.into();
+    }
+    api::ask(&mut client, "attach", params)?;
+    let mut daemon = client.into_stream();
+    let mut input = daemon.buffer().to_vec();
+    let daemon = daemon.get_mut();
+    let trouble = |_| api::no_daemon();
+    daemon.set_read_timeout(Some(Duration::from_millis(500))).map_err(trouble)?;
+    daemon.set_write_timeout(Some(Duration::from_secs(5))).map_err(trouble)?;
+    let entry = Entry::new(Open {
+        name: devices::hex(&devices::random::<16>().map_err(|_| api::no_daemon())?), device: device.id.clone(), daemon: Mutex::new(daemon.try_clone().map_err(trouble)?),
+        got: AtomicU64::new(0), heard: AtomicU64::new(0), began: Instant::now(), over: AtomicBool::new(false), lends, drawn: Mutex::new(Vec::new()),
+    });
+    let open = &entry.0;
+    if reply.stream(200, "application/octet-stream", headers).is_err() { return Ok(()); }
+
+    let mut is_dark = dark();
+    let mut out = Vec::new();
+    wire::frame(ABOUT, &about(&open.name, is_dark, lends, &it["cell"]), &mut out);
+    let mut flow = Flow::default();
+    let (mut looked, mut spoke) = (Instant::now(), Instant::now());
+    let mut buffer = vec![0u8; 64 << 10];
+    loop {
+        let mut is_over = false;
+        let used = flow.take(&input, &mut out, &mut is_over);
+        input.drain(..used);
+        // Before the phone hears of them.
+        if let Some(all) = flow.new.take() { *open.drawn.lock() = all; }
+        // An older daemon has no picture for one that asks, but for each that comes anew.
+        if flow.wants_picture(open.got.load(Ordering::Acquire)) && !(lends && open.tell(from_client::REPAINT, &[])) { return Ok(()); }
+        if looked.elapsed() >= Duration::from_secs(1) {
+            looked = Instant::now();
+            if open.over.load(Ordering::Acquire) || open.silent() > SILENCE || !known() { return Ok(()); }
+            let now = dark();
+            if now != is_dark { is_dark = now; wire::frame(ABOUT, &about(&open.name, now, lends, &it["cell"]), &mut out); }
+            if spoke.elapsed() >= Duration::from_secs(10) { wire::frame(HERE, &[], &mut out); }
+            // With nothing to say too: that is how one finds out that the phone has left.
+            if out.is_empty() && reply.chunk(b"").is_err() { return Ok(()); }
+        }
+        if !out.is_empty() {
+            if reply.chunk(&out).is_err() { return Ok(()); }
+            flow.sent += out.len() as u64;
+            out.clear();
+            spoke = Instant::now();
+        }
+        if is_over { return Ok(()); }
+        match daemon.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(count) => input.extend_from_slice(&buffer[..count]),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
+            Err(_) => return Ok(()),
+        }
+    }
+}
+
+/// What of the daemon's frames goes on to the phone. One that can't keep up gets no more output, and once it has seen what is on
+/// its way, the picture as it is then: a terminal that lags behind is no use, and what it misses must not gather here.
+#[derive(Default, Drop)]
+struct Flow {
+    /// Bytes that went out.
+    sent: u64,
+    /// Of the terminal as it is said anew, the bytes that are still to come, those that came, and its size. All of it goes out
+    /// at once, as its pictures are taken out of it first.
+    picture: usize,
+    whole: Vec<u8>,
+    size: [u8; 4],
+    skips: bool,
+    asked: bool,
+    watch: Watch,
+    /// The pictures of the last one, and those that nobody has taken from here yet.
+    drawn: Vec<Arc<Drawn>>,
+    new: Option<Vec<Arc<Drawn>>>,
+    /// It is said anew for a picture. Then not before this.
+    draws: bool,
+    rests: Option<Instant>,
+}
+
+impl Flow {
+    /// Takes the whole frames at the start of `input` and says how many bytes that were.
+    fn take(&mut self, input: &[u8], out: &mut Vec<u8>, is_over: &mut bool) -> usize {
+        let mut at = 0;
+        loop {
+            let (kind, payload, used) = match wire::parse(&input[at..]) {
+                Parsed::Frame { kind, payload, used } => (kind, payload, used),
+                Parsed::NeedMore => return at,
+                Parsed::TooLarge => { *is_over = true; return input.len(); }
+            };
+            at += used;
+            match kind {
+                to_client::ENDED => { wire::frame(kind, &[], out); *is_over = true; return at; }
+                to_client::SIZE => wire::frame(kind, payload, out),
+                to_client::PICTURE => {
+                    let &[a, b, c, d, e, f, g, h] = payload else { continue };
+                    self.size = [a, b, c, d];
+                    self.picture = u32::from_le_bytes([e, f, g, h]) as usize;
+                    self.whole.clear();
+                    self.watch = Watch::default();
+                    (self.skips, self.asked) = (false, false);
+                    if self.picture == 0 { self.repaint(out); }
+                }
+                to_client::OUTPUT | to_client::REPAINT if self.picture > 0 => {
+                    self.whole.extend_from_slice(payload);
+                    self.picture = self.picture.saturating_sub(payload.len());
+                    if self.picture == 0 { self.repaint(out); }
+                }
+                to_client::OUTPUT | to_client::REPAINT => {
+                    let is_large = self.watch.sees(payload);
+                    // What there is of it goes out still, if nothing is skipped yet. The rest comes with the terminal said anew.
+                    if !self.skips { wire::frame(kind, payload, out); }
+                    if is_large { (self.skips, self.draws) = (true, true); }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The terminal said anew, without the bytes of its pictures.
+    fn repaint(&mut self, out: &mut Vec<u8>) {
+        let (all, drawn) = drawn::apart(&std::mem::take(&mut self.whole), &self.drawn);
+        let [a, b, c, d] = self.size;
+        let [e, f, g, h] = (all.len() as u32).to_le_bytes();
+        wire::frame(to_client::PICTURE, &[a, b, c, d, e, f, g, h], out);
+        for part in all.chunks(PART) { wire::frame(to_client::REPAINT, part, out); }
+        self.rests = if self.draws { Some(Instant::now() + Duration::from_millis(all.len() as u64 * 1000 / REDRAWN)) } else { None };
+        self.draws = false;
+        self.new = Some(drawn.clone());
+        self.drawn = drawn;
+    }
+
+    /// Looks at how far the phone is, which has `got` so many bytes. Whether a new picture is to be asked for.
+    fn wants_picture(&mut self, got: u64) -> bool {
+        let ahead = self.sent.saturating_sub(got);
+        if !self.skips && self.picture == 0 && ahead > MOST_AHEAD { self.skips = true; }
+        if !self.skips || self.asked || ahead > FEW_AHEAD || self.watch.is_busy() { return false; }
+        if self.draws && self.rests.is_some_and(|until| Instant::now() < until) { return false; }
+        self.asked = true;
+        true
+    }
+}
+
+/// `GET /api/drawn?stream=…&name=…`: a picture that a program drew, for the phone that has its terminal open.
+pub fn drawn(request: &Request, device: &Device) -> Result<Arc<Picture>, Answer> {
+    let part = |name: &str| request.param(name).ok_or_else(|| api::bad("stream and name are needed"));
+    let (stream, name) = (part("stream")?, part("name")?);
+    let open = ALL.lock().iter().find(|it| it.name == stream && it.device == device.id && !it.over.load(Ordering::Acquire)).cloned();
+    let it = open.and_then(|open| { let all = open.drawn.lock(); all.iter().find(|it| it.name == name).cloned() });
+    it.and_then(|it| it.get()).ok_or_else(|| api::error(404, "no_picture", "there is no such picture"))
+}
+
+/// `POST /api/screen`: `stream`, and any of `got`, and `cols` with `rows`. It may be asked again without harm.
+pub fn say(asked: &Value, device: &Device) -> Result<Answer, Answer> {
+    let name = api::text(asked, "stream").ok_or_else(|| api::bad("stream is needed"))?;
+    let number = |key: &str| match asked.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(it) => it.as_u64().map(|it| Some(it)).ok_or_else(|| api::bad("not a number")),
+    };
+    let (got, cols, rows) = (number("got")?, number("cols")?, number("rows")?);
+    let wanted = match (cols, rows) {
+        (None, None) => None,
+        (Some(cols), Some(rows)) => Some(size(cols, rows).ok_or_else(|| api::bad("no terminal has that size"))?),
+        _ => return Err(api::bad("cols and rows go together")),
+    };
+    // Another phone's is as one that isn't there.
+    let open = ALL.lock().iter().find(|it| it.name == name && it.device == device.id && !it.over.load(Ordering::Acquire)).cloned();
+    let open = open.ok_or_else(|| api::error(404, "no_such_stream", "there is no such stream"))?;
+    open.heard.store(open.began.elapsed().as_millis() as u64, Ordering::Release);
+    if let Some(got) = got { open.got.fetch_max(got, Ordering::AcqRel); }
+    if let Some(wanted) = wanted.filter(|_| open.lends) {
+        if !open.tell(from_client::RESIZE, &pair(wanted)) { return Err(api::no_daemon()); }
+    }
+    Ok(api::good(Value::object([])))
+}
+
+/// `POST /api/wheel`: `rows` of a wheel over a cell, for the program if it takes that. `as` says how it went: "mouse", "keys", or
+/// "held" at a question, where an arrow would choose another answer. `null`: it is the terminal's own to scroll.
+pub fn wheel(asked: &Value) -> Result<Answer, Answer> {
+    let id = api::asked_session(asked)?;
+    let rows = asked.get("rows").and_then(|it| it.as_u64()).filter(|n| (1..=32).contains(n)).ok_or_else(|| api::bad("rows is from 1 to 32"))?;
+    let up = api::flag(asked, "up")?;
+    let place = |key: &str| asked.get(key).and_then(|it| it.as_u64()).unwrap_or(0).min(1000);
+    let mut client = api::connect()?;
+    if api::has_ended(&api::about(&mut client, id)?) { return Err(api::refusal("session_ended")); }
+    let params = Value::object([("session", id.into()), ("rows", rows.into()), ("up", up.into()), ("col", place("col").into()), ("row", place("row").into())]);
+    match client.call("wheel", params) {
+        Ok(Ok(it)) => Ok(api::good(Value::object([("as", (&it["as"]).into())]))),
+        // A daemon from before it.
+        Ok(Err(refused)) if refused.code == "unknown_method" => Ok(api::good(Value::object([("as", Value::Null)]))),
+        Ok(Err(refused)) => Err(api::refusal(&refused.code)),
+        Err(_) => Err(api::unknown()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frames(all: &[(u8, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (kind, payload) in all { wire::frame(*kind, payload, &mut out); }
+        out
+    }
+    const PICTURE_OF_4: (u8, &[u8]) = (to_client::PICTURE, &[80, 0, 24, 0, 4, 0, 0, 0]);
+
+    #[test]
+    fn a_phone_that_cant_keep_up_goes_on_from_a_new_picture() {
+        let (mut flow, mut out, mut over) = (Flow::default(), Vec::new(), false);
+        let first = frames(&[PICTURE_OF_4, (to_client::REPAINT, b"ab")]);
+        assert_eq!(flow.take(&[&first[..], &[1, 9]].concat(), &mut out, &mut over), first.len());
+        assert!(out.is_empty());
+        // However far ahead, a picture is sent, and as one.
+        flow.sent = MOST_AHEAD + 10;
+        assert!(!flow.wants_picture(0));
+        flow.take(&frames(&[(to_client::OUTPUT, b"cd")]), &mut out, &mut over);
+        assert_eq!(out, frames(&[PICTURE_OF_4, (to_client::REPAINT, b"abcd")]));
+        assert!(!flow.wants_picture(0));
+        out.clear();
+        let size: (u8, &[u8]) = (to_client::SIZE, &[80, 0, 24, 0, 0]);
+        flow.take(&frames(&[(to_client::OUTPUT, b"lost"), size]), &mut out, &mut over);
+        assert_eq!(out, frames(&[size]));
+        // Once, when it has nearly all of it.
+        assert!(!flow.wants_picture(flow.sent - FEW_AHEAD - 1));
+        assert!(flow.wants_picture(flow.sent - 5));
+        assert!(!flow.wants_picture(flow.sent));
+        out.clear();
+        let new = frames(&[PICTURE_OF_4, (to_client::REPAINT, b"efgh"), (to_client::OUTPUT, b"on")]);
+        flow.take(&[frames(&[(to_client::OUTPUT, b"lost")]), new.clone()].concat(), &mut out, &mut over);
+        assert_eq!(out, new);
+        assert!(!over);
+    }
+
+    #[test]
+    fn a_large_picture_comes_with_the_terminal_said_anew() {
+        let (mut flow, mut out, mut over) = (Flow::default(), Vec::new(), false);
+        let mut take = |flow: &mut Flow, payload: &[u8]| { out.clear(); flow.take(&frames(&[(to_client::OUTPUT, payload)]), &mut out, &mut over); out.len() };
+        assert!(take(&mut flow, b"a\x1b_Ga=T,f=24,s=1,v=1;AAAA\x1b\\") > 0 && !flow.wants_picture(0));
+        let many = [b"\x1b_Ga=T,f=100,m=1;", &[b'A'; 40_000][..], b"\x1b\\"].concat();
+        assert!(take(&mut flow, &many) > 0);
+        // Not in the middle of it, and no more of it goes out.
+        assert!(!flow.wants_picture(0));
+        assert_eq!(take(&mut flow, &many.iter().map(|byte| *byte).collect::<Vec<u8>>()), 0);
+        assert_eq!(take(&mut flow, b"\x1b_Gm=0;AAAA\x1b\\on"), 0);
+        assert!(flow.wants_picture(0) && !flow.wants_picture(0));
+        assert!(flow.new.is_none());
+        let mut told = Vec::new();
+        flow.take(&frames(&[PICTURE_OF_4, (to_client::REPAINT, b"abcd"), (to_client::OUTPUT, b"on")]), &mut told, &mut false);
+        assert_eq!(told, frames(&[PICTURE_OF_4, (to_client::REPAINT, b"abcd"), (to_client::OUTPUT, b"on")]));
+        assert!(flow.new.is_some_and(|it| it.is_empty()));
+    }
+
+    #[test]
+    fn the_end_says_nothing_of_the_session() {
+        let (mut out, mut over) = (Vec::new(), false);
+        Flow::default().take(&frames(&[(to_client::ENDED, b"{\"cwd\":\"/secret\"}")]), &mut out, &mut over);
+        assert!(over);
+        assert_eq!(out, frames(&[(to_client::ENDED, b"")]));
+    }
+
+    #[test]
+    fn sizes_that_no_terminal_has_are_refused() {
+        assert_eq!(size(0, 0), Some((0, 0)));
+        assert_eq!(size(46, 33), Some((46, 33)));
+        for (cols, rows) in [(0, 30), (46, 0), (19, 30), (46, 3), (401, 30), (46, 201), (65582, 33)] { assert_eq!(size(cols, rows), None, "{cols} {rows}"); }
+    }
+
+    #[test]
+    fn a_stream_is_only_of_the_phone_that_opened_it() {
+        let device = |id: &str| Device { id: id.to_owned(), name: String::new(), login: String::new(), seen: 0 };
+        let make = |name: &str, device: &str| {
+            let (here, there) = UnixStream::pair().unwrap();
+            let open = Open { name: name.to_owned(), device: device.to_owned(), daemon: Mutex::new(here), got: AtomicU64::new(0), heard: AtomicU64::new(0),
+                began: Instant::now(), over: AtomicBool::new(false), lends: true, drawn: Mutex::new(Vec::new()) };
+            (Entry::new(open), there)
+        };
+        let ask = |body: &str, who: &str| say(&json::parse(body).unwrap(), &device(who)).map_or_else(|it| it.status, |it| it.status);
+        let (first, mut there) = make("s1", "d1");
+        assert_eq!(ask(r#"{"stream":"s1","got":7,"cols":46,"rows":33}"#, "d1"), 200);
+        assert_eq!(first.0.got.load(Ordering::Acquire), 7);
+        let mut got = [0u8; 9];
+        there.read_exact(&mut got).unwrap();
+        assert_eq!(got, [from_client::RESIZE, 4, 0, 0, 0, 46, 0, 33, 0]);
+        assert_eq!(ask(r#"{"stream":"s1","got":7}"#, "d2"), 404);
+        for wrong in [r#"{"stream":"s1","cols":46}"#, r#"{"stream":"s1","cols":1,"rows":1}"#, r#"{"stream":"s1","got":"7"}"#, "{}"] { assert_eq!(ask(wrong, "d1"), 400, "{wrong}"); }
+        // Another two of the same phone, and the first is over.
+        let (second, _a) = make("s2", "d1");
+        let (_third, _b) = make("s3", "d1");
+        let is_over = |it: &Entry| it.0.over.load(Ordering::Acquire);
+        assert!(is_over(&first) && !is_over(&second));
+        drop(second);
+        assert_eq!(ask(r#"{"stream":"s2"}"#, "d1"), 404);
+    }
+}

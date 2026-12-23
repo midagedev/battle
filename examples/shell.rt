@@ -1,0 +1,175 @@
+//! The login shell's environment as an app from the Finder would get it, shells that misbehave, settings that several
+//! programs change at once, and notifications without the system. No value of the environment is printed.
+#![dialect(Rust)]
+
+use battle::drive::{self, Driver};
+use battle::env::{self, Failure, From, Limits};
+use battle::list::Session;
+use battle::notify;
+use battle::options::{NOTIFY_BELL, RECENT_FOLDERS};
+use std::os::darwin::process::{Child, Command, Stdio};
+use std::os::unix::fs::PermissionsExt;
+use std::process::ExitCode;
+use std::lang::rust::native::sync::Mutex;
+use std::time::{Duration, Instant};
+
+fn main() -> ExitCode {
+    let words: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    match words.first().map(|word| word.as_str()) {
+        Some("finder") => finder(),
+        Some("write") => {
+            for n in 0..25 { RECENT_FOLDERS.put_first(&format!("/{}/{n}", words[1]), 1000); }
+            ExitCode::SUCCESS
+        }
+        Some("bundled") => {
+            Driver::open();
+            notify::start(opened);
+            ExitCode::SUCCESS
+        }
+        _ => drive::main(body),
+    }
+}
+
+fn check(what: &str, good: bool) -> bool {
+    println!("{} {what}", if good { "ok    " } else { "FAILED" });
+    good
+}
+
+/// Runs without a terminal and with almost no environment.
+fn finder() -> ExitCode {
+    let started = Instant::now();
+    env::prepare();
+    let all = env::for_sessions();
+    let waited = started.elapsed();
+    let again = Instant::now();
+    env::for_sessions();
+    let report = env::report();
+    println!("       {:?} by {} in {} ms (the second time {} us), {} variables",
+        report.from, report.shell, waited.as_millis(), again.elapsed().as_micros(), all.len());
+    let mut good = check("the login shell answers", report.from == From::LoginShell && report.why.is_none());
+    let claude = env::find("claude");
+    good &= check("claude is found", claude.is_some());
+    good &= check("what isn't there is said with where it was looked for", env::missing("no-such").contains("/usr/bin"));
+    good &= check("nothing of an agent or of the shell itself", !all.iter().any(|pair| {
+        let name = pair.split('=').next().unwrap_or("");
+        ["ORCA_", "TARAE_", "BATTLE_", "CLAUDE_CODE_SESSION", "CLAUDE_CODE_MESSAGING"].iter().any(|start| name.starts_with(start))
+            || matches!(name, "CLAUDECODE" | "CLAUDE_PID" | "CLAUDE_EFFORT" | "GIT_EDITOR" | "DISABLE_AUTO_UPDATE" | "SHLVL" | "_")
+    }));
+    good &= check("the terminal is battle", all.iter().any(|pair| pair == "TERM_PROGRAM=battle"));
+    // Only with a home of its own does a test have the command, or it would change the person's.
+    let command = env::find("battle").filter(|_| std::env::var_os("BATTLE_HOME").is_some());
+    good &= check("a session finds this program as `battle`", match command {
+        Some(path) => std::fs::canonicalize(&path).unwrap() == std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap(),
+        None => std::env::var_os("BATTLE_HOME").is_none(),
+    });
+    good &= check("asking again answers too", env::refresh().why.is_none());
+    if good { ExitCode::SUCCESS } else { ExitCode::from(1) }
+}
+
+fn itself(words: &[&str]) -> Command {
+    let mut it = Command::new(std::env::current_exe().unwrap().to_str().unwrap());
+    it.args(words).stdin(Stdio::null());
+    it
+}
+
+fn like_the_finder() -> bool {
+    let mut it = itself(&["finder"]);
+    it.env_clear().env("PATH", "/usr/bin:/bin");
+    for name in ["HOME", "USER"] { it.env(name, &std::env::var(name).unwrap()); }
+    let out = it.output().unwrap();
+    print!("{}", String::from_utf8_lossy(&out.stdout));
+    let bare = check("as from the Finder", out.status.success());
+    // This program was most likely started by an agent, whose environment comes along here.
+    let out = itself(&["finder"]).output().unwrap();
+    print!("{}", String::from_utf8_lossy(&out.stdout));
+    bare & check("as from an agent's terminal", out.status.success())
+}
+
+/// How many processes have `mark` in their command.
+fn running(mark: &str) -> usize {
+    let out = Command::new("/bin/ps").args(&["-axo", "command"]).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).lines().filter(|line| line.contains(mark)).count()
+}
+
+fn shells(folder: &str) -> bool {
+    let mark = format!("3{:07}", std::process::id());
+    let base = [("PATH".to_owned(), "/usr/bin:/bin".to_owned()), ("HOME".to_owned(), folder.to_owned()), ("LINES_IN".to_owned(), "a\nb=c".to_owned())];
+    let limits = Limits { time: Duration::from_secs(1), bytes: 2 << 20 };
+    let sleepers = format!("sleep {mark} &\n(trap '' HUP TERM INT; sleep {mark}; sleep {mark}) &\n");
+    let try_one = |name: &str, script: &str, seconds: f64| {
+        let path = format!("{folder}/{name}");
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let started = Instant::now();
+        let answer = env::ask(&path, &base, limits);
+        let took = started.elapsed();
+        println!("       {name}: {} ms, {} left", took.as_millis(), running(&mark));
+        (answer, took.as_secs_f64() < seconds && running(&mark) == 0)
+    };
+    let mut good = true;
+    let (answer, clean) = try_one("sleeps", &format!("{sleepers}sleep {mark}"), 1.5);
+    good &= check("one that never ends", clean && answer.err() == Some(Failure::TimedOut));
+    let (answer, clean) = try_one("floods", &format!("{sleepers}exec yes {mark}"), 1.5);
+    good &= check("one that prints without end", clean && answer.err() == Some(Failure::TooMuch));
+    let (answer, clean) = try_one("talks", &format!("{sleepers}echo hello; printf 'A=1\\0B=2\\0'; echo \"$4\"; eval \"$4\"; echo bye; printf 'C=3\\0'"), 1.0);
+    let names: Vec<String> = answer.unwrap_or_default().into_iter().map(|(name, value)| if name == "LINES_IN" { value } else { name }).collect();
+    let has = |name: &str| names.iter().any(|n| n == name);
+    good &= check("one that talks before and after", clean && has("PATH") && has("a\nb=c") && !has("A") && !has("B") && !has("C"));
+    let (answer, clean) = try_one("fails", "echo no; exit 3", 0.9);
+    good &= check("one that ends without an answer", clean && answer.err() == Some(Failure::NoAnswer));
+    good &= check("one that isn't there", env::ask("/no/such", &base, limits).err() == Some(Failure::Start(2)));
+    for shell in ["/bin/zsh", "/bin/bash", "/opt/homebrew/bin/fish"] {
+        if std::fs::metadata(shell).is_err() { println!("       {shell} is not on this Mac"); continue; }
+        good &= check(shell, env::ask(shell, &base, env::LIMITS).is_ok_and(|all| all.iter().any(|(_, value)| value == "a\nb=c")));
+    }
+    good
+}
+
+fn several_write() -> bool {
+    let names = ["1", "2", "3", "4"];
+    let mut all: Vec<Child> = names.iter().map(|n| itself(&["write", n]).spawn().unwrap()).collect();
+    for one in &mut all { one.wait().unwrap(); }
+    let recent = RECENT_FOLDERS.list();
+    let kept = names.iter().flat_map(|w| (0..25).map(move |n| format!("/{w}/{n}"))).filter(|name| recent.contains(name)).count();
+    check("four programs that write at once lose nothing", kept == 100 && recent.len() == 100)
+}
+
+static TOLD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+fn told(one: &notify::Notice) { TOLD.lock().push(format!("{} {:?}", one.session, one.kind)); }
+fn opened(_: &str) {}
+
+fn notices() -> bool {
+    // An app in the background, which has no place in the Dock and shows nothing.
+    let driver = Driver::open();
+    notify::start(opened);
+    notify::deliver_with(told);
+    let one = |id: &str, state: &str| Session { id: id.to_owned(), state: state.to_owned(), ..Session::default() };
+    notify::update(&[one("1", "working"), one("2", "working"), one("3", "blocked")], Some("1"));
+    notify::update(&[one("1", "blocked"), one("2", "done"), one("3", "blocked")], Some("1"));
+    let first = TOLD.lock().join(",");
+    driver.until(4.0, || TOLD.lock().len() > 1);
+    NOTIFY_BELL.set(false);
+    notify::bell("3");
+    driver.wait(1.3);
+    let all = TOLD.lock().join(",");
+    check("a question at once, an end after a moment, a bell not if it is off", first == "1 Question" && all == "1 Question,2 Done")
+}
+
+/// In a bundle there is a notification center to connect to. Nothing is told, so the person isn't asked either.
+fn in_a_bundle(folder: &str) -> bool {
+    let inside = format!("{folder}/Try.app/Contents");
+    std::fs::create_dir_all(&format!("{inside}/MacOS")).unwrap();
+    std::fs::write(&format!("{inside}/Info.plist"), "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>\
+        <key>CFBundleIdentifier</key><string>battle.try</string><key>CFBundleExecutable</key><string>try</string>\
+        <key>CFBundlePackageType</key><string>APPL</string><key>LSUIElement</key><true/></dict></plist>").unwrap();
+    std::fs::copy(std::env::current_exe().unwrap(), &format!("{inside}/MacOS/try")).unwrap();
+    let status = Command::new(&format!("{inside}/MacOS/try")).arg("bundled").stdin(Stdio::null()).status().unwrap();
+    check("the notification center of a bundle", status.success())
+}
+
+fn body(_: &[String]) -> bool {
+    let folder = std::env::var("TARAE_HOME").unwrap();
+    std::fs::create_dir_all(&folder).unwrap();
+    // All of them, whatever the first ones say.
+    like_the_finder() & shells(&folder) & several_write() & notices() & in_a_bundle(&folder)
+}

@@ -1,0 +1,271 @@
+//! How much folders take, and taking it back, only in repositories that are made here: `tools/drive.sh room`.
+//! `tools/drive.sh room look FOLDER` only measures the repository that FOLDER is in, and says what that cost.
+#![dialect(Rust)]
+use battle::room::{self, Folder};
+use battle::{daemon, drive, env, tidy, words, worktree};
+use std::os::darwin::process::{Command, Stdio};
+use std::path::Path;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+fn main() -> ExitCode { drive::main(body) }
+
+static TOLD: AtomicU64 = AtomicU64::new(0);
+fn told() { TOLD.fetch_add(1, Ordering::SeqCst); }
+
+unsafe extern "C" { fn getrusage(who: i32, out: *mut i64) -> i32; }
+/// Seconds of CPU of this process and of the ones it has waited for.
+fn cpu() -> (f64, f64) {
+    let one = |who: i32| {
+        let mut out = [0i64; 18];
+        // SAFETY: `struct rusage` has 144 bytes, and begins with two times in seconds and microseconds, the latter in four bytes.
+        unsafe { getrusage(who, out.as_mut_ptr()); }
+        (out[0] + out[2]) as f64 + ((out[1] & 0xffff_ffff) + (out[3] & 0xffff_ffff)) as f64 / 1e6
+    };
+    (one(0), one(-1))
+}
+
+fn body(words: &[String]) -> bool {
+    if let [first, folder] = words && first == "look" { return measure(folder); }
+    let home = std::env::var("TARAE_HOME").unwrap();
+    sh("/tmp", &format!("mkdir -p {home}/work"));
+    let mut it = Try { good: true, count: 0, root: format!("{}/work", std::fs::canonicalize(&home).unwrap().to_str().unwrap()) };
+    measures(&mut it);
+    ends(&mut it);
+    clears(&mut it);
+    exchanges(&mut it);
+    removes(&mut it);
+    it.good
+}
+
+fn measure(folder: &str) -> bool {
+    let (began, before) = (Instant::now(), cpu());
+    room::open(vec![("1".to_owned(), folder.to_owned())], told);
+    let good = settle(50.0);
+    let (own, git) = cpu();
+    for it in room::look().folders {
+        let (all, again) = it.size.unwrap_or_default();
+        println!("{:8.1} MB {:8.1} MB  {}{}{}{}  {}", all as f64 / 1e6, again as f64 / 1e6, if it.is_main { "main " } else { "" }, if it.is_ours { "ours " } else { "" },
+            if it.is_busy { "busy " } else { "" }, if it.can_go { "can go " } else { "" }, it.path.rsplit('/').next().unwrap_or(""));
+    }
+    println!("{:.1}s, CPU {:.2}s and {:.2}s in git", began.elapsed().as_secs_f64(), own - before.0, git - before.1);
+    let before = cpu();
+    room::open(vec![("1".to_owned(), folder.to_owned())], told);
+    settle(50.0);
+    println!("again: CPU {:.2}s and {:.2}s in git", cpu().0 - before.0, cpu().1 - before.1);
+    good
+}
+
+fn sh(folder: &str, script: &str) -> String {
+    let out = Command::new("/bin/sh").args(&["-ec", script]).current_dir(folder).stderr(Stdio::inherit()).output();
+    match out {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+        _ => { println!("WRONG  the script itself: {script}"); std::process::exit(1) }
+    }
+}
+
+/// Waits until nothing is measured any more.
+fn settle(seconds: f64) -> bool {
+    let began = Instant::now();
+    while began.elapsed().as_secs_f64() < seconds {
+        if !room::look().is_measuring { return true; }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
+fn is_there(path: &str) -> bool { std::fs::symlink_metadata(path).is_ok() }
+fn at(path: &str) -> Option<Folder> { room::look().folders.into_iter().find(|it| it.path == path) }
+/// In units of a megabyte, as each file and the git folder take a little more.
+fn size(path: &str) -> (u64, u64) { at(path).and_then(|it| it.size).map_or((999, 999), |(all, again)| (all >> 20, again >> 20)) }
+
+#[derive(Drop)]
+struct Try { good: bool, count: usize, root: String }
+
+impl Try {
+    fn check(&mut self, what: &str, is: bool) {
+        println!("{} {what}", if is { "ok    " } else { "WRONG " });
+        self.good &= is;
+    }
+
+    fn repository(&mut self) -> String {
+        self.count += 1;
+        let at = format!("{}/{}", self.root, self.count);
+        sh("/tmp", &format!("mkdir {at}; git init -q --bare -b main {at}/remote.git; git init -q -b main {at}/app"));
+        let app = format!("{at}/app");
+        sh(&app, "git config user.name t; git config user.email t@example.invalid; git config commit.gpgsign false
+            echo 1 > a; printf 'target/\\nnode_modules\\ndist\\n.env\\n/.trees/\\n' > .gitignore; git add .; git commit -qm first
+            git remote add origin ../remote.git; git push -q origin main; git remote set-head origin main");
+        app
+    }
+
+    fn look(&mut self, folder: &str) {
+        room::close();
+        room::open(vec![("s1".to_owned(), folder.to_owned())], told);
+        self.check("(it comes to an end)", settle(20.0));
+    }
+
+    /// `clear` has to refuse with a word of this, and `file` to stay.
+    fn refuses(&mut self, what: &str, done: Result<u64, String>, word: &str, file: &str) {
+        let is = done.as_ref().is_err_and(|why| why.contains(word)) && is_there(file);
+        self.check(&format!("{what}: {done:?}"), is);
+    }
+}
+
+const MB: &str = "mb() { mkdir -p \"$(dirname \"$1\")\"; head -c $(($2 * 1048576)) /dev/urandom > \"$1\"; }; ";
+
+fn measures(t: &mut Try) {
+    let app = t.repository();
+    let ours = worktree::make(&app, "일/x").unwrap();
+    // First, as the clock is put forward later.
+    t.refuses("one that was made a moment ago stays", room::remove(&ours), "moment", &ours);
+    let theirs = format!("{app}/.trees/y");
+    sh(&app, &format!("git worktree add -q -b y {theirs}"));
+    sh(&app, &format!("{MB} mb target/a 3; mb web/node_modules/b 2; mb build/mine 4; mb kept 1; ln target/a target/a2; ln kept target/kept
+        mb ../far/big 9; ln -s ../far dist; ln -s ../../far target/far; mb .venv/lib/x 1; echo '*' > .venv/.gitignore
+        mb mixed/target/keep 1; git add -f mixed/target/keep; mb mixed/target/o 1"));
+    sh(&theirs, &format!("{MB} mb target/c 5"));
+    t.look(&format!("{app}/web"));
+    let paths: Vec<String> = room::look().folders.iter().map(|it| it.path.clone()).collect();
+    t.check("all folders, whoever made them", paths.len() == 3 && paths.first() == Some(&app) && paths.contains(&ours) && paths.contains(&theirs));
+    let is = |path: &str, main: bool, own: bool| at(path).is_some_and(|it| it.is_main == main && it.is_ours == own);
+    t.check("whose each is", is(&app, true, false) && is(&ours, false, true) && is(&theirs, false, false));
+    t.check("the session is in the innermost", at(&app).is_some_and(|it| it.sessions == vec!["s1".to_owned()]) && at(&theirs).is_some_and(|it| it.sessions.is_empty()));
+    // 3 + 2 + 4 + 1 + 1 + 1 + 1, one more that git has of a file, and the build's: 3 + 2 + 1.
+    t.check(&format!("links, `build` that git would take, and a tracked file count right: {:?}", size(&app)), size(&app) == (14, 6));
+    t.check(&format!("a worktree inside counts for itself: {:?}", size(&theirs)), size(&theirs) == (5, 5));
+    let measured = at(&app).map(|it| it.measured);
+    sh(&app, &format!("{MB} mb target/later 2"));
+    t.look(&app);
+    t.check("what was measured a moment ago isn't measured again", at(&app).map(|it| it.measured) == measured && size(&app) == (14, 6));
+    let paths: Vec<String> = room::look().folders.iter().map(|it| it.path.clone()).collect();
+    t.check("the largest first when it is opened again", paths == vec![app.clone(), theirs.clone(), ours.clone()]);
+    tidy::ahead(11 * 60_000);
+    t.look(&app);
+    t.check("but after ten minutes", size(&app) == (16, 8));
+    t.check("a clean one of battle can go, and says nothing", at(&ours).is_some_and(|it| it.can_go && it.keeps.is_empty()));
+    words::set_korean(true);
+    t.look(&app);
+    let why = at(&theirs).map(|it| it.keeps.join("|")).unwrap_or_default();
+    words::set_korean(false);
+    t.look(&app);
+    let english = at(&theirs).map(|it| it.keeps.join("|")).unwrap_or_default();
+    t.check(&format!("why it stays, in two languages: {why} / {english}"), why.contains("아닙니다") && english.contains("didn't"));
+
+    sh(&app, "chmod 0 target");
+    tidy::ahead(11 * 60_000);
+    t.look(&app);
+    t.check(&format!("a folder that can't be read is left out: {:?}", size(&app)), size(&app) == (11, 3));
+    let done = room::clear(&app);
+    t.refuses("and isn't said to be cleared", done, "Not all", &format!("{app}/target"));
+    sh(&app, "chmod 755 target");
+}
+
+/// Closing, and files that go away meanwhile.
+fn ends(t: &mut Try) {
+    let app = t.repository();
+    sh(&app, "mkdir target; cd target; for a in 1 2 3 4 5 6 7 8 9; do for b in 1 2 3 4 5 6 7 8 9; do mkdir -p $a/$b; (cd $a/$b; touch $(seq 1 200)); done; done");
+    room::open(vec![("1".to_owned(), app.clone())], told);
+    std::thread::sleep(Duration::from_millis(60));
+    let began = Instant::now();
+    room::close();
+    t.check("closing takes no time", began.elapsed().as_millis() < 20 && !room::look().is_measuring);
+    std::thread::sleep(Duration::from_millis(400));
+    let told = TOLD.load(Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(400));
+    t.check("and nothing is told after it", TOLD.load(Ordering::SeqCst) == told);
+    room::open(vec![("1".to_owned(), app.clone())], self::told);
+    sh(&app, "rm -rf target/[1-7]");
+    t.check("files that go away meanwhile are no hindrance", settle(20.0) && at(&app).is_some_and(|it| it.size.is_some()));
+}
+
+fn clears(t: &mut Try) {
+    let app = t.repository();
+    let theirs = format!("{app}-theirs");
+    sh(&app, &format!("git worktree add -q -b y {theirs}"));
+    sh(&theirs, &format!("{MB} mb ../far/big 1; mb target/a/b/c 40; ln -s ../../far target/far; ln -s ../../../far/big target/a/big; ln -s ../far dist
+        mb build/mine 1; mb mixed/target/keep 1; git add -f mixed/target/keep; mb mixed/target/o 1; mb web/node_modules/p/i 5; echo K > .env; echo new > new; mkdir -p src"));
+    let build = format!("{theirs}/target/a/b/c");
+    // Not a child of this, as those are its own.
+    let pid = sh(&format!("{theirs}/src"), "/bin/sleep 300 > /dev/null 2>&1 & echo $!");
+    t.refuses("a command that runs in it", room::clear(&theirs), "sleep", &build);
+    words::set_korean(true);
+    t.refuses("and in Korean", room::clear(&theirs), "명령이 돌고", &build);
+    words::set_korean(false);
+    t.look(&theirs);
+    t.check("it is said to be busy, and the other isn't", at(&theirs).is_some_and(|it| it.is_busy) && at(&app).is_some_and(|it| !it.is_busy));
+    sh("/tmp", &format!("kill {pid}; while kill -0 {pid} 2> /dev/null; do sleep 0.02; done; cp /bin/sleep {theirs}/target/prog; codesign -f -s - {theirs}/target/prog 2> /dev/null"));
+    let pid = sh("/", &format!("{theirs}/target/prog 300 > /dev/null 2>&1 & echo $!"));
+    t.refuses("a program that was built there, from elsewhere", room::clear(&theirs), "prog", &build);
+    sh("/tmp", &format!("kill {pid}; while kill -0 {pid} 2> /dev/null; do sleep 0.02; done"));
+
+    sh(&theirs, "ln -s . itself; ln -s ../app-theirs ../link");
+    for (what, path) in [("a folder below", format!("{theirs}/src")), ("a way with ..", format!("{theirs}/src/..")), ("a link to it", format!("{theirs}/../link")),
+        ("a link to it, plainly", theirs.replace("app-theirs", "link")), ("no path", String::new()), ("the root", "/".to_owned()), ("what isn't there", format!("{theirs}/none"))] {
+        t.refuses(what, room::clear(&path), "folder of work", &build);
+    }
+    sh(&theirs, "rm itself ../link");
+    let done = room::clear(&theirs);
+    t.check(&format!("it clears 45 MB; the disk, that others write to as well, says {done:?}"), done.is_ok());
+    t.check("the build is gone", !is_there(&format!("{theirs}/target")) && !is_there(&format!("{theirs}/web/node_modules")));
+    let all = ["build/mine", "mixed/target/keep", "mixed/target/o", ".env", "new", "a", "dist", "../far/big", "web", "src"];
+    t.check("and nothing else, neither what links lead to", all.iter().all(|it| is_there(&format!("{theirs}/{it}"))));
+    t.check("it was measured again", settle(20.0) && size(&theirs).1 == 0);
+    let done = room::clear(&theirs);
+    t.check(&format!("nothing to clear is no mistake: {done:?}"), done.is_ok());
+
+    // An agent or a shell that waits is no command.
+    sh(&theirs, "mkdir -p target; echo 1 > target/x");
+    let id = daemon::run(&["/bin/sh".to_owned()], &theirs, Some("셸"), &env::for_sessions()).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let done = room::clear(&theirs);
+    t.check(&format!("a shell that waits is no hindrance: {done:?}"), done.is_ok() && !is_there(&format!("{theirs}/target")));
+    let _ = daemon::end(&id);
+
+    sh(&app, "mkdir -p target/shut target/open; echo 1 > target/shut/x; echo 1 > target/open/x; chmod 555 target/shut");
+    let done = room::clear(&app);
+    t.refuses("what can't be deleted is told", done, "Not all", &format!("{app}/target/shut/x"));
+    sh(&app, "chmod 755 target/shut");
+}
+
+/// Somebody exchanges `target` for a link, and back, all the while.
+fn exchanges(t: &mut Try) {
+    let app = t.repository();
+    sh(&app, "mkdir ../precious; for n in $(seq 1 300); do echo 1 > ../precious/$n; done");
+    let stop = format!("{app}/../stop");
+    let mut other = Command::new("/bin/sh").args(&["-c", &format!("while [ ! -e {stop} ]; do mv target aside 2>/dev/null; ln -s ../precious target 2>/dev/null; rm -f target 2>/dev/null; mv aside target 2>/dev/null; done; true")])
+        .current_dir(&app).stderr(Stdio::null()).spawn().unwrap();
+    let mut cleared = 0;
+    for _ in 0..12 {
+        sh(&app, "mkdir -p target/a 2>/dev/null || true; for n in 1 2 3 4 5; do echo 1 > target/a/$n; done 2>/dev/null || true");
+        cleared += usize::from(room::clear(&app).is_ok());
+    }
+    sh(&app, "echo > ../stop");
+    let _ = other.wait();
+    t.check(&format!("while it is exchanged nothing behind the link goes ({cleared} of 12 cleared)"), (1..=300).all(|n| is_there(&format!("{app}/../precious/{n}"))));
+}
+
+fn removes(t: &mut Try) {
+    let app = t.repository();
+    let theirs = format!("{app}-theirs");
+    sh(&app, &format!("git worktree add -q -b y {theirs}"));
+    t.refuses("the repository's own folder stays", room::remove(&app), "didn't make", &app);
+    t.refuses("one that somebody else made stays", room::remove(&theirs), "didn't make", &theirs);
+    let (dirty, held, clean) = (worktree::make(&app, "dirty").unwrap(), worktree::make(&app, "held").unwrap(), worktree::make(&app, "clean").unwrap());
+    tidy::ahead(11 * 60_000);
+    sh(&dirty, "echo K > .env");
+    let id = daemon::run(&["/bin/sh".to_owned()], &held, Some("셸"), &env::for_sessions()).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    sh(&clean, &format!("{MB} mb target/a 30"));
+    t.refuses("one with something to lose stays", room::remove(&dirty), ".env", &format!("{dirty}/.env"));
+    t.refuses("one with a session stays", room::remove(&held), "session", &held);
+    t.look(&app);
+    t.check("which can go", at(&clean).is_some_and(|it| it.can_go) && [&dirty, &held, &theirs, &app].iter().all(|it| at(it).is_some_and(|it| !it.can_go && !it.keeps.is_empty())));
+    println!("       {:?}", at(&dirty).map(|it| it.keeps));
+    let done = room::remove(&clean);
+    t.check(&format!("a clean one goes: {done:?}"), done.is_ok() && !Path::new(clean.as_str()).exists() && at(&clean).is_none());
+    t.check("its branch stays", !sh(&app, "git for-each-ref refs/heads/clean").is_empty());
+    let _ = daemon::end(&id);
+    room::close();
+}

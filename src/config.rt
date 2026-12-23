@@ -1,0 +1,467 @@
+//! `battle config`: the settings for whoever types, a person or an agent in a session. All it knows is in `options.rt`.
+//!
+//! Texts are put together with `cat` and plain loops: `format!` and `collect` made this twice as large.
+#![dialect(Rust)]
+
+use crate::history::{self, Stop, Who};
+use crate::fonts;
+use crate::options::{self, By, Kind, Setting};
+use crate::settings;
+use std::process::ExitCode;
+use tarae::json::Value;
+
+const USAGE: &str = "\
+battle config                          what was changed
+battle config --all                    everything. With --json also ranges and what each is for
+battle config NAME                     its value, what it takes and what it is for. The start of a name, such as font, shows those
+battle config NAME VALUE [NAME VALUE]… several at once. If one is wrong, none is changed
+battle config --unset NAME…            back to the default
+battle config undo [NUMBER]            takes back what was changed last, or the one with that number in the log
+battle config log                      when, who and what
+
+Exit codes: 0 done · 1 the file can't be read or written · 3 not undone, as it was changed again since · 4 only the user may
+            5 not in this version yet · 64 not a command · 65 no such name, or a wrong value
+The running app follows at once.
+";
+
+const FAILED: u8 = 1;
+const SINCE: u8 = 3;
+const PERSON: u8 = 4;
+const LATER: u8 = 5;
+const MISUSED: u8 = 64;
+const WRONG: u8 = 65;
+
+#[derive(Debug, Drop)]
+struct Failure { code: u8, why: String }
+
+fn fail<T>(code: u8, why: String) -> Result<T, Failure> { Err(Failure { code, why }) }
+fn misused(why: &str) -> Failure { Failure { code: MISUSED, why: cat(&[why, "\n\n", USAGE]) } }
+pub fn cat(parts: &[&str]) -> String {
+    let mut out = String::new();
+    add(&mut out, parts);
+    out
+}
+pub fn add(out: &mut String, parts: &[&str]) { for it in parts { out.push_str(it); } }
+
+/// `battle config …`, without the first word.
+pub fn main(words: &[String]) -> ExitCode {
+    match run(words, &whoever()) {
+        Ok(said) => { print!("{said}"); ExitCode::SUCCESS }
+        Err(it) => { eprintln!("battle config: {}", it.why.trim_end()); ExitCode::from(it.code) }
+    }
+}
+
+/// By what each session has in its environment. It can be taken out, so this is against mistakes only: see [`By`].
+pub fn whoever() -> Who {
+    match std::env::var("TARAE_SESSION") {
+        Ok(id) if !id.is_empty() => Who::Session(id),
+        _ => Who::Cli,
+    }
+}
+
+/// Names with values, or with none for those that go back to the default.
+type Pairs<'a> = Vec<(&'a str, Option<&'a str>)>;
+
+fn run(words: &[String], who: &Who) -> Result<String, Failure> {
+    let (mut all, mut json, mut unset) = (false, false, false);
+    let mut rest: Vec<&str> = Vec::new();
+    for word in words {
+        match word.as_str() {
+            "--help" | "-h" | "help" if rest.is_empty() => return Ok(USAGE.to_owned()),
+            "--all" => all = true,
+            "--json" => json = true,
+            "--unset" => unset = true,
+            // One dash can be the sign of a value.
+            it if it.starts_with("--") => return Err(misused(&cat(&[it, ": no such option"]))),
+            it => rest.push(it),
+        }
+    }
+    let mut pairs: Pairs = Vec::new();
+    if unset {
+        if rest.is_empty() || all || json { return Err(misused("--unset takes only names")); }
+        for name in rest { pairs.push((name, None)); }
+        return change(&pairs, who);
+    }
+    match rest.as_slice() {
+        [] => return Ok(if json { as_json(options::ALL) } else { listed(options::ALL, all) }),
+        ["log"] => return Ok(log()),
+        ["undo"] => return undo(None, who),
+        ["undo", number] => match number.parse() {
+            Ok(number) => return undo(Some(number), who),
+            Err(_) => return Err(misused(&cat(&[number, ": not a number"]))),
+        },
+        [name] if !name.contains('=') => return show(name, json),
+        _ => {}
+    }
+    if all || json { return Err(misused("--all and --json are for showing, not for changing")); }
+    let mut n = 0;
+    while n < rest.len() {
+        let word = rest[n];
+        n += 1;
+        if let Some((name, value)) = word.split_once('=') { pairs.push((name, Some(value))); continue; }
+        if n == rest.len() {
+            return Err(misused(&cat(&[word, ": no value. Names and values come in pairs, and a value with a space needs quotes. Nothing was changed"])));
+        }
+        pairs.push((word, Some(rest[n])));
+        n += 1;
+    }
+    change(&pairs, who)
+}
+
+// ---- Changing.
+
+fn change(pairs: &Pairs, who: &Who) -> Result<String, Failure> {
+    let mut wanted: Vec<(&'static Setting, Option<String>)> = Vec::new();
+    // All that is wrong at once, so that it takes one more try and not one for each. The code is the first one's.
+    let mut wrong = Failure { code: 0, why: String::new() };
+    for (name, value) in pairs {
+        let (code, why) = match look(&mut wanted, name, *value, who) { Ok(()) => continue, Err(it) => (it.code, it.why.clone()) };
+        if wrong.code == 0 { wrong.code = code; }
+        add(&mut wrong.why, &[&why, "\n"]);
+    }
+    if wrong.code != 0 {
+        wrong.why.push_str("Nothing was changed");
+        return Err(wrong);
+    }
+    let done = match options::write(who, &wanted) {
+        Ok(done) => done,
+        Err(why) => return fail(FAILED, cat(&["not saved: ", &why])),
+    };
+    let mut out = String::new();
+    for (setting, value) in &wanted {
+        let name = setting.name.text();
+        match done.changes.iter().find(|it| it.name == name) {
+            Some(it) => step(&mut out, name, it.before.as_deref(), it.after.as_deref()),
+            None => add(&mut out, &[name, "  still ", &shown(name, value.as_deref()), "\n"]),
+        }
+        if name == options::FONT_NAME.name.text() && value.as_deref().is_some_and(|it| !fonts::is_monospaced(it.trim())) {
+            out.push_str("This font is not monospaced, so lines may not match up\n");
+        }
+    }
+    match &done.unrecorded {
+        Some(why) => add(&mut out, &["Changed, but it can't be undone: ", why, "\n"]),
+        None => if !done.changes.is_empty() { out.push_str("To undo: battle config undo\n"); },
+    }
+    Ok(out)
+}
+
+/// Puts one among what is wanted, if it may be there.
+fn look(wanted: &mut Vec<(&'static Setting, Option<String>)>, name: &str, value: Option<&str>, who: &Who) -> Result<(), Failure> {
+    let Some(setting) = options::named(name) else { return fail(WRONG, unknown(name)) };
+    may(setting, who, value)?;
+    if let Some(text) = value {
+        if text.trim().is_empty() { return fail(WRONG, cat(&[name, ": the value is empty. For the default: battle config --unset ", name])); }
+        if let Err(why) = options::check(setting, text) { return fail(WRONG, advice(setting, text, &why)); }
+    }
+    for (it, before) in wanted.iter_mut() {
+        if it.name != setting.name { continue; }
+        // A list is a name that is there more than once, as in the file.
+        if let (Kind::List, Some(all), Some(more)) = (setting.kind, before, value) { add(all, &["\n", more]); return Ok(()); }
+        return fail(MISUSED, cat(&[name, ": it is there twice"]));
+    }
+    wanted.push((setting, value.map(|it| it.to_owned())));
+    Ok(())
+}
+
+/// Whether this one can be changed here at all.
+fn may(setting: &Setting, who: &Who, value: Option<&str>) -> Result<(), Failure> {
+    let name = setting.name.text();
+    match (setting.by, who) {
+        // The only one so far.
+        (By::Screen, _) => return fail(PERSON, cat(&[name, ": only the app's window can change it, as turning it on takes more than a setting. The user finds it in the menu battle, under the phone"])),
+        // Until there is a screen for the settings.
+        (By::Person, Who::Session(_)) => return fail(PERSON, cat(&[name, ": only the user may change it, so not in a session. Don't change it another way, but ask the user \
+            to type this in a terminal outside battle: battle config ", if value.is_some() { "" } else { "--unset " }, name, if value.is_some() { " VALUE" } else { "" }])),
+        _ => {}
+    }
+    // What somebody wrote by hand can be taken out.
+    if setting.ready || value.is_none() { return Ok(()); }
+    fail(LATER, cat(&[name, ": not in this version of battle yet. The name is reserved, and changing it would do nothing"]))
+}
+
+fn unknown(name: &str) -> String {
+    let near = options::near(name);
+    if near.is_empty() { return cat(&[name, ": no such setting. All of them: battle config --all"]); }
+    let mut out = cat(&[name, ": no such setting. Similar:"]);
+    for it in near { add(&mut out, &[" ", it.name.text(), " (", it.title.0, ")"]); }
+    out
+}
+
+/// What is wrong with a value, and what to type next.
+fn advice(setting: &Setting, text: &str, why: &str) -> String {
+    let name = setting.name.text();
+    if !matches!(setting.kind, Kind::Font) { return cat(&[name, ": ", why, ". It is ", &shown(name, Some(&options::now(setting).value))]); }
+    let wanted = text.trim().to_lowercase();
+    let first = wanted.split(' ').next().unwrap_or_default();
+    let (mut near, mut fixed) = (String::new(), String::new());
+    for it in fonts::families() {
+        let own = it.to_lowercase();
+        if options::distance(&own, &wanted) <= wanted.chars().count() / 3 || first.len() > 2 && own.contains(first) { add(&mut near, &[" · ", &it]); }
+        else if near.is_empty() && fonts::is_monospaced(&it) { add(&mut fixed, &[" · ", &it]); }
+    }
+    cat(&[name, ": ", why, ". There is:", if near.is_empty() { &fixed } else { &near }])
+}
+
+fn undo(number: Option<u64>, who: &Who) -> Result<String, Failure> {
+    let why = match history::undo(who, number) {
+        Ok((bundle, unrecorded)) => {
+            let mut out = cat(&["Undone: ", &bundle.number.to_string(), " (", &bundle.who.words(), ", ", &ago(bundle.at), ")\n"]);
+            for it in &bundle.changes { step(&mut out, &it.name, it.after.as_deref(), it.before.as_deref()); }
+            if let Some(why) = unrecorded { add(&mut out, &["The undoing is not in the log: ", &why, "\n"]); }
+            return Ok(out);
+        }
+        Err(Stop::Person(setting)) => { may(setting, who, None)?; "" }
+        Err(Stop::Failed(why)) => return fail(FAILED, cat(&["not undone: ", &why])),
+        Err(Stop::Since(bundle, since, later)) => {
+            let mut out = cat(&["nothing was undone, as this was changed again after ", &bundle.number.to_string(), "\n"]);
+            for it in &since {
+                let by = match history::maker(&later, it) { Some(by) => cat(&[&by.who.words(), ", ", &ago(by.at)]), None => "in the file itself".to_owned() };
+                add(&mut out, &[&it.name, "  is now ", &shown(&it.name, it.after.as_deref()), " (", &by, "). Undone it would be ", &shown(&it.name, it.before.as_deref()), "\n"]);
+            }
+            out.push_str("If the user still wants it:");
+            let mut between = "";
+            for it in &bundle.changes {
+                if it.name.starts_with(settings::THEMES) { continue; }
+                add(&mut out, &[between, " battle config "]);
+                match &it.before {
+                    Some(value) => for line in value.lines() { add(&mut out, &[&it.name, " ", &quoted(line), " "]); },
+                    None => add(&mut out, &["--unset ", &it.name]),
+                }
+                between = " &&";
+            }
+            return fail(SINCE, out);
+        }
+        Err(Stop::Nothing) => "there is nothing to undo",
+        Err(Stop::Unknown) => "no such number. They are in `battle config log`",
+        Err(Stop::Already) => "already undone, see `battle config log`",
+        Err(Stop::Gone) => "not undone, as this version of battle doesn't have the setting",
+    };
+    fail(WRONG, why.to_owned())
+}
+
+// ---- Showing.
+
+fn listed(all: &[&'static Setting], every: bool) -> String {
+    let mut out = String::new();
+    let mut group = "";
+    for it in all {
+        let now = options::now(it);
+        let changed = now.value != it.usual;
+        if !every && !changed && now.wrong.is_none() { continue; }
+        if it.group().0 != group {
+            if !out.is_empty() { out.push('\n'); }
+            group = it.group().0;
+            add(&mut out, &[group, "\n"]);
+        }
+        let name = it.name.text();
+        let value = shown(name, Some(&now.value));
+        add(&mut out, &["  ", name, spaces(name, 21), &value, spaces(&value, 12), it.title.0]);
+        if changed { add(&mut out, &[" · default ", &shown(name, Some(it.usual))]); }
+        if let Some(why) = &now.wrong { add(&mut out, &[" · what the file has is not used: ", why]); }
+        if !it.ready { out.push_str(" · not yet"); }
+        out.push_str(match it.by { By::Anyone => "\n", By::Person => " · only the user\n", By::Screen => " · only in the window\n" });
+    }
+    if out.is_empty() { out.push_str("Nothing was changed, all is at its default. To see it: battle config --all\n"); }
+    for name in options::strange() { add(&mut out, &["\nIn the file: ", &unknown(&name), "\n"]); }
+    out
+}
+
+fn show(name: &str, json: bool) -> Result<String, Failure> {
+    let Some(it) = options::named(name) else {
+        let mut part: Vec<&'static Setting> = Vec::new();
+        for it in options::ALL {
+            if it.group().0.eq_ignore_ascii_case(name) || it.group().1 == name || it.name.text().strip_prefix(name).is_some_and(|rest| rest.starts_with('.')) { part.push(it); }
+        }
+        if part.is_empty() { return fail(WRONG, unknown(name)); }
+        return Ok(if json { as_json(&part) } else { listed(&part, true) });
+    };
+    if json { let mut out = String::new(); value_of(&mut out, it); out.push('\n'); return Ok(out); }
+    let now = options::now(it);
+    let mut out = cat(&[name, " = ", &shown(name, Some(&now.value)), "  (default ", &shown(name, Some(it.usual)), ")\n", it.title.0, ". ", it.words.0,
+        "\nIt takes ", &options::accepts(it), "\n"]);
+    if let Some(why) = &now.wrong { add(&mut out, &["What the file has is not used: ", why, "\n"]); }
+    if !it.ready { out.push_str("Not in this version of battle yet\n"); }
+    match it.by {
+        By::Anyone => {}
+        By::Person => out.push_str("Only the user may change it, outside of a session\n"),
+        By::Screen => out.push_str("Only the app's window can change it\n"),
+    }
+    for bundle in history::all().iter().rev() {
+        let Some(it) = bundle.changes.iter().find(|it| it.name == name) else { continue };
+        add(&mut out, &["Last: ", &bundle.who.words(), ", ", &ago(bundle.at), ". "]);
+        step(&mut out, name, it.before.as_deref(), it.after.as_deref());
+        break;
+    }
+    Ok(out)
+}
+
+fn log() -> String {
+    let all = history::all();
+    let mut out = String::new();
+    for it in all.iter().rev() {
+        add(&mut out, &[&it.number.to_string(), " · ", &ago(it.at), " · ", &it.who.words()]);
+        if it.undoes != 0 { add(&mut out, &[" · undid ", &it.undoes.to_string()]); }
+        if history::is_undone(&all, it.number) { out.push_str(" · undone"); }
+        out.push('\n');
+        for it in &it.changes { out.push_str("  "); step(&mut out, &it.name, it.before.as_deref(), it.after.as_deref()); }
+    }
+    if out.is_empty() { out.push_str("Nothing was changed\n"); }
+    out
+}
+
+/// The whole table, for the screen, for scripts and for whoever wants the ranges.
+fn as_json(all: &[&'static Setting]) -> String {
+    let file = settings::folder().map(|it| it.join(settings::FILE).to_string_lossy().into_owned()).unwrap_or_default();
+    let mut out = cat(&["{\"file\":", &text(&file), ",\"settings\":["]);
+    for (n, it) in all.iter().enumerate() {
+        if n > 0 { out.push(','); }
+        value_of(&mut out, it);
+    }
+    add(&mut out, &["],\"unknown\":", &texts(&options::strange()), "}\n"]);
+    out
+}
+
+fn text(it: &str) -> String { Value::from(it).to_string() }
+fn texts(all: &[String]) -> String {
+    let mut out = "[".to_owned();
+    for (n, it) in all.iter().enumerate() { add(&mut out, &[if n > 0 { "," } else { "" }, &text(it)]); }
+    out.push(']');
+    out
+}
+
+fn value_of(out: &mut String, it: &Setting) {
+    let now = options::now(it);
+    // In the file's writing a number is one of JSON's too.
+    let typed = |value: &str| match it.kind {
+        Kind::Flag => (if value == "on" { "true" } else { "false" }).to_owned(),
+        Kind::Number { .. } => value.to_owned(),
+        Kind::List => { let mut all: Vec<String> = Vec::new(); for it in value.lines() { all.push(it.to_owned()); } texts(&all) }
+        _ => text(value),
+    };
+    let kind = match it.kind {
+        Kind::Flag => "flag", Kind::Number { whole: true, .. } => "whole", Kind::Number { .. } => "real", Kind::Pick(_) => "pick", Kind::Color => "color",
+        Kind::Font => "font", Kind::Theme { .. } => "theme", Kind::Path => "path", Kind::Text => "text", Kind::Keys => "keys", Kind::List => "list",
+    };
+    let by = match it.by { By::Anyone => "anyone", By::Person => "person", By::Screen => "screen" };
+    let flag = |it: bool| if it { "true" } else { "false" };
+    add(out, &["{\"name\":", &text(it.name.text()), ",\"group\":", &text(it.group().0), ",\"title\":", &text(it.title.0), ",\"words\":", &text(it.words.0),
+        ",\"kind\":\"", kind, "\",\"value\":", &typed(&now.value), ",\"default\":", &typed(it.usual), ",\"changed\":", flag(now.value != it.usual),
+        ",\"by\":\"", by, "\",\"ready\":", flag(it.ready), ",\"unit\":", &text(it.unit().trim_start())]);
+    if let Some([least, most, step]) = options::range(it) { add(out, &[",\"least\":", &least, ",\"most\":", &most, ",\"step\":", &step]); }
+    if let Kind::Pick(all) = it.kind {
+        for (n, (word, title)) in all.iter().enumerate() {
+            add(out, &[if n == 0 { ",\"choices\":[" } else { "," }, "{\"value\":", &text(word), ",\"title\":", &text(title.0), "}"]);
+        }
+        out.push(']');
+    }
+    if let (Some(why), Some(written)) = (&now.wrong, &now.written) { add(out, &[",\"unused\":{\"written\":", &text(written), ",\"why\":", &text(why), "}"]); }
+    out.push('}');
+}
+
+/// `font.size  13pt (default) → 15pt`
+pub fn step(out: &mut String, name: &str, before: Option<&str>, after: Option<&str>) {
+    add(out, &[name, "  ", &shown(name, before), " → ", &shown(name, after), "\n"]);
+}
+
+/// A text from the file as a person reads it, and the default where there is none.
+pub fn shown(name: &str, text: Option<&str>) -> String {
+    let (unit, usual) = options::named(name).map_or(("", ""), |it| (it.unit(), it.usual));
+    if name.starts_with(settings::THEMES) { return if text.is_some() { "a theme's file" } else { "no file" }.to_owned(); }
+    let value = text.unwrap_or(usual);
+    let note = if text.is_none() { " (default)" } else { "" };
+    if value.is_empty() { return cat(&["none", note]); }
+    let unit = if value.ends_with(|it: char| it.is_ascii_digit()) { unit } else { "" };
+    cat(&[&value.replace('\n', ", "), unit, note])
+}
+
+/// For a shell.
+fn quoted(text: &str) -> String { cat(&["'", &text.replace('\'', "'\\''"), "'"]) }
+
+fn spaces(text: &str, wide: usize) -> &'static str {
+    let mut own = 0;
+    for it in text.chars() { own += if u32::from(it) >= 0x1100 { 2 } else { 1 }; }
+    let all = "                        ";
+    &all[..wide.saturating_sub(own).max(1)]
+}
+
+fn ago(at: u64) -> String {
+    let s = history::now().saturating_sub(at) / 1000;
+    let (n, unit) = if s < 60 { return "just now".to_owned() } else if s < 3600 { (s / 60, " min ago") } else if s < 86_400 { (s / 3600, " h ago") } else { (s / 86_400, " d ago") };
+    cat(&[&n.to_string(), unit])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::options::{FONT_SIZE, SIDEBAR_WIDTH, WORKTREE_DISPOSABLE};
+
+    fn person(line: &str) -> Result<String, (u8, String)> { by(&Who::Cli, line) }
+    fn agent(line: &str) -> Result<String, (u8, String)> { by(&Who::Session("4".to_owned()), line) }
+    fn by(who: &Who, line: &str) -> Result<String, (u8, String)> {
+        let words: Vec<String> = line.split_whitespace().map(|it| it.to_owned()).collect();
+        run(&words, who).map_err(|it| (it.code, it.why.clone()))
+    }
+    fn code(done: Result<String, (u8, String)>) -> u8 { done.map_or_else(|(code, _)| code, |_| 0) }
+
+    #[test]
+    fn several_at_once_or_none() {
+        settings::afresh();
+        assert!(agent("font.size 15 sidebar.width=400").unwrap().starts_with("font.size  13pt (default) → 15pt\n"));
+        assert_eq!((FONT_SIZE.get(), SIDEBAR_WIDTH.get()), (15.0, 400));
+        let (code, why) = agent("font.size 16 sidebar.width 9 fnt.size 3").unwrap_err();
+        assert!(code == WRONG && why.contains("208 to 520") && why.contains("font.size (Text size)") && why.contains("Nothing was changed"));
+        assert_eq!(FONT_SIZE.get(), 15.0);
+        assert!(agent("undo").unwrap().contains("session 4"));
+        assert_eq!((FONT_SIZE.get(), SIDEBAR_WIDTH.get()), (13.0, 280));
+        assert_eq!(code_of("font.list 14"), LATER);
+        assert_eq!(code_of("font.size 15 font.size 16"), MISUSED);
+        assert_eq!(code_of("font.size 15 sidebar.width"), MISUSED);
+        assert_eq!(code_of("--unset"), MISUSED);
+        assert_eq!(code_of("--every"), MISUSED);
+    }
+    fn code_of(line: &str) -> u8 { code(person(line)) }
+
+    #[test]
+    fn some_are_only_for_the_person() {
+        settings::afresh();
+        for line in ["lead.wake on", "meta.account x", "worktree.disposable src", "--unset lead.wake", "phone.on on", "font.size 15 lead.wake on"] {
+            assert_eq!(code(agent(line)), PERSON, "{line}");
+        }
+        assert_eq!(FONT_SIZE.get(), 13.0);
+        assert_eq!(code_of("phone.on on"), PERSON);
+        person("lead.wake on").unwrap();
+        assert_eq!(code(agent("undo")), PERSON);
+        person("worktree.disposable one worktree.disposable two").unwrap();
+        assert_eq!(WORKTREE_DISPOSABLE.get().join(","), "one,two");
+    }
+
+    #[test]
+    fn a_later_change_is_not_undone_over() {
+        settings::afresh();
+        person("font.size 15 sidebar.width 400").unwrap();
+        FONT_SIZE.set(18.0);
+        let (code, why) = person("undo 1").unwrap_err();
+        assert!(code == SINCE && why.contains("is now 18pt (the app") && why.contains("battle config --unset font.size && battle config --unset sidebar.width"));
+        assert_eq!(FONT_SIZE.get(), 18.0);
+    }
+
+    #[test]
+    fn it_shows_what_there_is() {
+        settings::afresh();
+        assert!(person("").unwrap().contains("Nothing was changed"));
+        person("font.size 15").unwrap();
+        let said = person("").unwrap();
+        assert!(said.contains("font.size") && said.contains("default 13pt") && !said.contains("font.name"));
+        assert!(person("--all").unwrap().lines().filter(|it| it.starts_with("  ")).count() == options::ALL.len());
+        assert!(person("font").unwrap().contains("font.leading"));
+        assert!(person("font.list").unwrap().contains("Not in this version"));
+        assert_eq!(code_of("nothing.like.it"), WRONG);
+        let all = tarae::json::parse(&person("--json").unwrap()).unwrap();
+        let rows = all.get("settings").and_then(Value::as_array).unwrap();
+        assert_eq!(rows.len(), options::ALL.len());
+        let size = tarae::json::parse(&person("font.size --json").unwrap()).unwrap();
+        assert_eq!(size.get("value").unwrap().to_string(), "15");
+        assert_eq!(size.get("most").unwrap().to_string(), "72");
+        assert!(person("log").unwrap().contains("CLI\n  font.size"));
+    }
+}

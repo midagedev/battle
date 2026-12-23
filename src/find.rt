@@ -1,0 +1,773 @@
+//! ⌘K: some letters, and Enter goes to the session that they find. A panel over the window for as long as it is open.
+//!
+//! AppKit calls back into this file while a call to it is under way, so `FIND` is never locked across one.
+
+use crate::list::{self, Need, Session};
+use crate::mac::objc::*;
+use crate::notify::block;
+use crate::sidebar::{asked, name, status, tilde};
+use crate::words::tr;
+use crate::{account, glow, say};
+use crate::theme::{self, Face, From, NEAR, Piece, Role, SIDE, TALL, TIGHT, WORDS};
+use std::lang::rust::native::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+// ---- Letters
+
+const INITIALS: [char; 19] = ['ㄱ', 'ㄲ', 'ㄴ', 'ㄷ', 'ㄸ', 'ㄹ', 'ㅁ', 'ㅂ', 'ㅃ', 'ㅅ', 'ㅆ', 'ㅇ', 'ㅈ', 'ㅉ', 'ㅊ', 'ㅋ', 'ㅌ', 'ㅍ', 'ㅎ'];
+/// What a syllable can end with, from its second place on, as the first has nothing there.
+const FINALS: [char; 27] = ['ㄱ', 'ㄲ', 'ㄳ', 'ㄴ', 'ㄵ', 'ㄶ', 'ㄷ', 'ㄹ', 'ㄺ', 'ㄻ', 'ㄼ', 'ㄽ', 'ㄾ', 'ㄿ', 'ㅀ', 'ㅁ', 'ㅂ', 'ㅄ', 'ㅅ', 'ㅆ', 'ㅇ', 'ㅈ',
+    'ㅊ', 'ㅋ', 'ㅌ', 'ㅍ', 'ㅎ'];
+/// Two consonants that a keyboard puts into one letter.
+const PAIRS: [(char, char, char); 11] = [('ㄳ', 'ㄱ', 'ㅅ'), ('ㄵ', 'ㄴ', 'ㅈ'), ('ㄶ', 'ㄴ', 'ㅎ'), ('ㄺ', 'ㄹ', 'ㄱ'), ('ㄻ', 'ㄹ', 'ㅁ'), ('ㄼ', 'ㄹ', 'ㅂ'),
+    ('ㄽ', 'ㄹ', 'ㅅ'), ('ㄾ', 'ㄹ', 'ㅌ'), ('ㄿ', 'ㄹ', 'ㅍ'), ('ㅀ', 'ㄹ', 'ㅎ'), ('ㅄ', 'ㅂ', 'ㅅ')];
+
+/// The places of a syllable's initial, vowel and final, which is 0 for none.
+fn split(c: char) -> Option<(usize, usize, usize)> {
+    let at = (c as usize).checked_sub(0xac00).filter(|at| *at < 19 * 21 * 28)?;
+    Some((at / 588, at % 588 / 28, at % 28))
+}
+
+fn pair(c: char) -> Option<(char, char)> { PAIRS.iter().find(|p| p.0 == c).map(|p| (p.1, p.2)) }
+
+/// Whether another key can make the vowel `to` out of `from`, as ㅘ out of ㅗ.
+fn vowel_grows(from: usize, to: usize) -> bool { matches!((from, to), (8, 9..=11) | (13, 14..=16) | (18, 19)) }
+
+/// Hangul as syllables. The file system gives it as single letters, which would not be found.
+fn composed(text: &str) -> String {
+    if text.is_ascii() { return text.to_owned(); }
+    // SAFETY: a method of any `NSString`.
+    text_of(unsafe { send(string(text), sel("precomposedStringWithCanonicalMapping\0")) })
+}
+
+/// One letter for each, so that places stay the same.
+fn small(text: &[char]) -> Vec<char> { text.iter().map(|c| c.to_lowercase().next().unwrap_or(*c)).collect() }
+
+/// A word to look for.
+#[derive(Clone, Debug, Drop)]
+struct Word { written: Vec<char>, keys: Vec<char> }
+
+fn words(text: &str) -> Vec<Word> {
+    composed(text).split_whitespace().map(|word| {
+        let all: Vec<char> = word.chars().collect();
+        let written = small(&all);
+        let mut keys = Vec::new();
+        for c in &written {
+            // Some keyboards give a consonant alone as the letter that begins a syllable.
+            let c = match *c as usize { it @ 0x1100..=0x1112 => INITIALS[it - 0x1100], _ => *c };
+            match pair(c) { Some((a, b)) => { keys.push(a); keys.push(b); } None => keys.push(c) }
+        }
+        Word { written, keys }
+    }).collect()
+}
+
+/// Where `word` ends in `text` if it begins at `at`. A consonant alone stands for any syllable that begins with it, and
+/// the last syllable may still be growing.
+fn ends(text: &[char], at: usize, word: &Word) -> Option<usize> {
+    if text[at..].starts_with(&word.written) { return Some(at + word.written.len()); }
+    let mut at = at;
+    for (n, key) in word.keys.iter().enumerate() {
+        let c = *text.get(at)?;
+        let begins = |c: char| split(c).is_some_and(|(initial, _, _)| INITIALS[initial] == *key);
+        at += if c == *key || begins(c) { 1 }
+            else if n + 1 == word.keys.len() { grown(c, text.get(at + 1).copied(), *key)? }
+            else { return None };
+    }
+    Some(at)
+}
+
+/// How many letters of a text, `c` and then `next`, begin with the keys that made the syllable `key` so far: 배 and 밴 of
+/// 배, 닭 of 달, and 바타 of 밭.
+fn grown(c: char, next: Option<char>, key: char) -> Option<usize> {
+    let ((a, b, end), (initial, vowel, so_far)) = (split(c)?, split(key)?);
+    if a != initial { return None; }
+    if so_far == 0 { return if b == vowel || vowel_grows(vowel, b) { Some(1) } else { None }; }
+    if b != vowel { return None; }
+    let of = |end: usize| if end == 0 { None } else { Some(FINALS[end - 1]) };
+    let last = FINALS[so_far - 1];
+    if of(end).and_then(pair).is_some_and(|(first, _)| first == last) { return Some(1); }
+    let (stays, goes) = match pair(last) { Some((stays, goes)) => (Some(stays), goes), None => (None, last) };
+    let (following, _, _) = split(next?)?;
+    if of(end) == stays && INITIALS[following] == goes { Some(2) } else { None }
+}
+
+/// The best place of a word in a text, as its quality and where it begins and ends: 0 at the start, 1 at the start of a
+/// word, 2 inside of one.
+fn place_in(text: &[char], word: &Word) -> Option<(usize, usize, usize)> {
+    let mut best: Option<(usize, usize, usize)> = None;
+    for at in 0..text.len() {
+        let quality = if at == 0 { 0 } else if text[at - 1].is_alphanumeric() { 2 } else { 1 };
+        if best.is_some_and(|(before, _, _)| before <= quality) { continue; }
+        if let Some(end) = ends(text, at, word) { best = Some((quality, at, end)); }
+    }
+    best
+}
+
+// ---- Finding
+
+/// What is looked through, in the order of `Row::texts`.
+const NAME: usize = 0;
+const ASKED: usize = 1;
+const REPO: usize = 2;
+const BRANCH: usize = 3;
+const ACCOUNT: usize = 4;
+/// Shown only if a word is nowhere else.
+const FOLDER: usize = 5;
+
+#[derive(Clone, Debug, Drop)]
+struct Text { shown: Vec<char>, small: Vec<char> }
+
+impl Text {
+    fn new(text: &str) -> Text {
+        // A name may have line ends in it.
+        let shown: Vec<char> = composed(text).chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+        Text { small: small(&shown), shown }
+    }
+    fn whole(&self) -> String { self.shown.iter().collect() }
+}
+
+#[derive(Clone, Debug, Drop)]
+struct Row { need: Need, session: Session, texts: Vec<Text> }
+
+impl Row {
+    fn new(need: Need, session: Session, home: &str) -> Row {
+        let place = list::place(&session.cwd);
+        let texts = vec![
+            Text::new(&name(&session)), Text::new(&asked(&session).unwrap_or_default()), Text::new(list::base(&place.root)),
+            Text::new(place.branch.as_deref().unwrap_or("")), Text::new(session.account.as_deref().map_or("", account::shown)),
+            Text::new(&tilde(&session.cwd, home)),
+        ];
+        Row { need, session, texts }
+    }
+}
+
+type Marks = Vec<(usize, usize)>;
+
+/// A row that was found, by its place in all rows, and the letters that did it in each of its texts.
+#[derive(Clone, Debug, Drop)]
+struct Hit { row: usize, marks: Vec<Marks>, folder: bool }
+
+/// The rows that have every word: first those that wait, then by where the words are, then as they were.
+fn search(rows: &[Row], words: &[Word]) -> Vec<Hit> {
+    let mut found: Vec<((bool, usize), Hit)> = Vec::new();
+    'rows: for (at, row) in rows.iter().enumerate() {
+        let mut hit = Hit { row: at, marks: row.texts.iter().map(|_| Vec::new()).collect(), folder: false };
+        let mut sum = 0;
+        for word in words {
+            let mut best: Option<usize> = None;
+            for (n, text) in row.texts.iter().enumerate() {
+                let Some((quality, from, to)) = place_in(&text.small, word) else { continue };
+                // Only a name's start is better than the start of any word.
+                let quality = if n == NAME { quality } else { quality.max(1) };
+                if n == FOLDER && best.is_none() { hit.folder = true; }
+                best = Some(best.map_or(quality, |before| before.min(quality)));
+                hit.marks[n].push((from, to));
+            }
+            let Some(best) = best else { continue 'rows };
+            sum += best;
+        }
+        found.push(((row.need > Need::Look, sum), hit));
+    }
+    if !words.is_empty() { found.sort_by_key(|(order, _)| *order); }
+    found.into_iter().map(|(_, hit)| hit).collect()
+}
+
+/// The sessions that were on screen, the last one first.
+static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Has to hear of every session that comes on screen, for ⌘K and Enter to go back to the one before.
+pub fn seen(id: &str) { note(&mut SEEN.lock(), id); }
+
+fn note(seen: &mut Vec<String>, id: &str) {
+    seen.retain(|it| it != id);
+    seen.insert(0, id.to_owned());
+    seen.truncate(32);
+}
+
+/// Where to begin while nothing is written: at the session that was on screen before this one.
+fn first(rows: &[Row], seen: &[String], current: Option<&str>) -> Option<usize> {
+    let other = |id: &str| Some(id) != current;
+    seen.iter().filter(|id| other(id.as_str())).find_map(|id| rows.iter().position(|row| row.session.id == *id))
+        .or_else(|| rows.iter().position(|row| other(&row.session.id)))
+        .or(if rows.is_empty() { None } else { Some(0) })
+}
+
+// ---- The panel
+
+const WIDTH: f64 = 560.0;
+/// From the window's top edge.
+const DOWN: f64 = 64.0;
+/// The part with the field, down to the line below it.
+const TOP: f64 = TALL;
+const MOST: usize = 8;
+
+#[derive(Clone, Copy)]
+struct Parts { above: usize, panel: usize, body: usize, field: usize, scroll: usize, page: usize, most: usize }
+
+#[derive(Drop)]
+struct Find {
+    parts: Parts,
+    go: fn(&str),
+    rows: Vec<Row>,
+    current: Option<String>,
+    written: String,
+    hits: Vec<Hit>,
+    picked: Option<usize>,
+    /// A view for each place in `hits`. Those that are too many are hidden.
+    views: Vec<usize>,
+}
+
+static FIND: Mutex<Option<Find>> = Mutex::new(None);
+/// The object that the field and the window's news call. It stays.
+static HELPER: AtomicUsize = AtomicUsize::new(0);
+/// The key that was pressed last, and one that is still held after it opened or closed the panel; both plus 1.
+static PRESSED: AtomicUsize = AtomicUsize::new(0);
+static HELD: AtomicUsize = AtomicUsize::new(0);
+
+/// `f` must not call AppKit.
+fn with<R>(f: impl FnOnce(&mut Find) -> R + Drop) -> Option<R> { FIND.lock().as_mut().map(f) }
+fn parts() -> Option<Parts> { with(|it| it.parts) }
+
+/// The panel's window, while it is open.
+pub fn panel() -> Option<Id> { parts().map(|p| p.panel as Id) }
+
+/// Opens the panel over `window`, with the sessions in the order of [`list::List::ordered`] and the one that is on
+/// screen, and has `go` called on the main thread with the one to go to. Closes it if it is open already.
+pub fn open(window: Id, rows: Vec<(Need, Session)>, current: Option<String>, go: fn(&str)) {
+    if parts().is_some() { return close(); }
+    // SAFETY: calls as AppKit's headers have them, on the main thread.
+    unsafe {
+        let app = send(class("NSApplication\0"), sel("sharedApplication\0"));
+        if !send(window, sel("attachedSheet\0")).is_null() || !send(app, sel("modalWindow\0")).is_null() { return; }
+        let helper = helper();
+        HELD.store(PRESSED.load(Ordering::Acquire), Ordering::Release);
+
+        let room = rect_of_rect(window, sel("convertRectToScreen:\0"), get_rect(send(window, sel("contentView\0")), sel("frame\0")));
+        let fits = ((room.size.h - DOWN - TOP - TIGHT * 2.0 - theme::EDGE) / TALL).floor().max(2.0) as usize;
+        let w = WIDTH.min(room.size.w - theme::EDGE * 2.0).round();
+        let h = TOP + TALL + TIGHT * 2.0;
+        let area = rect((room.origin.x + (room.size.w - w) / 2.0).round(), room.origin.y + room.size.h - DOWN - h, w, h);
+
+        let panel = new_window(send(class("BattleFindPanel\0"), sel("alloc\0")),
+            sel("initWithContentRect:styleMask:backing:defer:\0"), area, 0, 2, false);
+        send_flag(panel, sel("setReleasedWhenClosed:\0"), false);
+        send_flag(panel, sel("setHidesOnDeactivate:\0"), false);
+        send_flag(panel, sel("setOpaque:\0"), false);
+        theme::clear(panel);
+        send_flag(panel, sel("setHasShadow:\0"), true);
+        // At once, and over a window that fills the screen too.
+        send_int(panel, sel("setAnimationBehavior:\0"), 2);
+        send_int(panel, sel("setCollectionBehavior:\0"), 1 << 8);
+        send_id(panel, sel("setAppearance:\0"), send(window, sel("appearance\0")));
+        send_id(panel, sel("setTitle:\0"), string(tr("Find a session", "세션 찾기")));
+
+        let body = make("BattleFindBody\0", rect(0.0, 0.0, w, h));
+        send_id(panel, sel("setContentView:\0"), body);
+        let field = make("NSTextField\0", Rect::default());
+        for off in ["setBordered:\0", "setBezeled:\0", "setDrawsBackground:\0"] { send_flag(field, sel(off), false); }
+        send_int(field, sel("setFocusRingType:\0"), 1);
+        theme::dress(field, Face::Name, Role::Name);
+        theme::hint(field, tr("Name, repository, branch, account, question", "이름, 저장소, 브랜치, 계정, 묻는 말"), Face::Name);
+        send_id(field, sel("setAccessibilityLabel:\0"), string(tr("Find a session", "세션 찾기")));
+        let cell = send(field, sel("cell\0"));
+        send_flag(cell, sel("setUsesSingleLineMode:\0"), true);
+        send_flag(cell, sel("setScrollable:\0"), true);
+        theme::put(field, WORDS, theme::base(0.0, TOP, Face::Name), w - WORDS - SIDE, None);
+        send_id(field, sel("setDelegate:\0"), helper);
+        send_id(body, sel("addSubview:\0"), field);
+
+        let scroll = make("NSScrollView\0", rect(0.0, TOP + TIGHT, w, TALL));
+        send_int(scroll, sel("setAutoresizingMask:\0"), 16);
+        send_flag(scroll, sel("setDrawsBackground:\0"), false);
+        send_flag(scroll, sel("setHasVerticalScroller:\0"), true);
+        send_flag(scroll, sel("setAutohidesScrollers:\0"), true);
+        let page = make("BattleFindPage\0", rect(0.0, 0.0, w, 0.0));
+        send_id(page, sel("setAccessibilityRole:\0"), string("AXList"));
+        send_id(page, sel("setAccessibilityLabel:\0"), string(tr("Sessions", "세션")));
+        send_id(scroll, sel("setDocumentView:\0"), page);
+        send_id(body, sel("addSubview:\0"), scroll);
+
+        let parts = Parts {
+            above: window as usize, panel: panel as usize, body: body as usize, field: field as usize,
+            scroll: scroll as usize, page: page as usize, most: MOST.min(fits),
+        };
+        *FIND.lock() = Some(Find {
+            parts, go, rows: Vec::new(), current: None, written: String::new(), hits: Vec::new(), picked: None, views: Vec::new(),
+        });
+        update(rows, current);
+
+        send_ids(window, sel("addChildWindow:ordered:\0"), panel, 1 as Id);
+        send_id(panel, sel("makeKeyAndOrderFront:\0"), NIL);
+        send_id(panel, sel("makeFirstResponder:\0"), field);
+        // A click beside the panel.
+        observe(center(), sel("addObserver:selector:name:object:\0"), helper, sel("battleLeft:\0"),
+            string("NSWindowDidBecomeKeyNotification"), window);
+        // The field says nothing of a syllable that is still being put together, but its editor's text does.
+        let text = send(send(field, sel("currentEditor\0")), sel("textStorage\0"));
+        observe(center(), sel("addObserver:selector:name:object:\0"), helper, sel("battleEdited:\0"),
+            string("NSTextStorageDidProcessEditingNotification"), text);
+    }
+}
+
+/// The sessions as they are now, if the panel is open. What was chosen stays chosen.
+pub fn update(rows: Vec<(Need, Session)>, current: Option<String>) {
+    if parts().is_none() { return; }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let rows: Vec<Row> = rows.into_iter().map(|(need, session)| Row::new(need, session, &home)).collect();
+    let keep = picked();
+    with(|it| { it.rows = rows; it.current = current; });
+    look(keep);
+}
+
+/// The session that Enter would go to.
+fn picked() -> Option<String> {
+    with(|it| it.picked.and_then(|at| it.hits.get(at)).map(|hit| it.rows[hit.row].session.id.clone())).flatten()
+}
+
+/// Looks for what is written, and chooses `keep` if it is found, or else the first.
+fn look(keep: Option<String>) {
+    let Some(written) = with(|it| it.written.clone()) else { return };
+    let words = words(&written);
+    let seen = SEEN.lock().clone();
+    with(|it| {
+        it.hits = search(&it.rows, &words);
+        let kept = keep.and_then(|id| it.hits.iter().position(|hit| it.rows[hit.row].session.id == id));
+        it.picked = kept.or(if words.is_empty() { first(&it.rows, &seen, it.current.as_deref()) }
+            else if it.hits.is_empty() { None } else { Some(0) });
+    });
+    arrange();
+}
+
+/// A view for each row, one below the other.
+fn arrange() {
+    let Some((p, before, said)) = with(|it| {
+        let said: Vec<String> = it.hits.iter().map(|hit| spoken(&it.rows[hit.row])).collect();
+        (it.parts, it.views.len(), said)
+    }) else { return };
+    // SAFETY: views of the open panel, on the main thread.
+    unsafe {
+        for _ in before..said.len() {
+            let view = make("BattleFindRow\0", Rect::default());
+            send_flag(view, sel("setClipsToBounds:\0"), true);
+            send_flag(view, sel("setAccessibilityElement:\0"), true);
+            send_id(view, sel("setAccessibilityRole:\0"), string("AXButton"));
+            send_id(p.page as Id, sel("addSubview:\0"), view);
+            glow::track(view, view);
+            with(|it| it.views.push(view as usize));
+        }
+        let w = get_rect(p.scroll as Id, sel("frame\0")).size.w;
+        send_size(p.page as Id, sel("setFrameSize:\0"), Size { w, h: said.len() as f64 * TALL });
+        for (at, view) in with(|it| it.views.clone()).unwrap_or_default().into_iter().enumerate() {
+            let view = view as Id;
+            send_flag(view, sel("setHidden:\0"), at >= said.len());
+            let Some(words) = said.get(at) else { continue };
+            send_rect(view, sel("setFrame:\0"), rect(0.0, at as f64 * TALL, w, TALL));
+            send_id(view, sel("setAccessibilityLabel:\0"), string(words));
+        }
+        // As tall as what was found, from the same upper edge.
+        let old = get_rect(p.panel as Id, sel("frame\0"));
+        let more = TOP + said.len().clamp(1, p.most) as f64 * TALL + TIGHT * 2.0 - old.size.h;
+        if more != 0.0 {
+            let new = rect(old.origin.x, old.origin.y - more, old.size.w, old.size.h + more);
+            send_rect_flag(p.panel as Id, sel("setFrame:display:\0"), new, false);
+        }
+        // It says so if nothing was found.
+        send_flag(p.body as Id, sel("setNeedsDisplay:\0"), true);
+    }
+    show_picked();
+}
+
+fn show_picked() {
+    let Some((p, views, picked, words)) = with(|it| {
+        let words = it.picked.and_then(|at| it.hits.get(at)).map(|hit| spoken(&it.rows[hit.row]));
+        (it.parts, it.views.clone(), it.picked, words)
+    }) else { return };
+    // SAFETY: as above.
+    unsafe {
+        for (at, view) in views.into_iter().enumerate() {
+            send_flag(view as Id, sel("setAccessibilitySelected:\0"), picked == Some(at));
+            send_flag(view as Id, sel("setNeedsDisplay:\0"), true);
+        }
+        if let Some(at) = picked { send_rect(p.page as Id, sel("scrollRectToVisible:\0"), rect(0.0, at as f64 * TALL, 1.0, TALL)); }
+        // The keys stay in the field, so VoiceOver has to be told of the row.
+        let info = send(class("NSMutableDictionary\0"), sel("dictionary\0"));
+        send_ids(info, sel("setObject:forKey:\0"), string(words.as_deref().unwrap_or(nothing())), string("AXAnnouncementKey"));
+        NSAccessibilityPostNotificationWithUserInfo(p.panel as Id, string("AXAnnouncementRequested"), info);
+    }
+}
+
+fn step(by: isize) {
+    with(|it| if let Some(last) = it.hits.len().checked_sub(1) {
+        it.picked = Some(it.picked.map_or(0, |at| at.saturating_add_signed(by).min(last)));
+    });
+    show_picked();
+}
+
+fn choose() {
+    let (Some(id), Some(go)) = (picked(), with(|it| it.go)) else { return };
+    close();
+    go(&id);
+}
+
+/// Closes the panel, and the keys go back to who had them in the window.
+pub fn close() {
+    let Some(p) = parts() else { return };
+    *FIND.lock() = None;
+    // The key that closes it goes on repeating while it is held, and an agent below would take that for an answer.
+    HELD.store(PRESSED.load(Ordering::Acquire), Ordering::Release);
+    // SAFETY: the panel is gone from its window before it is let go, with the pool of the event under way.
+    unsafe {
+        let (above, panel) = (p.above as Id, p.panel as Id);
+        send_ids3(center(), sel("removeObserver:name:object:\0"), helper(), NIL, NIL);
+        send_id(p.field as Id, sel("setDelegate:\0"), NIL);
+        send_id(above, sel("removeChildWindow:\0"), panel);
+        send_id(panel, sel("orderOut:\0"), NIL);
+        send(above, sel("makeKeyWindow\0"));
+        send(panel, sel("autorelease\0"));
+    }
+}
+
+// ---- What AppKit calls
+
+#[repr(C)]
+#[derive(Drop)]
+struct Super { object: Id, class: Id }
+
+unsafe extern "C" {
+    #[link_name = "objc_msgSendSuper"]
+    fn super_one(to: *const Super, sel: Sel, a: Id) -> Id;
+    #[link_name = "objc_msgSendSuper"]
+    fn super_flag(to: *const Super, sel: Sel, a: Id) -> bool;
+    #[link_name = "class_addMethod"]
+    fn add_ask(class: Id, sel: Sel, f: extern "C" fn(Id, Sel, Id, Id, Sel) -> bool, types: *const u8) -> bool;
+    /// `setFrame:display:`.
+    #[link_name = "objc_msgSend"]
+    fn send_rect_flag(to: Id, sel: Sel, frame: Rect, flag: bool) -> Id;
+    #[link_name = "objc_msgSend"]
+    fn get_code(to: Id, sel: Sel) -> u16;
+    #[link_name = "objc_msgSend"]
+    fn observe(to: Id, sel: Sel, who: Id, what: Sel, name: Id, of: Id);
+    fn NSAccessibilityPostNotificationWithUserInfo(element: Id, name: Id, info: Id);
+}
+
+fn center() -> Id {
+    // SAFETY: a class method of NSNotificationCenter.
+    unsafe { send(class("NSNotificationCenter\0"), sel("defaultCenter\0")) }
+}
+
+unsafe fn make(name: &str, frame: Rect) -> Id {
+    // SAFETY: a view of a class that is registered; its place in the panel keeps it.
+    unsafe { send(send_rect(send(class(name), sel("alloc\0")), sel("initWithFrame:\0"), frame), sel("autorelease\0")) }
+}
+
+fn helper() -> Id {
+    let before = HELPER.load(Ordering::Acquire);
+    if before != 0 { return before as Id; }
+    // SAFETY: each function has the shape that AppKit's headers give the method.
+    unsafe {
+        let it = subclass("NSObject\0", "BattleFind\0");
+        let mut ok = add_one(it, sel("controlTextDidChange:\0"), text_changed, types::ONE.as_ptr());
+        ok &= add_one(it, sel("battleLeft:\0"), left, types::ONE.as_ptr());
+        ok &= add_one(it, sel("battleEdited:\0"), edited, types::ONE.as_ptr());
+        ok &= add_ask(it, sel("control:textView:doCommandBySelector:\0"), command, "B@:@@:\0".as_ptr());
+        objc_registerClassPair(it);
+
+        let panel = subclass("NSPanel\0", "BattleFindPanel\0");
+        ok &= add_flag(panel, sel("canBecomeKeyWindow\0"), yes, types::FLAG.as_ptr());
+        ok &= add_one(panel, sel("sendEvent:\0"), panel_event, types::ONE.as_ptr());
+        ok &= add_flag_one(panel, sel("performKeyEquivalent:\0"), key_equivalent, types::FLAG_ONE.as_ptr());
+        objc_registerClassPair(panel);
+
+        let page = subclass("NSView\0", "BattleFindPage\0");
+        ok &= add_flag(page, sel("isFlipped\0"), yes, types::FLAG.as_ptr());
+        objc_registerClassPair(page);
+        let body = subclass("NSView\0", "BattleFindBody\0");
+        ok &= add_flag(body, sel("isFlipped\0"), yes, types::FLAG.as_ptr());
+        ok &= add_draw(body, sel("drawRect:\0"), draw_body, types::DRAW.as_ptr());
+        objc_registerClassPair(body);
+        let row = subclass("NSView\0", "BattleFindRow\0");
+        ok &= add_flag(row, sel("isFlipped\0"), yes, types::FLAG.as_ptr());
+        ok &= add_draw(row, sel("drawRect:\0"), draw_row, types::DRAW.as_ptr());
+        for (name, f) in [("mouseDown:\0", mouse_down as extern "C" fn(Id, Sel, Id)), ("mouseEntered:\0", entered), ("mouseExited:\0", exited)] { ok &= add_one(row, sel(name), f, types::ONE.as_ptr()); }
+        ok &= add_flag_one(row, sel("acceptsFirstMouse:\0"), yes_one, types::FLAG_ONE.as_ptr());
+        ok &= add_flag(row, sel("accessibilityPerformPress\0"), pressed, types::FLAG.as_ptr());
+        objc_registerClassPair(row);
+        assert!(ok, "a method was not added");
+
+        let call: extern "C" fn(Id, Id) -> Id = key_seen;
+        if let Some(block) = block(call) {
+            // Down and up.
+            send_int_id(class("NSEvent\0"), sel("addLocalMonitorForEventsMatchingMask:handler:\0"), 1 << 10 | 1 << 11, block);
+        }
+        let made = send(send(it, sel("alloc\0")), sel("init\0"));
+        HELPER.store(made as usize, Ordering::Release);
+        made
+    }
+}
+
+extern "C" fn yes(_: Id, _: Sel) -> bool { true }
+extern "C" fn yes_one(_: Id, _: Sel, _: Id) -> bool { true }
+extern "C" fn left(_: Id, _: Sel, _: Id) { close(); }
+
+/// Sees every key of the app before anyone else, and drops the repeats of the one that opened or closed the panel.
+extern "C" fn key_seen(_: Id, event: Id) -> Id {
+    // SAFETY: an event of the keyboard.
+    let (down, code) = unsafe { (get_int(event, sel("type\0")) == 10, get_code(event, sel("keyCode\0")) as usize + 1) };
+    // SAFETY: as above; only the event of a key that goes down has it.
+    let again = down && unsafe { get_flag(event, sel("isARepeat\0")) };
+    if again && HELD.load(Ordering::Acquire) == code { return NIL; }
+    if !again && (down || HELD.load(Ordering::Acquire) == code) { HELD.store(0, Ordering::Release); }
+    if down { PRESSED.store(code, Ordering::Release); }
+    event
+}
+
+/// In the middle of a change, where the text can't be laid out.
+extern "C" fn edited(it: Id, _: Sel, _: Id) { later(it, "controlTextDidChange:\0"); }
+
+extern "C" fn text_changed(_: Id, _: Sel, _: Id) {
+    let Some(p) = parts() else { return };
+    // SAFETY: the open panel's field. Its editor has the letters that are still being put together too.
+    let now = unsafe {
+        let editor = send(p.field as Id, sel("currentEditor\0"));
+        if editor.is_null() { text_of(send(p.field as Id, sel("stringValue\0"))) } else { text_of(send(editor, sel("string\0"))) }
+    };
+    // The end of a syllable often changes nothing, and what was chosen stays.
+    if with(|it| std::mem::replace(&mut it.written, now.clone()) != now) == Some(true) { look(None); }
+}
+
+/// What the input method leaves of a key. It has ended its syllable by then, if the key does that.
+extern "C" fn command(_: Id, _: Sel, _: Id, editor: Id, what: Sel) -> bool {
+    let what = name_of(what);
+    if !matches!(what.as_str(), "insertNewline:" | "cancelOperation:" | "moveDown:" | "moveUp:" | "insertTab:" | "insertBacktab:") { return false; }
+    // SAFETY: the editor of our field.
+    unsafe {
+        if get_flag(editor, sel("hasMarkedText\0")) { send(editor, sel("unmarkText\0")); return true; }
+    }
+    match what.as_str() {
+        "insertNewline:" => choose(),
+        "cancelOperation:" => close(),
+        "moveDown:" => step(1),
+        "moveUp:" => step(-1),
+        _ => {}
+    }
+    true
+}
+
+extern "C" fn panel_event(panel: Id, me: Sel, event: Id) {
+    // SAFETY: the event goes on to NSPanel's own method, if it isn't a key of ours.
+    unsafe {
+        if get_int(event, sel("type\0")) == 10 {
+            let (held, code) = ((get_int(event, sel("modifierFlags\0")) >> 17) & 15, get_code(event, sel("keyCode\0")));
+            // Command. AppKit asks for these itself while the panel has the keys.
+            if held & 8 != 0 && get_flag_id(panel, sel("performKeyEquivalent:\0"), event) { return; }
+            // Control with N and P. AppKit knows them by their letters, which are others in Hangul.
+            let by = match code { 45 => 1, 35 => -1, _ => 0 };
+            if held == 2 && by != 0 && !text_of(send(event, sel("charactersIgnoringModifiers\0"))).is_ascii() {
+                send(send(panel, sel("firstResponder\0")), sel("unmarkText\0"));
+                return step(by);
+            }
+        }
+        let above = Super { object: panel, class: class("NSPanel\0") };
+        super_one(&above, me, event);
+    }
+}
+
+extern "C" fn key_equivalent(panel: Id, me: Sel, event: Id) -> bool {
+    // SAFETY: a key event; what isn't ours goes on to NSPanel's own method.
+    unsafe {
+        if get_int(event, sel("modifierFlags\0")) & (1 << 20) != 0 {
+            let (letter, code) = (text_of(send(event, sel("charactersIgnoringModifiers\0"))), get_code(event, sel("keyCode\0")));
+            // By its place where the letter is another one, as in Hangul.
+            let is = |wanted: &str, place: u16| if letter.is_ascii() { letter.eq_ignore_ascii_case(wanted) } else { code == place };
+            if is("k", 40) || is("w", 13) { close(); return true; }
+            let edits = [("a", 0), ("x", 7), ("c", 8), ("v", 9), ("z", 6), ("h", 4), ("q", 12)].iter().any(|(l, place)| is(l, *place));
+            // The menu would do the rest behind this panel, except for what the field does with arrows and Backspace.
+            if !edits && !matches!(code, 51 | 123 | 124) { return true; }
+        }
+        let above = Super { object: panel, class: class("NSPanel\0") };
+        super_flag(&above, me, event)
+    }
+}
+
+fn press(view: Id) -> bool {
+    let known = with(|it| {
+        let at = it.views.iter().position(|v| *v == view as usize).filter(|at| *at < it.hits.len());
+        if at.is_some() { it.picked = at; }
+        at.is_some()
+    }) == Some(true);
+    if known { choose(); }
+    known
+}
+extern "C" fn mouse_down(view: Id, _: Sel, _: Id) { press(view); }
+extern "C" fn entered(view: Id, _: Sel, _: Id) {
+    // SAFETY: a row of ours.
+    glow::enter(view, 0, unsafe { get_rect(view, sel("bounds\0")) }, paint);
+}
+extern "C" fn exited(_: Id, _: Sel, _: Id) { glow::leave(); }
+extern "C" fn pressed(view: Id, _: Sel) -> bool { press(view) }
+
+// ---- Drawing
+
+fn nothing() -> &'static str { tr("No session matches", "맞는 세션이 없습니다") }
+
+/// What VoiceOver reads.
+fn spoken(row: &Row) -> String {
+    let mut parts = vec![row.texts[NAME].whole(), status(row.need, &row.session).0];
+    for at in [REPO, BRANCH, ASKED] { parts.push(row.texts[at].whole()); }
+    if let Some(account) = &row.session.account { parts.push(say!(("account {}", "계정 {}"), account::shown(account))); }
+    parts.retain(|part| !part.is_empty());
+    parts.join(", ")
+}
+
+extern "C" fn draw_body(view: Id, _: Sel, _: Rect) {
+    let Some((none, any)) = with(|it| (it.hits.is_empty(), !it.rows.is_empty())) else { return };
+    // SAFETY: our view, while AppKit draws it.
+    let (area, pixel) = unsafe { (get_rect(view, sel("bounds\0")), theme::pixel(send(view, sel("window\0")))) };
+    let w = area.size.w;
+    theme::fill(Role::Raised, area, theme::FLOAT);
+    theme::outline(Role::Line, area, theme::FLOAT, pixel);
+    theme::fill(Role::Line, rect(pixel, TOP - pixel, w - pixel * 2.0, pixel), 0.0);
+    theme::sign("magnifyingglass\0", Role::Quiet, theme::SIGN, theme::middle(theme::base(0.0, TOP, Face::Name), Face::Name));
+    if none {
+        let words = if any { nothing() } else { tr("No sessions yet", "아직 세션이 없습니다") };
+        theme::write(&Piece::plain(words), Face::Name, Role::Quiet, From::Left, WORDS, theme::base(TOP + TIGHT, TALL, Face::Name), w - WORDS - SIDE);
+    }
+}
+
+extern "C" fn draw_row(view: Id, _: Sel, _: Rect) { draw_as(view, false); }
+fn paint(view: Id, _: usize, _: bool) { draw_as(view, true); }
+
+fn draw_as(view: Id, is_lit: bool) {
+    let Some((row, hit, chosen)) = with(|it| {
+        let at = it.views.iter().position(|v| *v == view as usize)?;
+        let hit = it.hits.get(at)?;
+        Some((it.rows[hit.row].clone(), hit.clone(), it.picked == Some(at)))
+    }).flatten() else { return };
+    // SAFETY: our view, while AppKit draws it.
+    let w = unsafe { get_rect(view, sel("bounds\0")).size.w };
+    let right = w - SIDE;
+    let at = rect(TIGHT, 0.0, w - TIGHT * 2.0, TALL);
+    // Not as far as the edge of the panel, which has its line there.
+    if is_lit { theme::fill(Role::Raised, at, 0.0); }
+    if chosen { theme::chosen(at); } else if is_lit { theme::fill(Role::Hover, at, theme::ROUND); }
+    let piece = |at: usize| Piece { words: row.texts[at].shown.clone(), marks: hit.marks[at].clone() };
+    let waits = row.need <= Need::Look;
+    let (word, symbol, state) = status(row.need, &row.session);
+    let (first, second) = theme::bases();
+    theme::sign_of(state, symbol, theme::SIGN, theme::middle(first, Face::Name));
+    let used = theme::write(&Piece::plain(&word), state.face(), state.words(), From::Right, right, first, (right - WORDS) / 2.0);
+    let role = if row.session.exited && !waits { Role::Quiet } else { Role::Name };
+    theme::write(&piece(NAME), Face::Name, role, From::Left, WORDS, first, right - used - NEAR - WORDS);
+
+    let small = |piece: &Piece, from: From, x: f64, room: f64| theme::write(piece, Face::Small, Role::Quiet, from, x, second, room);
+    let used = small(&piece(ACCOUNT), From::Right, right, (right - WORDS) / 3.0);
+    let mut all = vec![piece(REPO), piece(BRANCH)];
+    if hit.folder { all.push(piece(FOLDER)); }
+    let asked = piece(ASKED);
+    if !asked.words.is_empty() {
+        let words = ['“'].into_iter().chain(asked.words.iter().copied()).chain(['”']).collect();
+        all.push(Piece { words, marks: asked.marks.iter().map(|m| (m.0 + 1, m.1 + 1)).collect() });
+    }
+    all.retain(|piece| !piece.words.is_empty());
+    let end = right - used - NEAR;
+    let (mut x, count) = (WORDS, all.len());
+    for (at, piece) in all.iter().enumerate() {
+        if at > 0 { x += small(&Piece::plain(" · "), From::Left, x, end - x); }
+        // A long one leaves something to those after it.
+        let room = if at + 1 == count { end - x } else { (end - x).min((end - WORDS) * 0.4) };
+        x += small(piece, From::Left, x, room);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(need: Need, label: &str, folder: &str, branch: &str, asks: &str) -> Row {
+        let session = Session {
+            id: label.to_owned(), label: Some(label.to_owned()), program: "claude".to_owned(), cwd: folder.to_owned(),
+            state: if asks.is_empty() { "idle" } else { "blocked" }.to_owned(), message: Some(asks.to_owned()),
+            account: Some("work".to_owned()), ..Session::default()
+        };
+        let mut row = Row::new(need, session, "/h");
+        row.texts[BRANCH] = Text::new(branch);
+        row
+    }
+    fn found(rows: &[Row], text: &str) -> String {
+        let all: Vec<&str> = search(rows, &words(text)).iter().map(|hit| rows[hit.row].session.id.as_str()).collect();
+        all.join(",")
+    }
+    fn has(text: &str, word: &str) -> Option<(usize, usize, usize)> { place_in(&Text::new(text).small, &words(word)[0]) }
+
+    #[test]
+    fn find_follows_a_word_through_every_key() {
+        for (text, steps) in [
+            ("배틀", "ㅂ 배 뱉 배ㅌ 배트 배틀"), ("바탕", "ㅂ 바 밭 바타 바탕"), ("과일", "ㄱ 고 과 광 과이 과일"), ("닭집", "ㄷ 다 달 닭 닭ㅈ 닭지 닭집"),
+            ("각시", "가 각 갃 각시"), ("의자", "으 의 읮 의자"), ("갈기", "갈 갉 갈기"),
+        ] {
+            for step in steps.split(' ') {
+                assert_eq!(has(text, step).map(|it| (it.0, it.1)), Some((0, 0)), "{text} {step}");
+            }
+        }
+        // The next syllable's first letter hangs on the one before it for a moment, and so it is found in both.
+        assert_eq!(has("배틀", "뱉"), Some((0, 0, 2)));
+        assert_eq!(has("배틀", "밭"), None);
+        // What is written before the last syllable is meant as it is.
+        assert_eq!(has("배틀", "바틀"), None);
+        assert_eq!(has("밴드 틀", "배드"), None);
+    }
+
+    #[test]
+    fn find_takes_first_letters() {
+        assert_eq!(has("새 배틀", "ㅂㅌ"), Some((1, 2, 4)));
+        assert_eq!(has("각시", "ㄳ"), Some((0, 0, 2)));
+        assert_eq!(has("ㄳ", "ㄳ"), Some((0, 0, 1)));
+        assert_eq!(has("배틀", "ㅂ틀"), Some((0, 0, 2)));
+        assert_eq!(has("빼기", "ㅂㄱ"), None);
+        assert_eq!(has("배틀", "\u{1107}\u{1110}"), Some((0, 0, 2)));
+    }
+
+    #[test]
+    fn find_does_not_care_how_letters_are_stored() {
+        assert_eq!(has("\u{1112}\u{1161}\u{11ab}글", "한글"), Some((0, 0, 2)));
+        assert_eq!(has("한글", "\u{1112}\u{1161}\u{11ab}"), Some((0, 0, 1)));
+        assert_eq!(has("Fix İME", "ime"), Some((1, 4, 7)));
+        assert_eq!(has("subbattle battle-find", "BATTLE"), Some((1, 10, 16)));
+        assert_eq!(has("subbattle", "battle"), Some((2, 3, 9)));
+        assert_eq!(has("", "a"), None);
+    }
+
+    #[test]
+    fn find_wants_every_word_somewhere() {
+        let rows = [row(Need::Resting, "글자 그리기", "/h/repo/battle-paint", "paint", ""),
+            row(Need::Answer, "한글 조합", "/h/repo/battle-input", "feature/input", "어느 쪽으로 할까요?")];
+        for (text, wanted) in [("그리 PAINT", "글자 그리기"), ("paint 한글", ""), ("쪽으", "한글 조합"), ("work", "한글 조합,글자 그리기"),
+            ("  조합   battle ", "한글 조합"), ("claude", ""), ("feature", "한글 조합")] { assert_eq!(found(&rows, text), wanted, "{text}"); }
+        // The folder is shown only when nothing else says why.
+        let folder = |text: &str| search(&rows, &words(text)).iter().map(|hit| hit.folder).collect::<Vec<_>>();
+        assert_eq!(folder("repo"), [true, true]);
+        assert_eq!(folder("battle"), [false, false]);
+    }
+
+    #[test]
+    fn find_puts_who_waits_first_and_then_the_better_place() {
+        let rows = [
+            row(Need::Resting, "abmain", "/no/x", "", ""), row(Need::Working, "a main", "/no/x", "", ""), row(Need::Resting, "b", "/no/x", "main", ""),
+            row(Need::Resting, "main c", "/no/x", "", ""), row(Need::Look, "d", "/no/x", "domain", ""), row(Need::Resting, "main e", "/no/x", "", ""),
+        ];
+        assert_eq!(found(&rows, "main"), "d,main c,main e,a main,b,abmain");
+        assert_eq!(found(&rows, "  "), "abmain,a main,b,main c,d,main e");
+    }
+
+    #[test]
+    fn find_begins_at_the_session_before() {
+        let rows = [row(Need::Answer, "a", "/no/x", "", ""), row(Need::Resting, "b", "/no/x", "", ""), row(Need::Resting, "c", "/no/x", "", "")];
+        let mut seen = Vec::new();
+        assert_eq!(first(&rows, &seen, Some("a")), Some(1));
+        for id in ["b", "c", "gone", "a", "a"] { note(&mut seen, id); }
+        assert_eq!(seen.join(","), "a,gone,c,b");
+        assert_eq!(first(&rows, &seen, Some("a")), Some(2));
+        assert_eq!(first(&rows[..1], &seen, Some("a")), Some(0));
+        assert_eq!(first(&[], &seen, None), None);
+    }
+}

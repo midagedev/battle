@@ -1,0 +1,652 @@
+//! What a person sees of battle while they look at another app: a number on the Dock's icon, and notifications.
+//!
+//! The number is of the sessions that wait for a person: those with a question, and those that ended a turn which nobody
+//! has looked at. With the questions alone an agent that has finished would be waiting unseen. It is counted from the
+//! sessions each time, so it doesn't go away because someone glanced at the window, only when they dealt with them.
+//!
+//! Settings, all `on` unless they say `off`: `notify.question`, `notify.done` (with failures), `notify.bell`, `notify.badge`.
+//!
+//! `Watch` decides, without the system, and the rest delivers. Notifications of the system are only for an app in a
+//! bundle: elsewhere asking for its notification center is an exception that ends the process. There, and if the person
+//! refused them, the Dock's icon jumps once instead.
+
+use crate::list::Session;
+use crate::mac::objc::*;
+use crate::options::{NOTIFY_BADGE, NOTIFY_BELL, NOTIFY_DONE, NOTIFY_QUESTION};
+use crate::words::tr;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::lang::rust::native::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+/// How many sessions wait, on the Dock's icon.
+pub fn badge(waiting: usize) {
+    let text = badge_text(if waiting == 0 || NOTIFY_BADGE.is_on() { waiting } else { 0 });
+    // SAFETY: on the main thread.
+    unsafe {
+        let tile = send(send(class("NSApplication\0"), sel("sharedApplication\0")), sel("dockTile\0"));
+        send_id(tile, sel("setBadgeLabel:\0"), string(&text));
+    }
+}
+
+fn badge_text(waiting: usize) -> String {
+    match waiting {
+        0 => String::new(),
+        1..=99 => waiting.to_string(),
+        _ => "99+".to_owned(),
+    }
+}
+
+// ---- What to tell.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind { Question, Failed, Done, Bell }
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Notice {
+    pub session: String,
+    pub kind: Kind,
+    pub title: String,
+    pub body: String,
+}
+
+/// What the person has before them.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct View<'a> {
+    /// battle is the app in front.
+    pub front: bool,
+    pub shown: Option<&'a str>,
+}
+
+impl View<'_> {
+    fn has(&self, id: &str) -> bool { self.front && self.shown == Some(id) }
+}
+
+/// Which kinds the person wants.
+#[derive(Clone, Copy, Debug)]
+pub struct Choice { pub question: bool, pub done: bool, pub bell: bool }
+
+impl Choice {
+    pub fn now() -> Choice {
+        Choice {
+            question: NOTIFY_QUESTION.is_on(),
+            done: NOTIFY_DONE.is_on(),
+            bell: NOTIFY_BELL.is_on(),
+        }
+    }
+
+    fn wants(&self, kind: Kind) -> bool {
+        match kind {
+            Kind::Question => self.question,
+            Kind::Failed | Kind::Done => self.done,
+            Kind::Bell => self.bell,
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Drop)]
+pub struct News {
+    pub tell: Vec<Notice>,
+    /// Sessions whose notification has no more use: it was looked at, or answered.
+    pub withdraw: Vec<String>,
+}
+
+#[derive(Drop)]
+struct Entry {
+    session: Session,
+    /// What to tell, and when, unless it is over by then.
+    due: Option<(Kind, u64)>,
+    told: Option<(Kind, u64)>,
+    /// The last one told may still be on the screen.
+    standing: bool,
+}
+
+/// An agent that ends a turn often goes on at once, with what waited for it.
+const SETTLE: u64 = 1500;
+/// A program often rings for what its state says too, and that says more.
+const RING: u64 = 1000;
+/// Between two of one kind from one session.
+const APART: u64 = 5000;
+
+/// Follows the sessions and says what is news. Times are milliseconds from any start.
+///
+/// The state of a session is that of the whole of it: from what a program says itself (OSC 7501) tarae makes `working` as
+/// long as any task below still works, and `blocked` as soon as one is, so neither a subagent that ends nor a turn that
+/// ends with work in the background is news here. Only a state that was given with `report` can be `done` with `tasks`
+/// left, and that is no end either.
+#[derive(Default, Drop)]
+pub struct Watch { entries: Vec<Entry> }
+
+impl Watch {
+    pub const fn new() -> Watch { Watch { entries: Vec::new() } }
+
+    /// Takes the sessions as they are now. One that wasn't there before is no news, whatever its state: when the app
+    /// starts, that is all of them.
+    pub fn update(&mut self, now: u64, sessions: &[Session], view: View<'_>, choice: Choice) -> News {
+        let mut before = std::mem::take(&mut self.entries);
+        let mut withdraw = Vec::new();
+        for session in sessions {
+            let old = before.iter().position(|e| e.session.id == session.id).map(|at| before.swap_remove(at));
+            let Some(mut entry) = old else {
+                self.entries.push(Entry { session: session.clone(), due: None, told: None, standing: false });
+                continue;
+            };
+            let new = change(&entry.session, session, view);
+            let over = match entry.due {
+                Some((Kind::Question, _)) => !blocked(session),
+                Some((Kind::Done | Kind::Failed, _)) => busy(session),
+                Some((Kind::Bell, _)) | None => false,
+            };
+            if over { entry.due = None; }
+            if let Some(kind) = new {
+                let wait = if kind == Kind::Done { SETTLE } else { 0 };
+                let apart = entry.told.filter(|(told, _)| *told == kind).map_or(0, |(_, at)| at + APART);
+                entry.due = Some((kind, (now + wait).max(apart)));
+            }
+            let answered = matches!(entry.told, Some((Kind::Question, _))) && !blocked(session);
+            if entry.standing && (answered || busy(session) && !blocked(session)) {
+                entry.standing = false;
+                withdraw.push(session.id.clone());
+            }
+            entry.session = session.clone();
+            self.entries.push(entry);
+        }
+        // What is left has been removed.
+        withdraw.extend(before.iter().filter(|e| e.standing).map(|e| e.session.id.clone()));
+        let mut news = self.look(now, view, choice);
+        withdraw.append(&mut news.withdraw);
+        News { tell: std::mem::take(&mut news.tell), withdraw }
+    }
+
+    /// The program rang the terminal's bell.
+    pub fn bell(&mut self, now: u64, id: &str) {
+        let Some(entry) = self.entries.iter_mut().find(|e| e.session.id == id) else { return };
+        if entry.due.is_none() && entry.told.is_none_or(|(_, at)| now >= at + APART) { entry.due = Some((Kind::Bell, now + RING)); }
+    }
+
+    /// What is due by now. Also for when the person has turned to something else.
+    pub fn look(&mut self, now: u64, view: View<'_>, choice: Choice) -> News {
+        let mut news = News::default();
+        for entry in &mut self.entries {
+            let id = &entry.session.id;
+            if view.has(id) {
+                entry.due = None;
+                if std::mem::replace(&mut entry.standing, false) { news.withdraw.push(id.clone()); }
+            }
+            let Some((kind, at)) = entry.due else { continue };
+            if at > now { continue; }
+            entry.due = None;
+            if !choice.wants(kind) { continue; }
+            entry.told = Some((kind, now));
+            entry.standing = true;
+            news.tell.push(notice(&entry.session, kind));
+        }
+        news
+    }
+
+    /// When to `look` next.
+    pub fn next(&self) -> Option<u64> { self.entries.iter().filter_map(|e| e.due.map(|(_, at)| at)).min() }
+
+    pub fn has(&self, id: &str) -> bool { self.entries.iter().any(|e| e.session.id == id) }
+}
+
+fn blocked(session: &Session) -> bool { !session.exited && session.state == "blocked" }
+fn busy(session: &Session) -> bool {
+    !session.exited && match session.state.as_str() {
+        "working" | "blocked" => true,
+        "done" | "idle" => session.tasks > 0,
+        _ => false,
+    }
+}
+
+/// `quiet` is only that nothing was printed for a while, and `idle` that there is nothing to do: neither says that a turn
+/// has ended. An agent that tidies up by itself while it rests, as with a compaction, goes back to `idle`.
+fn change(old: &Session, new: &Session, view: View<'_>) -> Option<Kind> {
+    if new.exited {
+        // In battle itself it was most likely the person who ended it.
+        return (busy(old) && !view.front).then_some(Kind::Done);
+    }
+    match new.state.as_str() {
+        "blocked" if !blocked(old) || old.blocked_kind != new.blocked_kind => Some(Kind::Question),
+        "error" if old.state != "error" => Some(Kind::Failed),
+        "done" if busy(old) && !busy(new) => Some(Kind::Done),
+        _ => None,
+    }
+}
+
+fn notice(session: &Session, kind: Kind) -> Notice {
+    let title = match kind {
+        Kind::Question => match session.blocked_kind.as_deref() {
+            Some("permission") => tr("Needs permission", "허락 필요"),
+            Some("auth") => tr("Needs you to sign in", "로그인 필요"),
+            _ => tr("Needs an answer", "답 필요"),
+        },
+        Kind::Failed => tr("Failed", "실패"),
+        Kind::Done if session.exited => tr("The program ended", "프로그램이 끝났습니다"),
+        Kind::Done => tr("Done", "끝남"),
+        Kind::Bell => tr("The bell rang", "벨이 울렸습니다"),
+    };
+    let folder = session.cwd.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    let body = match &session.label {
+        Some(label) if !label.trim().is_empty() => plain(label),
+        _ => plain(&format!("{} · {folder}", session.program)),
+    };
+    Notice { session: session.id.clone(), kind, title: title.to_owned(), body }
+}
+
+/// A label may be from a program: one line, without what turns the direction of the text around it.
+pub fn plain(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() && !matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .take(100).collect()
+}
+
+// ---- The app. All on the main thread, but for `answered`.
+
+static WATCH: Mutex<Watch> = Mutex::new(Watch::new());
+static SHOWN: Mutex<Option<String>> = Mutex::new(None);
+static OPEN: Mutex<Option<fn(&str)>> = Mutex::new(None);
+static INSTEAD: Mutex<Option<fn(&Notice)>> = Mutex::new(None);
+/// Those that wait for the person to allow notifications.
+static WAITING: Mutex<Vec<Notice>> = Mutex::new(Vec::new());
+/// The object that timers and the system call.
+static HELPER: AtomicUsize = AtomicUsize::new(0);
+static ALLOWED: AtomicU8 = AtomicU8::new(NOT_ASKED);
+const NOT_ASKED: u8 = 0;
+const ASKING: u8 = 1;
+const YES: u8 = 2;
+const NO: u8 = 3;
+
+unsafe extern "C" {
+    fn dlopen(path: *const u8, how: i32) -> *mut u8;
+    fn dlsym(library: *mut u8, name: *const u8) -> *mut u8;
+    #[link_name = "objc_msgSend"]
+    fn send_after(to: Id, sel: Sel, what: Sel, with: Id, seconds: f64) -> Id;
+    /// `addObserver:selector:name:object:`.
+    #[link_name = "objc_msgSend"]
+    fn send_observer(to: Id, sel: Sel, who: Id, what: Sel, name: Id, of: Id) -> Id;
+    #[link_name = "class_addMethod"]
+    fn add_three(class: Id, sel: Sel, f: extern "C" fn(Id, Sel, Id, Id, Id), types: *const u8) -> bool;
+}
+
+fn now() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+fn app() -> Id {
+    // SAFETY: the main thread.
+    unsafe { send(class("NSApplication\0"), sel("sharedApplication\0")) }
+}
+
+/// For when the app starts, before its `run`: a click on a notification may be what started it. `open` shows a session.
+pub fn start(open: fn(&str)) {
+    *OPEN.lock() = Some(open);
+    if HELPER.load(Ordering::Acquire) != 0 { return; }
+    // SAFETY: calls as the headers have them, on the main thread. The object is never released.
+    unsafe {
+        let it = subclass("NSObject\0", "BattleNotify\0");
+        let mut ok = add_one(it, sel("battleLook:\0"), look, types::ONE.as_ptr());
+        ok &= add_one(it, sel("battleAnswered:\0"), flush, types::ONE.as_ptr());
+        let three = "v@:@@@?\0".as_ptr();
+        ok &= add_three(it, sel("userNotificationCenter:willPresentNotification:withCompletionHandler:\0"), in_front, three);
+        ok &= add_three(it, sel("userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:\0"), clicked, three);
+        objc_registerClassPair(it);
+        assert!(ok, "a method was not added");
+        let helper = send(send(it, sel("alloc\0")), sel("init\0"));
+        HELPER.store(helper as usize, Ordering::Release);
+        let center = send(class("NSNotificationCenter\0"), sel("defaultCenter\0"));
+        send_observer(center, sel("addObserver:selector:name:object:\0"), helper, sel("battleLook:\0"),
+            string("NSApplicationDidBecomeActiveNotification"), NIL);
+        if let Some(center) = center_of_system() { send_id(center, sel("setDelegate:\0"), helper); }
+    }
+}
+
+/// The sessions as they are now, and the one on the screen.
+pub fn update(sessions: &[Session], shown: Option<&str>) {
+    *SHOWN.lock() = shown.map(|id| id.to_owned());
+    let (front, choice) = (in_use(), Choice::now());
+    let news = WATCH.lock().update(now(), sessions, View { front, shown }, choice);
+    deliver(news);
+}
+
+pub fn bell(session: &str) {
+    WATCH.lock().bell(now(), session);
+    deliver(News::default());
+}
+
+/// For tests: `f` gets what the system would, and nothing is shown.
+pub fn deliver_with(f: fn(&Notice)) { *INSTEAD.lock() = Some(f); }
+
+fn in_use() -> bool {
+    // SAFETY: the main thread.
+    unsafe { get_flag(app(), sel("isActive\0")) }
+}
+
+extern "C" fn look(_: Id, _: Sel, _: Id) {
+    let shown = SHOWN.lock().clone();
+    let (front, choice) = (in_use(), Choice::now());
+    let news = WATCH.lock().look(now(), View { front, shown: shown.as_deref() }, choice);
+    deliver(news);
+}
+
+fn deliver(news: News) {
+    for one in &news.tell { tell(one); }
+    if !news.withdraw.is_empty() { withdraw(&news.withdraw); }
+    let next = WATCH.lock().next();
+    let helper = HELPER.load(Ordering::Acquire) as Id;
+    if let (Some(at), false) = (next, helper.is_null()) {
+        let seconds = at.saturating_sub(now()) as f64 / 1000.0 + 0.01;
+        // SAFETY: an object that stays, on the main thread. One more look than needed does nothing.
+        unsafe { send_after(helper, sel("performSelector:withObject:afterDelay:\0"), sel("battleLook:\0"), NIL, seconds); }
+    }
+}
+
+fn tell(one: &Notice) {
+    let instead = *INSTEAD.lock();
+    if let Some(f) = instead { return f(one); }
+    // Without a place in the Dock this is a test.
+    // SAFETY: the main thread.
+    if unsafe { get_int(app(), sel("activationPolicy\0")) } != 0 { return; }
+    let Some(center) = center_of_system() else { return jump() };
+    match ALLOWED.load(Ordering::Acquire) {
+        YES => post(center, one),
+        NO => jump(),
+        ASKING => WAITING.lock().push(one.clone()),
+        // Asked for with the first one that there is, when it is clear what it is for.
+        _ => {
+            WAITING.lock().push(one.clone());
+            ask(center);
+        }
+    }
+}
+
+fn jump() {
+    const ONCE: isize = 10;
+    // SAFETY: the main thread. Nothing happens if the app is in front.
+    unsafe { send_int(app(), sel("requestUserAttention:\0"), ONCE); }
+}
+
+/// Only in a bundle.
+fn center_of_system() -> Option<Id> {
+    // SAFETY: calls as the headers have them. The framework isn't linked, as the daemon and the keepers have no use for it.
+    unsafe {
+        let bundle = send(class("NSBundle\0"), sel("mainBundle\0"));
+        if text_of(send(bundle, sel("bundleIdentifier\0"))).is_empty() { return None; }
+        if !text_of(send(bundle, sel("bundlePath\0"))).ends_with(".app") { return None; }
+        dlopen("/System/Library/Frameworks/UserNotifications.framework/UserNotifications\0".as_ptr(), 1);
+        let it = class("UNUserNotificationCenter\0");
+        if it.is_null() { return None; }
+        let center = send(it, sel("currentNotificationCenter\0"));
+        (!center.is_null()).then_some(center)
+    }
+}
+
+/// A session has one at a time: the name of the request is its id, and a new one takes the place of the old.
+fn post(center: Id, one: &Notice) {
+    // SAFETY: as the headers have them.
+    unsafe {
+        let content = send(send(send(class("UNMutableNotificationContent\0"), sel("alloc\0")), sel("init\0")), sel("autorelease\0"));
+        send_id(content, sel("setTitle:\0"), string(&one.title));
+        send_id(content, sel("setBody:\0"), string(&one.body));
+        let request = send_ids3(class("UNNotificationRequest\0"), sel("requestWithIdentifier:content:trigger:\0"),
+            string(&one.session), content, NIL);
+        send_ids(center, sel("addNotificationRequest:withCompletionHandler:\0"), request, NIL);
+    }
+}
+
+fn withdraw(ids: &[String]) {
+    WAITING.lock().retain(|one| !ids.contains(&one.session));
+    if ALLOWED.load(Ordering::Acquire) != YES { return; }
+    let Some(center) = center_of_system() else { return };
+    // SAFETY: as the headers have them.
+    unsafe {
+        let all = send(class("NSMutableArray\0"), sel("array\0"));
+        for id in ids { send_id(all, sel("addObject:\0"), string(id)); }
+        send_id(center, sel("removeDeliveredNotificationsWithIdentifiers:\0"), all);
+    }
+}
+
+// ---- Blocks: an object whose fourth field is the function to call, with the block itself first.
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Block<F> { isa: *mut u8, flags: i32, reserved: i32, call: F, about: *const [usize; 2], with: usize }
+
+/// A block without captures. It is never freed, so this is for what is made once.
+pub(crate) fn block<F: Copy + Drop>(call: F) -> Option<Id> { block_with(call, 0) }
+
+/// A number that goes with a block of ours, for functions that serve more than one.
+pub(crate) unsafe fn number_of(block: Id) -> usize {
+    // SAFETY: made by `block_with`; what kind of pointer the function is doesn't move the number.
+    unsafe { (*(block as *const Block<extern "C" fn(Id)>)).with }
+}
+
+pub(crate) fn block_with<F: Copy + Drop>(call: F, with: usize) -> Option<Id> {
+    const GLOBAL: i32 = 1 << 28;
+    const ANYWHERE: isize = -2;
+    // SAFETY: only looks a name up.
+    let isa = unsafe { dlsym(ANYWHERE as *mut u8, "_NSConcreteGlobalBlock\0".as_ptr()) };
+    if isa.is_null() { return None; }
+    let about: *const [usize; 2] = Box::into_raw(Box::new([0, size_of::<Block<F>>()]));
+    Some(Box::into_raw(Box::new(Block { isa, flags: GLOBAL, reserved: 0, call, about, with })) as Id)
+}
+
+fn ask(center: Id) {
+    const BADGE_AND_ALERT: usize = 1 | 4;
+    let call: extern "C" fn(Id, bool, Id) = answered;
+    let Some(block) = block(call) else { return ALLOWED.store(NO, Ordering::Release) };
+    ALLOWED.store(ASKING, Ordering::Release);
+    // SAFETY: as the header has it, with a block that stays.
+    unsafe { send_int_id(center, sel("requestAuthorizationWithOptions:completionHandler:\0"), BADGE_AND_ALERT, block); }
+}
+
+/// On a thread of the system's.
+extern "C" fn answered(_: Id, yes: bool, _: Id) {
+    ALLOWED.store(if yes { YES } else { NO }, Ordering::Release);
+    later(HELPER.load(Ordering::Acquire) as Id, "battleAnswered:\0");
+}
+
+extern "C" fn flush(_: Id, _: Sel, _: Id) {
+    let waiting = std::mem::take(&mut *WAITING.lock());
+    let Some(center) = center_of_system() else { return };
+    if ALLOWED.load(Ordering::Acquire) == YES { for one in &waiting { post(center, one); } } else if !waiting.is_empty() { jump(); }
+}
+
+/// The app is in front, but with another session: `Watch` has left out the one that is looked at.
+extern "C" fn in_front(_: Id, _: Sel, _: Id, _: Id, done: Id) {
+    const LIST_AND_BANNER: usize = 1 << 3 | 1 << 4;
+    // SAFETY: a block that takes a number, as the header has it.
+    unsafe { ((*(done as *const Block<extern "C" fn(Id, usize)>)).call)(done, LIST_AND_BANNER); }
+}
+
+extern "C" fn clicked(_: Id, _: Sel, _: Id, response: Id, done: Id) {
+    // SAFETY: as the headers have them; the block takes nothing.
+    let id = unsafe {
+        let request = send(send(response, sel("notification\0")), sel("request\0"));
+        let id = text_of(send(request, sel("identifier\0")));
+        ((*(done as *const Block<extern "C" fn(Id)>)).call)(done);
+        id
+    };
+    // One of a session that is gone only brings the app to the front. Before the first word from the daemon that can't be
+    // known, and `open` has to say.
+    let known = { let watch = WATCH.lock(); watch.entries.is_empty() || watch.has(&id) };
+    let open = *OPEN.lock();
+    if let (true, Some(open)) = (known, open) { open(&id); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL: Choice = Choice { question: true, done: true, bell: true };
+    const AWAY: View<'static> = View { front: false, shown: Some("1") };
+    const HERE: View<'static> = View { front: true, shown: Some("1") };
+
+    fn session(id: &str, state: &str) -> Session { Session { id: id.into(), state: state.into(), label: Some(id.into()), ..Session::default() } }
+    fn asks(id: &str, kind: &str) -> Session { Session { blocked_kind: Some(kind.into()), ..session(id, "blocked") } }
+    fn kinds(news: &News) -> Vec<Kind> { news.tell.iter().map(|n| n.kind).collect() }
+
+    #[test]
+    fn what_was_so_when_the_app_started_is_no_news() {
+        let mut watch = Watch::new();
+        let all = [asks("1", "question"), session("2", "done"), session("3", "error")];
+        for now in [0, 9000] { assert_eq!(watch.update(now, &all, AWAY, ALL), News::default()); }
+        assert_eq!(watch.next(), None);
+    }
+
+    #[test]
+    fn a_question_is_told_once_and_at_once() {
+        let mut watch = Watch::new();
+        watch.update(0, &[session("1", "working")], AWAY, ALL);
+        let news = watch.update(10, &[asks("1", "permission")], AWAY, ALL);
+        assert_eq!(kinds(&news), [Kind::Question]);
+        assert_eq!(news.tell[0].title, "Needs permission");
+        assert_eq!(watch.update(20, &[asks("1", "permission")], AWAY, ALL), News::default());
+        // Answered, so what is on the screen goes; and the next one comes, but not in a flood.
+        assert_eq!(watch.update(30, &[session("1", "working")], AWAY, ALL).withdraw.join(","), "1");
+        assert_eq!(watch.update(40, &[asks("1", "permission")], AWAY, ALL), News::default());
+        assert_eq!(watch.next(), Some(5010));
+        assert_eq!(kinds(&watch.look(5010, AWAY, ALL)), [Kind::Question]);
+    }
+
+    #[test]
+    fn an_end_waits_a_moment_and_is_none_if_it_goes_on() {
+        let mut watch = Watch::new();
+        watch.update(0, &[session("1", "working")], AWAY, ALL);
+        assert_eq!(watch.update(10, &[session("1", "done")], AWAY, ALL), News::default());
+        watch.update(500, &[session("1", "working")], AWAY, ALL);
+        assert_eq!(watch.look(9000, AWAY, ALL), News::default());
+        watch.update(9000, &[session("1", "done")], AWAY, ALL);
+        // Resting after it is still the end.
+        watch.update(9100, &[session("1", "idle")], AWAY, ALL);
+        assert_eq!(kinds(&watch.look(10500, AWAY, ALL)), [Kind::Done]);
+        assert_eq!(watch.look(99000, AWAY, ALL), News::default());
+    }
+
+    fn under(id: &str, state: &str, tasks: usize) -> Session { Session { tasks, ..session(id, state) } }
+
+    #[test]
+    fn work_in_the_background_is_no_end_until_all_of_it_is() {
+        for between in ["working", "done", "idle"] {
+            let mut watch = Watch::new();
+            watch.update(0, &[session("1", "working")], AWAY, ALL);
+            for (at, tasks) in [(10, 2), (5_000, 1)] {
+                assert_eq!(watch.update(at, &[under("1", between, tasks)], AWAY, ALL), News::default());
+                assert_eq!(watch.next(), None);
+            }
+            // A question doesn't wait for the rest.
+            let asked = Session { tasks: 1, ..asks("1", "permission") };
+            assert_eq!(kinds(&watch.update(10_000, &[asked], AWAY, ALL)), [Kind::Question]);
+            watch.update(20_000, &[under("1", between, 1)], AWAY, ALL);
+            watch.update(30_000, &[session("1", "done")], AWAY, ALL);
+            assert_eq!(kinds(&watch.look(40_000, AWAY, ALL)), [Kind::Done]);
+            assert_eq!(watch.look(90_000, AWAY, ALL), News::default());
+        }
+    }
+
+    #[test]
+    fn an_end_is_none_if_something_begins_in_the_background() {
+        let mut watch = Watch::new();
+        watch.update(0, &[session("1", "working")], AWAY, ALL);
+        watch.update(10, &[session("1", "done")], AWAY, ALL);
+        watch.update(500, &[under("1", "done", 1)], AWAY, ALL);
+        assert_eq!(watch.look(9_000, AWAY, ALL), News::default());
+    }
+
+    #[test]
+    fn what_a_resting_agent_does_by_itself_is_no_news() {
+        let mut watch = Watch::new();
+        watch.update(0, &[session("1", "idle"), session("2", "done")], AWAY, ALL);
+        watch.update(10, &[session("1", "working"), session("2", "working")], AWAY, ALL);
+        watch.update(9_000, &[session("1", "idle"), session("2", "idle")], AWAY, ALL);
+        assert_eq!(watch.next(), None);
+    }
+
+    #[test]
+    fn who_looks_at_it_is_not_told() {
+        let mut watch = Watch::new();
+        watch.update(0, &[session("1", "working"), session("2", "working")], HERE, ALL);
+        let news = watch.update(10, &[asks("1", "question"), asks("2", "question")], HERE, ALL);
+        assert_eq!(news.tell.iter().map(|n| n.session.as_str()).collect::<Vec<_>>(), ["2"]);
+        // And not later either, when they have turned away.
+        assert_eq!(watch.look(9000, AWAY, ALL), News::default());
+        // Looking at the other one takes its notification away.
+        assert_eq!(watch.look(9001, View { front: true, shown: Some("2") }, ALL).withdraw.join(","), "2");
+    }
+
+    #[test]
+    fn silence_is_not_an_end() {
+        let mut watch = Watch::new();
+        watch.update(0, &[session("1", "working")], AWAY, ALL);
+        watch.update(10, &[session("1", "quiet")], AWAY, ALL);
+        assert_eq!(watch.next(), None);
+    }
+
+    #[test]
+    fn a_program_that_ends_while_busy_is_news_and_a_shell_that_exits_is_not() {
+        let gone = |id: &str| Session { exited: true, ..session(id, "quiet") };
+        let mut watch = Watch::new();
+        watch.update(0, &[session("1", "working"), session("2", "quiet")], AWAY, ALL);
+        watch.update(10, &[gone("1"), gone("2")], AWAY, ALL);
+        let news = watch.look(2000, AWAY, ALL);
+        assert_eq!((news.tell.len(), news.tell[0].title.as_str()), (1, "The program ended"));
+        assert_eq!(watch.update(3000, &[], AWAY, ALL).withdraw.join(","), "1");
+    }
+
+    #[test]
+    fn a_bell_gives_way_to_what_the_state_says() {
+        let mut watch = Watch::new();
+        watch.update(0, &[session("1", "working")], AWAY, ALL);
+        watch.bell(10, "1");
+        assert_eq!(kinds(&watch.update(50, &[asks("1", "question")], AWAY, ALL)), [Kind::Question]);
+        watch.bell(60, "1");
+        assert_eq!(watch.next(), None);
+        watch.bell(9000, "1");
+        watch.bell(9001, "1");
+        assert_eq!(kinds(&watch.look(10000, AWAY, ALL)), [Kind::Bell]);
+        watch.bell(0, "unknown");
+    }
+
+    #[test]
+    fn a_kind_that_is_off_is_not_told() {
+        let mut watch = Watch::new();
+        watch.update(0, &[session("1", "working")], AWAY, ALL);
+        let news = watch.update(10, &[asks("1", "question")], AWAY, Choice { question: false, ..ALL });
+        assert_eq!(news, News::default());
+        assert_eq!(watch.look(9000, AWAY, ALL), News::default());
+    }
+
+    #[test]
+    fn a_label_is_one_plain_line() {
+        assert_eq!(plain("a\n\u{202e}b\u{1b}[1m한"), "ab[1m한");
+        assert_eq!(plain(&"x".repeat(500)).len(), 100);
+        let none = Session { program: "claude".into(), cwd: "/src/battle/".into(), ..Session::default() };
+        assert_eq!(notice(&none, Kind::Bell).body, "claude · battle");
+    }
+
+    static SEEN: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn each(_: Id, _: Id, index: usize, _: *mut bool) { SEEN.fetch_add(index + 1, Ordering::Relaxed); }
+    extern "C" fn options(_: Id, options: usize) { SEEN.store(options, Ordering::Relaxed); }
+
+    #[test]
+    fn the_system_can_call_our_blocks_and_we_its() {
+        // SAFETY: Foundation, on this thread, with blocks of the shapes that its headers have.
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let all = send(class("NSMutableArray\0"), sel("array\0"));
+            for _ in 0..3 { send_id(all, sel("addObject:\0"), string("x")); }
+            let call: extern "C" fn(Id, Id, usize, *mut bool) = each;
+            send_id(all, sel("enumerateObjectsUsingBlock:\0"), block(call).unwrap());
+            assert_eq!(SEEN.load(Ordering::Relaxed), 6);
+            let call: extern "C" fn(Id, usize) = options;
+            in_front(NIL, sel("x\0"), NIL, NIL, block(call).unwrap());
+            assert_eq!(SEEN.load(Ordering::Relaxed), 24);
+            objc_autoreleasePoolPop(pool);
+        }
+    }
+
+    #[test]
+    fn the_number_is_short() {
+        assert_eq!([0, 1, 99, 100].map(badge_text).join(","), ",1,99,99+");
+    }
+}

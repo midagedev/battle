@@ -1,0 +1,967 @@
+//! Worktrees that sessions work in: made with a branch, and removed only when nothing would be lost. Nothing here knows
+//! about the window; all of it may take long and is called from other threads than the main one.
+//!
+//! Everything goes through `git`, without the network and without the repository's hooks. Folders are only ever removed
+//! by `git worktree remove`. That refuses changes and untracked files by itself, but **deletes ignored ones, such as
+//! `.env`, without a word**, and knows nothing of commits that are nowhere else. So `check` looks for all of it first,
+//! and whatever it can't find out counts as something to lose.
+
+use crate::env;
+use crate::options::{REPOSITORIES, WORKTREE_DISPOSABLE, WORKTREE_FOLDER};
+use crate::say;
+use crate::words::{plural, tr};
+use std::fs;
+use std::io::Read;
+use std::os::darwin::process::{Child, Command, Stdio};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::lang::rust::native::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub enum Verdict {
+    /// Nothing would be lost.
+    Safe,
+    /// Why it has to stay, in the language of the person: changes that aren't committed, commits that are nowhere else.
+    Keep(Vec<String>),
+    /// Not a worktree that battle made.
+    NotOurs,
+}
+
+/// A worktree that battle made.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Made {
+    pub path: String,
+    /// `None` if it is on no branch.
+    pub branch: Option<String>,
+    /// The folder isn't there any more; only git's record of it is.
+    pub gone: bool,
+}
+
+/// Where a session's work is: the repository, the branch and its last commit, and those that the main branch had then.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+pub struct Spot { pub root: String, pub branch: String, pub head: String, pub base: String }
+
+impl Spot {
+    pub fn to_text(&self) -> String { format!("{}\n{}\n{}\n{}", self.root, self.branch, self.head, self.base) }
+    pub fn from_text(text: &str) -> Option<Spot> {
+        let mut lines = text.split('\n').map(|it| it.to_owned());
+        Some(Spot { root: lines.next()?, branch: lines.next()?, head: lines.next()?, base: lines.next()? })
+    }
+}
+
+/// The file in a worktree's own git folder that says battle made it. `git worktree remove` takes it along.
+const MARK: &str = "battle";
+/// Folders that git ignores and that a build or an install makes again. `worktree.disposable` in the settings adds more.
+const DISPOSABLE: [&str; 16] = ["node_modules", "target", "build", "dist", ".next", ".turbo", ".gradle", ".build",
+    "DerivedData", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".DS_Store"];
+/// What git leaves in a worktree's git folder while something is unfinished.
+const UNFINISHED: [(&str, &str); 9] = [("rebase-merge", "rebase"), ("rebase-apply", "rebase"), ("MERGE_HEAD", "merge"),
+    ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert"), ("sequencer", "cherry-pick"), ("BISECT_LOG", "bisect"),
+    ("MERGE_AUTOSTASH", "autostash"), ("index.lock", "git")];
+
+
+const SOON: u64 = 30;
+const LONG: u64 = 300;
+
+/// Two removals at once could each take the other's branch for the place where the commits still are.
+static REMOVING: Mutex<()> = Mutex::new(());
+
+// ---- making
+
+/// Makes a worktree with a new branch, or with one that exists, beside the repository that `folder` is in. Gives its path.
+pub fn make(folder: &str, branch: &str) -> Result<String, String> {
+    let branch = branch.trim();
+    if !Path::new(folder).is_dir() { return Err(say!(("There is no such folder: {folder}", "폴더가 없습니다: {folder}"))); }
+    let repository = Repository::of(folder)?;
+    let main = repository.main(folder)?;
+    good_name(folder, branch)?;
+    let trees = trees(folder)?;
+    if let Some(it) = trees.iter().find(|it| it.branch.as_deref() == Some(branch)) {
+        return Err(say!(("Branch {branch} is in use by another worktree ({})", "‘{branch}’ 브랜치는 다른 worktree가 쓰고 있습니다 ({})"), it.path));
+    }
+    let branches = branches(folder)?;
+    let is_new = !branches.iter().any(|it| it.name == branch);
+    if is_new {
+        if let Some(why) = clash(branch, &branches) { return Err(why); }
+    }
+    let path = place(&main, branch, WORKTREE_FOLDER.written())?;
+    if fs::symlink_metadata(&path).is_ok() { return Err(say!(("This folder exists already: {path}", "이미 있는 폴더입니다: {path}"))); }
+    if trees.iter().any(|it| it.path == path) {
+        return Err(say!(("The folder is gone, but git still lists it as a worktree: {path}\nRun `git worktree prune` in the repository to clear it.",
+            "폴더는 없는데 git에는 worktree로 남아 있습니다: {path}\n저장소에서 `git worktree prune`을 하면 풀립니다.")));
+    }
+    let base = if is_new { Some(base(folder, branch)?) } else { None };
+    let inside = ask(folder, &["rev-parse", "--show-prefix"]).unwrap_or_default();
+
+    // From here on there is something to take back. Both the branch and the folder are made by a step that fails if
+    // someone else was first, so what is taken back is always our own.
+    if let Some(parent) = Path::new(path.as_str()).parent() {
+        fs::create_dir_all(parent).map_err(|e| say!(("Couldn't make the folder: {e}", "폴더를 만들지 못했습니다: {e}")))?;
+    }
+    if let Some(base) = &base {
+        ask(folder, &["branch", "--no-track", "--", branch, base]).map_err(|e| say!(("Couldn't make the branch: {e}", "브랜치를 만들지 못했습니다: {e}")))?;
+    }
+    let program = the_git()?;
+    let claimed = fs::create_dir(&path);
+    let has_folder = claimed.is_ok();
+    let mut made = claimed.map_err(|e| e.to_string());
+    if has_folder {
+        made = run(&program, folder, &["-c", "core.hooksPath=/dev/null", "-c", "checkout.workers=6", "worktree", "add",
+            "--", &path, branch], &variables(true), LONG, 1 << 20)
+            .and_then(|said| said.good())
+            .and_then(|_| mark(&path, branch, base.as_deref()));
+    }
+    if let Err(why) = made {
+        let mut why = say!(("Couldn't make the worktree: {why}", "worktree를 만들지 못했습니다: {why}"));
+        if has_folder {
+            // Made a moment ago and told to no one: there is nothing in it but what git wrote.
+            let _ = git(&repository.common, &["worktree", "remove", "--force", "--", &path], LONG);
+            // Only if it is empty.
+            let _ = fs::remove_dir(&path);
+            if fs::symlink_metadata(&path).is_ok() { why.push_str(&say!(("\nA half-made folder is left: {path}", "\n만들다 만 폴더가 남았습니다: {path}"))); }
+        }
+        if let Some(base) = &base { drop_branch(&repository.common, branch, base); }
+        return Err(why);
+    }
+    let mut known = REPOSITORIES.list();
+    if !known.contains(&main) {
+        known.push(main.clone());
+        REPOSITORIES.set(&known.join("\n"));
+    }
+    for problem in bring(&main, &path) { eprintln!("battle: worktree {path}: {problem}"); }
+    let within = format!("{path}/{}", inside.trim_end_matches('/'));
+    Ok(if !inside.is_empty() && Path::new(within.as_str()).is_dir() { within } else { path })
+}
+
+/// Which commit a new branch starts at: the remote's branch of that name if there is one, or the remote's default
+/// branch, or what `folder` has now. Only what is here already; nothing is fetched.
+fn base(folder: &str, branch: &str) -> Result<String, String> {
+    let remotes = ask(folder, &["remote"])?;
+    let remote = remotes.lines().find(|it| *it == "origin").or_else(|| remotes.lines().next());
+    let mut starts = Vec::new();
+    if let Some(remote) = remote {
+        for name in [branch, "HEAD", "main", "master"] { starts.push(format!("refs/remotes/{remote}/{name}^{{commit}}")); }
+    }
+    starts.push("HEAD^{commit}".to_owned());
+    for start in &starts {
+        let said = git(folder, &["rev-parse", "--verify", "--quiet", "--end-of-options", start], SOON)?;
+        if said.code == Some(0) { return Ok(said.text()?); }
+    }
+    Err(tr("This repository has no commits yet. Make the first one, then try again.", "아직 커밋이 없는 저장소입니다. 첫 커밋을 한 뒤에 다시 하세요.").to_owned())
+}
+
+fn good_name(folder: &str, branch: &str) -> Result<(), String> {
+    if branch.is_empty() { return Err(tr("The branch needs a name", "브랜치 이름을 적으세요").to_owned()); }
+    let is_good = !branch.starts_with('-') && branch != "HEAD" && !branch.starts_with("refs/")
+        && git(folder, &["check-ref-format", &format!("refs/heads/{branch}")], SOON)?.code == Some(0);
+    if is_good { return Ok(()); }
+    Err(say!(("A branch can't have this name: {branch}\nNo spaces, `..` or `~ ^ : ? * [ \\`, no `-` at the start, no `/` or `.lock` at the end.",
+        "브랜치 이름으로 쓸 수 없습니다: {branch}\n빈칸, `..`, `~ ^ : ? * [ \\`, 맨 앞의 `-`, 맨 끝의 `/`·`.lock`은 안 됩니다.")))
+}
+
+/// Why git can't have a new branch of this name beside the ones there are.
+fn clash(branch: &str, all: &[Branch]) -> Option<String> {
+    let lower = branch.to_lowercase();
+    for it in all {
+        let other = it.name.to_lowercase();
+        // The Mac's file system takes the two for one, and so does git, half of the time.
+        if other == lower { return Some(say!(("There is a branch that differs only in upper and lower case: {}", "대소문자만 다른 브랜치가 있습니다: {}"), it.name)); }
+        if other.starts_with(&format!("{lower}/")) || lower.starts_with(&format!("{other}/")) {
+            return Some(say!(("Can't make the branch {branch}: git allows no such name beside the branch {}", "‘{branch}’ 브랜치를 만들 수 없습니다. ‘{}’ 브랜치와 이름이 겹칩니다"), it.name));
+        }
+    }
+    None
+}
+
+/// Where the worktree goes: `<beside the repository, or the folder in the settings>/<repository>-<branch>`.
+fn place(main: &str, branch: &str, setting: Option<String>) -> Result<String, String> {
+    let main = main.trim_end_matches('/');
+    let (parent, name) = main.rsplit_once('/').ok_or_else(|| say!(("Can't tell where the repository is: {main}", "저장소가 어디 있는지 알 수 없습니다: {main}")))?;
+    let name = name.strip_suffix(".git").unwrap_or(name);
+    // A bare repository in `project/.git` or `project/.bare` goes by its folder's name.
+    let name = if name.is_empty() || name.starts_with('.') { parent.rsplit('/').next().unwrap_or("repo") } else { name };
+    let parent = match setting.map(|it| it.trim().trim_end_matches('/').to_owned()).filter(|it| !it.is_empty()) {
+        None => parent.to_owned(),
+        Some(it) => {
+            let it = match it.strip_prefix("~/") {
+                Some(rest) => format!("{}/{rest}", std::env::var("HOME").map_err(|_| tr("HOME isn't set", "HOME이 없습니다").to_owned())?),
+                None => it,
+            };
+            if !it.starts_with('/') { return Err(say!(("The setting worktree.folder has to start with `/` or `~/`: {it}", "worktree.folder 설정은 `/`나 `~/`로 시작해야 합니다: {it}"))); }
+            if it == main || it.starts_with(&format!("{main}/")) {
+                return Err(say!(("The setting worktree.folder is inside the repository: {it}", "worktree.folder 설정이 저장소 안의 폴더입니다: {it}")));
+            }
+            it
+        }
+    };
+    Ok(format!("{parent}/{name}-{}", folder_name(branch)))
+}
+
+/// A branch's name as a part of a folder's name: letters of any script stay, the rest becomes `-`.
+fn folder_name(branch: &str) -> String {
+    let mut name = String::new();
+    for c in branch.chars() {
+        let c = if c.is_alphanumeric() || matches!(c, '.' | '_') { c } else { '-' };
+        if c == '-' && name.ends_with('-') { continue; }
+        // File names end at 255 bytes, and the repository's name comes before this.
+        if name.len() + c.len_utf8() > 100 { break; }
+        name.push(c);
+    }
+    let name = name.trim_matches(|c: char| c == '-' || c == '.');
+    if name.is_empty() { "worktree".to_owned() } else { name.to_owned() }
+}
+
+fn mark(path: &str, branch: &str, base: Option<&str>) -> Result<(), String> {
+    let admin = ask(path, &["rev-parse", "--absolute-git-dir"])?;
+    let text = format!("made by battle\nbranch {branch}\nbase {}\n", base.unwrap_or("-"));
+    fs::write(format!("{admin}/{MARK}"), text).map_err(|e| say!(("Couldn't mark it as battle's: {e}", "battle이 만들었다는 표시를 남기지 못했습니다: {e}")))
+}
+
+unsafe extern "C" {
+    fn clonefile(from: *const u8, to: *const u8, flags: u32) -> i32;
+    #[link_name = "kill"]
+    fn send_signal(process: i32, signal: i32) -> i32;
+}
+
+/// Copies the files that the repository's `.worktreeinclude` names (as `.gitignore` would) **and** git ignores, such as
+/// `.env`, from the main checkout. Says what it couldn't; the worktree is good without them.
+fn bring(main: &str, path: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    if !Path::new(format!("{main}/.worktreeinclude").as_str()).is_file() { return problems; }
+    let named = match git(main, &["ls-files", "-z", "--others", "--ignored", "--exclude-from=.worktreeinclude"], SOON)
+        .and_then(|said| said.good()).and_then(|said| said.text()) {
+        Ok(text) => text,
+        Err(why) => { problems.push(format!(".worktreeinclude: {why}")); return problems; }
+    };
+    let named: Vec<&str> = named.split('\0').filter(|it| !it.is_empty()).collect();
+    if named.len() > 2000 {
+        problems.push(say!((".worktreeinclude: too many files, none copied ({})", ".worktreeinclude: 파일이 너무 많아 복사하지 않았습니다 ({}개)"), named.len()));
+        return problems;
+    }
+    for some in named.chunks(200) {
+        let mut words = vec!["-c", "core.quotePath=false", "check-ignore", "--"];
+        words.extend_from_slice(some);
+        let ignored = match git(main, &words, SOON).and_then(|said| said.text()) {
+            Ok(text) => text,
+            Err(why) => { problems.push(format!(".worktreeinclude: {why}")); continue; }
+        };
+        for file in ignored.lines() {
+            if let Err(why) = copy(main, path, file) { problems.push(format!("{file}: {why}")); }
+        }
+    }
+    problems
+}
+
+fn copy(main: &str, path: &str, file: &str) -> Result<(), String> {
+    let (from, to) = (format!("{main}/{file}"), format!("{path}/{file}"));
+    if !fs::symlink_metadata(&from).map_err(|e| e.to_string())?.is_file() { return Err(tr("not a plain file", "보통 파일이 아닙니다").to_owned()); }
+    // A link among the folders above could lead out of the worktree.
+    let mut above = path.to_owned();
+    let mut parts: Vec<&str> = file.split('/').collect();
+    parts.pop();
+    for part in parts {
+        above = format!("{above}/{part}");
+        match fs::symlink_metadata(&above) {
+            Ok(it) if it.is_dir() => {}
+            Ok(_) => return Err(tr("something that isn't a folder is in the way", "그 자리에 폴더가 아닌 것이 있습니다").to_owned()),
+            Err(_) => fs::create_dir(&above).map_err(|e| e.to_string())?,
+        }
+    }
+    if fs::symlink_metadata(&to).is_ok() { return Err(tr("it is there already", "이미 있습니다").to_owned()); }
+    // SAFETY: both end with a zero. 1 is CLONE_NOFOLLOW.
+    if unsafe { clonefile(format!("{from}\0").as_ptr(), format!("{to}\0").as_ptr(), 1) } == 0 { return Ok(()); }
+    fs::copy(&from, &to).map(|_| ()).map_err(|e| e.to_string())
+}
+
+// ---- checking and removing
+
+/// What `remove` needs to know of a worktree that is `Safe`.
+#[derive(Drop)]
+struct Found { top: String, common: String, head: String, branch: Option<String>, mark: String }
+
+/// Whether the worktree that `path` is in can go. An error only if there is no such folder.
+pub fn check(path: &str) -> Result<Verdict, String> { examine(path).map(|(verdict, _)| verdict) }
+
+/// Checks again, and removes the worktree only if that says `Safe`. Its branch goes too if battle made it and its commits
+/// are all elsewhere. Whether a program still runs in the folder is for the caller to find out first.
+pub fn remove(path: &str) -> Result<(), String> { take_away(path, true) }
+
+/// The same, but its branch stays.
+pub fn remove_folder(path: &str) -> Result<(), String> { take_away(path, false) }
+
+fn take_away(path: &str, with_branch: bool) -> Result<(), String> {
+    let _one = REMOVING.lock();
+    let found = match examine(path)? {
+        (Verdict::Safe, Some(found)) => found,
+        (Verdict::Keep(why), _) => return Err(say!(("Nothing was removed.\n{}", "지우지 않았습니다.\n{}"), why.join("\n"))),
+        _ => return Err(tr("Nothing was removed. battle didn't make this worktree.", "지우지 않았습니다. battle이 만든 worktree가 아닙니다.").to_owned()),
+    };
+    // From the repository's own git folder, as the worktree itself is about to go. No --force: git looks once more.
+    let said = git(&found.common, &["worktree", "remove", "--", &found.top], LONG)?;
+    if let Err(why) = said.good() {
+        let left = if Path::new(found.top.as_str()).exists() { tr("the folder is still there", "폴더가 남아 있습니다") } else { tr("the folder is gone", "폴더는 지워졌습니다") };
+        return Err(say!(("git couldn't remove all of the worktree ({left}): {why}", "git이 worktree를 다 지우지 못했습니다 ({left}): {why}")));
+    }
+    if let Some(branch) = found.branch.as_ref().filter(|_| with_branch) {
+        let is_ours = found.mark.lines().any(|it| it.strip_prefix("branch ") == Some(branch.as_str()))
+            && !found.mark.lines().any(|it| it == "base -");
+        let is_free = || trees(&found.common).is_ok_and(|all| !all.iter().any(|it| it.branch.as_ref() == Some(branch)));
+        if is_ours && is_free() && only_here(&found.common, &found.head, Some(branch)).is_ok_and(|n| n == 0) {
+            drop_branch(&found.common, branch, &found.head);
+        }
+    }
+    Ok(())
+}
+
+/// Deletes the branch if it is still at `commit`. (`git branch -d` would ask whether it is merged into whatever the main
+/// checkout has now, and `-D` wouldn't ask anything.)
+fn drop_branch(folder: &str, branch: &str, commit: &str) {
+    let gone = git(folder, &["update-ref", "-d", &format!("refs/heads/{branch}"), commit], SOON);
+    if gone.is_ok_and(|said| said.code == Some(0)) {
+        // Its upstream; there may be none.
+        let _ = git(folder, &["config", "--local", "--remove-section", &format!("branch.{branch}")], SOON);
+    }
+}
+
+fn examine(path: &str) -> Result<(Verdict, Option<Found>), String> {
+    let folder = fs::canonicalize(path).ok().filter(|it| it.is_dir()).ok_or_else(|| say!(("There is no such folder: {path}", "폴더가 없습니다: {path}")))?;
+    Ok(match look(&folder) {
+        Ok(it) => it,
+        Err(why) => (Verdict::Keep(vec![say!(("Couldn't check it: {why}", "확인하지 못했습니다: {why}"))]), None),
+    })
+}
+
+fn look(folder: &PathBuf) -> Result<(Verdict, Option<Found>), String> {
+    let folder = folder.to_str().ok_or_else(|| tr("The folder's name can't be read", "폴더 이름을 읽을 수 없습니다").to_owned())?;
+    // Without git first: it can't say anything about a worktree whose repository has moved.
+    let mut top = folder;
+    while fs::symlink_metadata(format!("{top}/.git")).is_err() {
+        match top.rsplit_once('/') {
+            Some((above, _)) if !above.is_empty() => top = above,
+            _ => return Ok((Verdict::NotOurs, None)),
+        }
+    }
+    let link = format!("{top}/.git");
+    // A main checkout has a folder there.
+    if !fs::symlink_metadata(&link).map_err(|e| e.to_string())?.is_file() { return Ok((Verdict::NotOurs, None)); }
+    let text = fs::read_to_string(&link).map_err(|e| format!(".git: {e}"))?;
+    let admin = text.trim_end().strip_prefix("gitdir: ").ok_or_else(|| tr("The file .git can't be read", ".git 파일을 읽을 수 없습니다").to_owned())?;
+    let admin = from(top, admin);
+    if !Path::new(admin.as_str()).is_dir() { return Err(say!(("The repository has moved or is gone ({admin})", "저장소가 옮겨졌거나 없습니다 ({admin})"))); }
+    let mark = format!("{admin}/{MARK}");
+    if let Err(e) = fs::symlink_metadata(&mark) {
+        if e.kind() == std::io::ErrorKind::NotFound { return Ok((Verdict::NotOurs, None)); }
+        return Err(say!(("Can't read battle's mark: {e}", "battle이 만들었다는 표시를 읽을 수 없습니다: {e}")));
+    }
+    let mark = fs::read_to_string(&mark).map_err(|e| say!(("Can't read battle's mark: {e}", "battle이 만들었다는 표시를 읽을 수 없습니다: {e}")))?;
+    // A copy of the folder has the same `.git`, and what git would remove is the original.
+    let known = fs::read_to_string(format!("{admin}/gitdir")).map_err(|e| format!("gitdir: {e}"))?;
+    let known = from(&admin, known.trim_end());
+    if !is_same(&known, &link) { return Err(say!(("git knows it in another place. The folder was moved or copied ({known})", "git이 아는 자리와 다릅니다. 폴더가 옮겨졌거나 복사된 것입니다 ({known})"))); }
+
+    let repository = Repository::of(top)?;
+    if !is_same(&repository.admin, &admin) || is_same(&repository.common, &admin)
+        || !is_same(&ask(top, &["rev-parse", "--show-toplevel"])?, top) {
+        return Err(tr("git points to another folder", "git이 다른 폴더를 가리킵니다").to_owned());
+    }
+    let mut why = Vec::new();
+    if let Ok(reason) = fs::read_to_string(format!("{admin}/locked")) {
+        let reason = reason.trim();
+        why.push(if reason.is_empty() { tr("It is locked", "잠겨 있습니다").to_owned() } else { say!(("It is locked: {reason}", "잠겨 있습니다: {reason}")) });
+    } else if fs::symlink_metadata(format!("{admin}/locked")).is_ok() {
+        why.push(tr("It is locked", "잠겨 있습니다").to_owned());
+    }
+    let mut unfinished: Vec<&str> = Vec::new();
+    for (file, what) in UNFINISHED {
+        if fs::symlink_metadata(format!("{admin}/{file}")).is_ok() && !unfinished.contains(&what) { unfinished.push(what); }
+    }
+    if !unfinished.is_empty() { why.push(say!(("Not finished: {}", "git에서 하다 만 것이 있습니다: {}"), unfinished.join(", "))); }
+
+    files(top, &admin, &mut why)?;
+
+    let said = git(top, &["symbolic-ref", "--quiet", "HEAD"], SOON)?;
+    let branch = match said.code {
+        Some(0) => said.text()?.strip_prefix("refs/heads/").map(|it| it.to_owned()),
+        Some(1) => None,
+        _ => return Err(said.why()),
+    };
+    let said = git(top, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], SOON)?;
+    let head = if said.code == Some(0) { said.text()? } else { String::new() };
+    if head.is_empty() {
+        why.push(tr("HEAD has no commit", "HEAD에 커밋이 없습니다").to_owned());
+    } else {
+        let count = only_here(top, &head, branch.as_deref())?;
+        if count > 0 {
+            let last = short(&ask(top, &["log", "-1", "--no-show-signature", "--format=%s", &head])?, 60);
+            let commits = plural(count, "commit", "commits");
+            why.push(say!(("{count} {commits} found nowhere else (last: {last})", "다른 곳에 없는 커밋 {count}개 (마지막: {last})")));
+        }
+    }
+    let stashes = stashes(top, &admin, branch.as_deref(), &mark)?;
+    if !stashes.is_empty() {
+        let (count, names, them) = (stashes.len(), some(&stashes), plural(stashes.len(), "stash", "stashes"));
+        why.push(say!(("{count} {them} made here ({names})", "여기서 만든 stash {count}개 ({names})")));
+    }
+
+    if !why.is_empty() { return Ok((Verdict::Keep(why), None)); }
+    Ok((Verdict::Safe, Some(Found { top: top.to_owned(), common: repository.common.clone(), head, branch, mark })))
+}
+
+/// Everything in the folder that isn't in a commit.
+fn files(top: &str, admin: &str, why: &mut Vec<String>) -> Result<(), String> {
+    // Said in full, so that no setting of the person hides a file. `matching` gives an ignored folder as one entry.
+    let said = git(top, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching",
+        "--ignore-submodules=none", "--no-renames"], 60)?.good()?;
+    // A folder it can't open is only a warning, with nothing in the list.
+    if !said.err.trim().is_empty() { return Err(short(said.err.trim(), 200)); }
+    let more = WORKTREE_DISPOSABLE.get();
+    let (mut changed, mut untracked, mut ignored) = (Vec::new(), Vec::new(), Vec::new());
+    for entry in String::from_utf8_lossy(&said.out).split('\0').filter(|it| !it.is_empty()) {
+        let (kind, name) = match (entry.get(..2), entry.get(3..)) {
+            (Some(kind), Some(name)) => (kind, name),
+            _ => return Err(tr("Can't read what git status said", "git status의 답을 읽을 수 없습니다").to_owned()),
+        };
+        match kind {
+            "??" => untracked.push(name.to_owned()),
+            "!!" => {
+                let is_link = || fs::symlink_metadata(format!("{top}/{name}")).is_ok_and(|it| it.is_symlink());
+                if !is_disposable(name, &more, is_link()) { ignored.push(name.to_owned()); }
+            }
+            _ => changed.push(name.to_owned()),
+        }
+    }
+    // Files that git was told not to look at, and submodules that are checked out: git doesn't remove a worktree with
+    // one, and its commits may be nowhere else. One that was never fetched is an empty folder and no hindrance.
+    let said = git(top, &["ls-files", "-z", "-v", "--stage"], 60)?.good()?;
+    let (mut hidden, mut modules) = (Vec::new(), Vec::new());
+    for entry in String::from_utf8_lossy(&said.out).split('\0').filter(|it| !it.is_empty()) {
+        let (what, name) = entry.split_once('\t').ok_or_else(|| tr("Can't read what git ls-files said", "git ls-files의 답을 읽을 수 없습니다").to_owned())?;
+        if what.contains(" 160000 ") {
+            match fs::read_dir(format!("{top}/{name}")) {
+                Ok(mut inside) => if inside.next().is_some() { modules.push(name.to_owned()); },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("{name}: {e}")),
+            }
+        }
+        // Lower case is `assume-unchanged`; S is `skip-worktree`, which a sparse checkout has for files that aren't there.
+        let is_hidden = what.starts_with(|c: char| c.is_ascii_lowercase() || c == 'S');
+        if is_hidden && fs::symlink_metadata(format!("{top}/{name}")).is_ok() { hidden.push(name.to_owned()); }
+    }
+    for ((one, many, korean), names) in [(("uncommitted change", "uncommitted changes", "커밋하지 않은 변경"), &changed),
+        (("file that isn't in git", "files that aren't in git", "git에 넣지 않은 파일"), &untracked),
+        (("file that git ignores", "files that git ignores", "git이 무시하는 파일"), &ignored),
+        (("file whose changes git was told to hide", "files whose changes git was told to hide", "변경을 숨기도록 표시한 파일"), &hidden)] {
+        if names.is_empty() { continue; }
+        let (count, english, names) = (names.len(), plural(names.len(), one, many), some(names));
+        why.push(say!(("{count} {english} ({names})", "{korean} {count}개 ({names})")));
+    }
+    if !modules.is_empty() || fs::symlink_metadata(format!("{admin}/modules")).is_ok() {
+        why.push(say!(("git doesn't remove a worktree with submodules in it ({})", "받아 둔 서브모듈이 있어 git이 지워 주지 않습니다 ({})"), some(&modules)));
+    }
+    Ok(())
+}
+
+/// Whether an ignored file or folder (with a `/` at the end) is one that is made again without a person.
+fn is_disposable(name: &str, more: &[String], is_link: bool) -> bool {
+    let is_known = |part: &str| DISPOSABLE.contains(&part) || more.iter().any(|it| it == part);
+    let is_folder = name.ends_with('/');
+    let mut parts: Vec<&str> = name.trim_end_matches('/').split('/').collect();
+    let last = parts.pop().unwrap_or_default();
+    if last == ".DS_Store" || last.ends_with(".pyc") { return true; }
+    if !is_folder && last.starts_with(".env") { return parts.contains(&"node_modules"); }
+    // A plain file called `build` is someone's script.
+    parts.iter().any(|part| is_known(part)) || (is_folder || is_link) && is_known(last)
+}
+
+/// How many commits up to `head` are in no remote's branch and in no local branch but `own`.
+fn only_here(folder: &str, head: &str, own: Option<&str>) -> Result<usize, String> {
+    let mut words = vec!["rev-list".to_owned(), "--count".to_owned(), head.to_owned(), "--not".to_owned()];
+    if let Some(own) = own { words.push(format!("--exclude={own}")); }
+    // Another name for a branch, perhaps for this one, keeps nothing.
+    for it in branches(folder)? { if it.is_alias { words.push(format!("--exclude={}", it.name)); } }
+    words.push("--branches".to_owned());
+    words.push("--remotes".to_owned());
+    let words: Vec<&str> = words.iter().map(|it| it.as_str()).collect();
+    ask(folder, &words)?.parse().map_err(|_| tr("Couldn't count the commits", "커밋을 세지 못했습니다").to_owned())
+}
+
+/// The stashes made here. All worktrees share them, so they wouldn't be lost, but no one would know what they belong to.
+fn stashes(top: &str, admin: &str, branch: Option<&str>, mark: &str) -> Result<Vec<String>, String> {
+    let all = ask(top, &["stash", "list", "--no-show-signature", "--format=%P %gs"])?;
+    if all.is_empty() { return Ok(Vec::new()); }
+    let log = match fs::read(format!("{admin}/logs/HEAD")) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("logs/HEAD: {e}")),
+    };
+    let mut names: Vec<&str> = mark.lines().filter_map(|it| it.strip_prefix("branch ")).collect();
+    if let Some(branch) = branch { names.push(branch); }
+    Ok(all.lines().filter(|it| is_from_here(it, &names, &log)).map(|it| {
+        short(it.split(' ').skip_while(|word| word.len() >= 40).collect::<Vec<&str>>().join(" ").as_str(), 60)
+    }).collect())
+}
+
+/// `line` is a stash's parents and its message, `WIP on <branch>: …` or `On <branch>: …`; `log` is this worktree's own
+/// record of where its HEAD has been.
+fn is_from_here(line: &str, names: &[&str], log: &str) -> bool {
+    let (parent, rest) = line.split_once(' ').unwrap_or((line, ""));
+    let words: Vec<&str> = rest.split(' ').skip_while(|word| word.len() >= 40).collect();
+    let message = words.join(" ");
+    let branch = message.strip_prefix("WIP on ").or_else(|| message.strip_prefix("On "))
+        .and_then(|it| it.split_once(':')).map(|(branch, _)| branch);
+    match branch {
+        Some(branch) if branch != "(no branch)" => names.contains(&branch) || log.lines().any(|it| {
+            it.split_once("\tcheckout: moving from ").and_then(|(_, it)| it.split_once(" to "))
+                .is_some_and(|(from, to)| from == branch || to == branch)
+        }),
+        // It doesn't say where it was made, so by the commit it was made at.
+        _ => log.lines().any(|it| it.split(' ').nth(1) == Some(parent)),
+    }
+}
+
+// ---- whether work was merged
+
+/// The name of the main branch, as the remote has it or as it is usual.
+fn main_branch(common: &str) -> Option<String> {
+    let head = fs::read_to_string(format!("{common}/refs/remotes/origin/HEAD")).unwrap_or_default();
+    if let Some(name) = head.trim().strip_prefix("ref: refs/remotes/origin/") { return Some(name.to_owned()); }
+    ["main", "master"].iter().find(|it| commit_of(common, &format!("refs/heads/{it}")).is_some()).map(|it| (*it).to_owned())
+}
+
+fn main_refs(name: &str) -> [String; 2] { [format!("refs/heads/{name}"), format!("refs/remotes/origin/{name}")] }
+
+/// The commit of a branch, from git's files.
+fn commit_of(common: &str, name: &str) -> Option<String> {
+    let is_commit = |it: &str| it.len() >= 40 && it.chars().all(|c| c.is_ascii_hexdigit());
+    let loose = fs::read_to_string(format!("{common}/{name}")).unwrap_or_default();
+    if is_commit(loose.trim()) { return Some(loose.trim().to_owned()); }
+    let packed = fs::read_to_string(format!("{common}/packed-refs")).ok()?;
+    packed.lines().find_map(|line| line.split_once(' ').filter(|(commit, own)| *own == name && is_commit(commit)).map(|(commit, _)| commit.to_owned()))
+}
+
+/// Where the work in a folder is now. Runs nothing, as a command that a session waits for calls it. `None` on the main branch
+/// itself, on none, or where git keeps its branches in a way that isn't known here.
+pub fn spot(cwd: &str) -> Option<Spot> {
+    let place = crate::list::place(cwd);
+    let common = [format!("{}/.git", place.root), place.root.clone()].into_iter().find(|it| Path::new(format!("{it}/refs").as_str()).is_dir())?;
+    let (name, branch) = (main_branch(&common)?, place.branch.clone()?);
+    if branch == name { return None; }
+    let base: Vec<String> = main_refs(&name).iter().filter_map(|it| commit_of(&common, it)).collect();
+    Some(Spot { root: place.root.clone(), head: commit_of(&common, &format!("refs/heads/{branch}"))?, branch, base: base.join(" ") })
+}
+
+/// Whether the work at that spot has come into the main branch since: by a merge, or as other commits that leave nothing of it to
+/// merge, as a squash does. Not if it was in there from the beginning. A squash is missed once later commits have changed
+/// the same lines. Nothing is fetched.
+pub fn is_merged(spot: &Spot) -> Result<bool, String> {
+    if spot.head.is_empty() || spot.base.is_empty() { return Ok(false); }
+    let common = Repository::of(&spot.root)?.common;
+    let name = main_branch(&common).ok_or_else(|| tr("The main branch isn't known", "기본 브랜치를 모릅니다").to_owned())?;
+    let now: Vec<String> = main_refs(&name).iter().filter_map(|it| commit_of(&common, it)).filter(|it| !spot.base.split(' ').any(|old| old == it)).collect();
+    if now.is_empty() { return Ok(false); }
+    for old in spot.base.split(' ') { if has_all_of(&common, old, &spot.head)? { return Ok(false); } }
+    for it in &now { if has_all_of(&common, it, &spot.head)? { return Ok(true); } }
+    Ok(false)
+}
+
+/// Whether merging `head` into `into` would change nothing.
+fn has_all_of(common: &str, into: &str, head: &str) -> Result<bool, String> {
+    match git(common, &["merge-base", "--is-ancestor", head, into], SOON)?.code {
+        Some(0) => return Ok(true),
+        Some(1) => {}
+        _ => return Err(tr("The commits can't be compared", "커밋을 견줄 수 없습니다").to_owned()),
+    }
+    let git = the_git()?;
+    // What git writes for this goes to a folder that is gone right after.
+    static TRIES: AtomicUsize = AtomicUsize::new(0);
+    let own = std::env::temp_dir().join(format!("battle-merge-{}-{}", std::process::id(), TRIES.fetch_add(1, Ordering::Relaxed)));
+    let own = own.to_str().ok_or("temp")?.to_owned();
+    fs::create_dir(own.as_str()).map_err(|e| e.to_string())?;
+    let mut variables = variables(false);
+    variables.push(("GIT_OBJECT_DIRECTORY".to_owned(), own.clone()));
+    variables.push(("GIT_ALTERNATE_OBJECT_DIRECTORIES".to_owned(), format!("{common}/objects")));
+    let said = run(&git, common, &["-c", "core.hooksPath=/dev/null", "merge-tree", "--write-tree", into, head], &variables, SOON, 1 << 20);
+    let _ = run("/bin/rm", "/", &["-rf", "--", &own], &[], SOON, 1 << 10);
+    // 1 is for a conflict: then something of it isn't there.
+    let said = said?;
+    if said.code != Some(0) { return Ok(false); }
+    Ok(said.text()?.lines().next() == Some(ask(common, &["rev-parse", "--verify", &format!("{into}^{{tree}}")])?.as_str()))
+}
+
+// ---- for a list of them
+
+/// The worktrees that battle made of the repository that `folder` is in.
+pub fn list(folder: &str) -> Result<Vec<Made>, String> {
+    let common = Repository::of(folder)?.common;
+    let mut ours = Vec::new();
+    if let Ok(entries) = fs::read_dir(format!("{common}/worktrees")) {
+        for entry in entries {
+            let admin = entry.map_err(|e| e.to_string())?.path();
+            let admin = admin.to_string_lossy().into_owned();
+            if fs::symlink_metadata(format!("{admin}/{MARK}")).is_err() { continue; }
+            if let Ok(link) = fs::read_to_string(format!("{admin}/gitdir")) { ours.push(from(&admin, link.trim_end())); }
+        }
+    }
+    Ok(trees(folder)?.into_iter().filter_map(|it| {
+        let link = format!("{}/.git", it.path);
+        if !ours.iter().any(|known| *known == link || is_same(known, &link)) { return None; }
+        let gone = !Path::new(it.path.as_str()).is_dir();
+        Some(Made { path: it.path.clone(), branch: it.branch.clone(), gone })
+    }).collect())
+}
+
+// ---- for how much room they take
+
+/// A folder of work of a repository, whoever made it.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Every { pub path: String, pub branch: Option<String>, /** The repository's own folder. */ pub is_main: bool, pub is_ours: bool }
+
+/// All of them that are there, the repository's own first unless it is a bare one.
+pub fn every(folder: &str) -> Result<Vec<Every>, String> {
+    let ours = list(folder)?;
+    Ok(trees(folder)?.into_iter().enumerate().filter(|(_, it)| !it.is_bare && Path::new(it.path.as_str()).is_dir()).map(|(n, it)| {
+        Every { path: it.path.clone(), branch: it.branch.clone(), is_main: n == 0, is_ours: ours.iter().any(|own| own.path == it.path) }
+    }).collect())
+}
+
+/// The folders below `top`, a worktree's own, that a build or an install makes again: called as `is_disposable` knows them, ignored
+/// by git, and without one file that git has or would take. Only the outermost of them. Links aren't among them.
+pub fn built(top: &str) -> Result<Vec<String>, String> {
+    if !is_same(&ask(top, &["rev-parse", "--show-toplevel"])?, top) { return Err(crate::words::tr("git points to another folder", "git이 다른 폴더를 가리킵니다").to_owned()); }
+    let more = WORKTREE_DISPOSABLE.get();
+    // A folder counts as ignored if a rule names it or if all that is in it is ignored, as in a `.venv` with a rule of its own.
+    let said = git(top, &["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"], 60)?.good()?;
+    let mut all: Vec<String> = Vec::new();
+    for entry in String::from_utf8_lossy(&said.out).split('\0') {
+        let Some(name) = entry.strip_suffix('/') else { continue };
+        let last = name.rsplit('/').next().unwrap_or_default();
+        let is_plain = !name.contains('\u{fffd}') && name.split('/').all(|it| !matches!(it, "" | "." | ".." | ".git"));
+        if is_plain && last != ".DS_Store" && (DISPOSABLE.contains(&last) || more.iter().any(|it| it == last)) { all.push(name.to_owned()); }
+    }
+    all.sort();
+    let outer: Vec<String> = all.iter().filter(|it| !is_below(it, &all)).cloned().collect();
+    if outer.is_empty() { return Ok(outer); }
+    // What git has, and what it would take. The Mac's file system takes `Build` and `build` for one.
+    let said = git(top, &["ls-files", "-z", "--cached", "--others", "--exclude-standard"], 60)?.good()?;
+    let mut lower: Vec<String> = outer.iter().map(|it| it.to_lowercase()).collect();
+    lower.sort();
+    let mut kept: Vec<String> = Vec::new();
+    for name in String::from_utf8_lossy(&said.out).to_lowercase().split('\0') {
+        for (n, _) in name.match_indices('/') {
+            if let Ok(at) = lower.binary_search_by(|it| it.as_str().cmp(&name[..n])) { kept.push(lower.remove(at)); }
+        }
+    }
+    Ok(outer.into_iter().filter(|it| !kept.contains(&it.to_lowercase())).collect())
+}
+
+/// Whether a folder above `name` is among `all`, which are in order.
+fn is_below(name: &str, all: &[String]) -> bool {
+    name.match_indices('/').any(|(n, _)| all.binary_search_by(|it| it.as_str().cmp(&name[..n])).is_ok())
+}
+
+// ---- what git knows
+
+#[derive(Drop)]
+struct Repository {
+    /// The git folder of the worktree that was asked about.
+    admin: String,
+    /// The one that all worktrees share.
+    common: String,
+    is_bare: bool,
+}
+
+impl Repository {
+    fn of(folder: &str) -> Result<Repository, String> {
+        let said = git(folder, &["rev-parse", "--path-format=absolute", "--absolute-git-dir", "--git-common-dir",
+            "--is-bare-repository"], SOON)?;
+        if said.err.contains("not a git repository") { return Err(say!(("Not a git repository: {folder}", "git 저장소가 아닙니다: {folder}"))); }
+        let text = said.good()?.text()?;
+        match text.lines().collect::<Vec<&str>>().as_slice() {
+            [admin, common, bare] => Ok(Repository {
+                admin: (*admin).to_owned(), common: (*common).to_owned(), is_bare: *bare == "true",
+            }),
+            _ => Err(tr("Can't read what git said", "git의 답을 읽을 수 없습니다").to_owned()),
+        }
+    }
+
+    /// The main checkout, or the git folder of a repository that has none.
+    fn main(&self, folder: &str) -> Result<String, String> {
+        if self.common.contains("/.git/modules/") {
+            return Err(tr("This is a submodule. Make the worktree from the repository around it.", "서브모듈입니다. 바깥 저장소의 폴더에서 만드세요.").to_owned());
+        }
+        if is_same(&self.admin, &self.common) {
+            return if self.is_bare { Ok(self.common.clone()) } else { ask(folder, &["rev-parse", "--show-toplevel"]) };
+        }
+        match trees(folder)?.into_iter().next() {
+            Some(it) if it.is_bare || fs::symlink_metadata(format!("{}/.git", it.path)).is_ok() => Ok(it.path.clone()),
+            _ => Err(tr("Couldn't find the main checkout of the repository", "저장소의 원래 폴더를 찾지 못했습니다").to_owned()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+struct Tree { path: String, branch: Option<String>, is_bare: bool }
+
+fn trees(folder: &str) -> Result<Vec<Tree>, String> {
+    Ok(read_trees(&ask(folder, &["worktree", "list", "--porcelain", "-z"])?))
+}
+
+fn read_trees(text: &str) -> Vec<Tree> {
+    let mut all: Vec<Tree> = Vec::new();
+    for line in text.split('\0') {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            all.push(Tree { path: path.to_owned(), branch: None, is_bare: false });
+        } else if let Some(last) = all.last_mut() {
+            if line == "bare" { last.is_bare = true; }
+            if let Some(name) = line.strip_prefix("branch refs/heads/") { last.branch = Some(name.to_owned()); }
+        }
+    }
+    all
+}
+
+#[derive(Drop)]
+struct Branch { name: String, is_alias: bool }
+
+fn branches(folder: &str) -> Result<Vec<Branch>, String> {
+    let text = ask(folder, &["for-each-ref", "--format=%(refname) %(symref)", "refs/heads"])?;
+    Ok(text.lines().filter_map(|line| {
+        let (name, to) = line.split_once(' ').unwrap_or((line, ""));
+        Some(Branch { name: name.strip_prefix("refs/heads/")?.to_owned(), is_alias: !to.is_empty() })
+    }).collect())
+}
+
+/// `path` as seen from `folder`.
+fn from(folder: &str, path: &str) -> String {
+    if path.starts_with('/') { path.to_owned() } else { format!("{folder}/{path}") }
+}
+
+/// The same file, however it is spelled: through links, in another case, or with Hangul taken apart.
+fn is_same(a: &str, b: &str) -> bool {
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+fn some(names: &[String]) -> String {
+    let first: Vec<String> = names.iter().take(2).map(|it| short(it, 60)).collect();
+    let rest = names.len() - first.len();
+    if rest == 0 { first.join(", ") } else { say!(("{} and {rest} more", "{} 외 {rest}개"), first.join(", ")) }
+}
+
+fn short(text: &str, most: usize) -> String {
+    let mut cut: String = text.chars().take(most).map(|c| if c.is_control() { ' ' } else { c }).collect();
+    if text.chars().count() > most { cut.push('…'); }
+    cut
+}
+
+// ---- running git
+
+#[derive(Debug, Drop)]
+struct Said { code: Option<i32>, out: Vec<u8>, err: String }
+
+impl Said {
+    fn good(self) -> Result<Said, String> { if self.code == Some(0) { Ok(self) } else { Err(self.why()) } }
+
+    /// Without the line's end. Only what is wholly text, as a path with a letter replaced would be another path.
+    fn text(&self) -> Result<String, String> {
+        let text = std::str::from_utf8(&self.out).map_err(|_| tr("git said something that isn't text", "git의 답에 읽을 수 없는 글자가 있습니다").to_owned())?;
+        Ok(text.strip_suffix('\n').unwrap_or(text).to_owned())
+    }
+
+    fn why(&self) -> String {
+        let line = self.err.lines().find_map(|it| it.strip_prefix("fatal: ").or_else(|| it.strip_prefix("error: ")))
+            .or_else(|| self.err.lines().filter(|it| !it.trim().is_empty()).last());
+        match line { Some(line) => format!("git: {}", short(line, 300)), None => say!(("git failed ({})", "git이 실패했습니다 ({})"), self.code.map_or("signal".to_owned(), |it| it.to_string())) }
+    }
+}
+
+/// What git says, if it succeeds.
+fn ask(folder: &str, words: &[&str]) -> Result<String, String> { git(folder, words, SOON)?.good()?.text() }
+
+fn the_git() -> Result<String, String> {
+    env::git().ok_or_else(|| tr("git isn't installed. `xcode-select --install` in a terminal brings it", "git이 없습니다. 터미널에서 `xcode-select --install`을 하면 깔립니다").to_owned())
+}
+
+fn git(folder: &str, words: &[&str], seconds: u64) -> Result<Said, String> {
+    // The monitor and the cache of untracked files are shortcuts that can be out of date, and hooks are programs.
+    let mut all = vec!["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"];
+    all.extend_from_slice(words);
+    run(&the_git()?, folder, &all, &variables(false), seconds, 64 << 20)
+}
+
+/// A session's environment, so that git finds the person's filters, without what would point git elsewhere.
+fn variables(may_fetch_missing: bool) -> Vec<(String, String)> {
+    let mut all: Vec<(String, String)> = env::for_sessions().iter().filter_map(|it| {
+        let (name, value) = it.split_once('=')?;
+        let is_kept = !name.starts_with("GIT_") && !name.starts_with("LC_") && name != "LANGUAGE"
+            || matches!(name, "GIT_CONFIG_GLOBAL" | "GIT_CONFIG_SYSTEM" | "GIT_CONFIG_NOSYSTEM");
+        is_kept.then(|| (name.to_owned(), value.to_owned()))
+    }).collect();
+    for (name, value) in [("GIT_TERMINAL_PROMPT", "0"), ("GIT_OPTIONAL_LOCKS", "0"), ("GIT_NO_REPLACE_OBJECTS", "1"),
+        ("LC_ALL", "C")] {
+        all.push((name.to_owned(), value.to_owned()));
+    }
+    // A partial clone gets the files it lacks when they are checked out. Only then.
+    if !may_fetch_missing { all.push(("GIT_NO_LAZY_FETCH".to_owned(), "1".to_owned())); }
+    all
+}
+
+#[derive(Drop)]
+struct Heard { bytes: Vec<u8>, is_done: bool, is_too_much: bool }
+
+/// Reads to the end on a thread of its own. Nobody waits for that thread: a program that was started by the one that is
+/// stopped may keep the pipe open.
+fn listen<R: Read + Send + Drop + 'static>(mut pipe: R, most: usize) -> Arc<Mutex<Heard>> {
+    let heard = Arc::new(Mutex::new(Heard { bytes: Vec::new(), is_done: false, is_too_much: false }));
+    let ours = Arc::clone(&heard);
+    std::thread::spawn(move || {
+        let mut buffer = vec![0u8; 64 << 10];
+        loop {
+            let n = pipe.read(&mut buffer).unwrap_or(0);
+            let mut heard = ours.lock();
+            if n == 0 { heard.is_done = true; return; }
+            if heard.bytes.len() + n > most { heard.is_too_much = true; heard.is_done = true; return; }
+            heard.bytes.extend_from_slice(&buffer[..n]);
+        }
+    });
+    heard
+}
+
+/// Runs a program with nothing to read, for `seconds` and `most` bytes of output at the most.
+fn run(program: &str, folder: &str, words: &[&str], variables: &[(String, String)], seconds: u64, most: usize)
+    -> Result<Said, String> {
+    let mut command = Command::new(program);
+    command.args(words).current_dir(folder).env_clear();
+    for (name, value) in variables { command.env(name, value); }
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|e| say!(("Couldn't start git: {e}", "git을 시작하지 못했습니다: {e}")))?;
+    let (out, err) = match (child.stdout.take(), child.stderr.take()) {
+        (Some(out), Some(err)) => (listen(out, most), listen(err, 1 << 20)),
+        _ => { stop(&mut child); return Err(tr("Can't hear what git says", "git의 답을 받을 수 없습니다").to_owned()); }
+    };
+    let started = Instant::now();
+    let mut pause = 200;
+    let mut status = None;
+    loop {
+        if out.lock().is_too_much || err.lock().is_too_much {
+            stop(&mut child);
+            return Err(tr("git said too much", "git의 답이 너무 깁니다").to_owned());
+        }
+        if status.is_none() { status = child.try_wait().map_err(|e| e.to_string())?; }
+        if let Some(status) = status {
+            if out.lock().is_done && err.lock().is_done && !out.lock().is_too_much && !err.lock().is_too_much {
+                let bytes = std::mem::take(&mut out.lock().bytes);
+                let err = String::from_utf8_lossy(&err.lock().bytes).into_owned();
+                return Ok(Said { code: status.code(), out: bytes, err });
+            }
+        }
+        if started.elapsed().as_secs() >= seconds {
+            stop(&mut child);
+            return Err(say!(("git didn't finish within {seconds} s", "git이 {seconds}초 안에 끝나지 않았습니다")));
+        }
+        std::thread::sleep(Duration::from_micros(pause));
+        pause = (pause * 2).min(10_000);
+    }
+}
+
+/// Asks it to end, as git then takes back what it had half made, and ends it if it doesn't. Waits either way, so that it
+/// doesn't stay as a zombie.
+fn stop(child: &mut Child) {
+    if let Ok(Some(_)) = child.try_wait() { return; }
+    // SAFETY: a child that hasn't been waited for, so the number is still its own. 15 is SIGTERM.
+    unsafe { send_signal(child.id() as i32, 15); }
+    for _ in 0..500 {
+        if let Ok(Some(_)) = child.try_wait() { return; }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sh(script: &str, seconds: u64, most: usize) -> Result<Said, String> {
+        run("/bin/sh", "/", &["-c", script], &[("PATH".to_owned(), "/usr/bin:/bin".to_owned())], seconds, most)
+    }
+
+    #[test]
+    fn folder_names() {
+        assert_eq!(folder_name("feature/login"), "feature-login");
+        assert_eq!(folder_name("고침/한글 입력"), "고침-한글-입력");
+        assert_eq!(folder_name("../../x"), "x");
+        assert_eq!(folder_name("///"), "worktree");
+        let long = folder_name("가".repeat(80).as_str());
+        assert_eq!(long.len(), 99);
+    }
+
+    #[test]
+    fn places() {
+        let at = |main: &str, set: Option<&str>| place(main, "a/b", set.map(|it| it.to_owned()));
+        assert_eq!(at("/w/app", None).unwrap(), "/w/app-a-b");
+        assert_eq!(at("/w/app/", Some("  ")).unwrap(), "/w/app-a-b");
+        assert_eq!(at("/w/app.git", None).unwrap(), "/w/app-a-b");
+        assert_eq!(at("/w/app/.bare", None).unwrap(), "/w/app/app-a-b");
+        assert_eq!(at("/w/app", Some("/trees/")).unwrap(), "/trees/app-a-b");
+        assert!(at("/w/app", Some("trees")).is_err());
+        assert!(at("/w/app", Some("/w/app/trees")).is_err());
+        assert!(at("/w/app", Some("/w/app2")).is_ok());
+    }
+
+    #[test]
+    fn disposable() {
+        let is = |name: &str| is_disposable(name, &[], false);
+        for name in ["node_modules/", "web/node_modules/", "target/", "a/.DS_Store", "build/x.o", "a/b.pyc"] { assert!(is(name)); }
+        for name in [".env", "build/.env", "build", "my-build/", "notes/", "a.log", "vendor/", "target.txt"] { assert!(!is(name)); }
+        assert!(is_disposable("node_modules", &[], true));
+        assert!(is_disposable("out/", &["out".to_owned()], false));
+    }
+
+    #[test]
+    fn stash_places() {
+        let (a, b, i) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        let log = format!("{a} {b} me <m> 1 +0900\tcheckout: moving from old to new\n");
+        let is = |parent: &str, message: &str| is_from_here(&format!("{parent} {i} {message}"), &["mine"], &log);
+        assert!(is(&a, "WIP on mine: 123 text"));
+        assert!(is(&a, "On old: text"));
+        assert!(!is(&b, "WIP on main: 123 text"));
+        assert!(is(&b, "WIP on (no branch): 123 text"));
+        assert!(!is(&a, "WIP on (no branch): 123 text"));
+        assert!(is(&b, "autostash"));
+    }
+
+    #[test]
+    fn tree_lists() {
+        let all = read_trees("worktree /a b\0HEAD 1\0branch refs/heads/x/y\0\0worktree /c\0HEAD 1\0detached\0\0worktree /d\0bare\0\0");
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].path, "/a b");
+        assert_eq!(all[0].branch.as_deref(), Some("x/y"));
+        assert!(all[1].branch.is_none() && all[2].is_bare);
+    }
+
+    #[test]
+    fn runs() {
+        let said = sh("echo out; echo err >&2; cat; exit 3", 10, 1000).unwrap();
+        assert_eq!(said.code, Some(3));
+        assert_eq!(said.text().unwrap(), "out");
+        assert_eq!(said.err, "err\n");
+        // More than a pipe holds, on both at once.
+        let said = sh("yes e | head -c 300000 >&2 & yes o | head -c 300000; wait", 10, 1 << 20).unwrap();
+        assert_eq!((said.out.len(), said.err.len()), (300000, 300000));
+    }
+
+    #[test]
+    fn stops() {
+        let started = Instant::now();
+        assert!(sh("sleep 30", 1, 1000).unwrap_err().contains("within 1 s"));
+        // What it started holds the pipe.
+        assert!(sh("sleep 5 & exit 0", 1, 1000).is_err());
+        assert!(sh("yes", 10, 100_000).unwrap_err().contains("too much"));
+        assert!(started.elapsed().as_secs() < 5);
+        assert!(run("/no/such/program", "/", &[], &[], 1, 10).is_err());
+    }
+}

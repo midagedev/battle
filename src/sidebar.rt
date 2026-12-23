@@ -1,0 +1,2679 @@
+//! The list of sessions at the left: a strip for each, by repository, and none ever moves from its place unless the person moves
+//! it (`sidebar/drag.rt`). What stands out of the line is the person's to look at. `docs/DESIGN.md` chapter 8.
+//!
+//! From the top: the lead, the strips, a line for those that rest and one for folders that can go, and at the bottom how
+//! much room there is to go on: what is used of the limits of the account in view, and of the whole Mac. The view is [`GAP`] wider than the list, over the room that the terminal leaves for what stands out.
+//!
+//! Every strip is as high as the others and stays where it is. What happens to a session shows in its second line, its colour, and
+//! how far it stands out to the side, and never pushes another one.
+//!
+//! There is one list in the app, and `SIDE` has what it shows. Every line is a view of its own, for its tooltip and for
+//! VoiceOver. AppKit calls back into this file while a call to it is under way, so `SIDE` is never locked across one.
+//!
+//! Nothing here runs while nothing changes. What [`crate::motion`] moves is drawn for as long as that takes, and one timer waits
+//! for the next minute that a line has to say, while the window can be seen.
+
+use crate::list::{self, Ask, Line, Lines, Need, Place, Section, Session};
+use crate::load::{self, Heavy, Report};
+use crate::mac::objc::*;
+use crate::meta::{self, Lead};
+use crate::motion::{self, Motion};
+use crate::options::{SCREEN_MOTION, SIDEBAR_BARS, SIDEBAR_RESTING};
+use crate::pace::{self, Pace};
+use crate::load_window::Topic;
+use crate::theme::{self, APART, BARS, BARS_WIDE, EDGE as PAD, Face, From, GAP, HAIR, HEAD, NEAR, OUT, Piece, Role, SLIT, State, TIGHT, TOUCH};
+use crate::words::{self, tr};
+use crate::hover::{self, About, Known};
+use crate::quota::{self, View};
+use crate::{account, account_window, frame, glow, hints, notify, say, talk, tidy};
+use std::lang::rust::native::sync::Mutex;
+use std::time::{Duration, Instant};
+
+pub mod drag;
+pub mod here;
+use drag::{Fold, Hold};
+use here::Here;
+
+/// What a person asks for in the list.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub enum Act {
+    Show(String),
+    New,
+    /// In this project's folder.
+    NewIn(String),
+    /// To the lead session, which may have to be started.
+    Lead,
+    Rename(String, String),
+    /// Ends the program, after a question if it still runs.
+    End(String),
+    /// Removes a session that has ended.
+    Forget(String),
+    /// Ends it if it runs and takes it off the list, and its worktree goes too if that is said and nothing would be lost.
+    Finish(String, bool),
+    /// To the window about the Mac.
+    Load(Topic),
+    /// Beside another session of its project, or a project beside another one.
+    PutSession(String, crate::order::Beside),
+    PutProject(String, crate::order::Beside),
+    /// The list as if nobody had ever moved anything in it.
+    Unsort,
+}
+
+/// The width to begin with, and how far the handle goes.
+pub const WIDTH: f64 = theme::LIST;
+pub const NARROWEST: f64 = theme::LIST_LEAST;
+pub const WIDEST: f64 = theme::LIST_MOST;
+/// The part at the top with the window's own buttons.
+pub const TOP: f64 = theme::TITLE;
+/// The three lines at the bottom.
+fn meter_high() -> f64 { theme::meter_high() * f64::from(3u8) + PAD }
+/// The lines about the limits of an account stand above those, with a small gap between.
+fn limits_high(count: usize) -> f64 { if count > 0 { theme::meter_high() * count as f64 + NEAR } else { 0.0 } }
+/// How many meters there can be: the Mac's three, and one for each window of a limit.
+const METERS: usize = 3 + quota::WINDOWS.len();
+/// How far a number of the meters may be from what it is now, in hundredths of a core or a gigabyte.
+const STAYS: u32 = 88;
+/// Pictures in a second while something moves: at least, and as many as there should be.
+pub(crate) const PICTURES: (u8, u8) = (30, 60);
+/// A row that leaves stays for so long.
+const LINGER: Duration = Duration::from_secs(3);
+/// In milliseconds: how often the times are looked at, at the most, and the rest of the list at least.
+const SOONEST: u64 = 30_000;
+const LATEST: u64 = 600_000;
+
+/// What the menu of a row has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Choice { Rename, Finish, KeepFolder, End, Forget, New, Unsort }
+
+/// A question before something that can't be taken back.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Question { pub title: String, pub body: String, pub button: String }
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+struct Row {
+    line: Line,
+    place: Place,
+    state: State,
+    /// What stands at its right: how it is and since when.
+    said: String,
+    current: bool,
+    /// The lead gave it work.
+    given: bool,
+    /// For the lead's own row: how what it gave is.
+    lead: Option<String>,
+    /// What it asks by a task.
+    asks: Option<String>,
+    bars: Option<[u8; BARS]>,
+    /// What it has come to a stand for or uses much of, if anything.
+    trouble: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+enum Item {
+    /// The title of a project, and its folder, where a new session can be started from here.
+    Head(String, String),
+    Row(Row),
+    StartLead,
+    /// How many rest, and whether they are shown below it.
+    /// Of the repository with that root, or of all if it is empty. With their names, and whether they are shown below it.
+    Resting { root: String, names: Vec<String>, open: bool },
+    /// How many worktrees could go.
+    Folders(usize),
+    /// How many that ask are out of sight, above or below, and whether the one that calls is one of them.
+    Beyond { up: bool, count: usize, calls: bool },
+    Meter(Meter),
+}
+
+/// How much room there is to go on working: on the Mac, and in the limits of the account of the session that is shown.
+#[derive(Clone, Debug, PartialEq, Drop)]
+struct Meter { mac: Mac, /** Empty if it has no lines. */ account: String, limits: Vec<quota::Line> }
+
+/// A view for one item. They are used again for others, never removed.
+#[derive(Drop)]
+struct Slot {
+    view: usize,
+    item: Option<Item>,
+    tip: String,
+    frame: Rect,
+    /// How far out the strips above and below it are, as their shadows fall on it.
+    under: [f64; 2],
+    /// How high it is when nothing is folded, and where it belongs: `frame` is where it is on its way there, as `slide` says.
+    full: f64,
+    home: f64,
+    slide: Option<Glide>,
+    /// It was drawn while it was folded, so not all of it.
+    is_cut: bool,
+}
+
+const NO_SLOT: Slot = Slot { view: 0, item: None, tip: String::new(), frame: Rect { origin: Point { x: 0.0, y: 0.0 }, size: Size { w: 0.0, h: 0.0 } }, under: [0.0; 2], full: 0.0, home: 0.0, slide: None, is_cut: false };
+
+#[derive(Clone, Drop)]
+struct Editing { id: String, field: usize, before: usize }
+
+/// A number on its way to another one.
+#[derive(Clone, Copy, Debug)]
+struct Glide { from: f64, to: f64, began: Instant, by: Option<Motion> }
+
+impl Glide {
+    fn still(to: f64, now: Instant) -> Glide { Glide { from: to, to, began: now, by: None } }
+    fn part(&self, now: Instant) -> f64 { self.by.map_or(1.0, |by| by.at(now.saturating_duration_since(self.began).as_secs_f64())) }
+    fn at(&self, now: Instant) -> f64 { motion::between(self.from, self.to, self.part(now)) }
+    /// To somewhere else from where it is now, or at once.
+    fn go(&mut self, to: f64, by: Option<Motion>, now: Instant) {
+        if self.to != to { *self = Glide { from: if by.is_some() { self.at(now) } else { to }, to, began: now, by }; }
+    }
+    fn is_over(&self, now: Instant) -> bool { self.by.is_none_or(|by| by.is_over(now.saturating_duration_since(self.began).as_secs_f64())) }
+    /// Whether it still has to be drawn, for the last time once it is over.
+    fn settle(&mut self, now: Instant) -> bool {
+        if self.by.is_none() { return false; }
+        if self.is_over(now) { *self = Glide::still(self.to, now); }
+        true
+    }
+}
+
+/// How a strip looks between two states.
+#[derive(Clone, Debug, Drop)]
+struct Strip {
+    id: String,
+    asks: bool,
+    state: State,
+    /// How far it stands out, and how much of the full colour it has.
+    out: Glide,
+    loud: Glide,
+    bars: [Glide; BARS],
+    /// What is below the name, how much of that is to be seen, and what makes place for it, which was seen as much as that.
+    below: Below,
+    fade: Glide,
+    old: (Below, f64),
+}
+
+impl Strip {
+    fn all(&mut self) -> impl Iterator<Item = &mut Glide> + Drop { [&mut self.out, &mut self.loud, &mut self.fade].into_iter().chain(self.bars.iter_mut()) }
+}
+
+impl Strip {
+    /// How much of the old line and of the new one is to be seen. With a strip that slides they change as far as it is out.
+    fn seen(&self, now: Instant) -> [f64; 2] {
+        let part = self.fade.at(now).clamp(0.0, 1.0);
+        let new = match self.fade.by { Some(Motion::Asks) => motion::words(part), Some(Motion::Answered) => 1.0 - motion::words(1.0 - part), _ => part };
+        [self.old.1 * (1.0 - new), new]
+    }
+}
+
+/// What a session has done lately.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct Work { pub session: String, pub bars: Option<[u8; BARS]>, pub still: Option<u64> }
+
+/// What the whole Mac uses, as the two lines say it: rounded, so that they aren't drawn again for nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+pub struct Mac {
+    pub cores: u32,
+    pub cpu: u32,
+    /// In GB.
+    pub memory: u64,
+    pub memory_used: u64,
+    /// In GB as the Finder counts them.
+    pub disk: u64,
+    pub disk_free: u64,
+    pub short_cpu: bool,
+    pub short_memory: bool,
+    pub short_disk: bool,
+    /// The session that uses more than half of what is in use, and at least a quarter of the Mac.
+    pub most_cpu: Option<String>,
+    pub most_memory: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+pub struct Load {
+    pub mac: Mac,
+    /// Sessions that stand out, with what they use.
+    pub heavy: Vec<(String, String)>,
+    /// What is known of the limits of each account, by its name. Only one of them is ever shown.
+    pub limits: Vec<(String, [View; 2])>,
+    /// The minute of this, if there are limits: their lines say how long it still is.
+    pub minute: u64,
+}
+
+#[derive(Drop)]
+struct Side {
+    view: usize,
+    scroll: usize,
+    page: usize,
+    new: usize,
+    first: usize,
+    act: Option<fn(Act)>,
+    ask: fn(&Question) -> bool,
+    lines: Lines,
+    lead: Lead,
+    pinned: Slot,
+    above: Slot,
+    below: Slot,
+    meter: Slot,
+    sections: Vec<Section>,
+    slots: Vec<Slot>,
+    /// What isn't among the sections, those of it that rest, and whether these are shown all the same.
+    past: Vec<String>,
+    at_rest: Vec<String>,
+    going: Vec<(String, Instant)>,
+    resting: Vec<Line>,
+    /// Those that ⌘1 to ⌘9 go to.
+    numbers: Vec<String>,
+    /// The same by repository.
+    asleep: Vec<Section>,
+    /// The person wants to see what is held back.
+    let_in: bool,
+    /// Whose resting sessions are shown, as in [`Item::Resting`].
+    unfolded: Vec<String>,
+    /// What sessions ask by a task.
+    asks: Vec<(String, String)>,
+    folders: usize,
+    work: Vec<Work>,
+    load: Option<Load>,
+    strips: Vec<Strip>,
+    /// The three meters as they were put last: the part in use from 0 to 1, and whether it runs short. And the views that show that.
+    /// With the account that the last two are of.
+    used: Option<(String, [Option<(f64, bool)>; METERS])>,
+    fills: [usize; METERS],
+    /// What draws all that moves at the screen's own pace.
+    link: usize,
+    /// The pointer is over the list.
+    is_over: bool,
+    /// Sessions that the person wants gone from it.
+    removed: Vec<String>,
+    armed: bool,
+    /// When a line says another time, if that is waited for.
+    tick: Option<u64>,
+    /// Whether anybody can see the window.
+    visible: bool,
+    /// How much of the gap at the right is under what lies over the terminal's top.
+    band: (f64, f64),
+    /// What is behind the rows, when it was drawn last.
+    behind: Option<(bool, bool, bool)>,
+    /// The row that a click fell on while it was on screen already, so that a second click renames it.
+    again: Option<String>,
+    editing: Option<Editing>,
+    /// What the person moves by hand, the view that draws it, and the list folded to its titles meanwhile. And whether the rows were
+    /// given other places by that, so that they slide there.
+    hold: Option<Hold>,
+    lift: usize,
+    fold: Option<Fold>,
+    makes_way: bool,
+    here: Here,
+}
+
+const NOTHING: Side = Side {
+    view: 0, scroll: 0, page: 0, new: 0, first: 0, act: None, ask, lines: Lines { all: Vec::new(), lead: None, shown: None },
+    lead: Lead { now: None, given: Vec::new(), count: String::new() }, pinned: NO_SLOT, above: NO_SLOT, below: NO_SLOT, meter: NO_SLOT, sections: Vec::new(),
+    slots: Vec::new(), past: Vec::new(), at_rest: Vec::new(), going: Vec::new(), resting: Vec::new(), numbers: Vec::new(), asleep: Vec::new(), let_in: false, unfolded: Vec::new(),
+    asks: Vec::new(), folders: 0, work: Vec::new(), load: None, strips: Vec::new(), used: None, fills: [0; METERS], link: 0, is_over: false, removed: Vec::new(), armed: false, tick: None, visible: true, band: (0.0, 0.0),
+    behind: None, again: None, editing: None, hold: None, lift: 0, fold: None, makes_way: false, here: here::NOWHERE,
+};
+static SIDE: Mutex<Side> = Mutex::new(NOTHING);
+
+/// `f` must not call AppKit.
+fn with<R>(f: impl FnOnce(&mut Side) -> R) -> R { f(&mut SIDE.lock()) }
+
+unsafe extern "C" {
+    /// `setFrameSize:` of the class above.
+    #[link_name = "objc_msgSendSuper"]
+    fn above_size(to: *const [Id; 2], sel: Sel, size: Size);
+    #[link_name = "objc_msgSendSuper"]
+    fn above_one(to: *const [Id; 2], sel: Sel, a: Id);
+    #[link_name = "class_addMethod"]
+    fn add_key_command(class: Id, sel: Sel, f: extern "C" fn(Id, Sel, Id, Id, Sel) -> bool, types: *const u8) -> bool;
+    #[link_name = "class_addMethod"]
+    fn add_hit(class: Id, sel: Sel, f: extern "C" fn(Id, Sel, Point) -> Id, types: *const u8) -> bool;
+    #[link_name = "class_addMethod"]
+    fn add_get_one(class: Id, sel: Sel, f: extern "C" fn(Id, Sel, Id) -> Id, types: *const u8) -> bool;
+    #[link_name = "objc_msgSend"]
+    fn send_rect_int(to: Id, sel: Sel, area: Rect, options: usize, owner: Id, more: Id) -> Id;
+    #[link_name = "objc_msgSend"]
+    fn send_later(to: Id, sel: Sel, what: Sel, with: Id, seconds: f64) -> Id;
+    #[link_name = "objc_msgSend"]
+    fn cancel(to: Id, sel: Sel, target: Id, what: Sel, with: Id);
+    /// `addObserver:selector:name:object:`.
+    #[link_name = "objc_msgSend"]
+    fn observe(to: Id, sel: Sel, who: Id, what: Sel, name: Id, object: Id);
+    /// `displayLinkWithTarget:selector:`.
+    #[link_name = "objc_msgSend"]
+    fn new_link(to: Id, sel: Sel, target: Id, what: Sel) -> Id;
+    #[link_name = "objc_msgSend"]
+    fn send_rates(to: Id, sel: Sel, rates: Rates);
+    #[link_name = "objc_msgSend"]
+    fn new_button(to: Id, sel: Sel, image: Id, target: Id, action: Sel) -> Id;
+    #[link_name = "objc_msgSend"]
+    fn plain_button(to: Id, sel: Sel, title: Id, target: Id, action: Sel) -> Id;
+}
+
+// ---- What a row says
+
+/// How a session is: in a word, with a sign, and how that looks. The word is no more than what tarae knows: `quiet` is not an
+/// end. Which one calls and what a session uses isn't known here.
+pub(crate) fn status(need: Need, session: &Session) -> (String, &'static str, State) {
+    // Its program doesn't say so, but a task of it does.
+    if need == Need::Answer && (session.exited || session.state != "blocked") { return (tr("Needs an answer", "답 필요").to_owned(), "questionmark.circle.fill\0", State::Ask); }
+    let news = need == Need::Look;
+    let rest = if news { State::News } else { State::Resting };
+    if session.exited { return (tr("Ended", "종료됨").to_owned(), "stop.circle\0", rest); }
+    let (word, sign, state) = match (session.state.as_str(), session.blocked_kind.as_deref()) {
+        ("blocked", Some("permission")) => (tr("Needs permission", "허락 필요"), "hand.raised.fill\0", State::Ask),
+        ("blocked", Some("question")) => (tr("Needs an answer", "답 필요"), "questionmark.circle.fill\0", State::Ask),
+        ("blocked", Some("auth")) => (tr("Needs you to sign in", "로그인 필요"), "key.fill\0", State::Ask),
+        ("blocked", _) => (tr("Needs a reply", "응답 필요"), "exclamationmark.circle.fill\0", State::Ask),
+        ("error", _) => (tr("Failed", "실패"), "exclamationmark.triangle.fill\0", State::Fail),
+        ("working", _) => (tr("Working", "작업 중"), "ellipsis.circle\0", State::Working),
+        ("done", _) => (tr("Done", "끝남"), if news { "checkmark.circle.fill\0" } else { "checkmark.circle\0" }, rest),
+        ("quiet", _) => (tr("Quiet", "조용함"), "moon\0", rest),
+        ("idle", _) => (tr("Idle", "쉬는 중"), "circle\0", rest),
+        ("", _) => (tr("State unknown", "상태 모름"), "circle.dotted\0", State::Resting),
+        (other, _) => return (other.to_owned(), "circle.dotted\0", rest),
+    };
+    (word.to_owned(), sign, state)
+}
+
+/// How long ago, roughly: nobody counts seconds here.
+pub(crate) fn age(since: u64, now: u64) -> String {
+    match now.saturating_sub(since) / 60_000 {
+        0 => tr("now", "방금").to_owned(),
+        n @ 1..=59 => say!(("{n}m", "{n}분")),
+        n @ 60..=1439 => { let n = n / 60; say!(("{n}h", "{n}시간")) }
+        1440..=2879 => tr("1d", "어제").to_owned(),
+        n => { let n = n / 1440; say!(("{n}d", "{n}일")) }
+    }
+}
+
+/// How long until one of these ages is another, in milliseconds.
+fn next_age(all: impl Iterator<Item = u64> + Drop, now: u64) -> Option<u64> {
+    all.map(|since| {
+        let age = now.saturating_sub(since);
+        let step = if age < 3_600_000 { 60_000 } else if age < list::DAY { 3_600_000 } else { list::DAY };
+        step - age % step
+    }).min()
+}
+
+/// How a session looks in the list, and what stands at its right.
+fn look(line: &Line, trouble: Option<&str>, now: u64) -> (State, String) {
+    let session = &line.session;
+    let age = line.since.map(|since| age(since, now));
+    let with = |word: &str| age.as_ref().map_or_else(|| word.to_owned(), |age| format!("{word} {age}"));
+    if let Some(ask) = line.ask {
+        let word = match (ask, session.state.as_str(), session.blocked_kind.as_deref()) {
+            (Ask::Seen, _, _) => tr("seen", "봄"),
+            (_, "blocked", Some("permission")) => tr("permission", "허락"),
+            (_, "blocked", Some("auth")) => tr("sign-in", "로그인"),
+            (_, "blocked", Some("question")) | (_, "", _) => tr("question", "답"),
+            (_, "blocked", _) => tr("reply", "응답"),
+            _ => tr("question", "답"),
+        };
+        return (if ask == Ask::Calls { State::Call } else { State::Ask }, with(word));
+    }
+    let (_, _, state) = status(line.need, session);
+    let news = line.need == Need::Look;
+    if state == State::Fail {
+        // Once it was seen it stands out no more, but it still says so.
+        return (if news { State::Fail } else { State::Resting }, with(tr("failed", "실패")));
+    }
+    if news {
+        let word = match session.state.as_str() { _ if session.exited => tr("ended", "종료"), "done" => tr("done", "끝"), "quiet" => tr("quiet", "조용"), _ => tr("news", "새 소식") };
+        return (State::News, with(word));
+    }
+    if let Some(trouble) = trouble { return (State::News, trouble.to_owned()); }
+    // That it works or rests can be seen; a state of a program's own can't.
+    let own = !matches!(session.state.as_str(), "working" | "done" | "quiet" | "idle" | "error" | "blocked" | "exited" | "lost" | "") && !session.exited;
+    (state, if own { with(&session.state) } else { age.unwrap_or_default() })
+}
+
+/// For how long it has said that it works and shown nothing of it.
+fn still_for(still: u64) -> String {
+    match still / 60_000 {
+        n @ 0..=99 => say!(("still for {n}m", "{n}분째 그대로")),
+        n => { let n = n / 60; say!(("still for {n}h", "{n}시간째 그대로")) }
+    }
+}
+
+pub(crate) fn name(session: &Session) -> String {
+    match session.label.as_deref().map(|label| label.trim()) {
+        Some(label) if !label.is_empty() => label.to_owned(),
+        _ => unnamed(session),
+    }
+}
+
+fn title(row: &Row) -> String { if row.lead.is_some() { meta::name().to_owned() } else { name(&row.line.session) } }
+
+fn unnamed(session: &Session) -> String { format!("{} · {}", list::base(&session.cwd), session.program) }
+
+/// What the program asks, on one line. Its own words, so never in the place of ours.
+pub(crate) fn asked(session: &Session) -> Option<String> {
+    let text = notify::plain(&session.message.as_deref()?.replace('\n', " "));
+    if session.exited || session.state != "blocked" || text.trim().is_empty() { None } else { Some(text.trim().to_owned()) }
+}
+
+fn asks(row: &Row) -> Option<String> {
+    asked(&row.line.session).or_else(|| row.asks.as_ref().map(|text| notify::plain(&text.replace('\n', " ")).trim().to_owned()))
+}
+
+/// The small line below the name.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+struct Below {
+    text: String,
+    /// Behind that, and there however little room there is.
+    kept: String,
+}
+
+/// What it asks, why it failed, for the lead how what it gave is, or where it is and whose.
+fn second(row: &Row) -> Below {
+    let session = &row.line.session;
+    let only = |text: String| Below { text, kept: String::new() };
+    if row.line.ask.is_some() && let Some(text) = asks(row) { return only(text); }
+    if session.state == "error" && let Some(why) = session.message.as_deref().map(|it| notify::plain(&it.replace('\n', " ")).trim().to_owned()).filter(|it| !it.is_empty()) { return only(why); }
+    if let Some(count) = &row.lead { return only(count.clone()); }
+    // A name of ours has the program already.
+    let is_named = session.label.as_deref().is_some_and(|label| !label.trim().is_empty());
+    let program = Some(&session.program).filter(|it| is_named && it.as_str() != "claude");
+    Below {
+        text: row.place.branch.clone().unwrap_or_else(|| tilde(&session.cwd, &std::env::var("HOME").unwrap_or_default())),
+        kept: program.cloned().into_iter().chain(session.account.as_deref().map(|it| account::shown(it).to_owned())).collect::<Vec<_>>().join(" · "),
+    }
+}
+
+/// Where it is, and what runs there if the name doesn't say so.
+fn detail(row: &Row) -> String {
+    let session = &row.line.session;
+    if let Some(text) = asks(row) { return format!("“{text}”"); }
+    if let Some(count) = &row.lead { return count.clone(); }
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(branch) = &row.place.branch { parts.push(branch.clone()); }
+    if let Some(below) = &row.place.below { parts.push(below.clone()); }
+    if session.label.as_deref().is_some_and(|label| !label.trim().is_empty()) { parts.push(session.program.clone()); }
+    if parts.is_empty() { tilde(&session.cwd, &std::env::var("HOME").unwrap_or_default()) } else { parts.join(" · ") }
+}
+
+fn given() -> &'static str { tr("Given by the lead", "리드가 맡김") }
+
+pub(crate) fn tilde(path: &str, home: &str) -> String {
+    match path.strip_prefix(home) {
+        Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => format!("~{rest}"),
+        _ => path.to_owned(),
+    }
+}
+
+/// All there is to know of it, for the pointer that rests on it. Times change, so there is none in it.
+fn tip(row: &Row) -> String {
+    let session = &row.line.session;
+    let mut lines = vec![title(row)];
+    if let Some(count) = &row.lead { lines.push(count.clone()); }
+    if row.given { lines.push(given().to_owned()); }
+    let source = if session.source.is_empty() { tr("unknown", "알 수 없음") } else { session.source.as_str() };
+    let word = status(row.line.need, session).0;
+    lines.push(say!(("State: {word} (from: {source})", "상태: {word} (출처: {source})")));
+    if let Some(text) = asks(row) { lines.push(say!(("Asks: “{text}”", "묻는 것: “{text}”"))); }
+    if session.tasks > 0 && !session.exited { let n = session.tasks; lines.push(say!(("Running in the background: {n}", "뒤에서 도는 일: {n}개"))); }
+    let folder = &session.cwd;
+    lines.push(say!(("Folder: {folder}", "폴더: {folder}")));
+    if let Some(branch) = &row.place.branch {
+        lines.push(format!("{}: {branch}", if row.place.linked { tr("Worktree branch", "Worktree 브랜치") } else { tr("Branch", "브랜치") }));
+    }
+    if let Some(account) = &session.account { lines.push(say!(("Account: {}", "계정: {}"), account::shown(account))); }
+    let (program, id) = (&session.program, &session.id);
+    lines.push(say!(("Program: {program} · session {id}", "프로그램: {program} · 세션 {id}")));
+    lines.join("\n")
+}
+
+/// What VoiceOver reads.
+fn spoken(row: &Row) -> String {
+    let mut parts = vec![title(row), status(row.line.need, &row.line.session).0];
+    // Which can be seen by how far it stands out.
+    if row.line.need == Need::Look { parts.push(tr("not seen yet", "아직 안 봄").to_owned()); }
+    parts.push(detail(row));
+    match row.line.ask {
+        Some(Ask::Calls) => parts.push(tr("next to go to", "다음에 갈 곳").to_owned()),
+        Some(Ask::Seen) => parts.push(tr("seen", "봄").to_owned()),
+        _ => {}
+    }
+    if let Some(trouble) = &row.trouble { parts.push(trouble.clone()); }
+    if row.given { parts.push(given().to_owned()); }
+    if let Some(account) = &row.line.session.account { parts.push(say!(("account {}", "계정 {}"), account::shown(account))); }
+    parts.join(", ")
+}
+
+/// The menu of a row: what to do, its words, and whether it can be done now.
+pub fn choices(session: &Session, linked: bool) -> Vec<(Choice, &'static str, bool)> {
+    let mut all = vec![(Choice::Rename, tr("Rename", "이름 바꾸기"), true)];
+    // All of it in one go first, and its parts for when one wants only those.
+    match (session.exited, linked) {
+        (false, true) => {
+            all.push((Choice::Finish, tr("Close, with its Worktree…", "닫기 (worktree까지)…"), true));
+            all.push((Choice::KeepFolder, tr("Close, Keep the Worktree…", "닫기 (worktree는 남기기)…"), true));
+        }
+        (false, false) => all.push((Choice::KeepFolder, tr("Close…", "닫기…"), true)),
+        (true, true) => {
+            all.push((Choice::Finish, tr("Remove, with its Worktree…", "치우기 (worktree까지)…"), true));
+            all.push((Choice::Forget, tr("Remove from the List Only", "목록에서만 치우기"), true));
+        }
+        (true, false) => all.push((Choice::Forget, tr("Remove from the List", "목록에서 치우기"), true)),
+    }
+    if !session.exited { all.push((Choice::End, tr("Only End Its Program…", "프로그램만 끝내기…"), true)); }
+    all.push((Choice::New, tr("New Session in This Project…", "이 프로젝트에 새 세션…"), true));
+    all
+}
+
+/// What to ask before a choice is carried out.
+pub fn question(choice: Choice, session: &Session) -> Option<Question> {
+    let (name, program, folder) = (name(session), &session.program, &session.cwd);
+    match choice {
+        Choice::End if !session.exited => Some(Question {
+            title: say!(("End the session “{name}”?", "‘{name}’ 세션을 끝낼까요?")),
+            body: say!(("The program that runs in it ({program}) will be ended.", "실행 중인 프로그램({program})이 종료됩니다.")),
+            button: tr("End", "끝내기").to_owned(),
+        }),
+        Choice::Finish => Some(Question {
+            title: say!(("Close “{name}” and remove its worktree?", "‘{name}’ 세션을 닫고 worktree도 지울까요?")),
+            body: say!(("{}The folder {folder} is deleted, unless changes would be lost or another session is in it.",
+                "{}{folder} 폴더를 지웁니다. 잃을 변경이 있거나 다른 세션이 쓰고 있으면 폴더는 남깁니다."),
+                if session.exited { String::new() } else { say!(("{program} ends. ", "{program}을(를) 끝냅니다. ")) }),
+            button: tr("Close", "닫기").to_owned(),
+        }),
+        Choice::KeepFolder if !session.exited => Some(Question {
+            title: say!(("Close “{name}”?", "‘{name}’ 세션을 닫을까요?")),
+            body: say!(("{program} ends, and the session is off the list. Its folder stays.", "{program}을(를) 끝내고 목록에서 치웁니다. 폴더는 그대로 둡니다.")),
+            button: tr("Close", "닫기").to_owned(),
+        }),
+        _ => None,
+    }
+}
+
+fn ask(question: &Question) -> bool {
+    // SAFETY: an alert, on the main thread.
+    unsafe {
+        let alert = send(send(send(class("NSAlert\0"), sel("alloc\0")), sel("init\0")), sel("autorelease\0"));
+        send_id(alert, sel("setMessageText:\0"), string(&question.title));
+        send_id(alert, sel("setInformativeText:\0"), string(&question.body));
+        let button = send_id(alert, sel("addButtonWithTitle:\0"), string(&question.button));
+        send_flag(button, sel("setHasDestructiveAction:\0"), true);
+        let cancel = send_id(alert, sel("addButtonWithTitle:\0"), string(tr("Cancel", "취소")));
+        // AppKit gives Escape only to a button that is called "Cancel".
+        send_id(cancel, sel("setKeyEquivalent:\0"), string("\u{1b}"));
+        get_int(alert, sel("runModal\0")) == 1000
+    }
+}
+
+/// Has `f` answer the questions instead of an alert. For tests.
+pub fn ask_with(f: fn(&Question) -> bool) { with(|side| side.ask = f); }
+
+/// Whether the person says yes. On the main thread.
+pub fn agrees(question: &Question) -> bool { let ask = with(|side| side.ask); ask(question) }
+
+/// Has `tidy::woken` run on the main thread.
+pub fn wake() {
+    let view = with(|side| side.view);
+    if view != 0 { later(view as Id, "battleTidied:\0"); }
+}
+
+// ---- Work, and what it costs
+
+/// What the list says of a report of [`load::watch`]: numbers as a person says them. The names are ids here.
+///
+/// A number stays as it was in `last` until it is off by almost a whole one, or it would go to and fro all day between two.
+pub fn weigh(report: &Report, last: Option<&Load>) -> Load {
+    let gigabytes = |bytes: u64| (bytes + (1 << 29)) >> 30;
+    let stay = |last: Option<f64>, now: f64| last.filter(|it| (it - now).abs() * f64::from(100u8) < f64::from(STAYS)).unwrap_or(now.round().max(0.0));
+    let mac = &report.mac;
+    let most = |part: &dyn Fn(&load::Use) -> f64, used: f64, all: f64| {
+        report.sessions.iter().find(|it| part(it) > used / 2.0 && part(it) >= all / 2.0 / 2.0 && all > 0.0).map(|it| it.id.clone())
+    };
+    let limits = quota::by_account();
+    Load {
+        minute: if limits.is_empty() { 0 } else { talk::now() / 60_000 },
+        limits,
+        mac: Mac {
+            cores: mac.cores, cpu: stay(last.map(|it| f64::from(it.mac.cpu)), mac.cpu) as u32, memory: gigabytes(mac.memory),
+            memory_used: stay(last.map(|it| it.mac.memory_used as f64), mac.memory_used as f64 / f64::from(1u32 << 30)) as u64,
+            disk: mac.disk / 1_000_000_000,
+            disk_free: stay(last.map(|it| it.mac.disk_free as f64), mac.disk_free as f64 / f64::from(1_000_000_000u32)) as u64,
+            short_cpu: mac.short_cpu, short_memory: mac.short_memory, short_disk: mac.short_disk,
+            most_cpu: most(&|it| it.cpu, mac.cpu, f64::from(mac.cores)), most_memory: most(&|it| it.memory as f64, mac.memory_used as f64, mac.memory as f64),
+        },
+        heavy: report.sessions.iter().filter_map(|it| {
+            let used = match it.heavy? {
+                Heavy::Cpu => { let n = it.cpu.round() as u32; say!(("{n} cores", "{n}코어")) }
+                Heavy::Memory => format!("{} GB", gigabytes(it.memory)),
+            };
+            Some((it.id.clone(), used))
+        }).collect(),
+    }
+}
+
+/// What the list says of a look of [`pace::Watch`].
+/// Of the last [`BARS`] parts, the highest of which is as high as can be.
+fn bars(tokens: &[u32; pace::PARTS]) -> [u8; BARS] {
+    let mut last = *tokens;
+    let first = last.len() - BARS;
+    last[..first].fill(0);
+    let all = pace::bars(&last);
+    std::array::from_fn(|at| all[first + at])
+}
+
+pub fn work(all: &[Pace]) -> Vec<Work> {
+    all.iter().map(|it| Work {
+        session: it.session.clone(), bars: (it.source == pace::Source::Record).then(|| bars(&it.tokens)),
+        // By the minute, as it is said.
+        still: it.still.map(|still| still - still % 60_000),
+    }).collect()
+}
+
+/// What the Mac and the sessions use now. On the main thread, like all below.
+pub fn set_load(new: Option<Load>) {
+    if with(|side| { let other = side.load != new; side.load = new; other }) { lay_out(false); }
+}
+pub fn set_work(new: Vec<Work>) {
+    if with(|side| { let other = side.work != new; side.work = new; other }) { lay_out(false); }
+}
+
+/// How far down something lies over the terminal's top that is of the list's colour. The gap between the two gets it too.
+pub fn set_band(top: f64, high: f64) {
+    let view = with(|side| if side.band == (top, high) { 0 } else { side.band = (top, high); side.view });
+    // SAFETY: our view, on the main thread.
+    if view != 0 { unsafe { send_flag(view as Id, sel("setNeedsDisplay:\0"), true); } }
+}
+
+// ---- What the app calls
+
+/// `frame` is that of the list and the gap beside it.
+pub fn create(frame: Rect, act: fn(Act)) -> Id {
+    // SAFETY: each function has the shape that AppKit's headers give the method, and the views live as long as the app.
+    unsafe {
+        let it = subclass("NSView\0", "BattleSidebar\0");
+        let mut ok = add_draw(it, sel("drawRect:\0"), draw_back, types::DRAW.as_ptr());
+        ok &= add_flag(it, sel("isFlipped\0"), yes, types::FLAG.as_ptr());
+        ok &= add_size(it, sel("setFrameSize:\0"), resized, types::SIZE.as_ptr());
+        ok &= add_one(it, sel("scrollWheel:\0"), rolled_beside, types::ONE.as_ptr());
+        // What is empty in the list moves the window, as a title bar would.
+        ok &= add_one(it, sel("mouseDown:\0"), frame::pull, types::ONE.as_ptr());
+        ok &= add_flag_one(it, sel("acceptsFirstMouse:\0"), yes_one, types::FLAG_ONE.as_ptr());
+        for (name, f) in [
+            ("battleNew:\0", new_pressed as extern "C" fn(Id, Sel, Id)), ("battleChoose:\0", chosen), ("battleTick:\0", tick),
+            ("battleSettle:\0", settle), ("battleTidied:\0", tidied), ("battleFrame:\0", next_frame), ("battleScrolled:\0", scrolled),
+            ("mouseEntered:\0", pointed), ("mouseMoved:\0", pointed), ("mouseExited:\0", pointer_left), ("controlTextDidEndEditing:\0", edit_ended),
+        ] { ok &= add_one(it, sel(name), f, types::ONE.as_ptr()); }
+        ok &= add_key_command(it, sel("control:textView:doCommandBySelector:\0"), edit_command, "B@:@@:\0".as_ptr());
+        objc_registerClassPair(it);
+
+        let page = subclass("NSView\0", "BattleSidebarPage\0");
+        ok &= add_draw(page, sel("drawRect:\0"), draw_shadows, types::DRAW.as_ptr());
+        ok &= add_flag(page, sel("isFlipped\0"), yes, types::FLAG.as_ptr());
+        ok &= add_one(page, sel("mouseDown:\0"), frame::pull, types::ONE.as_ptr());
+        ok &= add_flag_one(page, sel("acceptsFirstMouse:\0"), yes_one, types::FLAG_ONE.as_ptr());
+        objc_registerClassPair(page);
+
+        let rolls = subclass("NSScrollView\0", "BattleSidebarScroll\0");
+        ok &= add_one(rolls, sel("scrollWheel:\0"), rolled, types::ONE.as_ptr());
+        objc_registerClassPair(rolls);
+
+        let row = subclass("NSView\0", "BattleSidebarRow\0");
+        ok &= add_draw(row, sel("drawRect:\0"), draw_item, types::DRAW.as_ptr());
+        ok &= add_flag(row, sel("isFlipped\0"), yes, types::FLAG.as_ptr());
+        ok &= add_one(row, sel("mouseDown:\0"), mouse_down, types::ONE.as_ptr());
+        ok &= add_one(row, sel("mouseUp:\0"), mouse_up, types::ONE.as_ptr());
+        ok &= add_one(row, sel("mouseDragged:\0"), drag::dragged, types::ONE.as_ptr());
+        ok &= add_get(row, sel("accessibilityCustomActions\0"), drag::actions, "@@:\0".as_ptr());
+        ok &= add_flag(row, sel("battleUp\0"), drag::goes_up, types::FLAG.as_ptr());
+        ok &= add_flag(row, sel("battleDown\0"), drag::goes_down, types::FLAG.as_ptr());
+        // The click that brings the app to the front also shows the session it fell on.
+        ok &= add_flag_one(row, sel("acceptsFirstMouse:\0"), yes_one, types::FLAG_ONE.as_ptr());
+        ok &= add_get_one(row, sel("menuForEvent:\0"), menu_for_event, "@@:@\0".as_ptr());
+        ok &= add_flag(row, sel("accessibilityPerformPress\0"), pressed, types::FLAG.as_ptr());
+        objc_registerClassPair(row);
+
+        let part = subclass("NSView\0", "BattleSidebarFill\0");
+        ok &= add_draw(part, sel("drawRect:\0"), draw_fill, types::DRAW.as_ptr());
+        ok &= add_hit(part, sel("hitTest:\0"), hits_nothing, "@@:{CGPoint=dd}\0".as_ptr());
+        objc_registerClassPair(part);
+
+        let lift = subclass("NSView\0", "BattleSidebarLift\0");
+        ok &= add_draw(lift, sel("drawRect:\0"), drag::draw_lift, types::DRAW.as_ptr());
+        ok &= add_flag(lift, sel("isFlipped\0"), yes, types::FLAG.as_ptr());
+        ok &= add_hit(lift, sel("hitTest:\0"), hits_nothing, "@@:{CGPoint=dd}\0".as_ptr());
+        objc_registerClassPair(lift);
+
+        let handle = subclass("NSView\0", "BattleSidebarHandle\0");
+        ok &= add_one(handle, sel("mouseDown:\0"), ignore, types::ONE.as_ptr());
+        ok &= add_flag_one(handle, sel("acceptsFirstMouse:\0"), yes_one, types::FLAG_ONE.as_ptr());
+        ok &= add_one(handle, sel("mouseDragged:\0"), dragged, types::ONE.as_ptr());
+        ok &= add_none(handle, sel("resetCursorRects\0"), cursor, types::NONE.as_ptr());
+        objc_registerClassPair(handle);
+        assert!(ok, "a method was not added");
+
+        let (w, h) = (frame.size.w, frame.size.h);
+        let list = w - GAP;
+        let view = make("BattleSidebar\0", frame);
+        send_flag(view, sel("setClipsToBounds:\0"), true);
+
+        let pinned = new_line(view);
+        let scroll = make("BattleSidebarScroll\0", rect(0.0, TOP, w, (h - TOP).max(0.0)));
+        send_int(scroll, sel("setAutoresizingMask:\0"), 2 | 16);
+        send_flag(scroll, sel("setDrawsBackground:\0"), false);
+        send_flag(scroll, sel("setHasVerticalScroller:\0"), true);
+        send_flag(scroll, sel("setAutohidesScrollers:\0"), true);
+        // Over the gap at the right. One that takes room would take it from what stands out.
+        send_int(scroll, sel("setScrollerStyle:\0"), 1);
+        let page = make("BattleSidebarPage\0", rect(0.0, 0.0, w, 0.0));
+        send_int(page, sel("setAutoresizingMask:\0"), 2);
+        send_id(scroll, sel("setDocumentView:\0"), page);
+        let here = here::create(page);
+        let lift = make("BattleSidebarLift\0", Rect::default());
+        for it in ["setClipsToBounds:\0", "setHidden:\0"] { send_flag(lift, sel(it), true); }
+        send_id(page, sel("addSubview:\0"), lift);
+        send_id(view, sel("addSubview:\0"), scroll);
+        let clip = send(scroll, sel("contentView\0"));
+        send_flag(clip, sel("setPostsBoundsChangedNotifications:\0"), true);
+        observe(send(class("NSNotificationCenter\0"), sel("defaultCenter\0")), sel("addObserver:selector:name:object:\0"), view, sel("battleScrolled:\0"),
+            string("NSViewBoundsDidChangeNotification"), clip);
+        let (above, below, meter) = (new_line(view), new_line(view), new_line(view));
+        for it in [above, below, meter] { send_flag(it, sel("setHidden:\0"), true); }
+        let fills = [0; METERS].map(|_| {
+            let it = make("BattleSidebarFill\0", Rect::default());
+            send_flag(it, sel("setWantsLayer:\0"), true);
+            send_id(meter, sel("addSubview:\0"), it);
+            it as usize
+        });
+
+        let plus = send_ids(class("NSImage\0"), sel("imageWithSystemSymbolName:accessibilityDescription:\0"), string("plus"), NIL);
+        let new = new_button(class("NSButton\0"), sel("buttonWithImage:target:action:\0"), plus, view, sel("battleNew:\0"));
+        send_flag(new, sel("setBordered:\0"), false);
+        send_id(new, sel("setContentTintColor:\0"), theme::color(Role::Quiet));
+        send_rect(new, sel("setFrame:\0"), rect(list - PAD - TOUCH, ((TOP - TOUCH) / 2.0).round(), TOUCH, TOUCH));
+        send_int(new, sel("setAutoresizingMask:\0"), 1 | 32);
+        send_id(view, sel("addSubview:\0"), new);
+
+        let first = plain_button(class("NSButton\0"), sel("buttonWithTitle:target:action:\0"), string(""), view, sel("battleNew:\0"));
+        send_int(first, sel("setAutoresizingMask:\0"), 1 | 4 | 8 | 32);
+        send_id(view, sel("addSubview:\0"), first);
+
+        let handle = make("BattleSidebarHandle\0", rect(list - TIGHT, TOP, TIGHT + HAIR, (h - TOP).max(0.0)));
+        send_int(handle, sel("setAutoresizingMask:\0"), 1 | 16);
+        send_id(view, sel("addSubview:\0"), handle);
+
+        // Entered, exited and moved; whatever app is in front; the part that is visible.
+        let area = send_rect_int(send(class("NSTrackingArea\0"), sel("alloc\0")), sel("initWithRect:options:owner:userInfo:\0"),
+            Rect::default(), 1 | 2 | 0x80 | 0x200, view, NIL);
+        send_id(view, sel("addTrackingArea:\0"), area);
+
+        with(|side| {
+            side.act = Some(act);
+            side.view = view as usize;
+            side.pinned.view = pinned as usize;
+            side.above.view = above as usize;
+            side.below.view = below as usize;
+            side.meter.view = meter as usize;
+            side.fills = fills;
+            side.scroll = scroll as usize;
+            side.page = page as usize;
+            side.lift = lift as usize;
+            side.here.view = here;
+            side.new = new as usize;
+            side.first = first as usize;
+        });
+        speak();
+        view
+    }
+}
+
+/// Says everything in the language of now.
+pub fn speak() {
+    let (view, new, first) = with(|side| (side.view as Id, side.new as Id, side.first as Id));
+    if view.is_null() { return; }
+    // SAFETY: our own views, on the main thread.
+    unsafe {
+        send_id(new, sel("setAccessibilityLabel:\0"), string(tr("New session", "새 세션")));
+        send_id(first, sel("setTitle:\0"), string(tr("New session", "새 세션")));
+        send(first, sel("sizeToFit\0"));
+        let (size, area) = (get_rect(first, sel("frame\0")).size, get_rect(view, sel("bounds\0")).size);
+        send_rect(first, sel("setFrame:\0"), rect(((area.w - GAP - size.w) / 2.0).round(), (area.h / 2.0 + theme::BUTTON).round(), size.w, size.h));
+        send_flag(view, sel("setNeedsDisplay:\0"), true);
+    }
+    // They may be the same as before, but not what they are called.
+    with(|side| for slot in side.slots.iter_mut().chain([&mut side.pinned, &mut side.above, &mut side.below, &mut side.meter]) { if slot.item.is_some() { slot.item = Some(Item::Head(String::new(), String::new())); } });
+    lay_out(false);
+}
+
+/// Whether anybody can see the window. If not, no time in it goes on.
+pub fn set_visible(on: bool) {
+    if with(|side| std::mem::replace(&mut side.visible, on)) == on { return; }
+    // It may have left meanwhile, and says so again when it moves.
+    with(|side| side.is_over = false);
+    lay_out(false);
+    if on { tidy::check(); }
+}
+
+/// What the next `show` leaves out of the list or puts in a line of its own, what sessions ask by a task, and how many worktrees
+/// could go. Without this all sessions are shown.
+pub fn shelve(past: Vec<String>, at_rest: Vec<String>, asks: Vec<(String, String)>, folders: usize) {
+    with(|side| (side.past, side.at_rest, side.asks, side.folders) = (past, at_rest, asks, folders));
+}
+
+/// Takes the sessions in the order to show them in, and the lead, which is not among them.
+pub fn show(lines: Lines, lead: Lead) {
+    let moved = with(|side| {
+        side.lead = lead;
+        let moved = side.lines.shown != lines.shown;
+        side.lines = lines;
+        moved
+    });
+    lay_out(moved);
+}
+
+/// "Reduce motion" of the system, and battle's own setting.
+pub(crate) fn has_motion() -> bool {
+    // SAFETY: a question to the workspace.
+    let is_still = unsafe { get_flag(send(class("NSWorkspace\0"), sel("sharedWorkspace\0")), sel("accessibilityDisplayShouldReduceMotion\0")) };
+    !is_still && SCREEN_MOTION.is_on()
+}
+
+/// Has every strip go where it belongs. One that wasn't there before is there at once, and what has been so since the list came up
+/// needs no notice.
+fn send_strips(side: &mut Side, items: &[Item], may_move: bool, now: Instant) {
+    let mut before = std::mem::take(&mut side.strips);
+    for item in items {
+        let Item::Row(row) = item else { continue };
+        let strip = row.state.strip();
+        let (out, loud) = (strip.out, if row.state == State::Call { 1.0 } else { 0.0 });
+        let (id, asks) = (&row.line.session.id, row.line.ask.is_some());
+        let bars = row.bars.map_or([0.0; BARS], |it| it.map(|high| f64::from(high)));
+        let below = second(row);
+        let Some(at) = before.iter().position(|it| it.id == *id) else {
+            side.strips.push(Strip {
+                id: id.clone(), asks, state: row.state, out: Glide::still(out, now), loud: Glide::still(loud, now),
+                bars: bars.map(|it| Glide::still(it, now)), below, fade: Glide::still(1.0, now), old: (Below::default(), 0.0),
+            });
+            continue;
+        };
+        let mut it = before.swap_remove(at);
+        let by = |motion: Motion| if may_move { Some(motion) } else { None };
+        // A new row is there at once if the person has only gone to look at it.
+        let how = match (it.asks, asks) {
+            (false, true) => by(Motion::Asks),
+            (true, false) => by(Motion::Answered),
+            _ if matches!(row.state, State::News | State::Fail) && it.state != row.state => by(Motion::Done),
+            _ => None,
+        };
+        it.out.go(out, how, now);
+        // It comes out with the colour that it has.
+        it.loud.go(loud, if !it.asks && asks { None } else { by(Motion::Colour) }, now);
+        for (glide, high) in it.bars.iter_mut().zip(bars) { glide.go(high, by(Motion::Bar), now); }
+        if it.below != below {
+            // Only the words change, and those that go are no more than they were at that moment.
+            it.old = (std::mem::replace(&mut it.below, below), it.seen(now)[1]);
+            it.fade = Glide::still(0.0, now);
+            it.fade.go(1.0, how.or(by(Motion::Colour)), now);
+        }
+        (it.asks, it.state) = (asks, row.state);
+        side.strips.push(it);
+    }
+}
+
+/// The session below the one on screen, as the list is now; none at the end.
+pub fn next() -> Option<String> { by(1) }
+/// The session above the one on screen.
+pub fn previous() -> Option<String> { by(-1) }
+/// The session at a place from the top, counted from 1.
+pub fn nth(place: usize) -> Option<String> { with(|side| ids(side).into_iter().nth(place.checked_sub(1)?)) }
+
+/// How many have a number.
+const NUMBERS: usize = 9;
+/// These, in the order of [`nth`].
+pub fn numbered() -> Vec<String> { with(|side| first(side)) }
+fn first(side: &Side) -> Vec<String> {
+    let mut all = ids(side);
+    while all.len() > NUMBERS { all.pop(); }
+    all
+}
+
+fn by(steps: isize) -> Option<String> {
+    with(|side| {
+        let mut all: Vec<String> = side.lead.now.iter().map(|(_, lead)| lead.id.clone()).collect();
+        all.extend(ids(side));
+        list::step(&all, side.lines.shown.as_deref(), steps)
+    })
+}
+
+fn ids(side: &Side) -> Vec<String> {
+    // Not one that is gone and only still drawn.
+    parts(side).iter().flat_map(Part::seen).map(|it| it.session.id.clone()).filter(|id| side.lines.all.iter().any(|it| it.session.id == *id)).collect()
+}
+
+/// A stretch of the list: the rows of a repository, then the line for those that rest, and these if it is open.
+#[derive(Drop)]
+struct Part<'a> { title: Option<&'a str>, root: &'a str, rows: &'a [Line], resting: Vec<&'a Line>, open: bool }
+
+impl<'a> Part<'a> {
+    fn seen(&self) -> Vec<&'a Line> { self.rows.iter().chain(self.resting.iter().copied().filter(|_| self.open)).collect() }
+}
+
+fn parts(side: &Side) -> Vec<Part<'_>> {
+    let part = |title, root, rows, resting| Part { title, root, rows, resting, open: side.unfolded.iter().any(|it| it == root) };
+    let each = SIDEBAR_RESTING.get() == "repository";
+    let mut rest: Vec<(String, &Line)> = side.resting.iter().map(|it| (if each { list::place(&it.session.cwd).root } else { String::new() }, it)).collect();
+    let mut all = Vec::new();
+    for section in &side.sections {
+        let resting = rest.iter().filter(|it| it.0 == section.root).map(|it| it.1).collect();
+        rest.retain(|it| it.0 != section.root);
+        all.push(part(Some(section.title.as_str()), section.root.as_str(), section.rows.as_slice(), resting));
+    }
+    if !each {
+        if !rest.is_empty() { all.push(part(None, "", &[], rest.into_iter().map(|it| it.1).collect())); }
+        return all;
+    }
+    // Repositories in which everything rests.
+    for section in &side.asleep {
+        let resting: Vec<&Line> = rest.iter().filter(|it| it.0 == section.root).map(|it| it.1).collect();
+        if !resting.is_empty() { all.push(part(Some(section.title.as_str()), section.root.as_str(), &[], resting)); }
+    }
+    all
+}
+
+/// Where the lines about the Mac are in the list, if they are shown. For tests.
+pub fn meter_area() -> Option<Rect> {
+    let view = with(|side| side.meter.item.as_ref().map(|_| side.meter.view))?;
+    // SAFETY: a view of ours.
+    Some(unsafe { get_rect(view as Id, sel("frame\0")) })
+}
+
+/// How wide the filled part of each meter is on screen now. For tests.
+pub fn meter_fills() -> [f64; METERS] {
+    // SAFETY: views of ours.
+    with(|side| side.fills).map(|it| unsafe { theme::seen(send(it as Id, sel("layer\0")), "bounds.size.width") })
+}
+
+/// Where a session's row is in the window, if it can be seen.
+pub fn area_of(id: &str) -> Option<Rect> {
+    let (page, slot) = with(|side| {
+        let own = |it: &&Slot| matches!(&it.item, Some(Item::Row(row)) if row.line.session.id == id);
+        Some((side.scroll as Id, side.slots.iter().chain([&side.pinned]).find(own)?.view as Id))
+    })?;
+    // SAFETY: views of ours in one window; nil is the window itself.
+    unsafe {
+        let own = convert_rect(slot, sel("convertRect:toView:\0"), get_rect(slot, sel("bounds\0")), NIL);
+        let all = convert_rect(page, sel("convertRect:toView:\0"), get_rect(page, sel("bounds\0")), NIL);
+        let middle = own.origin.y + own.size.h / 2.0;
+        // The lead is above what scrolls.
+        let is_seen = middle >= all.origin.y && (middle <= all.origin.y + all.size.h || with(|side| side.pinned.view) == slot as usize);
+        (is_seen && !get_flag(slot, sel("isHidden\0"))).then_some(own)
+    }
+}
+
+/// Of the list, without the gap.
+pub fn width(view: Id) -> f64 {
+    // SAFETY: our view, on the main thread.
+    unsafe { get_rect(view, sel("frame\0")).size.w - GAP }
+}
+
+/// Makes the list as wide as asked, within its limits, and moves what is to the right of it along.
+pub fn set_width(view: Id, wanted: f64) {
+    // SAFETY: our view and those beside it, on the main thread.
+    unsafe {
+        let above = send(view, sel("superview\0"));
+        let old = get_rect(view, sel("frame\0"));
+        let room = if above.is_null() { WIDEST } else { get_rect(above, sel("bounds\0")).size.w - theme::REST };
+        let w = wanted.round().min(WIDEST).min(room).max(NARROWEST) + GAP;
+        let more = w - old.size.w;
+        if more == 0.0 { return; }
+        send_rect(view, sel("setFrame:\0"), rect(old.origin.x, old.origin.y, w, old.size.h));
+        // Its rows are drawn for a width.
+        redraw_rows();
+        if above.is_null() { return; }
+        let beside = send(above, sel("subviews\0"));
+        for at in 0..get_int(beside, sel("count\0")) {
+            let other = send_int(beside, sel("objectAtIndex:\0"), at);
+            let area = get_rect(other, sel("frame\0"));
+            if other != view && area.origin.x >= old.origin.x + old.size.w - 0.5 {
+                send_rect(other, sel("setFrame:\0"),
+                    rect(area.origin.x + more, area.origin.y, (area.size.w - more).max(0.0), area.size.h));
+            }
+        }
+    }
+    frame::lay();
+}
+
+// ---- Laying out
+
+/// Puts the sessions into sections, and says whether something is held as it was and has to be looked at again soon.
+///
+/// No row comes, goes or moves while the pointer is over the list, as it may be on its way to one. What the rows say changes all the
+/// same.
+fn arrange(side: &mut Side, now: Instant) -> bool {
+    let recent = |then: Instant| now.duration_since(then) < LINGER;
+    // One that leaves the list does so no sooner than after a while. One that comes back is there at once.
+    let before = std::mem::take(&mut side.going);
+    let shown: Vec<String> = side.sections.iter().flat_map(|s| s.rows.iter().map(|it| it.session.id.clone())).collect();
+    let (mut past, mut at_rest) = (side.past.clone(), side.at_rest.clone());
+    let going = &mut side.going;
+    let mut leaves = |id: &String| {
+        let since = before.iter().find(|(it, _)| it == id).map_or(now, |(_, since)| *since);
+        let stays = shown.contains(id) && recent(since);
+        if stays { going.push((id.clone(), since)); }
+        !stays
+    };
+    past.retain(&mut leaves);
+    at_rest.retain(&mut leaves);
+    let mut new = list::layout(side.lines.all.clone(), &past, &at_rest);
+    // One that the person has just started is on screen, and is there at once. One that they had removed is gone at once.
+    let mut is_own = side.lines.shown.as_ref().is_some_and(|id| !shown.contains(id) && new.sections.iter().any(|s| s.rows.iter().any(|it| it.session.id == *id)));
+    let all = &side.lines.all;
+    side.removed.retain(|id| {
+        let is_there = all.iter().any(|it| it.session.id == *id);
+        is_own |= !is_there;
+        is_there
+    });
+    is_own |= std::mem::take(&mut side.let_in);
+    let rest = |all: &[Line]| all.iter().map(|it| it.session.id.clone()).collect::<Vec<String>>();
+    let is_same = is_same(&side.sections, &new.sections) && rest(&side.resting) == rest(&new.resting);
+    // Not even that while something is in the hand. It comes once that is let go of.
+    let is_down = drag::is_down(side);
+    side.let_in = is_down && is_own;
+    if (is_down || side.is_over && !is_own) && !shown.is_empty() && !is_same {
+        new.sections = kept(&side.sections, &side.lines.all);
+        new.resting = side.resting.iter().map(|it| now_of(it, &side.lines.all)).collect();
+    }
+    (side.sections, side.resting) = (new.sections.clone(), new.resting.clone());
+    side.asleep = list::sections(side.resting.clone());
+    !side.going.is_empty()
+}
+
+/// The same rows at the same places.
+fn is_same(a: &[Section], b: &[Section]) -> bool {
+    let ids = |all: &[Section]| all.iter().map(|s| (s.title.clone(), s.rows.iter().map(|it| it.session.id.clone()).collect())).collect::<Vec<(String, Vec<String>)>>();
+    ids(a) == ids(b)
+}
+
+fn now_of(old: &Line, now: &[Line]) -> Line { now.iter().find(|new| new.session.id == old.session.id).unwrap_or(old).clone() }
+
+/// The rows that were there, with what is known of them now. One that is gone stays as it was.
+fn kept(old: &[Section], now: &[Line]) -> Vec<Section> {
+    old.iter().map(|section| Section {
+        rows: section.rows.iter().map(|it| now_of(it, now)).collect(),
+        ..section.clone()
+    }).collect()
+}
+
+fn items(side: &Side) -> Vec<Item> {
+    let mut all = Vec::new();
+    let now = tidy::now();
+    for part in parts(side) {
+        if let Some(title) = part.title { all.push(Item::Head(title.to_owned(), part.root.to_owned())); }
+        for line in part.rows { all.push(Item::Row(row(side, line, now))); }
+        if part.resting.is_empty() { continue; }
+        all.push(Item::Resting { root: part.root.to_owned(), names: part.resting.iter().map(|it| name(&it.session)).collect(), open: part.open });
+        if !part.open { continue; }
+        // The branch doesn't say which repository it is of.
+        let mut root = part.title.map(|_| part.root.to_owned());
+        for line in &part.resting {
+            let of = side.asleep.iter().find(|it| it.rows.iter().any(|it| it.session.id == line.session.id));
+            if let Some(of) = of && root.as_ref() != Some(&of.root) { all.push(Item::Head(of.title.clone(), of.root.clone())); root = Some(of.root.clone()); }
+            all.push(Item::Row(row(side, line, now)));
+        }
+    }
+    if side.folders > 0 { all.push(Item::Folders(side.folders)); }
+    all
+}
+
+fn row(side: &Side, line: &Line, now: u64) -> Row {
+    let id = &line.session.id;
+    let work = side.work.iter().find(|it| it.session == *id);
+    let heavy = side.load.as_ref().and_then(|it| it.heavy.iter().find(|(of, _)| of == id)).map(|(_, used)| used.clone());
+    let still = work.and_then(|it| it.still).filter(|_| line.session.state == "working" && !line.session.exited).map(still_for);
+    let trouble = heavy.or(still);
+    let current = side.lines.shown.as_deref() == Some(id);
+    // Where the person is, "seen" says nothing: what it waits for does.
+    let here = Line { ask: line.ask.map(|ask| if current && ask == Ask::Seen { Ask::New } else { ask }), ..line.clone() };
+    let (state, said) = look(&here, trouble.as_deref(), now);
+    Row {
+        place: list::place(&line.session.cwd),
+        state,
+        said,
+        current,
+        given: side.lead.given.contains(id),
+        lead: None,
+        asks: side.asks.iter().filter(|_| line.need == Need::Answer).find(|(of, _)| of == id).map(|(_, text)| text.clone()),
+        // One that rests and has done nothing has nothing to show.
+        bars: work.and_then(|it| it.bars).filter(|it| SIDEBAR_BARS.is_on() && (state == State::Working || line.ask.is_some() || it.iter().any(|high| *high > 0))),
+        trouble,
+        line: line.clone(),
+    }
+}
+
+fn pinned(side: &Side) -> Item {
+    match &side.lines.lead {
+        Some(line) => Item::Row(Row { lead: Some(side.lead.count.clone()), given: false, ..row(side, line, tidy::now()) }),
+        None => Item::StartLead,
+    }
+}
+
+/// What is known of the limits of the session that is shown, with the name of its account.
+fn limits(side: &Side) -> Option<(String, [View; 2])> {
+    let shown = side.lines.shown.as_deref()?;
+    let session = &side.lines.all.iter().chain(&side.lines.lead).find(|it| it.session.id == shown)?.session;
+    let account = quota::account_of(&session.program, session.account.as_deref())?;
+    side.load.as_ref()?.limits.iter().find(|it| it.0 == account).cloned()
+}
+
+/// What the Mac uses, with names in the place of ids, and those limits.
+fn meter(side: &Side) -> Option<Item> {
+    let mut mac = side.load.as_ref()?.mac.clone();
+    let said = |id: Option<String>| id.and_then(|id| side.lines.all.iter().chain(&side.lines.lead).find(|it| it.session.id == id)).map(|it| name(&it.session));
+    mac.most_cpu = said(mac.most_cpu.clone());
+    mac.most_memory = said(mac.most_memory.clone());
+    let (account, limits) = limits(side).map(|(account, views)| (account, quota::lines(views, talk::now()))).unwrap_or_default();
+    Some(Item::Meter(Meter { mac, account, limits }))
+}
+
+/// Puts an item into the view of its slot. One that is there already isn't drawn again: a single picture by AppKit has the
+/// system keep over 100 MB for two seconds.
+unsafe fn fill(slot: fn(&mut Side, usize) -> &mut Slot, at: usize, item: Item) {
+    let place = if let Item::Row(row) = &item { with(|side| side.numbers.iter().position(|id| *id == row.line.session.id)) } else { None };
+    let (words, role, chosen, hint) = match &item {
+        Item::Head(title, root) if !root.is_empty() => (say!(("{title}, new session", "{title}, 새 세션")), "AXButton", false, say!(("+ starts a session in {title}", "+를 누르면 {title}에서 새 세션을 시작합니다"))),
+        Item::Head(title, _) => (title.clone(), "AXStaticText", false, String::new()),
+        Item::Row(row) => (spoken(row), "AXButton", row.current, [tip(row), place.map(|it| format!("\n{}", hints::spoken(it + 1))).unwrap_or_default()].concat()),
+        Item::StartLead => (start_lead().to_owned(), "AXButton", false,
+            tr("A session that hands out work to others and looks after it (⇧⌘L)", "다른 세션에 일을 나눠 맡기고 챙기는 세션 (⇧⌘L)").to_owned()),
+        Item::Resting { .. } => (line_words(&item), "AXButton", false,
+            tr("Sessions that have rested for more than a day without any news. They come back up when there is some", "하루 넘게 쉬고 새 소식이 없는 세션. 소식이 생기면 위로 올라옵니다").to_owned()),
+        Item::Folders(_) => (line_words(&item), "AXButton", false,
+            tr("Worktrees made by battle that no session uses and that hold nothing to lose. Press to see which, and to remove them",
+                "battle이 만든 worktree 가운데 쓰는 세션이 없고 잃을 것도 없는 폴더. 누르면 무엇인지 보고 지웁니다").to_owned()),
+        Item::Beyond { .. } => (line_words(&item), "AXButton", false, String::new()),
+        Item::Meter(Meter { mac, limits, .. }) => (limits.iter().map(|it| format!("Claude {} {}", quota::title(it.window), it.said)).chain(meter_words(mac).into_iter().map(|(what, most, used, _)| format!("{what} {used} {}", most.unwrap_or_default()).trim_end().to_owned())).collect::<Vec<_>>().join(", "), "AXButton", false, meter_tip(mac)),
+    };
+    let (view, new_hint, other) = with(|side| {
+        let slot = slot(side, at);
+        let other = slot.item.as_ref() != Some(&item);
+        slot.item = Some(item);
+        let new_hint = slot.tip != hint;
+        slot.tip = hint.clone();
+        (slot.view as Id, new_hint, other)
+    });
+    // SAFETY: our own view, on the main thread.
+    unsafe {
+        send_flag(view, sel("setHidden:\0"), false);
+        // What the card beside it says, for whoever doesn't see that.
+        if new_hint { send_id(view, sel("setAccessibilityHelp:\0"), if hint.is_empty() { NIL } else { string(&hint) }); }
+        if !other { return; }
+        send_id(view, sel("setAccessibilityRole:\0"), string(role));
+        send_id(view, sel("setAccessibilityLabel:\0"), string(&words));
+        send_flag(view, sel("setAccessibilitySelected:\0"), chosen);
+        send_flag(view, sel("setNeedsDisplay:\0"), true);
+    }
+    glow::renew(view);
+}
+
+fn start_lead() -> &'static str { tr("Start the lead", "리드 시작") }
+
+fn line_words(item: &Item) -> String {
+    match item {
+        Item::Resting { names, .. } => { let count = names.len(); say!(("Resting {count}", "쉼 {count}")) }
+        Item::Folders(count) => say!(("Folders to clear {count}", "정리할 폴더 {count}")),
+        Item::Beyond { up: true, count, .. } => say!(("{count} waiting above", "위에 기다림 {count}")),
+        Item::Beyond { up: false, count, .. } => say!(("{count} waiting below", "아래에 기다림 {count}")),
+        _ => String::new(),
+    }
+}
+
+/// For each of the three lines: what, who uses the most of it, how much with the part of all in percent, and the part in use.
+fn meter_words(mac: &Mac) -> [(&'static str, Option<String>, String, f64); 3] {
+    let part = |some: f64, all: f64| if all > 0.0 { some / all } else { 0.0 };
+    let (cpu, used, free) = (mac.cpu, mac.memory_used, mac.disk_free);
+    let of_cpu = part(f64::from(cpu), f64::from(mac.cores));
+    let of_memory = part(used as f64, mac.memory as f64);
+    let of_disk = part(free as f64, mac.disk as f64);
+    let percent = |part: f64| (part * f64::from(100u8)).round() as u32;
+    let (cpus, memories, disks) = (percent(of_cpu), percent(of_memory), percent(of_disk));
+    [
+        ("CPU", mac.most_cpu.clone(), say!(("{cpu} cores ({cpus}%)", "{cpu}코어 ({cpus}%)")), of_cpu),
+        (tr("Memory", "메모리"), mac.most_memory.clone(), format!("{used} GB ({memories}%)"), of_memory),
+        // What is left is what one looks for, and the bar says what is used, as the others do.
+        (tr("Disk", "디스크"), None, if mac.disk == 0 { String::from("–") } else { say!(("{free} GB free ({disks}%)", "{free} GB 남음 ({disks}%)")) }, if mac.disk == 0 { 0.0 } else { 1.0 - of_disk }),
+    ]
+}
+
+/// The same in full, for whoever stays on it with the mouse.
+fn meter_tip(mac: &Mac) -> String {
+    let (cpu, cores, used, memory, free, disk) = (mac.cpu, mac.cores, mac.memory_used, mac.memory, mac.disk_free, mac.disk);
+    let rest = memory.saturating_sub(used);
+    let taken = disk.saturating_sub(free);
+    let most = |who: &Option<String>| who.as_ref().map(|who| say!((". Most of it: {who}", ". 가장 많이: {who}"))).unwrap_or_default();
+    let short = |is: bool| if is { tr(". Short", ". 모자람") } else { "" };
+    let mut out = say!(("CPU: {cpu} of {cores} cores in use", "CPU: {cores}코어 중 {cpu}코어 사용"));
+    out.push_str(&most(&mac.most_cpu));
+    out.push_str(short(mac.short_cpu));
+    out.push('\n');
+    out.push_str(&say!(("Memory: {used} of {memory} GB in use, {rest} GB left", "메모리: {memory} GB 중 {used} GB 사용, {rest} GB 남음")));
+    out.push_str(&most(&mac.most_memory));
+    out.push_str(short(mac.short_memory));
+    if disk > 0 {
+        out.push('\n');
+        out.push_str(&say!(("Disk: {taken} of {disk} GB in use, {free} GB left", "디스크: {disk} GB 중 {taken} GB 사용, {free} GB 남음")));
+        out.push_str(short(mac.short_disk));
+    }
+    out
+}
+
+fn lay_out(reveal: bool) {
+    // Before anything is hidden: AppKit ends the editing of a field that it hides, as if the person had left it.
+    let gone = with(|side| side.editing.as_ref().is_some_and(|e| !side.lines.all.iter().any(|it| it.session.id == e.id)));
+    if gone { finish(false); }
+    let now = Instant::now();
+    let may_move = has_motion();
+    let (view, scroll, page, new, first, items, lead, meter, arm, slots) = with(|side| {
+        let arm = arrange(side, now) && !side.armed;
+        side.armed |= arm;
+        side.numbers = first(side);
+        let (mut items, lead) = (items(side), pinned(side));
+        items.push(lead);
+        let may_move = may_move && side.visible;
+        send_strips(side, &items, may_move, motion::now());
+        let lead = items.pop();
+        (side.view as Id, side.scroll as Id, side.page as Id, side.new as Id, side.first as Id, items, lead, meter(side), arm, side.slots.len())
+    });
+    if view.is_null() { return; }
+    let (count, empty) = (items.len(), items.is_empty());
+    let current = items.iter().position(|it| matches!(it, Item::Row(row) if row.current));
+    // SAFETY: our own views, on the main thread.
+    unsafe {
+        if arm { settle_later(view, 1.0); }
+        if let Some(lead) = lead { fill(|side, _| &mut side.pinned, 0, lead); }
+        match meter {
+            Some(it) => fill(|side, _| &mut side.meter, 0, it),
+            None => hide(|side, _| &mut side.meter, 0),
+        }
+        for _ in slots..count {
+            let made = new_line(page);
+            // It is drawn when that is asked for. While the list folds only less of the picture is seen.
+            send_int(made, sel("setLayerContentsRedrawPolicy:\0"), 1);
+            send_int(made, sel("setLayerContentsPlacement:\0"), 11);
+            with(|side| side.slots.push(Slot { view: made as usize, ..NO_SLOT }));
+        }
+        send_flag(scroll, sel("setHidden:\0"), empty);
+        send_flag(new, sel("setHidden:\0"), empty);
+        send_flag(first, sel("setHidden:\0"), !empty);
+        let other = with(|side| {
+            let now = Some((empty, side.lead.now.is_some(), words::is_korean()));
+            std::mem::replace(&mut side.behind, now) != now
+        });
+        if other { send_flag(view, sel("setNeedsDisplay:\0"), true); }
+        for (at, it) in items.into_iter().enumerate() { fill(|side, at| &mut side.slots[at], at, it); }
+        for at in count..slots { hide(|side, at| &mut side.slots[at], at); }
+    }
+    put_all();
+    put_meter(may_move);
+    if let (true, Some(at), false) = (reveal, current, drag::is_dragging()) {
+        let area = with(|side| side.slots[at].frame);
+        // With the title above it, if it is the first.
+        // SAFETY: as above.
+        unsafe { send_rect(page, sel("scrollRectToVisible:\0"), rect(0.0, area.origin.y - theme::head_high(), area.size.w, area.size.h + theme::head_high() + NEAR)); }
+    }
+    here::go(may_move);
+    look_beyond();
+    start_moving();
+    wait_for_time();
+    let lift = with(|side| if side.hold.is_some() { side.lift } else { 0 });
+    // SAFETY: a view of ours, or nil.
+    unsafe { send_flag(lift as Id, sel("setNeedsDisplay:\0"), true); }
+    // The card that is beside a row says what is so now.
+    if let Some(key) = hover::key() && let Some(spot) = spot_named(&key) { hover::renew(about(&spot)); }
+}
+
+unsafe fn hide(slot: fn(&mut Side, usize) -> &mut Slot, at: usize) {
+    let old = with(|side| {
+        let slot = slot(side, at);
+        if slot.item.take().is_some() { slot.view as Id } else { NIL }
+    });
+    // SAFETY: a view of ours, on the main thread, or nil.
+    unsafe { send_flag(old, sel("setHidden:\0"), true); }
+}
+
+/// Puts every view where it belongs now, and draws those again that look different.
+pub fn put_all() {
+    let now = motion::now();
+    let (view, scroll, page) = with(|side| (side.view as Id, side.scroll as Id, side.page as Id));
+    // SAFETY: our own views, on the main thread.
+    unsafe {
+        let all = get_rect(view, sel("bounds\0")).size;
+        let w = all.w;
+        let mut put: Vec<(usize, Rect, bool)> = Vec::new();
+        let by = has_motion().then_some(Motion::Place);
+        let (top, end, height, field, shadows, lift, held) = with(|side| {
+            // What moves, for the last time where it has come to its end.
+            let mut moving: Vec<String> = Vec::new();
+            for strip in &mut side.strips {
+                let mut is_moving = false;
+                for glide in strip.all() { is_moving |= glide.settle(now); }
+                if is_moving { moving.push(strip.id.clone()); }
+            }
+            let moves = |item: &Item| matches!(item, Item::Row(row) if moving.contains(&row.line.session.id));
+
+            let high = side.pinned.item.as_ref().map_or(0.0, high_of);
+            let area = rect(0.0, TOP, w, high);
+            if side.pinned.frame != area || side.pinned.item.as_ref().is_some_and(&moves) { put.push((side.pinned.view, area, true)); }
+            side.pinned.frame = area;
+            let end = side.meter.item.as_ref().map_or(0.0, high_of);
+            let area = rect(0.0, all.h - end, w - GAP, end);
+            if side.meter.item.is_some() && side.meter.frame != area { put.push((side.meter.view, area, true)); }
+            side.meter.frame = area;
+
+            let count = side.slots.iter().position(|it| it.item.is_none()).unwrap_or(side.slots.len());
+            let outs: Vec<f64> = side.slots[..count].iter().map(|it| it.item.as_ref().map_or(0.0, |it| shadow_of(side, it, now))).collect();
+            let makes_way = std::mem::take(&mut side.makes_way);
+            let (mut y, open, titles) = drag::folded(side, now);
+            let mut all_high = 0.0;
+            let mut field = None;
+            // Where a shadow is another one than before: from here to there.
+            let mut shadows: Option<(f64, f64)> = None;
+            for at in 0..count {
+                let Some(item) = side.slots[at].item.as_ref() else { break };
+                let full = high_of(item) + SLIT;
+                let (is_held, is_moving) = (drag::is_held(side, item), moves(item));
+                let mut slide = side.slots[at].slide;
+                if makes_way {
+                    // On from where it is seen now.
+                    let far = side.slots[at].home + slide.map_or(0.0, |it| it.at(now)) - y;
+                    slide = (far.abs() >= 0.5 && !is_held).then_some(Glide { from: far, to: 0.0, began: now, by });
+                }
+                slide = slide.filter(|it| it.by.is_some() && !it.is_over(now));
+                let area = rect(0.0, y + slide.map_or(0.0, |it| it.at(now)), w, if titles.is_empty() || titles.contains(&at) { full } else { full * open });
+                if let (Item::Row(row), Some(editing)) = (item, &side.editing) && row.line.session.id == editing.id { field = Some((editing.field, area)); }
+                let under = if is_held { [0.0; 2] } else { [at.checked_sub(1).map_or(0.0, |at| outs[at]), outs.get(at + 1).copied().unwrap_or(0.0)] };
+                let Slot { view, frame: old, under: before, full: was, is_cut, .. } = side.slots[at];
+                // One that only goes up or down, or is folded, is still the same picture.
+                let is_other = old.size.w != area.size.w || was != full || under != before || is_moving || is_cut && area.size.h == full;
+                if old != area || is_other { put.push((view, area, is_other)); }
+                if is_other || (outs[at] > 0.0 && old != area) {
+                    let (from, to) = (old.origin.y.min(area.origin.y), (old.origin.y + old.size.h).max(area.origin.y + area.size.h));
+                    shadows = Some(shadows.map_or((from, to), |it| (it.0.min(from), it.1.max(to))));
+                }
+                y += area.size.h;
+                side.slots[at].frame = area;
+                side.slots[at].under = under;
+                (side.slots[at].full, side.slots[at].home, side.slots[at].slide) = (full, area.origin.y - slide.map_or(0.0, |it| it.at(now)), slide);
+                if is_other { side.slots[at].is_cut = false; }
+                all_high += full;
+            }
+            let lift = drag::lifted(side, now);
+            let is_moving = side.hold.as_ref().and_then(|it| match &it.what { drag::What::Session(id) => Some(moving.contains(id)), _ => None }).unwrap_or(false);
+            (TOP + high + NEAR, end, all_high + NEAR, field, shadows, (side.lift, lift), is_moving)
+        });
+        for (it, area, is_other) in put {
+            send_rect(it as Id, sel("setFrame:\0"), area);
+            if is_other { send_flag(it as Id, sel("setNeedsDisplay:\0"), true); glow::renew(it as Id); }
+        }
+        match lift {
+            (view, Ok(Some(area))) => {
+                send_rect(view as Id, sel("setFrame:\0"), area);
+                if held { send_flag(view as Id, sel("setNeedsDisplay:\0"), true); }
+            }
+            // It is where it belongs, and draws itself again.
+            (view, Err(own)) => {
+                send_flag(own.unwrap_or(0) as Id, sel("setNeedsDisplay:\0"), true);
+                send_flag(view as Id, sel("setHidden:\0"), true);
+            }
+            _ => {}
+        }
+        if let Some((from, to)) = shadows { send_rect(page, sel("setNeedsDisplayInRect:\0"), rect(0.0, from - HEAD, w, to - from + HEAD * 2.0)); }
+        let area = rect(0.0, top, w, (all.h - top - end).max(0.0));
+        if get_rect(scroll, sel("frame\0")) != area { send_rect(scroll, sel("setFrame:\0"), area); }
+        let size = Size { w, h: height };
+        if get_rect(page, sel("frame\0")).size != size { send_size(page, sel("setFrameSize:\0"), size); }
+        if let Some((field, area)) = field { send_rect(field as Id, sel("setFrame:\0"), field_in(area)); }
+    }
+    here::put(now);
+    hints::renew();
+}
+
+fn strip_of<'a>(side: &'a Side, item: &Item) -> Option<&'a Strip> {
+    let Item::Row(row) = item else { return None };
+    side.strips.iter().find(|it| it.id == row.line.session.id)
+}
+
+/// What is of no repository stands apart from the last one.
+fn rest_top(item: &Item) -> f64 { if matches!(item, Item::Resting { root, .. } if root.is_empty()) { NEAR } else { 0.0 } }
+
+fn high_of(item: &Item) -> f64 {
+    match item { Item::Row(_) | Item::StartLead | Item::Folders(_) => theme::strip_high(), Item::Resting { .. } => rest_top(item) + theme::strip_high(), Item::Head(..) => theme::head_high(), Item::Meter(meter) => limits_high(meter.limits.len()) + meter_high(), _ => HEAD }
+}
+
+/// How far out one is that has a shadow: only what asks, on its way in too.
+fn shadow_of(side: &Side, item: &Item, now: Instant) -> f64 {
+    let (Item::Row(row), Some(strip)) = (item, strip_of(side, item)) else { return 0.0 };
+    if drag::is_held(side, item) { return 0.0; }
+    if strip.asks || goes_in(row, strip, now) { (strip.out.at(now) / OUT).clamp(0.0, 1.0) } else { 0.0 }
+}
+
+/// Answered, and still on its way in: until then it looks as one that asks.
+fn goes_in(row: &Row, strip: &Strip, now: Instant) -> bool { row.line.ask.is_none() && strip.out.by == Some(Motion::Answered) && !strip.out.is_over(now) }
+
+fn field_in(row: Rect) -> Rect {
+    let high = theme::FIELD.min(row.size.h - SLIT);
+    rect(PAD - TIGHT, row.origin.y + ((row.size.h - SLIT - high) / 2.0).round(), (row.size.w - GAP - PAD * 2.0 + TIGHT).max(high), high)
+}
+
+unsafe fn make(name: &str, frame: Rect) -> Id {
+    // SAFETY: a view of a class that is registered.
+    unsafe { send_rect(send(class(name), sel("alloc\0")), sel("initWithFrame:\0"), frame) }
+}
+
+/// A view for one line.
+unsafe fn new_line(on: Id) -> Id {
+    // SAFETY: a view of ours, for `on` to keep.
+    unsafe {
+        let made = make("BattleSidebarRow\0", Rect::default());
+        send_flag(made, sel("setClipsToBounds:\0"), true);
+        send_flag(made, sel("setAccessibilityElement:\0"), true);
+        send_id(on, sel("addSubview:\0"), made);
+        made
+    }
+}
+
+pub(crate) fn settle_later(view: Id, seconds: f64) {
+    // SAFETY: our view, which lives as long as the app.
+    unsafe { send_later(view, sel("performSelector:withObject:afterDelay:\0"), sel("battleSettle:\0"), NIL, seconds); }
+}
+
+/// Has the main thread call a method of a view that lives as long as the app.
+pub(crate) fn call_later(view: Id, what: &str, seconds: f64) {
+    // SAFETY: as above.
+    unsafe { send_later(view, sel("performSelector:withObject:afterDelay:\0"), sel(what), NIL, seconds); }
+}
+
+extern "C" fn settle(_: Id, _: Sel, _: Id) {
+    with(|side| side.armed = false);
+    lay_out(false);
+}
+
+// ---- What moves by itself: a strip for less than a second, and the minutes
+
+/// Has the screen call for each picture as long as something moves.
+fn start_moving() {
+    // Anew each time, as it may have to be faster now.
+    let (view, over) = with(|side| (if moves(side) { side.view } else { 0 }, std::mem::take(&mut side.link)));
+    let_go(over);
+    if view == 0 { return; }
+    // Bars change all day, and are small. A strip that goes with them is as smooth as it should be.
+    let is_strip = with(|side| side.strips.iter().any(|it| [&it.out, &it.loud, &it.fade].iter().any(|it| it.by.is_some())) || drag::moves(side));
+    let link = follow_screen(view as Id, "battleFrame:\0", if is_strip { PICTURES.1 } else { PICTURES.0 });
+    with(|side| side.link = link);
+    // A screen that is off calls for no pictures.
+    settle_later(view as Id, 1.0);
+}
+
+fn moves(side: &mut Side) -> bool { drag::moves(side) || side.strips.iter_mut().any(|it| it.all().any(|it| it.by.is_some())) }
+
+/// `CAFrameRateRange`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Rates { least: f32, most: f32, best: f32 }
+
+/// Has the screen that `view` is on call a method of it for each picture, until it is let go of.
+pub(crate) fn follow_screen(view: Id, what: &str, pictures: u8) -> usize {
+    // SAFETY: our view, on the main thread. The link keeps it.
+    unsafe {
+        let link = send(new_link(view, sel("displayLinkWithTarget:selector:\0"), view, sel(what)), sel("retain\0"));
+        // Twice as many a second, as some screens have, would cost twice as much and nobody would see it in so short a way.
+        send_rates(link, sel("setPreferredFrameRateRange:\0"), Rates { least: PICTURES.0.into(), most: pictures.into(), best: pictures.into() });
+        let run = send(class("NSRunLoop\0"), sel("mainRunLoop\0"));
+        // As usual, and while something is dragged. The common modes are known by the address of their name, which isn't to be had
+        // here: with a string of the same letters it is never called.
+        for mode in ["kCFRunLoopDefaultMode", "NSEventTrackingRunLoopMode"] { send_ids(link, sel("addToRunLoop:forMode:\0"), run, string(mode)); }
+        link as usize
+    }
+}
+
+pub(crate) fn let_go(link: usize) {
+    // SAFETY: a link of `follow_screen`, on the main thread.
+    if link != 0 { unsafe { send(link as Id, sel("invalidate\0")); send(link as Id, sel("release\0")); } }
+}
+
+extern "C" fn next_frame(_: Id, _: Sel, _: Id) {
+    drag::roll();
+    put_all();
+    if with(|side| moves(side)) { return; }
+    let_go(with(|side| std::mem::take(&mut side.link)));
+    look_beyond();
+}
+
+/// Whether something is on its way. For tests.
+pub fn is_moving() -> bool { with(|side| side.link != 0 || moves(side)) }
+
+/// Waits for the next time that a line has something else to say. Nothing does while nobody can see it.
+fn wait_for_time() {
+    let now = tidy::now();
+    let (view, due, old) = with(|side| {
+        let shown = parts(side).iter().flat_map(Part::seen).chain(&side.lines.lead).collect::<Vec<&Line>>();
+        let wait = next_age(shown.iter().filter_map(|it| it.since), now).unwrap_or(LATEST).clamp(SOONEST, LATEST);
+        // The same moment as before, if it is only a little later.
+        let due = if !side.visible { None } else if side.tick.is_some_and(|it| it > now && it <= now + wait) { side.tick } else { Some(now + wait) };
+        (side.view as Id, due, std::mem::replace(&mut side.tick, due))
+    });
+    if due == old { return; }
+    // SAFETY: our view, which lives as long as the app.
+    unsafe {
+        cancel(class("NSObject\0"), sel("cancelPreviousPerformRequestsWithTarget:selector:object:\0"), view, sel("battleTick:\0"), NIL);
+        // A moment more, as the minute has to be over by then.
+        if let Some(due) = due { send_later(view, sel("performSelector:withObject:afterDelay:\0"), sel("battleTick:\0"), NIL, Duration::from_millis(due - now).as_secs_f64() + 0.5); }
+    }
+}
+
+extern "C" fn tick(_: Id, _: Sel, _: Id) {
+    with(|side| side.tick = None);
+    lay_out(false);
+    tidy::check();
+}
+
+/// While the window is pulled, all of the list is put anew in the same picture.
+extern "C" fn resized(view: Id, it: Sel, to: Size) {
+    // SAFETY: our view.
+    let was = unsafe { get_rect(view, sel("frame\0")).size };
+    // SAFETY: `objc_super` is the object and the class to begin at.
+    unsafe { above_size(&[view, class("NSView\0")], it, to); }
+    // Not while it is made, nor for a view that isn't the list in use.
+    if was == to || with(|side| side.view) != view as usize { return; }
+    glow::clear();
+    hover::dismiss();
+    put_all();
+    put_meter(false);
+    look_beyond();
+}
+
+extern "C" fn scrolled(_: Id, _: Sel, _: Id) { look_beyond(); hints::renew(); }
+
+/// Says how many that ask are above and below what can be seen of the list.
+fn look_beyond() {
+    let scroll = with(|side| side.scroll as Id);
+    if scroll.is_null() { return; }
+    // SAFETY: our own views, on the main thread.
+    unsafe {
+        let seen = get_rect(send(scroll, sel("contentView\0")), sel("bounds\0"));
+        let area = get_rect(scroll, sel("frame\0"));
+        let [up, down] = with(|side| beyond(side, seen));
+        for (it, y, slot) in [
+            (up, area.origin.y, (|side, _| &mut side.above) as fn(&mut Side, usize) -> &mut Slot),
+            (down, area.origin.y + area.size.h - HEAD, |side, _| &mut side.below),
+        ] {
+            let Some(it) = it else { hide(slot, 0); continue };
+            fill(slot, 0, it);
+            // As far as a strip that asks, or the end of one would look out from under it.
+            let at = rect(0.0, y, area.size.w - GAP + OUT, HEAD);
+            let view = with(|side| { let it = slot(side, 0); if it.frame == at { 0 } else { it.frame = at; it.view } });
+            if view != 0 { send_rect(view as Id, sel("setFrame:\0"), at); }
+        }
+    }
+}
+
+/// What asks and has no row yet, as the pointer is over the list.
+fn held_back(side: &Side) -> impl Iterator<Item = Ask> + Drop {
+    let shown: Vec<String> = side.slots.iter().filter_map(|slot| match &slot.item { Some(Item::Row(row)) => Some(row.line.session.id.clone()), _ => None }).collect();
+    side.lines.all.iter().filter(|it| !shown.contains(&it.session.id)).filter_map(|it| it.ask).collect::<Vec<_>>().into_iter()
+}
+
+fn beyond(side: &Side, seen: Rect) -> [Option<Item>; 2] {
+    let (from, to) = (seen.origin.y, seen.origin.y + seen.size.h);
+    [true, false].map(|up| {
+        let asks: Vec<Ask> = side.slots.iter().filter_map(|slot| {
+            let Some(Item::Row(row)) = &slot.item else { return None };
+            let middle = slot.frame.origin.y + slot.frame.size.h / 2.0;
+            row.line.ask.filter(|_| if up { middle < from } else { middle > to })
+        }).chain(held_back(side).filter(|_| !up)).collect();
+        if asks.is_empty() || seen.size.h <= 0.0 { None } else { Some(Item::Beyond { up, count: asks.len(), calls: asks.contains(&Ask::Calls) }) }
+    })
+}
+
+/// Scrolls to the one that calls if it is there, or to the nearest that asks.
+fn go_beyond(up: bool) {
+    if !up && with(|side| { let any = held_back(side).next().is_some(); side.let_in = any; any }) { lay_out(false); }
+    let (scroll, page) = with(|side| (side.scroll as Id, side.page as Id));
+    // SAFETY: our own views, on the main thread.
+    unsafe {
+        let seen = get_rect(send(scroll, sel("contentView\0")), sel("bounds\0"));
+        let (from, to) = (seen.origin.y, seen.origin.y + seen.size.h);
+        let to = with(|side| {
+            let mut all: Vec<(Ask, Rect)> = side.slots.iter().filter_map(|slot| match &slot.item {
+                Some(Item::Row(row)) => row.line.ask.map(|ask| (ask, slot.frame)),
+                _ => None,
+            }).filter(|(_, at)| { let middle = at.origin.y + at.size.h / 2.0; if up { middle < from } else { middle > to } }).collect();
+            if up { all.reverse(); }
+            all.iter().find(|it| it.0 == Ask::Calls).or(all.first()).map(|it| it.1)
+        });
+        // Not under the line that says so. If it was only held back, it may be in sight already.
+        if let Some(at) = to { send_rect(page, sel("scrollRectToVisible:\0"), rect(0.0, at.origin.y - HEAD, at.size.w, at.size.h + HEAD * 2.0)); }
+    }
+}
+
+/// Everything, for another width or other colours.
+pub fn redraw_rows() {
+    put_all();
+    put_meter(false);
+    look_beyond();
+    let views: Vec<usize> = with(|side| {
+        side.slots.iter().chain([&side.pinned, &side.above, &side.below, &side.meter]).filter(|s| s.item.is_some()).map(|s| s.view).chain([side.view, side.here.view]).chain(side.fills).collect()
+    });
+    // SAFETY: our views, on the main thread.
+    for view in views { unsafe { send_flag(view as Id, sel("setNeedsDisplay:\0"), true); } }
+}
+
+// ---- Drawing
+
+fn words(text: &str, face: Face, role: Role, from: From, x: f64, base: f64, room: f64) -> f64 { theme::write(&Piece::plain(text), face, role, from, x, base, room) }
+
+extern "C" fn draw_back(view: Id, _: Sel, _: Rect) {
+    let (empty, alone, band) = with(|side| (items(side).is_empty(), side.lead.now.is_some() || !side.lines.all.is_empty(), side.band));
+    // SAFETY: AppKit calls this on the main thread with a context set up.
+    let area = unsafe { get_rect(view, sel("bounds\0")) };
+    let (w, h) = (area.size.w - GAP, area.size.h);
+    theme::fill(Role::Ground, rect(0.0, 0.0, w, h), 0.0);
+    theme::fill(Role::Page, rect(w, 0.0, GAP, h), 0.0);
+    if band.1 > 0.0 { theme::fill(Role::Strip, rect(w, band.0, GAP, band.1), 0.0); }
+    if !empty { return; }
+    let room = w - PAD * 2.0;
+    for (text, face, role, y) in [
+        (if alone { tr("No other sessions", "다른 세션이 없습니다") } else { tr("No sessions yet", "아직 세션이 없습니다") }, Face::Strong, Role::Name, -HEAD),
+        (tr("Pick a folder and start an agent.", "폴더를 골라 에이전트를 시작하세요."), Face::Small, Role::Quiet, 0.0),
+    ] {
+        let wide = theme::width(text, face).min(room);
+        words(text, face, role, From::Left, ((w - wide) / 2.0).round(), theme::base((h / 2.0).round() + y, HEAD, face), room);
+    }
+}
+
+extern "C" fn draw_item(view: Id, _: Sel, _: Rect) {
+    // SAFETY: our view, while AppKit draws it.
+    let high = unsafe { get_rect(view, sel("bounds\0")) }.size.h;
+    let is_gap = with(|side| {
+        let Some(at) = side.slots.iter().position(|it| it.view == view as usize) else { return false };
+        side.slots[at].is_cut = high < side.slots[at].full;
+        side.slots[at].item.as_ref().is_some_and(|it| drag::is_held(side, it))
+    });
+    if !is_gap { draw_as(view, None, false); }
+}
+
+/// `lit`: the pointer is on it, and whether it is pressed. `alone`: it isn't in its place in the list, where the face of the one on
+/// screen is below it ([`here`]).
+fn draw_as(view: Id, lit: Option<bool>, alone: bool) {
+    let Some(item) = item_of(view) else { return };
+    // SAFETY: our view, while AppKit draws it.
+    let size = unsafe { get_rect(view, sel("bounds\0")).size };
+    let small = theme::base(0.0, HEAD, Face::Small);
+    // The ground of a line that has none of its own.
+    let light = |at: Rect| if let Some(is_pressed) = lit { theme::fill(Role::Ground, at, 0.0); theme::lift(at, 0.0, Role::Ground, is_pressed); };
+    match item {
+        Item::Head(title, root) => {
+            // Where one project ends and the next begins.
+            if !title.is_empty() { theme::fill(Role::Strip, rect(0.0, NEAR, size.w - GAP, 1.0), 0.0); }
+            words(&title, Face::Strong, Role::Name, From::Left, PAD, theme::head_base(), size.w - GAP - PAD * 2.0 - APART);
+            if root.is_empty() { return; }
+            if let Some(is_pressed) = lit { let at = plus_in(size); theme::fill(Role::Ground, at, 0.0); theme::lift(at, theme::ROUND, Role::Ground, is_pressed); }
+            words("+", Face::Strong, if lit.is_some() { Role::Name } else { Role::Quiet }, From::Right, size.w - GAP - PAD, theme::head_base(), APART);
+        }
+        Item::Row(row) => draw_row(&row, view, size.w - GAP, size.h - if row.lead.is_some() { 0.0 } else { SLIT }, lit, alone),
+        Item::Resting { .. } | Item::Folders(_) => {
+            let top = rest_top(&item);
+            light(rect(0.0, top, size.w - GAP, size.h - top - SLIT));
+            let (first, below) = theme::strip_bases();
+            let (right, room) = (size.w - GAP - PAD, size.w - GAP - PAD * 2.0);
+            let (what, more) = match &item {
+                Item::Resting { names, open, .. } => (if *open { tr("Hide", "접기") } else { tr("Show", "펴기") }, names.join(", ")),
+                _ => ("", tr("Nothing in them would be lost", "지워도 잃을 것이 없습니다").to_owned()),
+            };
+            let used = words(what, Face::Small, Role::Quiet, From::Right, right, top + first, room);
+            words(&line_words(&item), Face::Name, Role::Quiet, From::Left, PAD, top + first, room - used - NEAR);
+            words(&more, Face::Small, Role::Quiet, From::Left, PAD, top + below, room);
+        }
+        Item::StartLead => {
+            let right = size.w - GAP - PAD;
+            light(rect(0.0, 0.0, size.w - GAP, size.h));
+            let (first, below) = theme::strip_bases();
+            let used = words("⇧⌘L", Face::Small, Role::Quiet, From::Right, right, first, right);
+            words(start_lead(), Face::Name, Role::Quiet, From::Left, PAD, first, right - used - NEAR - PAD);
+            words(tr("Hands out work to other sessions", "다른 세션에 일을 나눠 맡깁니다"), Face::Small, Role::Quiet, From::Left, PAD, below, right - PAD);
+        }
+        Item::Beyond { up, calls, .. } => {
+            theme::fill(if calls { Role::Ask } else { Role::AskStill }, rect(0.0, 0.0, size.w, size.h), 0.0);
+            if let Some(is_pressed) = lit { theme::lift(rect(0.0, 0.0, size.w, size.h), 0.0, if calls { Role::Ask } else { Role::AskStill }, is_pressed); }
+            let role = if calls { Role::OnAsk } else { Role::AskWords };
+            let used = words(&line_words(&item), Face::SmallStrong, role, From::Left, PAD, small, size.w - PAD * 2.0);
+            theme::sign(if up { "chevron.up\0" } else { "chevron.down\0" }, role, PAD + used + APART, theme::middle(small, Face::Small));
+        }
+        Item::Meter(meter) => draw_meter(&meter, size.w, lit),
+    }
+}
+
+/// One of the lines, with half of the room between them on each side. The Mac's are the first three, whatever is above them.
+fn meter_line(meter: &Meter, at: usize, w: f64) -> Rect {
+    let above = match at.checked_sub(3) {
+        Some(window) => meter.limits.iter().position(|it| it.window == window).unwrap_or(0) as f64 * theme::meter_high(),
+        None => limits_high(meter.limits.len()) + at as f64 * theme::meter_high(),
+    };
+    rect(0.0, NEAR + above, w, theme::meter_high())
+}
+
+/// One line at the bottom: which of the meters it has, what it is about, who uses the most of that, what is said, the part in use if
+/// that is known, and whether it runs short.
+#[derive(Drop)]
+struct Gauge { at: usize, what: String, most: Option<String>, said: String, part: Option<f64>, is_short: bool }
+
+/// Those about the limits, and those about the Mac. Each lot has its own columns, so that the Mac's stay as they are when a session of
+/// another account or another program is shown.
+fn gauges(meter: &Meter, w: f64) -> [Vec<Gauge>; 2] {
+    let mac = &meter.mac;
+    let shorts = [mac.short_cpu, mac.short_memory, mac.short_disk];
+    let mut limits: Vec<Gauge> = meter.limits.iter().map(|it| Gauge {
+        at: 3 + it.window, what: quota::short_title(it.window).to_owned(), most: None, said: it.said.clone(), part: it.part(), is_short: it.is_short,
+    }).collect();
+    // Whose limits these are is said once, where there is room for that and a meter beside the longest words, so that it doesn't
+    // come and go with the numbers.
+    if let Some(first) = limits.first_mut() {
+        let long = format!("Claude {}", first.what);
+        if PAD * 2.0 + theme::width(&long, Face::SmallStrong) + theme::width(quota::longest(), Face::SmallStrong) + APART * 2.0 + HEAD <= w { first.what = long; }
+    }
+    let mac = meter_words(mac).into_iter().zip(shorts).enumerate().map(|(at, ((what, most, said, part), is_short))| Gauge { at, what: what.to_owned(), most, said, part: Some(part), is_short });
+    [limits, mac.collect()]
+}
+
+fn draw_meter(meter: &Meter, w: f64, lit: Option<bool>) {
+    let all = rect(0.0, 0.0, w, limits_high(meter.limits.len()) + meter_high());
+    theme::fill(Role::Ground, all, 0.0);
+    // Only one of the lines can be seen of it then.
+    if let Some(is_pressed) = lit { theme::lift(all, 0.0, Role::Ground, is_pressed); }
+    let (left, right) = (PAD, w - PAD);
+    for lines in gauges(meter, w) {
+        let (start, end) = between_words(&lines, w);
+        for it in &lines {
+            let base = gauge_base(meter, it.at, w);
+            let (face, role) = if it.is_short { (Face::SmallStrong, Role::Name) } else { (Face::Small, Role::Quiet) };
+            words(&it.what, face, role, From::Left, left, base, start - left);
+            words(&it.said, face, role, From::Right, right, base, right - left);
+            // Who uses most of it is more to know than how much that is.
+            if let Some(most) = &it.most { words(most, Face::SmallStrong, Role::Name, From::Left, start, base, end - start); }
+        }
+    }
+    for (_, track, _) in tracks(meter, w) { theme::fill(if lit.is_some() { Role::AskStill } else { Role::Strip }, track, 1.0); }
+}
+
+fn gauge_base(meter: &Meter, at: usize, w: f64) -> f64 {
+    let line = meter_line(meter, at, w);
+    theme::base(line.origin.y, line.size.h, Face::Small)
+}
+
+/// From where to where there is room between the words. All begin at the same place, and end at the same.
+fn between_words(lines: &[Gauge], w: f64) -> (f64, f64) {
+    let start = PAD + lines.iter().map(|it| theme::width(&it.what, if it.at < 3 { Face::Small } else { Face::SmallStrong })).fold(0.0, f64::max).ceil() + APART;
+    (start, w - PAD - lines.iter().map(|it| theme::width(&it.said, Face::SmallStrong)).fold(0.0, f64::max).ceil() - APART)
+}
+
+/// The meters that there are: which, where, and how wide the part of it is that is in use.
+fn tracks(meter: &Meter, w: f64) -> Vec<(usize, Rect, f64)> {
+    gauges(meter, w).iter().flat_map(|lines| {
+        let (start, end) = between_words(lines, w);
+        lines.iter().filter(|it| it.most.is_none() && end - start >= HEAD).filter_map(|it| {
+            let line = theme::middle(gauge_base(meter, it.at, w), Face::Small).round() - (theme::METER / 2.0).ceil();
+            Some((it.at, rect(start, line, end - start, theme::METER), (end - start) * it.part?.clamp(0.0, 1.0)))
+        }).collect::<Vec<_>>()
+    }).collect()
+}
+
+/// Puts the filled parts of the meters where they belong. A new number has them slide there, which the window server does: the
+/// Mac's numbers change every few seconds all day, and a dozen pictures each time were most of what the app used at rest.
+fn put_meter(may_move: bool) {
+    let (meter, view, fills) = with(|side| (match &side.meter.item { Some(Item::Meter(meter)) => Some(meter.clone()), _ => None }, side.meter.view as Id, side.fills));
+    let Some(meter) = meter else { with(|side| side.used = None); return };
+    // SAFETY: our own views, on the main thread.
+    unsafe {
+        let w = get_rect(view, sel("bounds\0")).size.w;
+        let mut parts = [None; METERS];
+        for it in gauges(&meter, w).iter().flatten() { parts[it.at] = it.part.map(|part| (part, it.is_short)); }
+        let old = with(|side| side.used.replace((meter.account.clone(), parts)));
+        let is_same = old.as_ref().is_some_and(|it| it.0 == meter.account);
+        let old = old.map_or([None; METERS], |it| it.1);
+        let tracks = tracks(&meter, w);
+        for at in 0..METERS {
+            let it = fills[at] as Id;
+            let track = tracks.iter().find(|it| it.0 == at);
+            send_flag(it, sel("setHidden:\0"), track.is_none());
+            let Some((_, track, wide)) = track else { continue };
+            let (track, wide) = (*track, *wide);
+            if old[at].map(|it| it.1) != parts[at].map(|it| it.1) { send_flag(it, sel("setNeedsDisplay:\0"), true); }
+            let area = rect(track.origin.x, track.origin.y, wide, track.size.h);
+            if get_rect(it, sel("frame\0")) == area { continue; }
+            let layer = send(it, sel("layer\0"));
+            let from = theme::seen(layer, "bounds.size.width");
+            send(layer, sel("removeAllAnimations\0"));
+            send_rect(it, sel("setFrame:\0"), area);
+            // Another account's is another meter, and not a new number of this one.
+            let is_new = old[at].is_some_and(|it| Some(it.0) != parts[at].map(|it| it.0)) && (at < 3 || is_same);
+            if may_move && is_new { theme::move_layer(layer, "bounds.size.width", from, wide, Motion::Bar); }
+        }
+    }
+}
+
+extern "C" fn hits_nothing(_: Id, _: Sel, _: Point) -> Id { NIL }
+
+extern "C" fn draw_fill(view: Id, _: Sel, _: Rect) {
+    let is_short = with(|side| side.used.as_ref().is_some_and(|used| side.fills.iter().position(|it| *it == view as usize).is_some_and(|at| used.1[at].is_some_and(|it| it.1))));
+    // SAFETY: our view, while AppKit draws it.
+    theme::fill(if is_short { Role::Name } else { Role::Faint }, unsafe { get_rect(view, sel("bounds\0")) }, 1.0);
+}
+
+/// Under all rows, so that a shadow falls on what has no face of its own.
+extern "C" fn draw_shadows(view: Id, _: Sel, _: Rect) {
+    let now = motion::now();
+    // SAFETY: our view, while AppKit draws it.
+    let w = unsafe { get_rect(view, sel("bounds\0")).size.w } - GAP;
+    let all: Vec<(Rect, f64)> = with(|side| side.slots.iter().filter_map(|slot| Some((slot.frame, shadow_of(side, slot.item.as_ref()?, now)))).filter(|it| it.1 > 0.0 && it.0.size.h > SLIT).collect());
+    for (at, out) in all { theme::cast(w + OUT * out, at.origin.y, at.size.h - SLIT, out); }
+}
+
+/// A strip as it looks at one moment, wherever it is drawn.
+#[derive(Clone, Debug, Drop)]
+pub struct Shown {
+    state: State,
+    title: String,
+    given: bool,
+    said: String,
+    bars: Option<[f64; BARS]>,
+    /// The two lines below the name that change places, and how much of each is to be seen.
+    below: [(Below, f64); 2],
+    /// How far it stands out, and how much of the full colour it has.
+    out: f64,
+    loud: f64,
+    is_current: bool,
+    /// It is on screen and doesn't wait, so nothing of it stands out.
+    is_page: bool,
+    /// Answered, and on its way in.
+    goes_in: bool,
+}
+
+fn shown_of(row: &Row, it: &Strip, now: Instant) -> Shown {
+    let goes_in = goes_in(row, it, now);
+    let [old, new] = it.seen(now);
+    Shown {
+        state: row.state, title: title(row), given: row.given, said: row.said.clone(), bars: row.bars.map(|_| it.bars.map(|it| it.at(now))),
+        below: [(it.old.0.clone(), old), (it.below.clone(), new)], out: it.out.at(now), loud: it.loud.at(now).clamp(0.0, 1.0),
+        // One that waits stands out also while the person is there.
+        is_current: row.current, is_page: row.current && row.line.ask.is_none() && !goes_in, goes_in,
+    }
+}
+
+/// The strip of a session as it is now, on its way too: for what shows it elsewhere than in the list. It moves only as long as the
+/// list is told to be visible. `None` for one that has no row.
+pub fn shown(id: &str) -> Option<Shown> {
+    let now = motion::now();
+    with(|side| {
+        let strip = side.strips.iter().find(|it| it.id == id)?;
+        let row = side.slots.iter().chain(Some(&side.pinned)).find_map(|slot| match &slot.item { Some(Item::Row(row)) if row.line.session.id == id => Some(row), _ => None })?;
+        Some(shown_of(row, strip, now))
+    })
+}
+
+/// Draws one with its left end and its height at `at`, while a flipped view is drawn. It stands out beyond the right end by
+/// as much as [`OUT`], and its shadow ([`theme::cast`]) is for the caller to draw before.
+pub fn draw_strip(it: &Shown, at: Rect) {
+    theme::moved(at.origin, || {
+        draw_face(it, at.size.w, at.size.h, true);
+        draw_words(it, at.size.w, at.size.h, true);
+    });
+}
+
+/// The face of the one on screen.
+fn draw_here(it: &Shown, w: f64, h: f64) {
+    if it.is_page { theme::fill(Role::Here, rect(0.0, 0.0, w, h), 0.0); } else { theme::stand_out(Some(Role::Here), None, w + it.out, h); }
+}
+
+/// `alone`: with that of the one on screen, too.
+fn draw_face(it: &Shown, w: f64, h: f64, alone: bool) {
+    let strip = it.state.strip();
+    if it.is_current && alone { draw_here(it, w, h); }
+    if it.is_page { return; }
+    // One that is on its way in is still the strip of a question.
+    let face = if it.is_current { None } else if it.goes_in || it.state == State::Call { Some(Role::AskStill) } else { strip.face };
+    if it.loud < 1.0 && (face.is_some() || strip.edge.is_some()) { theme::stand_out(face, strip.edge, w + it.out, h); }
+    if it.loud > 0.0 { theme::within(rect(0.0, 0.0, w + GAP, h), it.loud, || theme::stand_out(Some(Role::Ask), None, w + it.out.max(0.0), h)); }
+}
+
+/// Its area under the pointer. What stands out has round corners there, and all others go from edge to edge.
+fn light_face(it: &Shown, w: f64, h: f64, is_pressed: bool) {
+    let strip = it.state.strip();
+    let on = if it.is_page { Role::Here } else if it.loud > 0.5 { Role::Ask } else if it.is_current { Role::Here } else if it.goes_in { Role::AskStill } else { strip.face.unwrap_or(Role::Ground) };
+    if it.is_page || on == Role::Ground && strip.edge.is_none() { return theme::lift(rect(0.0, 0.0, w, h), 0.0, on, is_pressed); }
+    theme::lift(rect(-theme::ROUND, 0.0, w + theme::ROUND + it.out.max(0.0), h), theme::ROUND, on, is_pressed);
+    if let Some(role) = strip.edge { theme::stand_out(None, Some(role), w + it.out, h); }
+}
+
+/// Without the time there is a gap as wide.
+fn draw_words(it: &Shown, w: f64, h: f64, has_time: bool) {
+    let strip = it.state.strip();
+    let on_ask = it.loud > 0.5;
+    let (first, below) = theme::strip_bases();
+    // The same for all, however far the strip stands out or goes in: a column that can be read from top to bottom.
+    let right = w - PAD;
+    let (strong, time) = match (it.state, on_ask) {
+        (_, true) => (Role::OnAsk, Role::OnAsk),
+        (State::Call, false) => (Role::Name, Role::AskWords),
+        _ => (strip.words, strip.time),
+    };
+    // The name goes on at least as far as the half.
+    let room = (right - PAD) / 2.0;
+    let used = if has_time { words(&it.said, it.state.face(), time, From::Right, right, first, room) } else { theme::width(&it.said, it.state.face()).min(room) };
+    let mut end = right - used - NEAR;
+    let left = w - theme::bars_end() - BARS_WIDE;
+    if let Some(bars) = &it.bars && left - NEAR - PAD >= theme::name_least() && end >= left + BARS_WIDE {
+        theme::bars(bars, left, first, on_ask, it.state == State::Working);
+        end = left - NEAR;
+    }
+    let mut x = PAD;
+    if it.given { x += words("↳ ", Face::Name, if on_ask { Role::OnAsk } else { Role::Quiet }, From::Left, x, first, end - x); }
+    // On screen it is to be read, however much it rests.
+    let role = if it.is_page && it.state == State::Resting { Role::Name } else { strong };
+    words(&it.title, if strip.is_strong || it.goes_in || it.is_page { Face::Strong } else { Face::Name }, role, From::Left, x, first, end - x);
+    let role = if on_ask { Role::OnAsk } else { Role::Quiet };
+    for (line, much) in &it.below {
+        if *much > 0.0 { theme::within(rect(0.0, 0.0, w + GAP, h), *much, || draw_below(line, role, below, right)); }
+    }
+}
+
+/// `w` is how wide the list is; the view goes on beyond it.
+fn draw_row(row: &Row, view: Id, w: f64, h: f64, lit: Option<bool>, alone: bool) {
+    // The lead is above what scrolls, and has all of its own.
+    let is_lead = row.lead.is_some();
+    let now = motion::now();
+    let id = &row.line.session.id;
+    let Some((it, edits, around, is_seen_through)) = with(|side| {
+        let it = shown_of(row, side.strips.iter().find(|it| it.id == *id)?, now);
+        // The strips above and below it, with the heights that they have.
+        let at = side.slots.iter().position(|slot| slot.view == view as usize);
+        let around = at.map_or([(0.0, 0.0); 2], |at| {
+            // Only strips cast any, and all are as high as this one.
+            side.slots[at].under.map(|out| (side.slots[at].full, out))
+        });
+        Some((it, side.editing.as_ref().is_some_and(|e| e.id == *id), around, !is_lead && lit.is_some() && here::is_on_its_way(side, now)))
+    }) else { return };
+    // The row is seen below it, and what slides there below that.
+    if let (true, Some(is_pressed)) = (is_seen_through, lit) { return light_face(&it, w, h, is_pressed); }
+    let has_face = it.is_page || it.loud > 0.0 || it.goes_in || it.state.strip().face.is_some();
+    if lit.is_some() && !has_face { theme::fill(Role::Ground, rect(0.0, 0.0, w + it.out.max(0.0), h), 0.0); }
+    draw_face(&it, w, h, alone || is_lead);
+    if let Some(is_pressed) = lit { light_face(&it, w, h, is_pressed); }
+    // What those around it cast on it, if it hides what they cast on the list.
+    if has_face || lit.is_some() {
+        let [(above, a), (below, b)] = around;
+        let area = rect(0.0, 0.0, if it.is_page { w } else { w + it.out }, h);
+        if a > 0.0 { theme::within(area, 1.0, || theme::cast(w + OUT * a, -above, above - SLIT, a)); }
+        if b > 0.0 { theme::within(area, 1.0, || theme::cast(w + OUT * b, h + SLIT, below - SLIT, b)); }
+    }
+    // The field for a new name lets what is under it through.
+    if !edits { draw_words(&it, w, h, !hints::is_over(id)); }
+}
+
+fn draw_below(it: &Below, role: Role, base: f64, right: f64) {
+    let room = right - PAD;
+    let gap = if it.text.is_empty() || it.kept.is_empty() { 0.0 } else { NEAR };
+    let kept = theme::width(&it.kept, Face::Small).ceil().min(room);
+    let used = words(&it.text, Face::Small, role, From::Left, PAD, base, room - kept - gap);
+    words(&it.kept, Face::Small, role, From::Left, PAD + used + gap, base, kept);
+}
+
+// ---- Where keys are shown while ⌘ is held, for `hints.rt`: the view, and the place in it
+
+/// Where the time of a session stands, and at least `wide`.
+pub fn time_of(id: &str, wide: f64) -> Option<(usize, Rect)> {
+    let (view, w, said, face) = with(|side| side.slots.iter().chain([&side.pinned]).find_map(|slot| match &slot.item {
+        Some(Item::Row(row)) if row.line.session.id == id => Some((slot.view, slot.frame.size.w - GAP, row.said.clone(), row.state.face())),
+        _ => None,
+    }))?;
+    let right = w - PAD;
+    let used = theme::width(&said, face).min((right - PAD) / 2.0).max(wide).ceil();
+    // As high as the first line.
+    Some((view, rect(right - used - HAIR, 0.0, used + HAIR * 2.0, theme::strip_bases().0 + TIGHT)))
+}
+
+/// The plus of that project, or if it is out of sight the one at the top, and whether it is that one.
+pub fn plus_of(root: Option<&str>, wide: f64) -> Option<(usize, Rect, bool)> {
+    let (scroll, view, new, found) = with(|side| {
+        let own = |it: &&Slot| matches!(&it.item, Some(Item::Head(_, own)) if Some(own.as_str()) == root && !own.is_empty());
+        (side.scroll as Id, side.view, side.new as Id, side.slots.iter().find(own).map(|it| (it.view, it.frame)))
+    });
+    // SAFETY: views of ours, on the main thread.
+    let (seen, top, is_away) = unsafe { (get_rect(send(scroll, sel("contentView\0")), sel("bounds\0")), get_rect(new, sel("frame\0")), get_flag(new, sel("isHidden\0"))) };
+    let wider = |it: Rect, right: f64| { let from = it.origin.x.min(right - wide - HAIR); rect(from, it.origin.y, right + HAIR - from, it.size.h) };
+    if let Some((view, area)) = found {
+        let base = area.origin.y + theme::head_base();
+        if base - TOUCH >= seen.origin.y && base <= seen.origin.y + seen.size.h { return Some((view, wider(plus_in(area.size), area.size.w - GAP - PAD), false)); }
+    }
+    (!is_away).then(|| (view, wider(top, top.origin.x + top.size.w), true))
+}
+
+/// The lead, if there is one.
+pub fn lead() -> Option<String> { with(|side| side.lines.lead.as_ref().map(|it| it.session.id.clone())) }
+
+/// The bottom of the list, where the lines about the Mac are. Those about limits, above it, stay in sight.
+pub fn foot() -> (usize, Rect) {
+    let view = with(|side| side.view);
+    // SAFETY: our view.
+    let all = unsafe { get_rect(view as Id, sel("bounds\0")).size };
+    (view, rect(0.0, all.h - meter_high(), all.w - GAP, meter_high()))
+}
+
+/// Draws keys in a row, which leaves out its time meanwhile ([`hints::is_over`]), or `at` of a project's title with keys in the place
+/// of its plus.
+pub fn draw_keys(view: Id, at: Rect, keys: &hints::Keys) {
+    let is_lit = glow::now().is_some_and(|it| it.0 == view as usize);
+    // SAFETY: our view.
+    let size = unsafe { get_rect(view, sel("bounds\0")).size };
+    match item_of(view) {
+        Some(Item::Row(row)) => {
+            let now = motion::now();
+            let on_ask = with(|side| side.strips.iter().find(|it| it.id == row.line.session.id).is_some_and(|it| it.loud.at(now) > 0.5));
+            keys.draw(on_ask, size.w - GAP - PAD, theme::strip_bases().0);
+        }
+        Some(Item::Head(..)) => {
+            theme::fill(Role::Ground, at, 0.0);
+            if is_lit { theme::lift(plus_in(size), theme::ROUND, Role::Ground, false); }
+            keys.draw(false, size.w - GAP - PAD, theme::head_base());
+        }
+        _ => {}
+    }
+}
+
+// ---- The mouse and the menu
+
+fn item_of(view: Id) -> Option<Item> {
+    with(|side| side.slots.iter().chain([&side.pinned, &side.above, &side.below, &side.meter]).find(|s| s.view == view as usize).and_then(|s| s.item.clone()))
+}
+fn session_of(view: Id) -> Option<String> {
+    match item_of(view)? { Item::Row(row) => Some(row.line.session.id.clone()), _ => None }
+}
+/// What a click on a view asks for.
+fn act_of(view: Id) -> Option<Act> {
+    match item_of(view)? {
+        // One that is gone may still be drawn.
+        Item::Row(Row { lead: None, line, .. }) => Some(line.session.id.clone()).filter(|id| with(|side| side.lines.all.iter().any(|it| it.session.id == *id))).map(Act::Show),
+        Item::Row(_) | Item::StartLead => Some(Act::Lead),
+        _ => None,
+    }
+}
+/// Which of the lines at the bottom is there, as in [`Gauge`].
+fn gauge_at(meter: &Meter, y: f64) -> usize {
+    let (high, above) = (theme::meter_high(), limits_high(meter.limits.len()));
+    if above > 0.0 && y < NEAR + above {
+        let line = meter.limits.iter().enumerate().take_while(|(n, _)| *n == 0 || y >= NEAR + *n as f64 * high).last();
+        return line.map_or(0, |it| 3 + it.1.window);
+    }
+    let y = y - NEAR - above;
+    if y < high { 0 } else if y < high * 2.0 { 1 } else { 2 }
+}
+const TOPICS: [Topic; 3] = [Topic::Cpu, Topic::Memory, Topic::Disk];
+/// Presses a line that isn't a session's, and says whether it is one.
+fn press_line(view: Id) -> bool {
+    match item_of(view) {
+        Some(Item::Resting { root, open, .. }) => {
+            with(|side| if open { side.unfolded.retain(|it| *it != root); } else { side.unfolded.push(root); });
+            lay_out(false);
+            true
+        }
+        Some(Item::Folders(_)) => { tidy::press(); true }
+        Some(Item::Meter(_)) => { tell(Act::Load(Topic::Cpu)); true }
+        Some(Item::Beyond { up, .. }) => { go_beyond(up); true }
+        Some(Item::Head(_, root)) if !root.is_empty() => { tell(Act::NewIn(root)); true }
+        _ => false,
+    }
+}
+fn tell(what: Act) { if let Some(act) = with(|side| side.act) { act(what); } }
+
+extern "C" fn yes(_: Id, _: Sel) -> bool { true }
+extern "C" fn yes_one(_: Id, _: Sel, _: Id) -> bool { true }
+extern "C" fn ignore(_: Id, _: Sel, _: Id) {}
+extern "C" fn new_pressed(_: Id, _: Sel, _: Id) { tell(Act::New); }
+extern "C" fn tidied(_: Id, _: Sel, _: Id) { tidy::woken(); }
+extern "C" fn pointed(view: Id, _: Sel, event: Id) {
+    with(|side| side.is_over = true);
+    // An example has the pointer come without an event.
+    if !event.is_null() && !drag::is_dragging() { point(view, event); }
+}
+extern "C" fn pointer_left(_: Id, _: Sel, _: Id) {
+    with(|side| side.is_over = false);
+    glow::leave();
+    hover::left(NIL);
+    lay_out(false);
+}
+
+// ---- What the pointer is on
+
+/// Something in the list that can be pressed: the view, which part of that, and where in it. The plus of a project is a part of its title.
+#[derive(Clone, Drop)]
+struct Spot { view: usize, part: usize, at: Rect, item: Option<Item> }
+
+/// The part of a title that starts a session.
+fn plus_in(size: Size) -> Rect { rect(size.w - GAP - PAD - TOUCH + TIGHT, theme::head_base() - theme::middle(TOUCH, Face::Strong) + HAIR, TOUCH, TOUCH) }
+const PLUS: usize = 1;
+
+fn paint(view: Id, _: usize, is_pressed: bool) { draw_as(view, Some(is_pressed), true); }
+/// Behind the button at the top, which draws itself.
+fn paint_new(_: Id, _: usize, is_pressed: bool) {
+    let new = with(|side| side.new as Id);
+    // SAFETY: a view of ours.
+    let at = unsafe { get_rect(new, sel("frame\0")) };
+    theme::fill(Role::Ground, at, 0.0);
+    theme::lift(at, theme::ROUND, Role::Ground, is_pressed);
+}
+
+/// What is there, at a point of the window.
+fn spot_at(side: Id, at: Point) -> Option<Spot> {
+    // SAFETY: our own views; `hitTest:` takes a point of the view above.
+    unsafe {
+        let hit = send_point(side, sel("hitTest:\0"), convert_point(send(side, sel("superview\0")), sel("convertPoint:fromView:\0"), at, NIL));
+        if hit.is_null() { return None; }
+        if hit as usize == with(|side| side.new) { return Some(Spot { view: hit as usize, part: 0, at: get_rect(hit, sel("frame\0")), item: None }); }
+        let item = item_of(hit)?;
+        let (size, at) = (get_rect(hit, sel("bounds\0")).size, convert_point(hit, sel("convertPoint:fromView:\0"), at, NIL));
+        let whole = rect(0.0, 0.0, size.w, size.h);
+        let (part, area) = match &item {
+            Item::Head(_, root) if root.is_empty() => return None,
+            // As much of it as a press takes for the plus.
+            Item::Head(..) if at.x >= size.w - GAP - PAD - TOUCH => (PLUS, plus_in(size)),
+            Item::Meter(meter) => { let line = gauge_at(meter, at.y); (line, meter_line(meter, line, size.w)) }
+            _ => (0, whole),
+        };
+        Some(Spot { view: hit as usize, part, at: area, item: Some(item) })
+    }
+}
+
+/// A name for it that stays when its view shows something else.
+fn key_of(spot: &Spot) -> String {
+    match &spot.item {
+        None => "new".to_owned(),
+        Some(Item::Row(row)) => format!("session {}", row.line.session.id),
+        Some(Item::Head(_, root)) => format!("project {} {root}", spot.part),
+        Some(Item::Resting { root, .. }) => format!("resting {root}"),
+        Some(Item::StartLead) => "lead".to_owned(),
+        Some(Item::Folders(_)) => "folders".to_owned(),
+        Some(Item::Beyond { up, .. }) => format!("beyond {up}"),
+        Some(Item::Meter(_)) => format!("mac {}", spot.part),
+    }
+}
+
+/// The same thing as the list is now.
+fn spot_named(key: &str) -> Option<Spot> {
+    with(|side| {
+        side.slots.iter().chain([&side.pinned, &side.above, &side.below, &side.meter]).filter_map(|slot| Some((slot.view, slot.item.clone()?))).find_map(|(view, item)| {
+            (0..METERS).map(|part| Spot { view, part, at: Rect::default(), item: Some(item.clone()) }).find(|it| key_of(it) == key)
+        })
+    })
+}
+
+fn point(side: Id, event: Id) {
+    // SAFETY: an event of the mouse.
+    let at = unsafe { get_point(event, sel("locationInWindow\0")) };
+    let Some(spot) = spot_at(side, at) else {
+        glow::leave();
+        return hover::left(event);
+    };
+    let view = spot.view as Id;
+    // Only the plus of a title can be pressed.
+    let can_press = !matches!(spot.item, Some(Item::Head(..))) || spot.part == PLUS;
+    if !can_press { glow::leave(); }
+    else if spot.item.is_none() { glow::enter(side, 0, spot.at, paint_new); }
+    else { glow::enter(view, spot.part, spot.at, paint); }
+    // SAFETY: our own views. The card is beside the list, wherever in it the row ends.
+    let (window, area) = unsafe {
+        let from = if spot.item.is_none() { side } else { view };
+        let row = convert_rect(from, sel("convertRect:toView:\0"), if matches!(spot.item, Some(Item::Head(..))) { get_rect(view, sel("bounds\0")) } else { spot.at }, NIL);
+        let all = convert_rect(side, sel("convertRect:toView:\0"), get_rect(side, sel("bounds\0")), NIL);
+        (send(side, sel("window\0")), rect(all.origin.x, row.origin.y, all.size.w, row.size.h))
+    };
+    hover::point(event, window, &key_of(&spot), area, hover::Side::Right, &|| about(&spot));
+}
+
+/// What a session is called here.
+pub(crate) fn called(id: &str) -> Option<String> { find(id).map(|it| name(&it)) }
+
+/// All that is known here of a session, for the card about it.
+pub(crate) fn known(id: &str) -> Option<Known> {
+    let (row, given) = with(|side| {
+        let line = side.lines.all.iter().chain(&side.lines.lead).find(|it| it.session.id == id)?;
+        let is_lead = side.lines.lead.as_ref().is_some_and(|it| it.session.id == id);
+        let now = tidy::now();
+        let given = is_lead.then(|| side.lead.given.iter().filter_map(|id| {
+            let row = row(side, side.lines.all.iter().find(|it| it.session.id == *id)?, now);
+            Some((name(&row.line.session), status(row.line.need, &row.line.session).0, row.state))
+        }).collect());
+        Some((Row { lead: is_lead.then(|| side.lead.count.clone()), ..row(side, line, now) }, given))
+    })?;
+    let session = &row.line.session;
+    let is_repository = row.place.branch.is_some();
+    Some(Known {
+        id: id.to_owned(), name: title(&row), state: row.state, word: status(row.line.need, session).0, since: row.line.since, trouble: row.trouble.clone(),
+        asks: if row.line.ask.is_some() { session.message.as_deref().filter(|_| session.state == "blocked").or(row.asks.as_deref()).map(|it| crate::brief::one_line(it, 1000)).filter(|it| !it.is_empty()) } else { None },
+        why: session.message.as_deref().filter(|_| session.state == "error").map(|it| crate::brief::one_line(it, 1000)).filter(|it| !it.is_empty()),
+        is_given: row.given, folder: session.cwd.clone(), repository: is_repository.then(|| list::base(&row.place.root).to_owned()), branch: row.place.branch.clone(),
+        program: session.program.clone(), account: session.account.clone(), given,
+    })
+}
+
+fn about(spot: &Spot) -> Option<About> {
+    let says = |what: &str, keys: &str, more: &str| Some(About::Says { what: what.to_owned(), keys: keys.to_owned(), more: more.to_owned() });
+    match &spot.item {
+        None => says(tr("New session", "새 세션"), "⌘N", ""),
+        Some(Item::Row(row)) => known(&row.line.session.id).map(About::Session),
+        Some(Item::Head(..)) if spot.part == PLUS => says(tr("New session in this project", "새 세션, 이 프로젝트에"), "⌘N", ""),
+        Some(Item::Head(title, root)) => {
+            let states = with(|side| {
+                let now = tidy::now();
+                side.lines.all.iter().filter(|it| list::place(&it.session.cwd).root == *root).map(|it| row(side, it, now).state).collect::<Vec<State>>()
+            });
+            let count = |of: &[State]| states.iter().filter(|it| of.contains(*it)).count();
+            let counts = [
+                (count(&[State::Call, State::Ask]), State::Ask, tr("waiting for you", "답을 기다림")), (count(&[State::Fail]), State::Fail, tr("failed", "실패")),
+                (count(&[State::News]), State::News, tr("with news", "새 소식")), (count(&[State::Working]), State::Working, tr("working", "작업 중")),
+                (count(&[State::Resting]), State::Resting, tr("resting", "쉬는 중")),
+            ].into_iter().filter(|it| it.0 > 0).map(|(n, state, word)| (say!(("{n} {word}", "{word} {n}")), state)).collect();
+            Some(About::Project { title: title.clone(), folder: root.clone(), counts })
+        }
+        Some(Item::StartLead) => says(tr("Start the lead", "리드 시작"), "⇧⌘L", tr("A session that hands out work to others and looks after it", "다른 세션에 일을 나눠 맡기고 챙기는 세션")),
+        Some(Item::Resting { root, .. }) => with(|side| {
+            let part = parts(side).into_iter().find(|it| it.root == root && !it.resting.is_empty())?;
+            let since: Vec<u64> = part.resting.iter().map(|it| it.since.unwrap_or(0)).collect();
+            Some(About::Resting(hover::largest(&since, since.len()).into_iter().map(|at| (name(&part.resting[at].session), part.resting[at].since)).collect()))
+        }),
+        Some(Item::Folders(count)) => says(&say!(("{count} folders that can go", "치워도 되는 폴더 {count}개")), "",
+            tr("Worktrees of battle that no session uses and that hold nothing to lose. Press to see them first", "battle이 만들었고, 쓰는 세션도 잃을 것도 없는 worktree. 누르면 먼저 보여 줍니다")),
+        Some(Item::Beyond { .. }) => says(tr("Go to the one that waits", "기다리는 세션으로 가기"), "", ""),
+        Some(Item::Meter(_)) if spot.part >= TOPICS.len() => {
+            let (account, views) = with(|side| limits(side))?;
+            // Whose they are is only a question where there are two.
+            let account = Some(account).filter(|_| account::all().len() > 1);
+            let (what, resets, more) = quota::card(views, account.as_deref().map(account::shown), talk::now())?;
+            says(&what, &resets, &more)
+        }
+        Some(Item::Meter(_)) => Some(About::Mac(TOPICS[spot.part])),
+    }
+}
+
+/// Where the pointer was when the person chose a session with it.
+static CHOSEN_AT: Mutex<Option<Point>> = Mutex::new(None);
+
+/// Whoever has just chosen a session in the list goes on in it: the wheel is for that session until the pointer has gone
+/// somewhere. So it is, too, if the list has nothing to roll.
+extern "C" fn rolled(scroll: Id, it: Sel, event: Id) {
+    // SAFETY: an event of the wheel, and our views.
+    let (at, fits) = unsafe {
+        let page = send(scroll, sel("documentView\0"));
+        (get_point(event, sel("locationInWindow\0")), get_rect(page, sel("frame\0")).size.h <= get_rect(scroll, sel("frame\0")).size.h)
+    };
+    let is_there = CHOSEN_AT.lock().is_some_and(|it| (it.x - at.x).abs() <= NEAR && (it.y - at.y).abs() <= NEAR);
+    if is_there || fits { return rolled_beside(scroll, it, event); }
+    *CHOSEN_AT.lock() = None;
+    hover::dismiss();
+    // SAFETY: `objc_super` is the object and the class to begin at.
+    unsafe { above_one(&[scroll, class("NSScrollView\0")], it, event); }
+    // Another row is under the pointer now. The card waits for the pointer itself to move.
+    let view = with(|side| side.view as Id);
+    if with(|side| side.is_over && !drag::is_down(side)) { point(view, event); }
+}
+
+/// What is rolled where nothing rolls is for the terminal.
+extern "C" fn rolled_beside(_: Id, it: Sel, event: Id) {
+    let terminal = crate::instant::terminal().unwrap_or_else(frame::terminal);
+    // SAFETY: a view, or nil.
+    unsafe { send_id(terminal, it, event); }
+}
+
+extern "C" fn mouse_up(_: Id, _: Sel, event: Id) {
+    glow::press(false);
+    drag::drop_at(event);
+}
+
+extern "C" fn mouse_down(view: Id, _: Sel, event: Id) {
+    drag::settle_now();
+    glow::press(true);
+    hover::dismiss();
+    // SAFETY: an event of the mouse.
+    *CHOSEN_AT.lock() = Some(unsafe { get_point(event, sel("locationInWindow\0")) });
+    if let Some(Item::Meter(meter)) = item_of(view) {
+        // SAFETY: as below, and a view of ours, which counts from the top.
+        let (clicks, y, window) = unsafe {
+            (get_int(event, sel("clickCount\0")), convert_point(view, sel("convertPoint:fromView:\0"), get_point(event, sel("locationInWindow\0")), NIL).y, send(view, sel("window\0")))
+        };
+        if clicks != 1 { return; }
+        match TOPICS.get(gauge_at(&meter, y)) { Some(topic) => tell(Act::Load(*topic)), None => account_window::open(window) }
+        return;
+    }
+    if matches!(item_of(view), Some(Item::Head(..))) {
+        // SAFETY: as below. Only its plus, as the rest looks like a title and nothing more.
+        let (x, w, clicks) = unsafe {
+            (convert_point(view, sel("convertPoint:fromView:\0"), get_point(event, sel("locationInWindow\0")), NIL).x, get_rect(view, sel("bounds\0")).size.w, get_int(event, sel("clickCount\0")))
+        };
+        if clicks != 1 { return; }
+        if x >= w - GAP - PAD - TOUCH { press_line(view); } else if let Some(what) = drag::what_of(view) { drag::take(what, event); }
+        return;
+    }
+    // A second click of a double one would undo the first.
+    // SAFETY: as below.
+    if unsafe { get_int(event, sel("clickCount\0")) } == 1 && press_line(view) { return; }
+    let Some(what) = act_of(view) else { return };
+    // SAFETY: an event of the mouse, from AppKit.
+    let clicks = unsafe { get_int(event, sel("clickCount\0")) };
+    let Act::Show(id) = &what else {
+        with(|side| side.again = None);
+        if clicks == 1 { tell(what); }
+        return;
+    };
+    let id = id.clone();
+    let rename = with(|side| {
+        if clicks == 1 { side.again = side.lines.shown.clone().filter(|current| *current == id); }
+        clicks == 2 && side.again.as_deref() == Some(&id)
+    });
+    if rename { edit(&id); } else if clicks == 1 {
+        tell(what);
+        // After that, as the list may have rolled for it.
+        drag::take(drag::What::Session(id), event);
+    }
+}
+
+extern "C" fn pressed(view: Id, _: Sel) -> bool {
+    if press_line(view) { return true; }
+    let what = act_of(view);
+    let known = what.is_some();
+    if let Some(what) = what { tell(what); }
+    known
+}
+
+extern "C" fn menu_for_event(view: Id, _: Sel, _: Id) -> Id {
+    if let Some(id) = session_of(view) { return menu(&id); }
+    if !matches!(item_of(view), Some(Item::Head(..))) { return NIL; }
+    // SAFETY: a menu of the pool's.
+    unsafe {
+        let menu = send(send(send(class("NSMenu\0"), sel("alloc\0")), sel("init\0")), sel("autorelease\0"));
+        if add_unsort(menu) { menu } else { NIL }
+    }
+}
+
+/// The way back from an order by hand, for as long as there is one.
+unsafe fn add_unsort(menu: Id) -> bool {
+    let Some(words) = drag::as_at_first() else { return false };
+    // SAFETY: as AppKit's headers have it.
+    unsafe {
+        if get_int(menu, sel("numberOfItems\0")) > 0 { send_id(menu, sel("addItem:\0"), send(class("NSMenuItem\0"), sel("separatorItem\0"))); }
+        let item = send_item(send(class("NSMenuItem\0"), sel("alloc\0")), sel("initWithTitle:action:keyEquivalent:\0"), string(words), sel("battleChoose:\0"), string(""));
+        send_id(item, sel("setTarget:\0"), with(|side| side.view as Id));
+        send_int(item, sel("setTag:\0"), Choice::Unsort as isize);
+        send_id(menu, sel("addItem:\0"), item);
+        send(item, sel("release\0"));
+    }
+    true
+}
+
+fn find(id: &str) -> Option<Session> { with(|side| side.lines.all.iter().chain(&side.lines.lead).find(|it| it.session.id == id).map(|it| it.session.clone())) }
+
+/// The menu of a session's row, which AppKit shows.
+pub fn menu(id: &str) -> Id {
+    let Some(session) = find(id) else { return NIL };
+    let (target, is_lead) = with(|side| (side.view as Id, side.lines.lead.as_ref().is_some_and(|it| it.session.id == id)));
+    // SAFETY: a menu and its items as AppKit's headers have them; the menu is the pool's.
+    unsafe {
+        let menu = send(send(send(class("NSMenu\0"), sel("alloc\0")), sel("init\0")), sel("autorelease\0"));
+        send_flag(menu, sel("setAutoenablesItems:\0"), false);
+        for (choice, words, can) in choices(&session, list::place(&session.cwd).linked) {
+            // Its name is battle's.
+            if is_lead && matches!(choice, Choice::Rename | Choice::New) { continue; }
+            let item = send_item(send(class("NSMenuItem\0"), sel("alloc\0")), sel("initWithTitle:action:keyEquivalent:\0"),
+                string(words), sel("battleChoose:\0"), string(""));
+            send_id(item, sel("setTarget:\0"), target);
+            send_int(item, sel("setTag:\0"), choice as isize);
+            send_id(item, sel("setRepresentedObject:\0"), string(id));
+            send_flag(item, sel("setEnabled:\0"), can);
+            send_id(menu, sel("addItem:\0"), item);
+            send(item, sel("release\0"));
+        }
+        if !is_lead { add_unsort(menu); }
+        menu
+    }
+}
+
+extern "C" fn chosen(_: Id, _: Sel, item: Id) {
+    // SAFETY: an item that `menu` made.
+    let (tag, id) = unsafe { (get_int(item, sel("tag\0")), text_of(send(item, sel("representedObject\0")))) };
+    if tag == Choice::Unsort as isize { return unsort(); }
+    let all = [Choice::Rename, Choice::Finish, Choice::KeepFolder, Choice::End, Choice::Forget, Choice::New];
+    if let Some(choice) = all.into_iter().find(|c| *c as isize == tag) { choose(&id, choice); }
+}
+
+fn unsort() {
+    // At once, though the pointer is over the list.
+    with(|side| side.let_in = true);
+    tell(Act::Unsort);
+}
+
+/// Carries out a choice of the menu, after a question if it needs one.
+pub fn choose(id: &str, choice: Choice) {
+    let Some(session) = find(id) else { return };
+    if let Some(question) = question(choice, &session) {
+        let ask = with(|side| side.ask);
+        if !ask(&question) { return; }
+    }
+    let id = id.to_owned();
+    match choice {
+        Choice::Rename => edit(&id),
+        Choice::Unsort => unsort(),
+        Choice::End => tell(Act::End(id)),
+        Choice::New => tell(Act::NewIn(list::place(&session.cwd).root)),
+        Choice::Forget | Choice::Finish | Choice::KeepFolder => {
+            with(|side| side.removed.push(id.clone()));
+            tell(if choice == Choice::Forget { Act::Forget(id) } else { Act::Finish(id, choice == Choice::Finish) });
+        }
+    }
+}
+
+// ---- Renaming in place
+
+/// Puts a field over a row for a new name.
+pub fn edit(id: &str) {
+    finish(true);
+    let Some(session) = find(id) else { return };
+    let (view, page, row) = with(|side| {
+        let slot = side.slots.iter().find(|s| matches!(&s.item, Some(Item::Row(row)) if row.line.session.id == id));
+        (side.view as Id, side.page as Id, slot.map(|s| s.view as Id))
+    });
+    let Some(row) = row else { return };
+    // SAFETY: a field in our own view, on the main thread.
+    unsafe {
+        let area = get_rect(row, sel("frame\0"));
+        send_rect(page, sel("scrollRectToVisible:\0"), area);
+        let window = send(view, sel("window\0"));
+        let before = send(window, sel("firstResponder\0"));
+        let field = make("NSTextField\0", field_in(area));
+        send_int(field, sel("setAutoresizingMask:\0"), 2);
+        theme::dress(field, Face::Name, Role::Name);
+        send_flag(send(field, sel("cell\0")), sel("setScrollable:\0"), true);
+        theme::hint(field, &unnamed(&session), Face::Name);
+        send_id(field, sel("setStringValue:\0"), string(session.label.as_deref().unwrap_or("")));
+        send_id(field, sel("setAccessibilityLabel:\0"), string(tr("Session name", "세션 이름")));
+        send_id(field, sel("setDelegate:\0"), view);
+        send_id(page, sel("addSubview:\0"), field);
+        with(|side| side.editing = Some(Editing { id: session.id.clone(), field: field as usize, before: before as usize }));
+        send_id(window, sel("makeFirstResponder:\0"), field);
+    }
+    redraw_rows();
+}
+
+/// Ends the renaming, if there is one, and gives the keys back to who had them.
+fn finish(keep: bool) {
+    // Taken first, as removing the field ends its editing once more.
+    let Some(Editing { id, field, before }) = with(|side| side.editing.take()) else { return };
+    let field = field as Id;
+    // SAFETY: the field that `edit` made. Who had the keys is asked for only if it is still in this window.
+    let words = unsafe {
+        let words = text_of(send(field, sel("stringValue\0")));
+        let window = send(field, sel("window\0"));
+        let editor = send(field, sel("currentEditor\0"));
+        // Not if the person has gone elsewhere by themselves.
+        let ours = !editor.is_null() && send(window, sel("firstResponder\0")) == editor;
+        send_id(field, sel("setDelegate:\0"), NIL);
+        if ours { send_id(window, sel("makeFirstResponder:\0"), before as Id); }
+        send(field, sel("removeFromSuperview\0"));
+        send(field, sel("autorelease\0"));
+        words
+    };
+    redraw_rows();
+    let words = words.trim();
+    let old = find(&id).and_then(|s| s.label.clone()).unwrap_or_default();
+    if keep && !words.is_empty() && words != old { tell(Act::Rename(id, words.to_owned())); }
+}
+
+extern "C" fn edit_ended(_: Id, _: Sel, _: Id) { finish(true); }
+
+extern "C" fn edit_command(_: Id, _: Sel, _: Id, editor: Id, what: Sel) -> bool {
+    match name_of(what).as_str() {
+        "insertNewline:" => {
+            // SAFETY: the editor of our field.
+            let composing = unsafe { get_flag(editor, sel("hasMarkedText\0")) };
+            // This Enter belongs to the letter that is being put together.
+            if composing { unsafe { send(editor, sel("unmarkText\0")); } } else { finish(true); }
+            true
+        }
+        "cancelOperation:" => { finish(false); true }
+        _ => false,
+    }
+}
+
+// ---- The handle for the width
+
+extern "C" fn dragged(_: Id, _: Sel, event: Id) {
+    let view = with(|side| side.view as Id);
+    // SAFETY: an event of the mouse, from AppKit.
+    let x = unsafe { convert_point(view, sel("convertPoint:fromView:\0"), get_point(event, sel("locationInWindow\0")), NIL).x };
+    set_width(view, x);
+}
+
+extern "C" fn cursor(view: Id, _: Sel) {
+    // SAFETY: what AppKit asks for in this call.
+    unsafe {
+        let arrow = send(class("NSCursor\0"), sel("resizeLeftRightCursor\0"));
+        send_rect_id(view, sel("addCursorRect:cursor:\0"), get_rect(view, sel("bounds\0")), arrow);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(state: &str, kind: Option<&str>) -> Session {
+        Session {
+            id: "7".into(), program: "claude".into(), cwd: "/no/battle".into(), state: state.into(),
+            blocked_kind: kind.map(|k| k.to_owned()), ..Session::default()
+        }
+    }
+    fn word(need: Need, state: &str, kind: Option<&str>) -> String { status(need, &session(state, kind)).0.clone() }
+
+    #[test]
+    fn a_state_is_said_as_it_is() {
+        assert_eq!(word(Need::Answer, "blocked", Some("permission")), "Needs permission");
+        assert_eq!(word(Need::Answer, "blocked", None), "Needs a reply");
+        assert_eq!(word(Need::Look, "quiet", None), "Quiet");
+        assert_eq!(word(Need::Resting, "new-word", None), "new-word");
+        let ended = Session { exited: true, ..session("blocked", None) };
+        assert_eq!(status(Need::Exited, &ended).0, "Ended");
+    }
+
+    #[test]
+    fn a_question_is_one_plain_line_and_only_while_it_waits() {
+        let with = |state: &str, text: &str| asked(&Session { message: Some(text.to_owned()), ..session(state, None) });
+        assert_eq!(with("blocked", " rm -rf\n\u{202e}out? ").as_deref(), Some("rm -rf out?"));
+        assert_eq!(with("blocked", "\n"), None);
+        assert_eq!(with("working", "a"), None);
+    }
+
+    #[test]
+    fn a_session_is_closed_in_one_go_after_one_question_and_in_parts_if_wanted() {
+        let runs = session("working", None);
+        assert_eq!(choices(&runs, true).iter().map(|c| (c.0, c.2)).collect::<Vec<_>>(),
+            [(Choice::Rename, true), (Choice::Finish, true), (Choice::KeepFolder, true), (Choice::End, true), (Choice::New, true)]);
+        assert_eq!(choices(&runs, false).iter().map(|c| c.0).collect::<Vec<_>>(), [Choice::Rename, Choice::KeepFolder, Choice::End, Choice::New]);
+        for choice in [Choice::Finish, Choice::KeepFolder, Choice::End] { assert!(question(choice, &runs).is_some()); }
+        let ended = Session { exited: true, ..runs };
+        assert_eq!(choices(&ended, false).iter().map(|c| c.0).collect::<Vec<_>>(), [Choice::Rename, Choice::Forget, Choice::New]);
+        assert_eq!(choices(&ended, true).iter().map(|c| c.0).collect::<Vec<_>>(), [Choice::Rename, Choice::Finish, Choice::Forget, Choice::New]);
+        assert!(question(Choice::Forget, &ended).is_none() && question(Choice::Finish, &ended).is_some());
+    }
+
+    #[test]
+    fn a_path_at_home_is_short() {
+        assert_eq!(tilde("/no/me/x", "/no/me"), "~/x");
+        assert_eq!(tilde("/no/meet", "/no/me"), "/no/meet");
+        assert_eq!(tilde("/x", ""), "/x");
+    }
+
+    #[test]
+    fn a_time_is_rough_and_the_next_one_is_known() {
+        let minute = 60_000;
+        let after = |minutes: u64| age(1000, 1000 + minutes * minute);
+        let all = |of: [u64; 8]| of.map(|it| after(it)).join(" ");
+        let of = [0, 1, 59, 60, 1439, 1440, 2879, 2880];
+        assert_eq!(all(of), "now 1m 59m 1h 23h 1d 1d 2d");
+        words::set_korean(true);
+        assert_eq!(all(of), "방금 1분 59분 1시간 23시간 어제 어제 2일");
+        words::set_korean(false);
+        assert_eq!(age(9, 5), "now");
+        assert_eq!(next_age([0, 30_000].into_iter(), 3 * minute), Some(30_000));
+        assert_eq!(next_age([0].into_iter(), 90 * minute), Some(30 * minute));
+        assert_eq!(next_age([].into_iter(), 5), None);
+    }
+
+    fn line(need: Need, session: Session, ask: Option<Ask>) -> Line { Line { need, session, since: Some(0), ask } }
+
+    #[test]
+    fn what_a_row_says() {
+        let now = 7 * 60_000;
+        let said = |line: &Line, trouble: Option<&str>| { let (state, said) = look(line, trouble, now); format!("{state:?} {said}") };
+        let blocked = |kind: &str, ask: Ask| line(Need::Answer, session("blocked", Some(kind)), Some(ask));
+        for (is_korean, all) in [
+            (false, ["Call permission 7m", "Ask question 7m", "Ask seen 7m", "Fail failed 7m", "Resting failed 7m", "News done 7m", "Working 7m", "News 9 cores", "Resting 7m", "Resting new-word 7m"]),
+            (true, ["Call 허락 7분", "Ask 답 7분", "Ask 봄 7분", "Fail 실패 7분", "Resting 실패 7분", "News 끝 7분", "Working 7분", "News 9 cores", "Resting 7분", "Resting new-word 7분"]),
+        ] {
+            words::set_korean(is_korean);
+            let rows = [
+                said(&blocked("permission", Ask::Calls), Some("9 cores")), said(&blocked("question", Ask::New), None), said(&blocked("auth", Ask::Seen), None),
+                said(&line(Need::Look, session("error", None), None), None), said(&line(Need::Resting, session("error", None), None), None),
+                said(&line(Need::Look, session("done", None), None), None), said(&line(Need::Working, session("working", None), None), None),
+                said(&line(Need::Working, session("working", None), None), Some("9 cores")), said(&line(Need::Resting, session("quiet", None), None), None),
+                said(&line(Need::Resting, session("new-word", None), None), None),
+            ];
+            assert_eq!(rows.join(", "), all.join(", "));
+        }
+        words::set_korean(false);
+        // Nobody saw when it began.
+        assert_eq!(look(&Line { since: None, ..blocked("permission", Ask::New) }, None, now).1, "permission");
+    }
+
+    #[test]
+    fn the_mac_is_said_in_amounts_and_percent() {
+        let mac = Mac { cores: 14, cpu: 7, memory: 48, memory_used: 33, disk: 995, disk_free: 57, short_disk: true, most_cpu: Some("build".to_owned()), ..Mac::default() };
+        let said = |mac: &Mac| meter_words(mac).map(|it| it.2);
+        crate::words::set_korean(false);
+        assert_eq!(said(&mac), ["7 cores (50%)", "33 GB (69%)", "57 GB free (6%)"]);
+        assert_eq!(meter_tip(&mac), "CPU: 7 of 14 cores in use. Most of it: build\nMemory: 33 of 48 GB in use, 15 GB left\nDisk: 938 of 995 GB in use, 57 GB left. Short");
+        assert_eq!(said(&Mac::default()), ["0 cores (0%)", "0 GB (0%)", "–"]);
+        crate::words::set_korean(true);
+        assert_eq!(said(&mac), ["7코어 (50%)", "33 GB (69%)", "57 GB 남음 (6%)"]);
+        assert!((meter_words(&mac)[2].3 - 0.943).abs() < 0.001);
+    }
+
+    #[test]
+    fn who_uses_much_is_named_only_if_it_is_much() {
+        let used = |id: &str, cpu: f64, heavy: Option<Heavy>| load::Use { id: id.into(), cpu, memory: 9 << 30, heavy, ..load::Use::default() };
+        let mac = |cpu: f64| load::Mac { cores: 14, cpu, memory: 48 << 30, memory_used: 30 << 30, disk: 995_000_000_000, disk_free: 57_400_000_000, ..load::Mac::default() };
+        let calm = weigh(&Report { mac: mac(2.0), sessions: vec![used("1", 1.8, None)], ..Report::default() }, None);
+        assert!(calm.mac.most_cpu.is_none() && calm.mac.most_memory.is_none() && calm.heavy.is_empty());
+        assert!((calm.mac.cpu, calm.mac.memory_used, calm.mac.memory, calm.mac.disk_free) == (2, 30, 48, 57));
+        // To and fro around a half is no news, and a whole one more is.
+        let near = weigh(&Report { mac: mac(2.7), ..Report::default() }, Some(&calm));
+        let far = weigh(&Report { mac: mac(3.1), ..Report::default() }, Some(&calm));
+        assert_eq!((near.mac.cpu, far.mac.cpu, near.mac.memory_used), (2, 3, calm.mac.memory_used));
+        let busy = weigh(&Report { mac: mac(13.2), sessions: vec![used("1", 1.8, None), used("2", 9.2, Some(Heavy::Cpu))], ..Report::default() }, None);
+        assert!(busy.mac.most_cpu.as_deref() == Some("2") && busy.heavy == [("2".to_owned(), "9 cores".to_owned())]);
+    }
+}

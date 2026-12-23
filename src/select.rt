@@ -1,0 +1,469 @@
+//! What is selected in a terminal.
+//!
+//! A line of the terminal is counted from the top of the screen, so what it is changes as output scrolls: keep
+//! [`top`] with a [`Selection`] and move it with [`Selection::follow`].
+
+use crate::clean::{self, Copied, Line};
+use crate::link;
+use std::ops::Range;
+use yeoul::{Attrs, CellWidth, Color, Term};
+
+/// From the first cell to the last one, both included. Lines are yeoul's: 0 is the top of the screen, -1 the newest line
+/// above it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Selection {
+    pub first: (isize, usize),
+    pub last: (isize, usize),
+}
+
+impl Selection {
+    /// What a drag between two cells selects, in either direction. Both halves of a wide character belong to it.
+    pub fn between(term: &Term, from: (isize, usize), to: (isize, usize)) -> Selection {
+        let mut it = Selection { first: from.min(to), last: from.max(to) };
+        if width(term, it.first).is_some_and(|width| matches!(width, CellWidth::Continuation)) { it.first.1 = it.first.1.saturating_sub(1); }
+        if width(term, it.last).is_some_and(|width| matches!(width, CellWidth::Wide)) { it.last.1 += 1; }
+        it
+    }
+
+    /// From the start of the one that comes first to the end of the other, for a drag that goes on by words or lines.
+    pub fn with(self, other: Selection) -> Selection {
+        Selection { first: self.first.min(other.first), last: self.last.max(other.last) }
+    }
+
+    /// The same text after more output, if [`top`] was `then` when this was made. `None` if the text is gone.
+    pub fn follow(self, term: &Term, then: u64) -> Option<Selection> {
+        let up = isize::try_from(top(term).checked_sub(then)?).ok()?;
+        let oldest = oldest(term);
+        let mut it = Selection { first: (self.first.0 - up, self.first.1), last: (self.last.0 - up, self.last.1) };
+        if it.last.0 < oldest { return None; }
+        if it.first.0 < oldest { it.first = (oldest, 0); }
+        Some(it)
+    }
+
+    /// The columns of `line` that are in it; an empty range if none is.
+    pub fn columns(&self, line: isize, cols: usize) -> Range<usize> {
+        if line < self.first.0 || line > self.last.0 { return 0..0; }
+        let start = if line == self.first.0 { self.first.1 } else { 0 };
+        let end = if line == self.last.0 { (self.last.1 + 1).min(cols) } else { cols };
+        start.min(end)..end
+    }
+}
+
+fn width(term: &Term, at: (isize, usize)) -> Option<CellWidth> { Some(term.row(at.0)?.cells().nth(at.1)?.width) }
+
+fn oldest(term: &Term) -> isize { -(term.grid().history_len() as isize) }
+
+/// The number of the screen's top line, counted from the first line there ever was. A change of the width, or of the
+/// screen (main or alternate), makes earlier numbers meaningless.
+pub fn top(term: &Term) -> u64 { term.grid().dropped_rows() + term.grid().history_len() as u64 }
+
+/// How many rows above and below a cell are looked at for the word or address there, as this happens while the pointer
+/// moves.
+const MOST_ROWS: isize = 64;
+
+#[derive(Clone, Copy, Debug)]
+struct Place {
+    /// Where its text starts.
+    start: usize,
+    line: isize,
+    col: usize,
+    cols: usize,
+}
+
+/// A line as the program wrote it, from the rows that it wraps into, and which cell each part of the text is in.
+#[derive(Debug, Drop)]
+pub(crate) struct Written {
+    pub text: String,
+    cells: Vec<Place>,
+}
+
+impl Written {
+    pub fn around(term: &Term, line: isize) -> Written {
+        let mut first = line;
+        while first > line - MOST_ROWS && term.row(first - 1).is_some_and(|row| row.is_wrapped()) { first -= 1; }
+        let mut it = Written { text: String::new(), cells: Vec::new() };
+        let mut at = first;
+        while let Some(row) = term.row(at) {
+            let end = term.cols() - usize::from(row.is_wide_pushed());
+            for (col, cell) in row.cells().take(end).enumerate() {
+                let cols = match cell.width {
+                    CellWidth::Continuation => continue,
+                    CellWidth::Wide => 2,
+                    CellWidth::Single => 1,
+                };
+                it.cells.push(Place { start: it.text.len(), line: at, col, cols });
+                it.text.push(cell.ch);
+                for mark in cell.marks() { it.text.push(mark); }
+            }
+            at += 1;
+            if !row.is_wrapped() || at > line + MOST_ROWS { break; }
+        }
+        let length = it.text.trim_end_matches(' ').len();
+        it.text.truncate(length);
+        while it.cells.last().is_some_and(|cell| cell.start >= length) { it.cells.pop(); }
+        it
+    }
+
+    fn index(&self, line: isize, col: usize) -> Option<usize> {
+        self.cells.iter().position(|cell| cell.line == line && (cell.col..cell.col + cell.cols).contains(&col))
+    }
+
+    /// Where in the text a cell is, unless it is after its end.
+    pub fn offset(&self, line: isize, col: usize) -> Option<usize> { Some(self.cells[self.index(line, col)?].start) }
+
+    /// The columns of each row that a part of the text is in.
+    pub fn columns(&self, part: Range<usize>) -> Vec<(isize, Range<usize>)> {
+        let mut rows: Vec<(isize, Range<usize>)> = Vec::new();
+        for cell in self.cells.iter().filter(|cell| part.contains(&cell.start)) {
+            let end = cell.col + cell.cols;
+            match rows.last_mut() {
+                Some((line, cols)) if *line == cell.line => cols.end = end,
+                _ => rows.push((cell.line, cell.col..end)),
+            }
+        }
+        rows
+    }
+
+    fn selection(&self, part: Range<usize>) -> Option<Selection> {
+        let mut inside = self.cells.iter().filter(|cell| part.contains(&cell.start));
+        let first = *inside.next()?;
+        let last = inside.last().copied().unwrap_or(first);
+        Some(Selection { first: (first.line, first.col), last: (last.line, last.col + last.cols - 1) })
+    }
+
+    fn char(&self, index: usize) -> char { self.text[self.cells[index].start..].chars().next().unwrap_or(' ') }
+
+    /// The word that a cell is in, as shells and paths have them, or the run of the same sign.
+    fn word(&self, own: usize) -> Range<usize> {
+        let same = |index: usize| match (self.char(own), self.char(index)) {
+            (a, b) if in_word(a) => in_word(b),
+            (a, b) => a == b,
+        };
+        let (mut first, mut end) = (own, own + 1);
+        while first > 0 && same(first - 1) { first -= 1; }
+        while end < self.cells.len() && same(end) { end += 1; }
+        // The end of a sentence, but not that of `..` or `~/.`.
+        while in_word(self.char(own)) && end - 1 > own && matches!(self.char(end - 1), '.' | ':' | '?')
+            && !matches!(self.char(end - 2), '.' | ':' | '?' | '/') { end -= 1; }
+        let start = self.cells[first].start;
+        let part = start..self.cells.get(end).map_or(self.text.len(), |cell| cell.start);
+        let word = &self.text[part.clone()];
+        if !word.contains(['/', '.']) { return part; }
+        let short = start + without_particle(word).len();
+        if self.cells[own].start < short { start..short } else { part }
+    }
+}
+
+fn in_word(c: char) -> bool { c.is_alphanumeric() || "_-./~:@%+#=&?".contains(c) }
+
+/// A path or address without the Korean particle that is written right after it, as in `src/a.rs를`.
+pub(crate) fn without_particle(text: &str) -> &str {
+    const PARTICLES: &[&str] = &[
+        "을", "를", "이", "가", "은", "는", "의", "에", "에서", "에게", "에는", "에도", "에서는", "와", "과", "도", "만", "로", "으로",
+        "로는", "으로는", "로도", "으로도", "부터", "까지", "처럼", "보다", "라", "이라", "라는", "이라는", "라고", "이라고", "나", "이나",
+        "랑", "이랑", "하고", "고", "이고", "이며", "인데", "이다", "입니다", "예요", "이에요", "야", "이야",
+    ];
+    let short = text.trim_end_matches(|c: char| ('가'..='힣').contains(&c));
+    let particle = &text[short.len()..];
+    let after_word = short.chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == ')');
+    if after_word && PARTICLES.iter().any(|it| *it == particle) { short } else { text }
+}
+
+/// What a double click selects: an address, a path, a word, or a run of the same sign.
+pub fn word(term: &Term, line: isize, col: usize) -> Selection {
+    let own = Selection { first: (line, col), last: (line, col) };
+    let written = Written::around(term, line);
+    let Some(index) = written.index(line, col) else { return own };
+    let part = link::address(&written.text, written.cells[index].start).unwrap_or_else(|| written.word(index));
+    written.selection(part).unwrap_or(own)
+}
+
+/// What a triple click selects: the line with the rows that it wraps into.
+pub fn line(term: &Term, line: isize) -> Selection {
+    let wraps = |line: isize| term.row(line).is_some_and(|row| row.is_wrapped());
+    let (mut first, mut last) = (line, line);
+    while wraps(first - 1) { first -= 1; }
+    while wraps(last) && term.row(last + 1).is_some() { last += 1; }
+    Selection { first: (first, 0), last: (last, term.cols() - 1) }
+}
+
+/// All of the scrollback and the screen, down to the last line with text.
+pub fn all(term: &Term) -> Selection {
+    let first = oldest(term);
+    let mut last = term.rows() as isize - 1;
+    while last > first && term.row(last).is_none_or(|row| row.text().is_empty()) { last -= 1; }
+    Selection { first: (first, 0), last: (last, term.cols() - 1) }
+}
+
+/// The selected text, as it is copied: rows that a line wraps into are one line, and no line ends with spaces.
+pub fn text(term: &Term, selection: &Selection) -> String {
+    let all = Selection::between(term, selection.first, selection.last);
+    let mut out = String::new();
+    // Where the line that is being added to starts.
+    let mut start = 0;
+    let last = all.last.0.min(term.rows() as isize - 1);
+    for line in all.first.0.max(oldest(term))..=last {
+        let Some(row) = term.row(line) else { continue };
+        let columns = all.columns(line, term.cols());
+        let goes_on = row.is_wrapped() && line < last;
+        if !goes_on && columns == (0..term.cols()) {
+            row.push_text(&mut out);
+        } else {
+            let end = columns.end.min(term.cols() - usize::from(row.is_wide_pushed()));
+            for cell in row.cells().take(end).skip(columns.start) {
+                if matches!(cell.width, CellWidth::Continuation) { continue; }
+                out.push(cell.ch);
+                for mark in cell.marks() { out.push(mark); }
+            }
+        }
+        if goes_on { continue; }
+        let length = start + out[start..].trim_end_matches(' ').len();
+        out.truncate(length);
+        if line < last { out.push('\n'); }
+        start = out.len();
+    }
+    out
+}
+
+/// What a copy takes: the text as it was written if it is to be `tidy` (see [`clean`]), or else as in [`text`].
+pub fn copied(term: &Term, selection: &Selection, tidy: bool) -> Copied {
+    let lines = lines(term, selection, if tidy { clean::AROUND as isize } else { 0 });
+    let made = if tidy { clean::clean(&lines) } else { None };
+    made.unwrap_or_else(|| Copied { text: text(term, selection), cells: clean::whole(&lines) })
+}
+
+/// The lines that are selected, and so many rows before and after them.
+pub(crate) fn lines(term: &Term, selection: &Selection, around: isize) -> Vec<Line> {
+    let all = Selection::between(term, selection.first, selection.last);
+    let (oldest, end) = (oldest(term), term.rows() as isize);
+    let wraps = |line: isize| term.row(line).is_some_and(|row| row.is_wrapped());
+    let mut at = all.first.0.saturating_sub(around).max(oldest);
+    let mut back = 0;
+    while at > oldest && wraps(at - 1) && (back < MOST_ROWS || at > all.first.0) { (at, back) = (at - 1, back + 1); }
+    let last = all.last.0.saturating_add(around).min(end - 1);
+    let mut out = Vec::new();
+    while at <= last {
+        let line = read(term, at, &all);
+        at += line.1;
+        out.push(line.0);
+    }
+    out
+}
+
+/// The line that starts in a row, and how many rows it has.
+fn read(term: &Term, first: isize, selection: &Selection) -> (Line, isize) {
+    let cols = term.cols();
+    let mut it = Line { row: first, cols, ..Line::default() };
+    let mut count = 0;
+    let mut cut: Option<Range<usize>> = None;
+    while let Some(row) = term.row(first + count) {
+        let before = count as usize * cols;
+        let own = selection.columns(first + count, cols);
+        if !own.is_empty() {
+            let from = cut.as_ref().map_or(before + own.start, |it| it.start);
+            cut = Some(from..before + own.end);
+        }
+        let (wraps, start) = (row.is_wrapped(), it.text.len());
+        if !wraps && count == 0 { row.push_text(&mut it.text); }
+        // Reading cells takes longer than copying text, and most lines are short and have nothing but ASCII.
+        if wraps || count > 0 || !it.text.is_ascii() {
+            it.text.truncate(start);
+            let end = cols - usize::from(row.is_wide_pushed());
+            for (col, cell) in row.cells().take(end).enumerate() {
+                if matches!(cell.width, CellWidth::Continuation) { continue; }
+                it.starts.push((it.text.len() as u32, (before + col) as u32));
+                it.text.push(cell.ch);
+                for mark in cell.marks() { it.text.push(mark); }
+            }
+        }
+        count += 1;
+        if !wraps { break; }
+    }
+    it.is_long = count > 1;
+    it.cut = cut.unwrap_or(0..0);
+    let length = it.text.trim_end_matches(' ').len();
+    it.text.truncate(length);
+    // The first of the spaces that are gone is where the text ends.
+    if !it.starts.is_empty() {
+        let kept = it.starts.partition_point(|it| (it.0 as usize) < length);
+        let end = it.starts.get(kept).map_or(count.max(1) as usize * cols, |it| it.1 as usize);
+        it.starts.truncate(kept);
+        it.starts.push((length as u32, end as u32));
+    }
+    if !it.is_long && length > 0 { dress(term, first, &mut it); }
+    (it, count.max(1))
+}
+
+/// How a line of one row looks, as far as that tells what it is.
+fn dress(term: &Term, line: isize, it: &mut Line) {
+    let Some(row) = term.row(line) else { return };
+    let from = it.text.len() - it.text.trim_start_matches(' ').len();
+    let end = it.starts.last().map_or(it.text.len(), |it| it.1 as usize);
+    it.is_bold = true;
+    let mut is_first = true;
+    for (columns, pen) in row.runs() {
+        if columns.end <= from { continue; }
+        if columns.start >= end { break; }
+        // The same address can have another number in each row.
+        let link = term.hyperlink(pen.link).map_or(0, |it| it.uri.bytes().fold(0x811c_9dc5u32, |sum, byte| (sum ^ u32::from(byte)).wrapping_mul(0x0100_0193)) | 1);
+        if is_first {
+            it.back = match pen.bg {
+                Color::Default => 0,
+                Color::Indexed(index) => 1 << 24 | u32::from(index),
+                Color::Rgb(r, g, b) => 2 << 24 | u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b),
+            };
+            it.links.0 = link;
+            is_first = false;
+        }
+        it.links.1 = link;
+        it.is_bold &= pen.attrs.bits() & Attrs::BOLD.bits() != 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn term(cols: usize, rows: usize, bytes: &str) -> Term {
+        let mut term = Term::new(cols, rows, 1000);
+        drop(term.feed(bytes.as_bytes()));
+        term
+    }
+    fn word_at(term: &Term, line: isize, col: usize) -> String { text(term, &word(term, line, col)) }
+
+    #[test]
+    fn words_are_paths_and_korean() {
+        let it = term(80, 3, "고친 파일은 src/한글/a.rs를 보라. (~/b-c.txt) cd ..\r\nerror: src/a.rs:12:5: 끝났다.");
+        assert_eq!(word_at(&it, 0, 0), "고친");
+        // The second half of a wide character.
+        assert_eq!(word_at(&it, 0, 6), "파일은");
+        assert_eq!(word(&it, 0, 6).first, (0, 5));
+        assert_eq!(word_at(&it, 0, 14), "src/한글/a.rs");
+        assert_eq!(word_at(&it, 0, 29), "보라");
+        assert_eq!(word_at(&it, 0, 36), "~/b-c.txt");
+        assert_eq!(word_at(&it, 0, 49), "..");
+        assert_eq!(word_at(&it, 1, 1), "error");
+        assert_eq!(word_at(&it, 1, 9), "src/a.rs:12:5");
+        assert_eq!(word_at(&it, 1, 25), "끝났다");
+        // Nothing is there.
+        assert_eq!(word(&it, 1, 70), Selection { first: (1, 70), last: (1, 70) });
+        assert_eq!(word_at(&it, 2, 5), "");
+    }
+
+    #[test]
+    fn a_word_goes_on_over_wrapped_rows_and_into_the_scrollback() {
+        let it = term(10, 2, "ab src/long/path/to.rs x\r\n1\r\n2");
+        assert_eq!(word_at(&it, -2, 1), "src/long/path/to.rs");
+        assert_eq!(word_at(&it, -3, 4), "src/long/path/to.rs");
+        assert_eq!(word(&it, -3, 4), Selection { first: (-3, 3), last: (-1, 1) });
+    }
+
+    #[test]
+    fn a_line_has_all_its_rows() {
+        let it = term(5, 4, "one\r\nabcdefghijkl\r\nz");
+        let whole = Selection { first: (1, 0), last: (3, 4) };
+        // One row was pushed up by the last line.
+        let up = whole.follow(&it, 0).unwrap();
+        for row in up.first.0..=up.last.0 { assert_eq!(line(&it, row), up); }
+        assert_eq!(text(&it, &up), "abcdefghijkl");
+    }
+
+    #[test]
+    fn text_joins_rows_and_drops_the_spaces_at_the_end() {
+        // The wide character doesn't fit into the last column of the first row.
+        let it = term(5, 6, "abcd한글\r\nx  \r\n\r\ny");
+        assert!(it.row(0).unwrap().is_wide_pushed());
+        assert_eq!(text(&it, &all(&it)), "abcd한글\nx\n\ny");
+        // Spaces that a line wraps at stay.
+        let it = term(5, 4, "abc  def");
+        assert_eq!(text(&it, &all(&it)), "abc  def");
+        let it = term(20, 2, "e\u{301}a 한");
+        assert_eq!(text(&it, &all(&it)), "e\u{301}a 한");
+    }
+
+    #[test]
+    fn all_has_the_scrollback() {
+        let mut it = Term::new(10, 3, 5);
+        for number in 0..20 { drop(it.feed(format!("{number}\r\n").as_bytes())); }
+        assert_eq!(text(&it, &all(&it)), "13\n14\n15\n16\n17\n18\n19");
+        let empty = term(10, 3, "");
+        assert_eq!(text(&empty, &all(&empty)), "");
+    }
+
+    #[test]
+    fn a_drag_goes_both_ways_and_takes_wide_characters_whole() {
+        let it = term(10, 2, "a한글b\r\nxyz");
+        let back = Selection::between(&it, (1, 1), (0, 2));
+        assert_eq!(back, Selection { first: (0, 1), last: (1, 1) });
+        assert_eq!(text(&it, &back), "한글b\nxy");
+        let one = Selection::between(&it, (0, 3), (0, 3));
+        assert_eq!(one, Selection { first: (0, 3), last: (0, 4) });
+        assert_eq!(text(&it, &one), "글");
+        assert_eq!(word(&it, 0, 0).with(word(&it, 1, 0)), Selection { first: (0, 0), last: (1, 2) });
+    }
+
+    #[test]
+    fn a_selection_follows_its_text_until_it_is_gone() {
+        let mut it = Term::new(10, 2, 3);
+        drop(it.feed(b"first\r\nsecond"));
+        let (then, made) = (top(&it), Selection { first: (0, 0), last: (1, 5) });
+        drop(it.feed(b"\r\n3\r\n4\r\n5"));
+        assert_eq!(text(&it, &made.follow(&it, then).unwrap()), "first\nsecond");
+        drop(it.feed(b"\r\n6"));
+        assert_eq!(text(&it, &made.follow(&it, then).unwrap()), "second");
+        drop(it.feed(b"\r\n7"));
+        assert_eq!(made.follow(&it, then), None);
+    }
+
+    /// What programs may send, in windows of any size: whatever is under the mouse or selected must not end the app.
+    #[test]
+    fn anything_on_the_screen() {
+        use crate::view::place::{Grain, Hold, Pick, Spot};
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed >> 16) as usize };
+        let bits = ["한", "글을", "a", "/", ".", ":12:5", "(", ")", "\"", "'", "@", "#L", " ", "https://a.b/", "file://", "src/a.rs", "e\u{301}", "\u{200d}",
+            "👩\u{200d}💻", "\u{fe0f}", "\r\n", "\r", "\u{8}", "\t", "\x1b[P", "\x1b[@", "\x1b[1K", "\x1b[K", "\x1b[2J", "\x1b[3J", "\x1b[L", "\x1b[M", "\x1b[X",
+            "\x1b[?1049h", "\x1b[?1049l", "\x1b[?7l", "\x1b[?7h", "\x1b[7m", "\x1b[1;38;5;3m", "\x1b[m", "\x1b]8;;http://x/\x07", "\x1b]8;;\x07", "\0", "\u{10eeee}"];
+        for _ in 0..150 {
+            let mut term = Term::new(1 + next() % 12, 1 + next() % 5, 20);
+            let mut before = crate::paint::copy(&term, 0);
+            let mut hold = Hold::default();
+            let mut pick: Option<Pick> = None;
+            for _ in 0..12 {
+                for _ in 0..next() % 25 {
+                    match next() % 12 {
+                        0 => { term.feed(format!("\x1b[{};{}H", next() % 7, next() % 14).as_bytes()); }
+                        1 => { term.feed(&[next() as u8, next() as u8]); }
+                        _ => { term.feed(bits[next() % bits.len()].as_bytes()); }
+                    }
+                }
+                if next() % 4 == 0 { term.resize(1 + next() % 12, 1 + next() % 5); }
+                hold.by(&term, [isize::MIN, -3, -1, 1, 3, isize::MAX][next() % 6]);
+                hold.settle(&term);
+                let frame = crate::paint::copy(&term, hold.scroll(&term));
+                crate::paint::changed(&before, &frame);
+                before = frame;
+                if let Some(pick) = &mut pick { pick.selection(&term); pick.holds(&term); pick.keep(&term); }
+                let place = |n: usize, m: usize| (oldest(&term) - 1 + (n % (term.rows() + 24)) as isize, m % (term.cols() + 1));
+                for _ in 0..8 {
+                    let ((line, col), to) = (place(next(), next()), place(next(), next()));
+                    for it in [word(&term, line, col), super::line(&term, line), Selection::between(&term, (line, col), to), all(&term)] {
+                        let (as_it_is, tidy) = (text(&term, &it), copied(&term, &it, true));
+                        let has = |text: &str| text.chars().filter(|c| !c.is_whitespace()).count();
+                        // Of what is left out this has nothing but a prompt.
+                        let prompt = usize::from(as_it_is.trim_start().starts_with("$ ") && !tidy.text.starts_with('$'));
+                        assert_eq!(has(&tidy.text) + prompt, has(&as_it_is), "{as_it_is:?} {:?}", tidy.text);
+                        copied(&term, &it, false);
+                    }
+                    let _ = (crate::link::find(&term, line, col), crate::link::names(&term, line, col));
+                    let spot = |col: usize| Spot { row: 0, col: col.min(term.cols() - 1), edge: col };
+                    let mut it = Pick::new(&term, [Grain::Cell, Grain::Word, Grain::Line][next() % 3], line, spot(col));
+                    it.extend(&term, to.0, spot(to.1));
+                    if let Some(all) = it.selection(&term) { text(&term, &all); all.follow(&term, next() as u64 % 40); }
+                    it.keep(&term);
+                    pick = Some(it);
+                }
+            }
+        }
+    }
+}

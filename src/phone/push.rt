@@ -1,0 +1,942 @@
+//! Tells the phones that a session waits for the person, by way of Apple's push server.
+//!
+//! What goes out says nothing: an empty body, the same headers each time, and no name, folder, text or number of anything.
+//! The phone's service worker shows a fixed sentence. Apple learns which phone was told, and when.
+//!
+//! While the person uses this Mac the phone keeps still (`notify.phone.quiet`, on unless it says `off`). What nobody has
+//! dealt with when they leave goes then, in one notice. See [`at_mac`]. `notify.phone.done` tells of ends too.
+//!
+//! The parts: `Watch` decides when, without a clock or a network; `Store` has the key and the addresses of the phones, in
+//! `phone/push` beside the devices; [`post`] is the one request that leaves this Mac. Only `battle phone` writes the file.
+//!
+//! RFC 8030 is the request, RFC 8292 the signature. The body stays empty because one with something in it has to be
+//! encrypted for the phone, and there is nothing to say.
+
+use crate::daemon;
+use crate::list::Session;
+use crate::mac::objc::*;
+use crate::phone::devices;
+use crate::options::{NOTIFY_PHONE_DONE, NOTIFY_PHONE_QUIET};
+use crate::settings;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::lang::rust::native::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+// ---- When to tell.
+
+/// A question that is answered at once, by a rule or at the Mac, is no news.
+const SETTLE: u64 = 3_000;
+/// Between two notices. What comes up meanwhile goes together.
+const APART: u64 = 15_000;
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+struct Wait { id: String, state: String, kind: Option<String>, since: u64, told: bool }
+
+/// Follows the sessions. Times are milliseconds from any start.
+#[derive(Debug, Drop)]
+struct Watch { waits: Vec<Wait>, begun: bool, last: Option<u64> }
+
+impl Watch {
+    const fn new() -> Watch { Watch { waits: Vec::new(), begun: false, last: None } }
+
+    /// Takes the sessions as they are now. What waits already the first time is no news.
+    fn update(&mut self, now: u64, sessions: &[Session], done: bool) {
+        let before = std::mem::take(&mut self.waits);
+        for s in sessions {
+            // With work left in the background it isn't done, whatever was reported.
+            let counts = s.state == "blocked" || done && (s.state == "error" || s.state == "done" && s.tasks == 0);
+            if s.exited || !counts { continue; }
+            let same = |w: &&Wait| w.id == s.id && w.state == s.state && w.kind == s.blocked_kind;
+            self.waits.push(match before.iter().find(same) {
+                Some(wait) => wait.clone(),
+                None => Wait {
+                    id: s.id.clone(), state: s.state.clone(), kind: s.blocked_kind.clone(), since: now, told: !self.begun,
+                },
+            });
+        }
+        self.begun = true;
+    }
+
+    /// Whether there is something to tell now. It stays so until `due` is asked.
+    fn ripe(&self, now: u64) -> bool {
+        self.waits.iter().any(|w| !w.told && now.saturating_sub(w.since) >= SETTLE)
+            && !self.last.is_some_and(|last| now.saturating_sub(last) < APART)
+    }
+
+    /// Whether to tell now. One notice is for all that wait by then.
+    fn due(&mut self, now: u64) -> bool {
+        if !self.ripe(now) { return false; }
+        for wait in &mut self.waits { wait.told = true; }
+        self.last = Some(now);
+        true
+    }
+
+    /// Whether a notice still has a use.
+    fn waits(&self) -> bool { !self.waits.is_empty() }
+}
+
+// ---- Whether the person is here.
+
+/// Without a key or the mouse for so long, in seconds, they have left. Less, and the phone buzzes beside who reads a long
+/// answer; more, and who went for a coffee hears of a question when they are back.
+const LEFT: f64 = 120.0;
+/// How often that is asked, and only while there is something to tell.
+const ASKED: u64 = 2_000;
+
+unsafe extern "C" {
+    fn CGEventSourceSecondsSinceLastEventType(of: i32, kind: u32) -> f64;
+    /// Null outside of a login with windows. The caller has to release it.
+    fn CGSessionCopyCurrentDictionary() -> Id;
+}
+
+/// Whether someone uses this Mac's keyboard, mouse or trackpad. It takes no permission, and nothing of what they type is
+/// known here, only how long ago it was. If in doubt it is no: a notice too many is better than a question unheard.
+///
+/// It is the hardware that is asked for, not the session (0), where by Apple's header what programs post counts too: an
+/// agent that drives an app must not pass for the person. A program can post at the level of the hardware, and then it does.
+/// Who comes in from elsewhere counts if the program that lets them in posts there; if not, the phone tells them.
+fn at_mac() -> bool {
+    const HARDWARE: i32 = 1;
+    const ANY: u32 = !0;
+    // SAFETY: only numbers.
+    let since = unsafe { CGEventSourceSecondsSinceLastEventType(HARDWARE, ANY) };
+    if !(0.0..LEFT).contains(&since) { return false; }
+    pooled(|| {
+        // SAFETY: a dictionary of ours, which the pool releases. A key that isn't there is nil, whose flag is no.
+        unsafe {
+            let login = CGSessionCopyCurrentDictionary();
+            if login.is_null() { return false; }
+            send(login, sel("autorelease\0"));
+            let flag = |name: &str| get_flag(send_id(login, sel("objectForKey:\0"), string(name)), sel("boolValue\0"));
+            // The second name isn't in the headers. Without it a locked Mac is left only after `LEFT`.
+            flag("kCGSSessionOnConsoleKey") && !flag("CGSSessionScreenIsLocked")
+        }
+    })
+}
+
+fn keeps_still() -> bool { NOTIFY_PHONE_QUIET.is_on() && at_mac() }
+
+// ---- Where to.
+
+/// The only place that is ever sent to. The address comes from a phone, and without this it could make the Mac ask
+/// anything of anyone, also inside this network. An iPhone's subscriptions are all here.
+const SERVER: &str = "https://web.push.apple.com";
+
+fn is_allowed(endpoint: &str) -> bool {
+    let Some(path) = endpoint.strip_prefix(SERVER).and_then(|rest| rest.strip_prefix('/')) else { return false };
+    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'=' | b'%' | b'+' | b'/');
+    !path.is_empty() && path.len() <= 1024 && path.bytes().all(plain)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+struct Phone { device: String, endpoint: String }
+
+/// `key` is the private key as X9.63 has it: 4, X, Y and K.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+struct State { key: Vec<u8>, phones: Vec<Phone> }
+
+const FIRST: &str = "battle-push 1";
+const LAST: &str = "end";
+const LARGEST: u64 = 64 * 1024;
+const KEY: usize = 97;
+const PUBLIC: usize = 65;
+
+impl State {
+    fn write(&self) -> String {
+        let mut text = format!("{FIRST}\nkey\t{}\n", hex(&self.key));
+        for p in &self.phones { text.push_str(&format!("phone\t{}\t{}\n", p.device, p.endpoint)); }
+        text.push_str(LAST);
+        text.push('\n');
+        text
+    }
+
+    /// `None` for anything that `write` wouldn't have written, and for an address that isn't allowed.
+    fn parse(text: &str) -> Option<State> {
+        let mut lines = text.strip_suffix('\n')?.split('\n');
+        if lines.next() != Some(FIRST) { return None; }
+        let key = unhex(lines.next()?.strip_prefix("key\t")?)?;
+        let mut state = State { key, phones: Vec::new() };
+        for line in lines {
+            if line == LAST { break; }
+            let (device, endpoint) = line.strip_prefix("phone\t")?.split_once('\t')?;
+            if !is_allowed(endpoint) { return None; }
+            state.phones.push(Phone { device: device.to_owned(), endpoint: endpoint.to_owned() });
+        }
+        if state.key.len() != KEY || state.key[0] != 4 || state.write() != text { return None; }
+        Some(state)
+    }
+}
+
+fn hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 || !text.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+    (0..text.len() / 2).map(|at| u8::from_str_radix(&text[2 * at..2 * at + 2], 16).ok()).collect()
+}
+
+/// One at a time in this process.
+static FILE: Mutex<()> = Mutex::new(());
+
+#[derive(Clone, Drop)]
+struct Store { dir: PathBuf }
+
+impl Store {
+    fn open() -> Result<Store, String> {
+        let base = settings::folder().ok_or("no home folder")?;
+        if !base.is_absolute() { return Err("BATTLE_HOME is not a whole path".to_owned()); }
+        Ok(Store { dir: base.join("phone") })
+    }
+
+    /// `None` if there is no key yet, or none that can be trusted any more: then the phones have to subscribe anew, which
+    /// each does when its page is opened.
+    fn read(&self) -> Result<Option<State>, String> {
+        // SAFETY: no arguments.
+        let us = unsafe { geteuid() };
+        let ours = |it: &fs::Metadata| it.uid() == us && it.mode() & 0o077 == 0;
+        for (path, folder) in [(self.dir.clone(), true), (self.dir.join("push"), false)] {
+            match fs::symlink_metadata(&path) {
+                Ok(it) if folder && it.is_dir() && ours(&it) => {}
+                Ok(it) if !folder && it.is_file() && ours(&it) && it.len() <= LARGEST => {}
+                Ok(_) if folder => return Err("the folder is open to others".to_owned()),
+                Ok(_) => return Ok(None),
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(format!("the file: {e}")),
+            }
+        }
+        let bytes = fs::read(self.dir.join("push")).map_err(|e| format!("the file: {e}"))?;
+        Ok(std::str::from_utf8(&bytes).ok().and_then(State::parse))
+    }
+
+    /// Makes the key if there is none.
+    fn change<R: Drop>(&self, f: impl FnOnce(&mut State) -> R + Drop) -> Result<R, String> {
+        let _held = FILE.lock();
+        let before = self.read()?;
+        let mut state = match &before {
+            Some(state) => state.clone(),
+            None => State { key: new_key_pair()?, phones: Vec::new() },
+        };
+        let answer = f(&mut state);
+        if before.as_ref() != Some(&state) { self.save(&state)?; }
+        Ok(answer)
+    }
+
+    fn save(&self, state: &State) -> Result<(), String> {
+        let new = self.dir.join("push.new");
+        let write = || {
+            DirBuilder::new().recursive(true).mode(0o700).create(&self.dir)?;
+            let _ = fs::remove_file(&new);
+            let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new)?;
+            file.write_all(state.write().as_bytes())?;
+            file.sync_all()?;
+            fs::rename(&new, self.dir.join("push"))
+        };
+        write().map_err(|e| format!("the file: {e}"))
+    }
+
+    /// The key, and those of the phones that may still come in. The others are forgotten.
+    fn current(&self, live: &[String]) -> Result<Option<State>, String> {
+        let Some(state) = self.read()? else { return Ok(None) };
+        if state.phones.iter().all(|p| live.contains(&p.device)) { return Ok(Some(state)); }
+        self.change(|state| { state.phones.retain(|p| live.contains(&p.device)); state.clone() }).map(Some)
+    }
+
+    fn subscribe(&self, device: &str, endpoint: &str) -> Result<(), String> {
+        self.change(|state| {
+            // A phone that was paired anew has the same address under another name, and must not hear twice.
+            state.phones.retain(|p| p.device != device && p.endpoint != endpoint);
+            state.phones.push(Phone { device: device.to_owned(), endpoint: endpoint.to_owned() });
+        })
+    }
+
+    /// Only this address, if one is given: the phone may have brought a new one meanwhile.
+    fn forget(&self, device: &str, endpoint: Option<&str>) -> Result<(), String> {
+        self.change(|state| state.phones.retain(|p| p.device != device || endpoint.is_some_and(|it| it != p.endpoint)))
+    }
+}
+
+// ---- What the API asks for.
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub enum Refused {
+    /// Not an address of Apple's push server.
+    Address,
+    /// It can't be kept. The reason is for the log.
+    Trouble(String),
+}
+
+/// The public key that the page subscribes with, and whether this phone is subscribed.
+pub fn state(device: &str) -> Result<(String, bool), String> {
+    Store::open()?.change(|state| {
+        (base64(&state.key[..PUBLIC]), state.phones.iter().any(|p| p.device == device))
+    })
+}
+
+/// The phone wants to be told, at this address. It replaces the one before.
+pub fn subscribe(device: &str, endpoint: &str) -> Result<(), Refused> {
+    if !is_allowed(endpoint) { return Err(Refused::Address); }
+    Store::open().and_then(|store| store.subscribe(device, endpoint)).map_err(|why| Refused::Trouble(why))
+}
+
+pub fn unsubscribe(device: &str) -> Result<(), String> { Store::open()?.forget(device, None) }
+
+static HERE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// As long as it lives, the person is looking at the page on that phone, and it isn't told.
+pub struct Here { device: String }
+
+pub fn here(device: &str) -> Here {
+    HERE.lock().push(device.to_owned());
+    Here { device: device.to_owned() }
+}
+
+impl Drop for Here {
+    fn drop(&mut self) {
+        let mut all = HERE.lock();
+        if let Some(at) = all.iter().position(|it| *it == self.device) { all.swap_remove(at); }
+    }
+}
+
+// ---- The signature.
+
+/// Apple refuses a token without a contact. This is nobody's address, by RFC 2606.
+const CONTACT: &str = "https://example.com/";
+/// Apple wants a token to be used for an hour at least; it may be good for a day at most.
+const RENEWED: u64 = 6 * 60 * 60;
+const GOOD: u64 = 12 * 60 * 60;
+
+fn base64(bytes: &[u8]) -> String {
+    const LETTERS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut text = String::new();
+    for three in bytes.chunks(3) {
+        let all = (three[0] as usize) << 16 | (three.get(1).copied().unwrap_or(0) as usize) << 8
+            | three.get(2).copied().unwrap_or(0) as usize;
+        for at in 0..=three.len() { text.push(LETTERS[all >> (18 - 6 * at) & 63] as char); }
+    }
+    text
+}
+
+/// The two numbers of a signature in DER, each as 32 bytes.
+fn plain_signature(der: &[u8]) -> Option<[u8; 64]> {
+    let mut out = [0u8; 64];
+    if der.len() < 2 || der[0] != 0x30 || der[1] as usize != der.len() - 2 { return None; }
+    let mut rest = &der[2..];
+    for half in 0..2 {
+        if rest.len() < 2 || rest[0] != 2 { return None; }
+        let length = rest[1] as usize;
+        let mut number = rest.get(2..2 + length)?;
+        rest = &rest[2 + length..];
+        while number.first() == Some(&0) { number = &number[1..]; }
+        if number.len() > 32 { return None; }
+        let end = 32 * (half + 1);
+        out[end - number.len()..end].copy_from_slice(number);
+    }
+    if rest.is_empty() { Some(out) } else { None }
+}
+
+fn authorization(key: &[u8], now: u64) -> Result<String, String> {
+    let claims = format!("{{\"aud\":\"{SERVER}\",\"exp\":{},\"sub\":\"{CONTACT}\"}}", now + GOOD);
+    let signed = format!("{}.{}", base64(b"{\"typ\":\"JWT\",\"alg\":\"ES256\"}"), base64(claims.as_bytes()));
+    let signature = plain_signature(&sign(key, signed.as_bytes())?).ok_or("a signature of another form")?;
+    Ok(format!("vapid t={signed}.{}, k={}", base64(&signature), base64(&key[..PUBLIC])))
+}
+
+unsafe extern "C" {
+    fn geteuid() -> u32;
+    fn dlopen(path: *const u8, how: i32) -> *mut u8;
+    fn dlsym(library: *mut u8, name: *const u8) -> *mut u8;
+    /// `dataWithBytes:length:`.
+    #[link_name = "objc_msgSend"]
+    fn send_bytes(to: Id, sel: Sel, bytes: *const u8, count: usize) -> Id;
+    #[link_name = "class_addMethod"]
+    fn add_three(class: Id, sel: Sel, f: extern "C" fn(Id, Sel, Id, Id, Id), types: *const u8) -> bool;
+    #[link_name = "class_addMethod"]
+    fn add_five(class: Id, sel: Sel, f: extern "C" fn(Id, Sel, Id, Id, Id, Id, Id), types: *const u8) -> bool;
+}
+
+/// Something of the Security framework, which the program isn't linked with.
+fn security(name: &str) -> Result<*mut u8, String> {
+    debug_assert!(name.ends_with('\0'));
+    // SAFETY: both names end with a NUL. 1 is RTLD_LAZY.
+    let found = unsafe {
+        let library = dlopen("/System/Library/Frameworks/Security.framework/Security\0".as_ptr(), 1);
+        if library.is_null() { library } else { dlsym(library, name.as_ptr()) }
+    };
+    if found.is_null() { Err(format!("no {}", name.trim_end_matches('\0'))) } else { Ok(found) }
+}
+
+/// A constant of it that is an object.
+fn constant(name: &str) -> Result<Id, String> {
+    let at = security(name)? as *const Id;
+    // SAFETY: a global that holds a pointer.
+    Ok(unsafe { *at })
+}
+
+type Make = extern "C" fn(Id, *mut Id) -> Id;
+type Sign = extern "C" fn(Id, Id, Id, *mut Id) -> Id;
+
+/// Runs `f` with a pool of its own, as threads of ours have none.
+fn pooled<R>(f: impl FnOnce() -> R) -> R {
+    // SAFETY: popped here, on the same thread.
+    let pool = unsafe { objc_autoreleasePoolPush() };
+    let answer = f();
+    // SAFETY: made above, and nothing of it is in the answer.
+    unsafe { objc_autoreleasePoolPop(pool); }
+    answer
+}
+
+fn data(bytes: &[u8]) -> Id {
+    // SAFETY: copies the bytes.
+    unsafe { send_bytes(class("NSData\0"), sel("dataWithBytes:length:\0"), bytes.as_ptr(), bytes.len()) }
+}
+
+fn bytes_of(data: Id) -> Vec<u8> {
+    if data.is_null() { return Vec::new(); }
+    // SAFETY: an `NSData`, which lives through this.
+    unsafe {
+        let (start, count) = (send(data, sel("bytes\0")), get_int(data, sel("length\0")) as usize);
+        if start.is_null() { Vec::new() } else { std::slice::from_raw_parts(start as *const u8, count).to_vec() }
+    }
+}
+
+/// What kind of key it is. Nothing here says that it should be kept, so it never gets to the keychain.
+fn kind_of_key(private: bool) -> Result<Id, String> {
+    // SAFETY: objects of the pool around the caller.
+    unsafe {
+        let all = send(class("NSMutableDictionary\0"), sel("dictionary\0"));
+        let set = sel("setObject:forKey:\0");
+        let bits = send_int(class("NSNumber\0"), sel("numberWithInteger:\0"), 256);
+        send_ids(all, set, constant("kSecAttrKeyTypeECSECPrimeRandom\0")?, constant("kSecAttrKeyType\0")?);
+        send_ids(all, set, bits, constant("kSecAttrKeySizeInBits\0")?);
+        if private { send_ids(all, set, constant("kSecAttrKeyClassPrivate\0")?, constant("kSecAttrKeyClass\0")?); }
+        Ok(all)
+    }
+}
+
+fn new_key_pair() -> Result<Vec<u8>, String> {
+    pooled(|| {
+        let (make, copy) = (security("SecKeyCreateRandomKey\0")?, security("SecKeyCopyExternalRepresentation\0")?);
+        // SAFETY: functions with these arguments. What they give is ours, and the pool releases it.
+        unsafe {
+            let (make, copy) = (*(&raw const make as *const Make), *(&raw const copy as *const Make));
+            let key = make(kind_of_key(false)?, std::ptr::null_mut());
+            if key.is_null() { return Err("no key was made".to_owned()); }
+            send(key, sel("autorelease\0"));
+            let raw = copy(key, std::ptr::null_mut());
+            if raw.is_null() { return Err("the key can't be read".to_owned()); }
+            let bytes = bytes_of(send(raw, sel("autorelease\0")));
+            if bytes.len() == KEY && bytes[0] == 4 { Ok(bytes) } else { Err("a key of another form".to_owned()) }
+        }
+    })
+}
+
+/// ES256, in DER.
+fn sign(key: &[u8], message: &[u8]) -> Result<Vec<u8>, String> {
+    pooled(|| {
+        let (read, sign) = (security("SecKeyCreateWithData\0")?, security("SecKeyCreateSignature\0")?);
+        // SAFETY: as above.
+        unsafe {
+            let read = *(&raw const read as *const extern "C" fn(Id, Id, *mut Id) -> Id);
+            let sign = *(&raw const sign as *const Sign);
+            let key = read(data(key), kind_of_key(true)?, std::ptr::null_mut());
+            if key.is_null() { return Err("the key is damaged".to_owned()); }
+            send(key, sel("autorelease\0"));
+            let how = constant("kSecKeyAlgorithmECDSASignatureMessageX962SHA256\0")?;
+            let made = sign(key, how, data(message), std::ptr::null_mut());
+            if made.is_null() { return Err("no signature was made".to_owned()); }
+            Ok(bytes_of(send(made, sel("autorelease\0"))))
+        }
+    })
+}
+
+// ---- The request.
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Post { pub url: String, pub headers: Vec<(&'static str, String)> }
+
+/// `status` 0: no answer came.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+pub struct Answer { pub status: u16, pub retry_after: Option<u64>, pub body: Vec<u8> }
+
+/// How long the push server keeps it for a phone that is off or away.
+const KEPT: u64 = 4 * 60 * 60;
+
+fn request(endpoint: &str, authorization: &str) -> Post {
+    let headers = vec![
+        ("Authorization", authorization.to_owned()),
+        ("TTL", KEPT.to_string()),
+        ("Urgency", "high".to_owned()),
+        // A phone that was away gets the last one only.
+        ("Topic", "waiting".to_owned()),
+        // Else the system puts in the person's languages, and the version of the Mac.
+        ("Accept-Language", "en".to_owned()),
+        ("User-Agent", "battle".to_owned()),
+    ];
+    Post { url: endpoint.to_owned(), headers }
+}
+
+#[derive(Drop)]
+struct Flight { session: usize, answer: Answer, over: bool }
+
+static FLIGHTS: Mutex<Vec<Flight>> = Mutex::new(Vec::new());
+const MOST_BODY: usize = 512;
+
+fn flight(session: Id, f: impl FnOnce(&mut Flight) + Drop) {
+    if let Some(it) = FLIGHTS.lock().iter_mut().find(|it| it.session == session as usize) { f(it); }
+}
+
+#[repr(C)]
+struct Block<F> { kind: Id, flags: i32, reserved: i32, call: F }
+
+/// Wherever it points to, nobody has allowed that address. The answer is then the redirect itself.
+extern "C" fn redirected(_: Id, _: Sel, _: Id, _: Id, _: Id, _: Id, done: Id) {
+    // SAFETY: a block that takes a request, or nil for none.
+    unsafe { ((*(done as *const Block<extern "C" fn(Id, Id)>)).call)(done, NIL); }
+}
+
+extern "C" fn received(_: Id, _: Sel, session: Id, _: Id, some: Id) {
+    let some = bytes_of(some);
+    flight(session, move |it| {
+        let room = MOST_BODY - it.answer.body.len();
+        it.answer.body.extend_from_slice(&some[..some.len().min(room)]);
+    });
+}
+
+extern "C" fn completed(_: Id, _: Sel, session: Id, task: Id, error: Id) {
+    // SAFETY: a task that is over; its response is nil or of HTTP.
+    let (status, after) = unsafe {
+        let response = send(task, sel("response\0"));
+        if response.is_null() || !error.is_null() { (0, None) } else {
+            let after = send_id(response, sel("valueForHTTPHeaderField:\0"), string("Retry-After"));
+            (get_int(response, sel("statusCode\0")) as u16, text_of(after).trim().parse::<u64>().ok())
+        }
+    };
+    flight(session, move |it| { it.answer.status = status; it.answer.retry_after = after; it.over = true; });
+}
+
+/// The object that is told of a request. One for all, and it stays.
+fn helper() -> Id {
+    static HELPER: OnceLock<usize> = OnceLock::new();
+    *HELPER.get_or_init(|| {
+        // SAFETY: a class of our own, with methods as the headers have them.
+        unsafe {
+            let it = subclass("NSObject\0", "BattlePush\0");
+            let mut ok = add_three(it, sel("URLSession:task:didCompleteWithError:\0"), completed, "v@:@@@\0".as_ptr());
+            ok &= add_three(it, sel("URLSession:dataTask:didReceiveData:\0"), received, "v@:@@@\0".as_ptr());
+            ok &= add_five(it, sel("URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:\0"), redirected,
+                "v@:@@@@@?\0".as_ptr());
+            objc_registerClassPair(it);
+            assert!(ok, "a method was not added");
+            send(send(it, sel("alloc\0")), sel("init\0")) as usize
+        }
+    }) as Id
+}
+
+/// Sends it with an empty body and waits for the answer, for half a minute at most. Nothing of it is kept on the disk.
+/// Whether the address is allowed was decided before: see `is_allowed`.
+pub fn post(it: &Post) -> Answer {
+    pooled(|| {
+        // SAFETY: calls as the headers have them, from any thread. The session lives until it is invalidated.
+        let session = unsafe {
+            let how = send(class("NSURLSessionConfiguration\0"), sel("ephemeralSessionConfiguration\0"));
+            for nothing in ["setURLCache:\0", "setHTTPCookieStorage:\0", "setURLCredentialStorage:\0"] { send_id(how, sel(nothing), NIL); }
+            send_flag(how, sel("setHTTPShouldSetCookies:\0"), false);
+            send_real(how, sel("setTimeoutIntervalForRequest:\0"), 15.0);
+            send_real(how, sel("setTimeoutIntervalForResource:\0"), 25.0);
+            let session = send_ids3(class("NSURLSession\0"), sel("sessionWithConfiguration:delegate:delegateQueue:\0"), how, helper(), NIL);
+            FLIGHTS.lock().push(Flight { session: session as usize, answer: Answer::default(), over: false });
+
+            let url = send_id(class("NSURL\0"), sel("URLWithString:\0"), string(&it.url));
+            let request = send_id(class("NSMutableURLRequest\0"), sel("requestWithURL:\0"), url);
+            send_id(request, sel("setHTTPMethod:\0"), string("POST"));
+            send_id(request, sel("setHTTPBody:\0"), data(b""));
+            for (name, value) in &it.headers {
+                send_ids(request, sel("setValue:forHTTPHeaderField:\0"), string(value), string(name));
+            }
+            send(send_id(session, sel("dataTaskWithRequest:\0"), request), sel("resume\0"));
+            session
+        };
+        let started = Instant::now();
+        let is_over = || FLIGHTS.lock().iter().any(|f| f.session == session as usize && f.over);
+        while !is_over() && started.elapsed() < Duration::from_secs(30) { std::thread::sleep(Duration::from_millis(20)); }
+        let answer = {
+            let mut all = FLIGHTS.lock();
+            let at = all.iter().position(|f| f.session == session as usize);
+            at.map(|at| all.swap_remove(at).answer.clone()).unwrap_or_default()
+        };
+        // SAFETY: the session of above. It lets go of itself with this.
+        unsafe { send(session, sel("invalidateAndCancel\0")); }
+        answer
+    })
+}
+
+// ---- Sending.
+
+/// A phone that is still to be told.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+struct Owed { device: String, tries: u32, at: u64 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Next { Done, Forget, Again(u64), GiveUp }
+
+/// How often a server that is busy or broken is asked again.
+const TRIES: u32 = 3;
+/// A notice that would come later than this has lost its use.
+const LATEST: u64 = 10 * 60;
+
+fn next(answer: &Answer, tries: u32) -> Next {
+    let after = [5, 30, 120][(tries as usize).min(2)];
+    match answer.status {
+        200..=299 => Next::Done,
+        404 | 410 => Next::Forget,
+        // This Mac has no network. That costs nobody anything, so it goes on for as long as someone waits.
+        0 => Next::Again(after * 1000),
+        429 | 500..=599 if tries < TRIES => match answer.retry_after.unwrap_or(after) {
+            wait if wait <= LATEST => Next::Again(wait.max(1) * 1000),
+            _ => Next::GiveUp,
+        },
+        _ => Next::GiveUp,
+    }
+}
+
+#[derive(Drop)]
+struct Sender {
+    store: Store,
+    post: fn(&Post) -> Answer,
+    live: fn() -> Vec<String>,
+    owed: Vec<Owed>,
+    /// The key, when it was signed, and the header.
+    signed: Option<(Vec<u8>, u64, String)>,
+}
+
+impl Sender {
+    fn authorization(&mut self, key: &[u8], now: u64) -> Result<String, String> {
+        if let Some((of, at, text)) = &self.signed {
+            if of == key && now >= *at && now - at < RENEWED { return Ok(text.clone()); }
+        }
+        let text = authorization(key, now)?;
+        self.signed = Some((key.to_vec(), now, text.clone()));
+        Ok(text)
+    }
+
+    /// Everyone but those who are looking has to be told.
+    fn tell(&mut self, now: u64) -> Result<(), String> {
+        let here = HERE.lock().clone();
+        let phones = self.store.current(&(self.live)())?.map(|state| state.phones.clone()).unwrap_or_default();
+        self.owed = phones.iter().filter(|p| !here.contains(&p.device))
+            .map(|p| Owed { device: p.device.clone(), tries: 0, at: now }).collect();
+        Ok(())
+    }
+
+    /// Tells those whose time it is.
+    fn send(&mut self, now: u64) -> Result<(), String> {
+        let mut trouble = Ok(());
+        for mut owed in std::mem::take(&mut self.owed) {
+            if owed.at > now { self.owed.push(owed); continue; }
+            let began = Instant::now();
+            let next = self.send_one(&owed).unwrap_or_else(|why| { trouble = Err(why); Next::Again(30_000) });
+            if let Next::Again(wait) = next {
+                owed.tries += 1;
+                owed.at = now + began.elapsed().as_millis() as u64 + wait;
+                self.owed.push(owed);
+            }
+        }
+        trouble
+    }
+
+    fn send_one(&mut self, owed: &Owed) -> Result<Next, String> {
+        // Asked anew each time: the phone may have been revoked, or may have looked by itself.
+        let Some(state) = self.store.current(&(self.live)())? else { return Ok(Next::Done) };
+        let Some(phone) = state.phones.iter().find(|p| p.device == owed.device) else { return Ok(Next::Done) };
+        if HERE.lock().contains(&owed.device) { return Ok(Next::Done); }
+        let header = self.authorization(&state.key, seconds())?;
+        let answer = (self.post)(&request(&phone.endpoint, &header));
+        let next = next(&answer, owed.tries);
+        if next == Next::Forget { self.store.forget(&owed.device, Some(&phone.endpoint))?; }
+        if next == Next::GiveUp { super::note(&format!("push: refused with {} {}", answer.status, reason(&answer.body))); }
+        Ok(next)
+    }
+}
+
+/// Apple's word for what was wrong, such as `BadJwtToken`. Only letters, as it goes to the log.
+fn reason(body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body);
+    let after = text.split_once("\"reason\"").and_then(|(_, rest)| rest.split_once('"')).map_or("", |(_, rest)| rest);
+    after.chars().take_while(|c| c.is_ascii_alphanumeric()).take(40).collect()
+}
+
+fn seconds() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
+
+fn now() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+static WATCH: Mutex<Watch> = Mutex::new(Watch::new());
+
+fn changed(sessions: Vec<Session>) {
+    let done = NOTIFY_PHONE_DONE.is_on();
+    WATCH.lock().update(now(), &sessions, done);
+}
+
+/// Follows the sessions from here on and tells the phones. For `battle phone`, when it begins; more than once does nothing.
+/// Without a phone that is subscribed nothing leaves this Mac.
+pub fn start() { start_with(post, keeps_still); }
+
+/// `start` with another way to send, and to know whether to keep still. For `examples/phone_push.rt`, which has no push
+/// server of Apple's and nobody at the keyboard.
+pub fn start_with(post: fn(&Post) -> Answer, still: fn() -> bool) {
+    static BEGUN: AtomicBool = AtomicBool::new(false);
+    if BEGUN.swap(true, Ordering::AcqRel) { return; }
+    let store = match Store::open() {
+        Ok(store) => store,
+        Err(why) => { super::note(&format!("push: {why}")); return; }
+    };
+    daemon::watch(changed);
+    std::thread::spawn(move || {
+        let live = || devices::live();
+        let mut sender = Sender { store, post, live, owed: Vec::new(), signed: None };
+        let (mut looked, mut untold) = (0, false);
+        let (mut asked, mut held) = (None, false);
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            let now = now();
+            let (ripe, waits) = { let watch = WATCH.lock(); (watch.ripe(now), watch.waits()) };
+            if !waits { sender.owed.clear(); }
+            untold &= waits;
+            // Also for what a phone is still owed, as from before the Mac slept.
+            if !ripe && !untold && sender.owed.is_empty() {
+                (asked, held) = (None, false);
+            } else if asked.is_none_or(|at| now - at >= ASKED) {
+                asked = Some(now);
+                held = still();
+            }
+            if !held { untold |= WATCH.lock().due(now); }
+            // A phone that was revoked is forgotten also when there is nothing to tell.
+            let mut done = Ok(());
+            if now - looked >= 60_000 { looked = now; done = sender.store.current(&(sender.live)()).map(drop); }
+            if untold && !held && done.is_ok() {
+                done = sender.tell(now);
+                untold = done.is_err();
+            }
+            if !held && done.is_ok() { done = sender.send(now); }
+            if let Err(why) = done {
+                super::note(&format!("push: {why}"));
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(id: &str, state: &str) -> Session {
+        Session { id: id.to_owned(), state: state.to_owned(), ..Session::default() }
+    }
+
+    fn temp(name: &str) -> Store {
+        let dir = std::env::temp_dir().join(format!("battle-push-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        Store { dir }
+    }
+
+    #[test]
+    fn what_waited_before_is_no_news() {
+        let mut watch = Watch::new();
+        watch.update(0, &[session("1", "blocked")], false);
+        assert!(!watch.due(60_000));
+        watch.update(60_000, &[session("1", "working")], false);
+        watch.update(61_000, &[session("1", "blocked")], false);
+        assert!(!watch.due(61_000 + SETTLE - 1));
+        assert!(watch.due(61_000 + SETTLE));
+        assert!(!watch.due(600_000));
+    }
+
+    #[test]
+    fn many_go_together_and_a_moment_is_nothing() {
+        let mut watch = Watch::new();
+        watch.update(0, &[], false);
+        watch.update(1_000, &[session("1", "blocked")], false);
+        watch.update(2_000, &[session("1", "working")], false);
+        assert!(!watch.due(5_000) && !watch.waits());
+        watch.update(10_000, &[session("1", "blocked")], false);
+        watch.update(12_000, &[session("1", "blocked"), session("2", "blocked")], false);
+        assert!(watch.due(13_000));
+        assert!(!watch.due(100_000));
+        // One more soon after has to wait for its time.
+        watch.update(100_000, &[session("3", "blocked")], false);
+        assert!(watch.due(103_000));
+        watch.update(104_000, &[session("4", "blocked")], false);
+        assert!(!watch.due(108_000));
+        assert!(watch.due(103_000 + APART));
+    }
+
+    #[test]
+    fn what_is_held_goes_as_one_and_what_was_answered_not_at_all() {
+        let mut watch = Watch::new();
+        watch.update(0, &[], false);
+        watch.update(1_000, &[session("1", "blocked"), session("2", "blocked")], false);
+        // Nobody asks `due` while the person is here.
+        assert!(!watch.ripe(1_000) && watch.ripe(4_000));
+        watch.update(50_000, &[session("1", "working"), session("2", "blocked"), session("3", "blocked")], false);
+        assert!(watch.ripe(60_000) && watch.due(60_000));
+        assert!(!watch.ripe(600_000));
+        watch.update(700_000, &[session("4", "blocked")], false);
+        assert!(watch.ripe(710_000));
+        watch.update(720_000, &[session("4", "working")], false);
+        assert!(!watch.ripe(730_000) && !watch.due(730_000));
+    }
+
+    #[test]
+    fn work_in_the_background_is_no_end() {
+        let with = |state: &str, tasks| [Session { tasks, ..session("1", state) }];
+        let mut watch = Watch::new();
+        watch.update(0, &with("working", 1), true);
+        watch.update(1_000, &with("done", 1), true);
+        assert!(!watch.waits());
+        watch.update(2_000, &with("blocked", 1), true);
+        assert!(watch.due(5_000));
+        watch.update(6_000, &with("done", 1), true);
+        watch.update(30_000, &with("done", 0), true);
+        assert!(watch.due(33_000) && !watch.due(90_000));
+    }
+
+    #[test]
+    fn the_end_of_a_turn_counts_only_if_wanted() {
+        for wanted in [false, true] {
+            let mut watch = Watch::new();
+            watch.update(0, &[session("1", "working")], wanted);
+            watch.update(1_000, &[session("1", "done")], wanted);
+            assert!(watch.due(10_000) == wanted);
+        }
+        let mut watch = Watch::new();
+        watch.update(0, &[], false);
+        watch.update(1, &[Session { exited: true, ..session("1", "blocked") }, session("2", "quiet")], false);
+        assert!(!watch.due(10_000));
+    }
+
+    #[test]
+    fn only_the_server_of_apple_is_an_address() {
+        assert!(is_allowed("https://web.push.apple.com/QGuQyavXutnMH-_a=="));
+        for bad in [
+            "", "https://web.push.apple.com", "https://web.push.apple.com/", "http://web.push.apple.com/a",
+            "https://web.push.apple.com:8443/a", "https://web.push.apple.com@127.0.0.1/a", "https://web.push.apple.com.example.com/a",
+            "https://127.0.0.1/a", "http://127.0.0.1:7317/a", "https://localhost/a", "https://example.com/web.push.apple.com/a",
+            "https://web.push.apple.com/a b", "https://web.push.apple.com/a\nphone\tx", "https://web.push.apple.com/a?b",
+            "https://web.push.apple.com/a#b", "https://web.push.apple.com\\@127.0.0.1/a", "file:///etc/hosts", "HTTPS://web.push.apple.com/a",
+        ] { assert!(!is_allowed(bad), "{bad}"); }
+        assert!(!is_allowed(&format!("https://web.push.apple.com/{}", "a".repeat(1025))));
+        assert!(matches!(subscribe("1", "http://127.0.0.1/"), Err(Refused::Address)));
+    }
+
+    #[test]
+    fn signatures_become_two_numbers() {
+        let mut der = vec![0x30, 0x26, 2, 0x21, 0];
+        der.extend_from_slice(&[0x80; 32]);
+        der.extend_from_slice(&[2, 1, 7]);
+        let plain = plain_signature(&der).unwrap();
+        assert!(plain[..32] == [0x80; 32] && plain[32..63] == [0; 31] && plain[63] == 7);
+        assert!(plain_signature(&der[..der.len() - 1]).is_none());
+        assert!(plain_signature(&[]).is_none() && plain_signature(&[0x30, 2, 2, 9]).is_none());
+        assert_eq!(base64(&[0xfb, 0xff, 0xfe, 1]), "-__-AQ");
+        assert_eq!(base64(b"ab"), "YWI");
+    }
+
+    #[test]
+    fn the_file_is_ours_alone_and_keeps_the_key() {
+        let store = temp("file");
+        assert!(store.read().unwrap().is_none());
+        store.subscribe("a", "https://web.push.apple.com/1").unwrap();
+        store.subscribe("b", "https://web.push.apple.com/2").unwrap();
+        // The same phone, paired anew.
+        store.subscribe("c", "https://web.push.apple.com/1").unwrap();
+        let state = store.read().unwrap().unwrap();
+        let names: Vec<&str> = state.phones.iter().map(|p| p.device.as_str()).collect();
+        assert_eq!(names.join(" "), "b c");
+        assert!(fs::metadata(store.dir.join("push")).unwrap().mode() & 0o777 == 0o600);
+        assert!(fs::metadata(&store.dir).unwrap().mode() & 0o777 == 0o700);
+        // The address has changed since it was sent to.
+        store.forget("b", Some("https://web.push.apple.com/old")).unwrap();
+        assert!(store.read().unwrap().unwrap().phones.len() == 2);
+        let left = store.current(&["b".to_owned()]).unwrap().unwrap();
+        assert!(left.phones.len() == 1 && left.key == state.key);
+        assert!(store.read().unwrap().unwrap() == left);
+        // What isn't as we wrote it is begun anew.
+        let text = left.write();
+        assert!(State::parse(&text.replace("web.push.apple.com", "127.0.0.1")).is_none());
+        assert!(State::parse(&text[..text.len() - 4]).is_none());
+        fs::write(store.dir.join("push"), "damaged").unwrap();
+        store.forget("b", None).unwrap();
+        assert!(store.read().unwrap().unwrap().key != left.key);
+        fs::remove_dir_all(&store.dir).unwrap();
+    }
+
+    #[test]
+    fn what_an_answer_means() {
+        let answer = |status, retry_after| Answer { status, retry_after, body: Vec::new() };
+        assert!(next(&answer(201, None), 0) == Next::Done);
+        assert!(next(&answer(410, None), 0) == Next::Forget && next(&answer(404, None), 0) == Next::Forget);
+        assert!(next(&answer(429, Some(7)), 0) == Next::Again(7_000));
+        assert!(next(&answer(503, None), 1) == Next::Again(30_000));
+        assert!(next(&answer(503, None), TRIES) == Next::GiveUp);
+        assert!(next(&answer(429, Some(86_400)), 0) == Next::GiveUp);
+        assert!(next(&answer(302, None), 0) == Next::GiveUp && next(&answer(403, None), 0) == Next::GiveUp);
+        assert!(next(&answer(0, None), 50) == Next::Again(120_000));
+        assert_eq!(reason(b"{\"reason\":\"BadJwtToken\"}"), "BadJwtToken");
+        assert_eq!(reason(b"\"reason\":\"\x1b[31m"), "");
+    }
+
+    static SENT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    fn note(post: &Post) -> Answer {
+        SENT.lock().push(post.headers[0].1.clone());
+        Answer { status: 201, ..Answer::default() }
+    }
+
+    #[test]
+    fn who_looks_or_is_out_is_not_told_and_a_token_is_used_again() {
+        let store = temp("who");
+        for id in ["a", "b", "c"] { store.subscribe(id, &format!("https://web.push.apple.com/{id}")).unwrap(); }
+        let live = || vec!["a".to_owned(), "b".to_owned()];
+        let mut sender = Sender { store: store.clone(), post: note, live, owed: Vec::new(), signed: None };
+        let looks = here("a");
+        sender.tell(0).unwrap();
+        sender.send(0).unwrap();
+        assert!(SENT.lock().len() == 1);
+        assert!(store.read().unwrap().unwrap().phones.len() == 2);
+        drop(looks);
+        sender.tell(1).unwrap();
+        sender.send(1).unwrap();
+        let sent = SENT.lock().clone();
+        assert!(sent.len() == 3 && sent[0] == sent[1] && sent[1] == sent[2]);
+        fs::remove_dir_all(&store.dir).unwrap();
+    }
+
+    /// What comes from the system and from the file, with bytes changed.
+    #[test]
+    fn anything() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed >> 16) as usize };
+        let mut good: Vec<u8> = vec![0x30, 70, 2, 33, 0];
+        good.extend([0x81; 32]);
+        good.extend([2, 33, 0]);
+        good.extend([0x82; 32]);
+        assert!(plain_signature(&good).is_some());
+        let mut read = 0;
+        for _ in 0..50_000 {
+            let mut der = good.clone();
+            for _ in 0..next() % 4 { let at = next() % der.len(); der[at] = next() as u8; }
+            if next() % 3 == 0 { der.truncate(next() % 72); }
+            if next() % 3 == 0 && der.len() > 1 { der[1] = (der.len() - 2) as u8; }
+            if plain_signature(&der).is_some() { read += 1; }
+            assert_eq!(base64(&der).len(), (der.len() * 4).div_ceil(3));
+            let text = String::from_utf8_lossy(&der);
+            let _ = (unhex(&text), reason(&der), State::parse(&format!("{FIRST}\nkey\t{text}\n{LAST}\n")));
+        }
+        assert!(read > 1000, "{read}");
+    }
+}

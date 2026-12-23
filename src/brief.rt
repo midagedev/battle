@@ -1,0 +1,205 @@
+//! `battle brief`: what the other sessions do, what they ask and what they said last. See `docs/TALK.md`.
+//!
+//! The state is what tarae says. What a session was asked and said comes from its hooks; one without them has no such line.
+//!
+//! The carrier in the daemon calls some of this, so nothing here may panic.
+
+use crate::hook::{self, Facts};
+use crate::talk;
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::os::darwin::process::{Command, Stdio};
+use std::path::Path;
+use std::lang::rust::native::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tarae::json::Value;
+use tarae::sys::c;
+
+/// How long `git` may take, all folders together. Those that aren't done by then are shown without it.
+const GIT_MS: u64 = 600;
+
+fn string(value: &Value, key: &str) -> String { value.get(key).and_then(Value::as_str).unwrap_or("").to_owned() }
+
+// ---- Words for a reader.
+
+/// Text that somebody else wrote, on one line and not longer than `most`: without control characters, and without those that
+/// turn the direction of what follows.
+pub fn one_line(text: &str, most: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0;
+    for word in text.split(|c: char| c.is_whitespace() || c.is_control()) {
+        let word: String = word.chars()
+            .filter(|c| !matches!(*c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')).collect();
+        if word.is_empty() { continue; }
+        if count > 0 { out.push(' '); count += 1; }
+        for letter in word.chars() {
+            if count >= most { out.push('…'); return out; }
+            out.push(letter);
+            count += 1;
+        }
+    }
+    out
+}
+
+pub fn how_long(ms: u64) -> String {
+    match ms / 1000 {
+        s @ 0..=99 => format!("{s} s"),
+        s @ 100..=5999 => format!("{} min", s / 60),
+        s => format!("{} h", s / 3600),
+    }
+}
+
+/// `blocked (permission) 12 min`
+fn state(session: &Value, facts: Option<&Facts>) -> String {
+    let none = Value::Null;
+    let status = session.get("status").unwrap_or(&none);
+    let state = string(status, "state");
+    if talk::has_ended(session) { return "ended".to_owned(); }
+    let is_background = facts.is_some_and(|it| it.is_over) && hook::is_waiting_for_commands(session);
+    let is_known = match state.as_str() {
+        "working" => facts.is_some_and(|it| !it.is_over) || is_background,
+        "done" | "idle" => facts.is_some_and(|it| it.is_over),
+        _ => false,
+    };
+    let silent = status.get("quiet_ms").and_then(Value::as_u64).filter(|_| state != "working");
+    let time = match (facts.filter(|it| is_known && it.since > 0), silent) {
+        (Some(it), _) => format!(" {}", how_long(talk::now().saturating_sub(it.since))),
+        (None, Some(ms)) => format!(", silent for {}", how_long(ms)),
+        _ => String::new(),
+    };
+    let kind = if state == "blocked" { one_line(&string(status, "blocked_kind"), 20) } else { String::new() };
+    let still = crate::pace::still(session, None).map(|ms| format!(", but nothing shows it for {}", how_long(ms))).unwrap_or_default();
+    if is_background { return format!("done{time}, and commands go on in the background"); }
+    format!("{state}{}{time}{still}", if kind.is_empty() { kind } else { format!(" ({kind})") })
+}
+
+/// What a session is asking its person, or says that it is doing.
+pub fn message(session: &Value) -> String { session.get("status").map(|it| string(it, "message")).unwrap_or_default() }
+
+/// The lines below the first one. `long` is for one session alone.
+fn details(session: &Value, facts: Option<&Facts>, long: bool) -> String {
+    let mut out = String::new();
+    let mut line = |name: &str, text: &str, most: usize| {
+        let text = one_line(text, most);
+        if !text.is_empty() { out.push_str(&format!("  {name:<6} {text}\n")); }
+    };
+    let is_blocked = session.get("status").is_some_and(|it| string(it, "state") == "blocked");
+    line(if is_blocked { "asks:" } else { "now:" }, &message(session), if long { 2000 } else { 300 });
+    let Some(facts) = facts else { return out };
+    line("task:", &facts.task, if long { 2000 } else { 200 });
+    // What it said before it was asked for this.
+    line(if facts.is_over { "said:" } else { "before:" }, &facts.said, if long { 6000 } else { 200 });
+    if facts.is_over { line("runs:", &facts.background.join("; "), if long { 2000 } else { 200 }); }
+    if long { line("file:", &facts.transcript, 1000); }
+    out
+}
+
+// ---- Folders.
+
+/// The branch and how many files are changed, for each folder that is in a repository.
+fn folders(all: Vec<String>) -> BTreeMap<String, String> {
+    let Some(git) = crate::env::git_in(&std::env::var("PATH").unwrap_or_default()) else { return BTreeMap::new() };
+    let git = Arc::new(git);
+    let count = all.len();
+    let left = Arc::new(Mutex::new(all));
+    let done: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+    let running: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+    for _ in 0..count.min(8) {
+        let (git, left, done, running) = (Arc::clone(&git), Arc::clone(&left), Arc::clone(&done), Arc::clone(&running));
+        std::thread::spawn(move || loop {
+            let Some(folder) = left.lock().pop() else { return };
+            let said = changes(&git, &folder, &running);
+            done.lock().push((folder, said));
+        });
+    }
+    let started = Instant::now();
+    while done.lock().len() < count && started.elapsed() < Duration::from_millis(GIT_MS) { std::thread::sleep(Duration::from_millis(5)); }
+    left.lock().clear();
+    for pid in running.lock().iter() {
+        // SAFETY: it is taken off the list before anybody waits for it, so the number is still its own.
+        unsafe { c::kill(*pid as i32, 15); }
+    }
+    let done = done.lock();
+    done.iter().filter_map(|(folder, said)| Some((folder.clone(), said.clone()?))).collect()
+}
+
+fn changes(git: &str, folder: &str, running: &Mutex<Vec<u32>>) -> Option<String> {
+    let mut command = Command::new(git);
+    // As in `worktree.rt`: no program that the repository names, and nothing written into it.
+    command.args(&["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch"])
+        .current_dir(folder).env("GIT_OPTIONAL_LOCKS", "0").env("GIT_NO_LAZY_FETCH", "1").env("LC_ALL", "C");
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] { command.env_remove(name); }
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = command.spawn().ok()?;
+    let id = child.id();
+    running.lock().push(id);
+    let mut out = Vec::new();
+    let read = child.stdout.take().map(|mut pipe| pipe.read_to_end(&mut out));
+    running.lock().retain(|it| *it != id);
+    let good = child.wait().is_ok_and(|it| it.success());
+    if !good || !matches!(read, Some(Ok(_))) { return None; }
+    Some(changed(&String::from_utf8_lossy(&out)))
+}
+
+fn changed(status: &str) -> String {
+    let branch = status.lines().find_map(|it| it.strip_prefix("# branch.head ")).unwrap_or("?");
+    let files = status.lines().filter(|it| !it.is_empty() && !it.starts_with('#')).count();
+    let branch = if branch == "(detached)" { "no branch".to_owned() } else { format!("branch {}", one_line(branch, 80)) };
+    format!("({branch}, {})", match files { 0 => "clean".to_owned(), 1 => "1 file changed".to_owned(), n => format!("{n} files changed") })
+}
+
+// ---- The command.
+
+fn place(session: &Value) -> usize {
+    if talk::has_ended(session) { return 9; }
+    let state = session.get("status").map(|it| string(it, "state")).unwrap_or_default();
+    ["blocked", "error", "done", "working", "quiet", "idle"].iter().position(|it| **it == state).unwrap_or(8)
+}
+
+/// What `battle brief` prints about `sessions`, those that wait first.
+pub fn tell(sessions: &[&Value], long: bool) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut names: Vec<String> = sessions.iter().filter(|it| !talk::has_ended(it)).map(|it| string(it, "cwd")).collect();
+    names.sort();
+    names.dedup();
+    let folders = folders(names);
+    let mut all: Vec<(usize, u64, String)> = sessions.iter().map(|it| {
+        let ended = talk::has_ended(it);
+        let facts = if ended { None } else { hook::facts(&string(it, "id")) };
+        let cwd = string(it, "cwd");
+        let short = match cwd.strip_prefix(home.as_str()) {
+            Some(rest) if rest.starts_with('/') && !home.is_empty() => format!("~{rest}"),
+            _ => cwd.clone(),
+        };
+        let label = one_line(&string(it, "label"), 40);
+        let name = if label.is_empty() { "-".to_owned() } else { label };
+        let mut text = format!("{} {name}  {}  {} {}", string(it, "id"), state(it, facts.as_ref()), one_line(&short, 200),
+            folders.get(&cwd).map_or("", |it| it.as_str())).trim_end().to_owned();
+        text.push('\n');
+        if !ended { text.push_str(&details(it, facts.as_ref(), long)); }
+        // Who is silent longest is first.
+        let silent = it.get("status").and_then(|it| it.get("quiet_ms")).and_then(Value::as_u64).unwrap_or(0);
+        (place(it), u64::MAX - silent, text)
+    }).collect();
+    all.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    all.into_iter().map(|(_, _, text)| text).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_others_wrote_stays_on_its_line() {
+        assert_eq!(one_line(" a\n\n5 b\x1b[2J\u{202e}\tc ", 50), "a 5 b [2J c");
+        assert_eq!(one_line("가나다라", 3), "가나다…");
+        assert_eq!(one_line("가나다", 3), "가나다");
+        assert_eq!(how_long(5_000) + &how_long(720_000) + &how_long(7_200_000), "5 s12 min2 h");
+    }
+
+    #[test]
+    fn a_branch_and_its_changes() {
+        assert_eq!(changed("# branch.oid 1\n# branch.head main\n1 .M x\n? y\n"), "(branch main, 2 files changed)");
+        assert_eq!(changed("# branch.head (detached)\n"), "(no branch, clean)");
+    }
+}

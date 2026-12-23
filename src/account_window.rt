@@ -1,0 +1,1027 @@
+//! The window for the accounts of Claude: adding one, logging in, names and their order. A sheet with the list, what can be
+//! done with the chosen one beside it, and below it the question that is open, if there is one. The keyboard alone gets
+//! through all of it.
+//!
+//! AppKit calls back into this file while a call to it is under way, so `SHEET` is never locked across one.
+
+use crate::account::{self, Account, Login};
+use crate::mac::objc::*;
+use crate::start::Request;
+use crate::theme::{self, APART, BUTTON, EDGE, FIELD, Face, HAIR, NEAR, ROW, Role, TALL, TIGHT};
+use crate::quota::{self, View};
+use crate::words::{plural, tr};
+use crate::{app, daemon, say, talk};
+use std::lang::rust::native::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// Opens it, unless a sheet is open already.
+pub fn open(above: Id) { open_with(above, Ways { start: app::started, login: account::state }); }
+
+/// What the window reaches out with, for a test to give its own.
+#[derive(Clone, Copy)]
+pub struct Ways {
+    pub start: fn(Request),
+    /// Whether an account has a login. Called on another thread.
+    pub login: fn(&str) -> Login,
+}
+
+// ---- What it knows ----
+
+/// What is open below the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode { List, New, Rename, Import, Move, Remove }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Status {
+    Asked,
+    Is(Login),
+    /// Its folder isn't there any more.
+    Gone,
+}
+
+fn status_words(status: Status) -> &'static str {
+    match status {
+        Status::Asked => tr("Checking…", "확인하는 중…"),
+        Status::Is(Login::Stored) => tr("Signed in", "로그인 있음"),
+        Status::Is(Login::Missing) => tr("Not signed in", "로그인 없음"),
+        Status::Is(Login::Unknown) => tr("Sign-in unknown", "로그인 모름"),
+        Status::Gone => tr("Folder gone", "폴더 없음"),
+    }
+}
+
+const ORCA: &str = "/orca/claude-profiles/";
+
+/// What an account is called on screen: the first one has no name that the person gave it.
+fn shown(name: &str) -> &str { if name == account::DEFAULT { tr("Default", "기본") } else { name } }
+
+/// Whose folder it is. For the words of [`move_words`] and others; what is seen of it is [`owner_words`].
+fn owner(account: &Account) -> &'static str {
+    if account.name == account::DEFAULT { "~/.claude" }
+        else if account.folder.contains(ORCA) { "Orca" }
+        else if account::is_borrowed(&account.name) { OTHER }
+        else { "battle" }
+}
+/// The owner of a folder that is neither Orca's nor battle's.
+const OTHER: &str = "";
+fn owner_words(owner: &'static str) -> &'static str { if owner == OTHER { tr("another app", "다른 앱") } else { owner } }
+
+/// Whether it still has the name that it got when it was taken over, which says nothing about whose it is.
+fn is_numbered(name: &str) -> bool {
+    name.strip_prefix("Orca ").is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '-'))
+}
+
+/// Whether [`account::make`] would find the folder of this account again by its name.
+fn comes_back(account: &Account) -> bool { account.folder.ends_with(&format!("/{}", account.name.to_ascii_lowercase())) }
+
+fn move_words(owner: &str, busy: usize) -> String {
+    let is_orca = owner == "Orca";
+    let app = if is_orca { tr("Orca", "Orca를") } else { tr("that app", "그 앱을") };
+    let mut text = say!(("Do this before you delete {app}. The sign-in doesn't move along, so you sign in to this account again. Your conversations stay.",
+        "{app} 지우기 전에 해 두세요. 로그인은 옮겨지지 않으니 이 계정으로 다시 로그인해야 합니다. 대화는 그대로 남습니다."));
+    if busy > 0 {
+        let (sessions, end) = (plural(busy, "session of this account still uses", "sessions of this account still use"), plural(busy, "it ends", "they end"));
+        text.push_str(&say!(("\n{busy} {sessions} the folder of {app}. Delete {app} after {end}.",
+            "\n이 계정으로 도는 세션 {busy}개는 아직 예전 폴더를 씁니다. {app} 지우는 것은 세션이 끝난 뒤에 하세요.")));
+    }
+    text
+}
+
+fn remove_words(owner: &str, gone: bool, comes_back: bool, busy: usize) -> String {
+    if gone { return tr("It leaves the list. Its folder is gone already.", "목록에서 빠집니다. 이 계정의 폴더는 이미 없습니다.").to_owned(); }
+    let mut text = tr("It only leaves the list. Its folder and its sign-in stay on this Mac.", "목록에서만 빠집니다. 폴더와 로그인은 이 Mac에 남습니다.").to_owned();
+    text.push_str(match owner {
+        "Orca" => tr(" You can import it from Orca again.", " Orca에서 다시 가져올 수 있습니다."),
+        _ if comes_back => tr(" A new account of the same name uses that sign-in again.", " 같은 이름으로 새로 만들면 그 로그인을 다시 씁니다."),
+        _ => tr(" If you add it again, you sign in again.", " 다시 더하면 새로 로그인해야 합니다."),
+    });
+    if busy > 0 {
+        let sessions = plural(busy, "session of this account goes on until it ends", "sessions of this account go on until they end");
+        text.push_str(&say!(("\n{busy} {sessions}.", "\n이 계정으로 도는 세션 {busy}개는 끝날 때까지 그대로 돕니다.")));
+    }
+    text
+}
+
+const LOGIN: usize = 0;
+const WHO: usize = 1;
+const RENAME: usize = 2;
+const UP: usize = 3;
+const DOWN: usize = 4;
+const MOVE: usize = 5;
+const REMOVE: usize = 6;
+
+/// Which of the buttons beside the list can be used for the account at `at`.
+fn allowed(at: usize, count: usize, status: Status, borrowed: bool) -> [bool; 7] {
+    let own = at > 0 && at < count;
+    let there = at < count && status != Status::Gone;
+    [there, there && status != Status::Is(Login::Missing), own, own && at > 1, own && at + 1 < count, own && borrowed, own]
+}
+
+/// The addresses of the sheet and of what is in it.
+#[derive(Clone, Copy)]
+struct Parts {
+    above: usize, sheet: usize, head: usize, scroll: usize, table: usize,
+    /// In the order of `LOGIN` and the others.
+    side: [usize; 7],
+    title: usize, mark: usize, field: usize, words: usize, note: usize,
+    create: usize, import: usize, cancel: usize, ok: usize,
+}
+
+#[derive(Drop)]
+struct Sheet {
+    parts: Parts,
+    ways: Ways,
+    all: Vec<Account>,
+    /// What each of `all` has used of its limits, and why that isn't known.
+    limits: Vec<([View; 2], Option<&'static str>)>,
+    /// By folder, which stays when a name changes.
+    found: Vec<(String, Status)>,
+    /// The account of each session that runs.
+    busy: Vec<String>,
+    /// What Orca has, and whether to take it.
+    offers: Vec<(Account, bool)>,
+    /// The place in `all`.
+    picked: usize,
+    mode: Mode,
+    /// What to say below the list, and what went wrong.
+    words: String,
+    wrong: String,
+    /// Counts the questions to other threads. An answer to an older one is dropped.
+    turn: usize,
+}
+
+#[derive(Drop)]
+enum News {
+    Login(String, Status),
+    Busy(Vec<String>),
+    /// An account was just made or moved, and this is the login that it has.
+    Made(String, Login),
+}
+
+static SHEET: Mutex<Option<Sheet>> = Mutex::new(None);
+/// The object that all the controls and other threads call.
+static HELPER: AtomicUsize = AtomicUsize::new(0);
+static NEWS: Mutex<Vec<(usize, News)>> = Mutex::new(Vec::new());
+static TURN: AtomicUsize = AtomicUsize::new(0);
+/// While a key is handled that came in the middle of a syllable.
+static COMPOSING: AtomicBool = AtomicBool::new(false);
+/// While the table's rows are changed from here.
+static FILLING: AtomicBool = AtomicBool::new(false);
+/// The folder of the account that was chosen when the window closed, and whether that was to see whose it is.
+static LAST: Mutex<Option<(String, bool)>> = Mutex::new(None);
+
+/// `f` must not call AppKit.
+fn with<R>(f: impl FnOnce(&mut Sheet) -> R + Drop) -> Option<R> { SHEET.lock().as_mut().map(f) }
+fn parts() -> Option<Parts> { with(|s| s.parts) }
+fn mode() -> Mode { with(|s| s.mode).unwrap_or(Mode::List) }
+
+/// The sheet's window, while it is open.
+pub fn sheet() -> Option<Id> { parts().map(|p| p.sheet as Id) }
+
+fn chosen() -> Option<Account> { with(|s| s.all.get(s.picked).cloned()).flatten() }
+
+impl Sheet {
+    fn status(&self, account: &Account) -> Status {
+        self.found.iter().find(|(folder, _)| *folder == account.folder).map_or(Status::Asked, |(_, status)| *status)
+    }
+
+    fn busy(&self, name: &str) -> usize { self.busy.iter().filter(|it| *it == name).count() }
+}
+
+// ---- What other threads find out ----
+
+fn tell(turn: usize, news: News) {
+    NEWS.lock().push((turn, news));
+    let to = HELPER.load(Ordering::Acquire);
+    if to != 0 { later(to as Id, "battleNews:\0"); }
+}
+
+/// Asks for the logins and the sessions again. What was known stays until there is an answer.
+fn look() {
+    let turn = TURN.fetch_add(1, Ordering::AcqRel) + 1;
+    let Some((all, login)) = with(|s| { s.turn = turn; (s.all.clone(), s.ways.login) }) else { return };
+    std::thread::spawn(move || {
+        for account in all {
+            let gone = account.name != account::DEFAULT && !std::fs::metadata(account.folder.as_str()).is_ok_and(|it| it.is_dir());
+            let status = if gone { Status::Gone } else { Status::Is(login(&account.name)) };
+            tell(turn, News::Login(account.folder, status));
+        }
+        // Last, as a daemon may have to start for it.
+        if let Ok(all) = daemon::list() {
+            tell(turn, News::Busy(all.into_iter().filter(|s| !s.exited).filter_map(|s| s.account).collect()));
+        }
+    });
+}
+
+extern "C" fn news(_: Id, _: Sel, _: Id) {
+    let all = std::mem::take(&mut *NEWS.lock());
+    for (turn, one) in all {
+        if with(|s| s.turn) != Some(turn) { continue; }
+        match one {
+            News::Login(folder, status) => {
+                with(|s| {
+                    s.found.retain(|(f, _)| *f != folder);
+                    s.found.push((folder, status));
+                });
+            }
+            News::Busy(names) => { with(|s| s.busy = names); }
+            News::Made(name, Login::Stored) => {
+                look();
+                say(&say!(("“{name}” still has its earlier sign-in, and uses that.", "‘{name}’에 예전 로그인이 남아 있어 그대로 씁니다.")));
+            }
+            News::Made(name, _) => { go(&name, false); return; }
+        }
+    }
+    fill();
+    arrange();
+}
+
+/// Logs in, unless there turns out to be a login already.
+fn login_if_none(name: String) {
+    let turn = TURN.fetch_add(1, Ordering::AcqRel) + 1;
+    let Some(login) = with(|s| { s.turn = turn; s.ways.login }) else { return };
+    std::thread::spawn(move || { let is = login(&name); tell(turn, News::Made(name, is)); });
+}
+
+// ---- The sheet ----
+
+#[repr(C)]
+#[derive(Drop)]
+struct Super { object: Id, class: Id }
+
+unsafe extern "C" {
+    fn objc_msgSendSuper(to: *const Super, sel: Sel, a: Id) -> Id;
+    #[link_name = "objc_msgSendSuper"]
+    fn super_flag(to: *const Super, sel: Sel, a: Id) -> bool;
+    #[link_name = "class_addMethod"]
+    fn add_ask(class: Id, sel: Sel, f: extern "C" fn(Id, Sel, Id, Id, Sel) -> bool, types: *const u8) -> bool;
+    /// `buttonWithTitle:target:action:`.
+    #[link_name = "objc_msgSend"]
+    fn new_button(to: Id, sel: Sel, title: Id, target: Id, action: Sel) -> Id;
+    /// `setFrame:display:`.
+    #[link_name = "objc_msgSend"]
+    fn send_rect_flag(to: Id, sel: Sel, frame: Rect, flag: bool) -> Id;
+    /// `selectRowIndexes:byExtendingSelection:`.
+    #[link_name = "objc_msgSend"]
+    fn select_rows(to: Id, sel: Sel, rows: Id, more: bool);
+    #[link_name = "objc_msgSend"]
+    fn size_of(to: Id, sel: Sel) -> Size;
+    #[link_name = "objc_msgSend"]
+    fn frame_for(to: Id, sel: Sel, content: Rect) -> Rect;
+    #[link_name = "objc_msgSend"]
+    fn get_code(to: Id, sel: Sel) -> u16;
+    #[link_name = "class_addMethod"]
+    fn add_row(class: Id, sel: Sel, f: extern "C" fn(Id, Sel, Id, isize) -> Id, types: *const u8) -> bool;
+    /// `rowForView:`.
+    #[link_name = "objc_msgSend"]
+    fn get_int_id(to: Id, sel: Sel, a: Id) -> isize;
+}
+
+fn helper() -> Id {
+    let before = HELPER.load(Ordering::Acquire);
+    if before != 0 { return before as Id; }
+    // SAFETY: each function has the shape that AppKit's headers give the method.
+    unsafe {
+        let it = subclass("NSObject\0", "BattleAccounts\0");
+        let mut ok = true;
+        let actions: [(&str, extern "C" fn(Id, Sel, Id)); 6] = [
+            ("battleNews:\0", news), ("battlePress:\0", pressed), ("battleRow:\0", row_opened), ("battleCheck:\0", checked),
+            ("controlTextDidChange:\0", text_changed), ("tableViewSelectionDidChange:\0", row_changed),
+        ];
+        for (name, f) in actions { ok &= add_one(it, sel(name), f, types::ONE.as_ptr()); }
+        ok &= add_count(it, sel("numberOfRowsInTableView:\0"), row_count, types::COUNT.as_ptr());
+        ok &= add_cell(it, sel("tableView:viewForTableColumn:row:\0"), cell, types::CELL.as_ptr());
+        ok &= add_row(it, sel("tableView:rowViewForRow:\0"), row_view, "@@:@q\0".as_ptr());
+        ok &= add_ask(it, sel("control:textView:doCommandBySelector:\0"), command, "B@:@@:\0".as_ptr());
+        objc_registerClassPair(it);
+
+        let body = subclass("NSView\0", "BattleAccountsBody\0");
+        ok &= theme::grounded(body);
+        ok &= add_flag(body, sel("isFlipped\0"), yes, types::FLAG.as_ptr());
+        objc_registerClassPair(body);
+        let panel = subclass("NSPanel\0", "BattleAccountsPanel\0");
+        ok &= add_one(panel, sel("sendEvent:\0"), panel_event, types::ONE.as_ptr());
+        ok &= add_flag_one(panel, sel("performKeyEquivalent:\0"), key_equivalent, types::FLAG_ONE.as_ptr());
+        objc_registerClassPair(panel);
+        // Tab skips buttons unless a setting of the system is on; here the keyboard has to reach all of them.
+        let button = subclass("NSButton\0", "BattleAccountsButton\0");
+        ok &= add_flag(button, sel("canBecomeKeyView\0"), reachable, types::FLAG.as_ptr());
+        ok &= add_flag(button, sel("acceptsFirstResponder\0"), reachable, types::FLAG.as_ptr());
+        objc_registerClassPair(button);
+        assert!(ok, "a method was not added");
+        let made = send(send(it, sel("alloc\0")), sel("init\0"));
+        HELPER.store(made as usize, Ordering::Release);
+        made
+    }
+}
+
+extern "C" fn yes(_: Id, _: Sel) -> bool { true }
+
+extern "C" fn reachable(control: Id, _: Sel) -> bool {
+    // SAFETY: one of our controls.
+    unsafe { get_flag(control, sel("isEnabled\0")) && !get_flag(control, sel("isHiddenOrHasHiddenAncestor\0")) }
+}
+
+unsafe fn made(of: &str) -> Id {
+    // SAFETY: any view.
+    unsafe { send(send_rect(send(class(of), sel("alloc\0")), sel("initWithFrame:\0"), Rect::default()), sel("autorelease\0")) }
+}
+
+const WIDTH: f64 = 760.0;
+const INNER: f64 = WIDTH - 2.0 * EDGE;
+/// The buttons beside the list, one below the other in three groups, and the list as high as they are.
+const BESIDE: f64 = 160.0;
+const TOP: f64 = EDGE + theme::USUAL_LINE + NEAR;
+const LIST: f64 = REMOVE as f64 * BUTTON + BUTTON + 2.0 * NEAR - 2.0 * HAIR;
+const TABLE: f64 = INNER - APART - BESIDE;
+/// The name of an account. Its limits have the rest.
+const NAMES: f64 = 156.0;
+/// The buttons at the bottom.
+const OK: f64 = 120.0;
+const CLOSE: f64 = 80.0;
+const CREATE: f64 = 100.0;
+const IMPORT: f64 = 156.0;
+
+/// [`open`] with what it reaches out with given to it.
+pub fn open_with(above: Id, ways: Ways) {
+    // SAFETY: a window's own question. Another sheet would only be put behind the one that is there.
+    if sheet().is_some() || unsafe { !send(above, sel("attachedSheet\0")).is_null() } { return; }
+    // SAFETY: calls as AppKit's headers have them, on the main thread.
+    let parts = unsafe {
+        let help = helper();
+        let sheet = new_window(send(class("BattleAccountsPanel\0"), sel("alloc\0")),
+            sel("initWithContentRect:styleMask:backing:defer:\0"), rect(0.0, 0.0, WIDTH, LIST), 1, 2, false);
+        send_flag(sheet, sel("setReleasedWhenClosed:\0"), false);
+        let body = made("BattleAccountsBody\0");
+        send_id(sheet, sel("setContentView:\0"), body);
+        theme::float(sheet);
+
+        let table = made("NSTableView\0");
+        theme::table(table);
+        send_flag(table, sel("setAllowsEmptySelection:\0"), false);
+        // The last one gets what is left.
+        for (name, width) in [("name\0", NAMES), ("limits\0", TABLE - NAMES)] {
+            let column = send_id(send(class("NSTableColumn\0"), sel("alloc\0")), sel("initWithIdentifier:\0"), string(name.trim_end_matches('\0')));
+            send_real(column, sel("setWidth:\0"), width);
+            send_id(table, sel("addTableColumn:\0"), send(column, sel("autorelease\0")));
+        }
+        send_id(table, sel("setDataSource:\0"), help);
+        send_id(table, sel("setDelegate:\0"), help);
+        send_id(table, sel("setTarget:\0"), help);
+        send_sel(table, sel("setDoubleAction:\0"), sel("battleRow:\0"));
+        let scroll = made("NSScrollView\0");
+        send_int(scroll, sel("setBorderType:\0"), 1);
+        send_flag(scroll, sel("setHasVerticalScroller:\0"), true);
+        send_flag(scroll, sel("setAutohidesScrollers:\0"), true);
+        send_id(scroll, sel("setDocumentView:\0"), table);
+
+        // With Command, but for the last two.
+        let button = |key: &str, hint: &str| {
+            let it = new_button(class("BattleAccountsButton\0"), sel("buttonWithTitle:target:action:\0"), string(""), help, sel("battlePress:\0"));
+            if !key.is_empty() { send_id(it, sel("setKeyEquivalent:\0"), string(key)); }
+            if !hint.is_empty() {
+                send_int(it, sel("setKeyEquivalentModifierMask:\0"), 1 << 20);
+                send_id(it, sel("setToolTip:\0"), string(hint));
+            }
+            it
+        };
+        // The arrows and Backspace are in `shortcut`.
+        let side = [("l", "⌘L"), ("i", "⌘I"), ("", "Return"), ("", "⌘↑"), ("", "⌘↓"), ("", ""), ("", "⌘⌫")].map(|(key, hint)| button(key, hint));
+        let create = button("n", "⌘N");
+        let import = button("o", "⌘O");
+        let cancel = button("\u{1b}", "");
+        let ok = button("", "");
+
+        let field = made("NSTextField\0");
+        send_id(field, sel("setDelegate:\0"), help);
+        let inner = send(field, sel("cell\0"));
+        send_flag(inner, sel("setUsesSingleLineMode:\0"), true);
+        send_flag(inner, sel("setScrollable:\0"), true);
+
+        let head = theme::label("", Face::Strong, Role::Name);
+        let title = theme::paragraph("", Face::Strong, Role::Name);
+        let mark = theme::label("", Face::Name, Role::Name);
+        let words = theme::paragraph("", Face::Small, Role::Quiet);
+        let note = theme::paragraph("", Face::Small, Role::Fail);
+
+        for view in [head, scroll, title, mark, words, note] { send_id(body, sel("addSubview:\0"), view); }
+        for view in side.iter().chain([field, create, import, cancel, ok].iter()) { send_id(body, sel("addSubview:\0"), *view); }
+        let order: Vec<Id> = [table].into_iter().chain(side).chain([field, create, import, cancel, ok]).collect();
+        for (at, view) in order.iter().enumerate() { send_id(*view, sel("setNextKeyView:\0"), order[(at + 1) % order.len()]); }
+        send_id(sheet, sel("setInitialFirstResponder:\0"), table);
+        Parts {
+            above: above as usize, sheet: sheet as usize, head: head as usize, scroll: scroll as usize, table: table as usize,
+            side: side.map(|it| it as usize), title: title as usize, mark: mark as usize, field: field as usize,
+            words: words as usize, note: note as usize, create: create as usize, import: import as usize,
+            cancel: cancel as usize, ok: ok as usize,
+        }
+    };
+    *SHEET.lock() = Some(Sheet {
+        parts, ways, all: account::all(), limits: Vec::new(), found: Vec::new(), busy: Vec::new(), offers: offers(), picked: 0, mode: Mode::List,
+        words: String::new(), wrong: String::new(), turn: 0,
+    });
+    name_parts(parts);
+    // Back to the account that was chosen before.
+    let last = LAST.lock().take();
+    let back = last.and_then(|(folder, who)| with(|s| {
+        let at = s.all.iter().position(|a| a.folder == folder)?;
+        s.picked = at;
+        Some(who && is_numbered(&s.all[at].name))
+    }).flatten());
+    look();
+    fill();
+    arrange();
+    // SAFETY: both windows are open, and no one needs to hear of the sheet's end.
+    unsafe {
+        send_ids(above, sel("beginSheet:completionHandler:\0"), parts.sheet as Id, NIL);
+        focus(parts.table);
+    }
+    if back == Some(true) {
+        turn_to(Mode::Rename);
+        with(|s| s.words = tr("You have just seen whose it is. Give it a name that you know it by.", "방금 본 계정입니다. 알아볼 수 있는 이름을 붙이세요.").to_owned());
+        arrange();
+    }
+}
+
+/// The words that stay as they are for as long as the sheet is open.
+fn name_parts(p: Parts) {
+    // SAFETY: views of the open sheet.
+    unsafe {
+        let name = |view: usize, what: &str, words: &str| { send_id(view as Id, sel(what), string(words)); };
+        name(p.sheet, "setTitle:\0", tr("Claude accounts", "Claude 계정"));
+        name(p.table, "setAccessibilityLabel:\0", tr("Claude accounts", "Claude 계정"));
+        name(p.field, "setAccessibilityLabel:\0", tr("Account name", "계정 이름"));
+        name(p.field, "setPlaceholderString:\0", tr("Such as Work", "예: 회사"));
+        // The login's own changes with the account.
+        for (at, words) in [(WHO, tr("See whose it is", "누구인지 보기")), (RENAME, tr("Rename", "이름 바꾸기")), (UP, tr("Move up", "위로")),
+            (DOWN, tr("Move down", "아래로")), (MOVE, tr("Move to battle…", "battle 폴더로 옮기기…")), (REMOVE, tr("Remove…", "빼기…"))] {
+            name(p.side[at], "setTitle:\0", words);
+        }
+        name(p.create, "setTitle:\0", tr("New account…", "새 계정…"));
+        name(p.import, "setTitle:\0", tr("Import from Orca…", "Orca에서 가져오기…"));
+    }
+}
+
+/// Says it all again, for when the language has changed. An answer that is shown stays as it was said.
+pub fn speak() {
+    let Some(p) = parts() else { return };
+    name_parts(p);
+    fill();
+    arrange();
+}
+
+fn offers() -> Vec<(Account, bool)> { account::import_candidates().into_iter().map(|it| (it, true)).collect() }
+
+fn close() {
+    let Some(p) = parts() else { return };
+    *LAST.lock() = chosen().map(|a| (a.folder, false));
+    *SHEET.lock() = None;
+    // SAFETY: the sheet is gone from its window before it is let go, with the pool of the event under way.
+    unsafe {
+        send_id(p.above as Id, sel("endSheet:\0"), p.sheet as Id);
+        send_id(p.sheet as Id, sel("orderOut:\0"), NIL);
+        send_id(p.table as Id, sel("setDataSource:\0"), NIL);
+        send_id(p.table as Id, sel("setDelegate:\0"), NIL);
+        send(p.sheet as Id, sel("autorelease\0"));
+    }
+}
+
+fn focus(view: usize) {
+    let Some(p) = parts() else { return };
+    // SAFETY: a view of the open sheet.
+    unsafe { send_id(p.sheet as Id, sel("makeFirstResponder:\0"), view as Id); }
+}
+
+fn text(view: usize) -> String {
+    // SAFETY: a text field of the open sheet.
+    text_of(unsafe { send(view as Id, sel("stringValue\0")) })
+}
+fn set_text(view: usize, to: &str) {
+    // SAFETY: as above.
+    unsafe { send_id(view as Id, sel("setStringValue:\0"), string(to)); }
+}
+
+/// Shows the rows again, with the chosen one chosen.
+fn fill() {
+    let Some(p) = parts() else { return };
+    let Some(picked) = with(|s| if s.mode == Mode::Import { None } else { Some(s.picked) }) else { return };
+    let folders: Vec<String> = with(|s| s.all.iter().map(|a| a.folder.clone()).collect()).unwrap_or_default();
+    let limits = folders.iter().zip(quota::views(&folders)).map(|(folder, views)| {
+        (views, if views == [View::Unknown; 2] { quota::why_unknown(folder) } else { None })
+    }).collect();
+    with(|s| s.limits = limits);
+    FILLING.store(true, Ordering::Release);
+    // SAFETY: the table of the open sheet; it asks for its rows again, which is why nothing is locked here.
+    unsafe {
+        let table = p.table as Id;
+        let at = picked.map_or_else(|| get_int(table, sel("selectedRow\0")).max(0), |at| at as isize);
+        send_real(table, sel("setRowHeight:\0"), if picked.is_none() { ROW } else { TALL });
+        send(table, sel("reloadData\0"));
+        select_rows(table, sel("selectRowIndexes:byExtendingSelection:\0"),
+            send_int(class("NSIndexSet\0"), sel("indexSetWithIndex:\0"), at), false);
+        send_int(table, sel("scrollRowToVisible:\0"), at);
+    }
+    FILLING.store(false, Ordering::Release);
+}
+
+/// The accounts as they are now, with the one of this folder chosen.
+fn reload(folder: &str) {
+    let (all, offers) = (account::all(), offers());
+    with(|s| {
+        if let Some(at) = all.iter().position(|a| a.folder == folder) { s.picked = at; }
+        s.picked = s.picked.min(all.len() - 1);
+        s.all = all;
+        s.offers = offers;
+    });
+}
+
+/// Opens the question of this kind, or goes back to the list.
+fn turn_to(mode: Mode) {
+    let Some(p) = parts() else { return };
+    // Before the field is hidden, as AppKit then ends its editing.
+    focus(p.table);
+    with(|s| { s.mode = mode; s.words = String::new(); s.wrong = String::new(); });
+    if mode == Mode::New { set_text(p.field, ""); }
+    if mode == Mode::Rename { set_text(p.field, &chosen().map(|a| a.name).unwrap_or_default()); }
+    // For the number of sessions.
+    if matches!(mode, Mode::Move | Mode::Remove) { look(); }
+    fill();
+    arrange();
+    match mode {
+        Mode::New | Mode::Rename => focus(p.field),
+        Mode::Move | Mode::Remove => focus(p.ok),
+        Mode::List | Mode::Import => {}
+    }
+}
+
+fn say(words: &str) {
+    with(|s| { s.words = words.to_owned(); s.wrong = String::new(); });
+    arrange();
+}
+
+fn complain(why: &str) {
+    with(|s| { s.wrong = why.to_owned(); });
+    arrange();
+    let Some(p) = parts() else { return };
+    // SAFETY: the field of the open sheet. One that is being edited keeps its caret.
+    if matches!(mode(), Mode::New | Mode::Rename) && unsafe { send(p.field as Id, sel("currentEditor\0")).is_null() } { focus(p.field); }
+}
+
+/// Shows what is needed now and puts each part in its place.
+fn arrange() {
+    let Some(p) = parts() else { return };
+    let Some((mode, account, status, busy, at, count, some, said, wrong, why)) = with(|s| {
+        let account = s.all[s.picked].clone();
+        (s.mode, account.clone(), s.status(&account), s.busy(&account.name), s.picked, s.all.len(), !s.offers.is_empty(),
+            s.words.clone(), s.wrong.clone(), s.limits.get(s.picked).and_then(|it| it.1).unwrap_or(""))
+    }) else { return };
+    let owner = owner(&account);
+    let name = shown(&account.name);
+    let (title, words, ok) = match mode {
+        Mode::List => (String::new(), why.to_owned(), ""),
+        Mode::New => (String::new(), tr("You then sign in, in the browser.", "만들고 나면 브라우저에서 로그인합니다.").to_owned(), tr("Create and sign in", "만들고 로그인")),
+        Mode::Rename => (String::new(), tr("The sign-in and the sessions stay as they are.", "로그인과 도는 세션은 그대로입니다.").to_owned(), tr("Rename", "바꾸기")),
+        Mode::Import => (String::new(), tr("battle uses the folders of Orca, so you don't sign in again. Before you delete Orca, move them to battle.", "Orca의 폴더를 함께 쓰므로 다시 로그인하지 않아도 됩니다. Orca를 지우려면 그 전에 battle 폴더로 옮기세요.").to_owned(), tr("Import", "가져오기")),
+        Mode::Move => (say!(("Move “{name}” to a folder of battle?", "‘{name}’ 계정을 battle 폴더로 옮길까요?")), move_words(owner, busy), tr("Move and sign in", "옮기고 로그인")),
+        Mode::Remove => (say!(("Remove “{name}” from the list?", "‘{name}’ 계정을 목록에서 뺄까요?")), remove_words(owner, status == Status::Gone, comes_back(&account), busy), tr("Remove", "빼기")),
+    };
+    let words = if said.is_empty() { words } else { said };
+    let naming = matches!(mode, Mode::New | Mode::Rename);
+    // SAFETY: views of the open sheet, on the main thread.
+    unsafe {
+        let hide = |view: usize, hidden: bool| { send_flag(view as Id, sel("setHidden:\0"), hidden); };
+        let place = |view: usize, x: f64, y: f64, w: f64, h: f64| { send_rect(view as Id, sel("setFrame:\0"), rect(x, y, w, h)); };
+        let name_button = |view: usize, title: &str| { send_id(view as Id, sel("setTitle:\0"), string(title)); };
+        // Text of as many lines as it needs, and where it ends.
+        let write = |view: usize, words: &str, y: f64, after: f64| {
+            hide(view, words.is_empty());
+            if words.is_empty() { return y; }
+            set_text(view, words);
+            y + theme::lay(view as Id, EDGE, y, INNER) + after
+        };
+        set_text(p.head, if mode == Mode::Import { tr("Accounts to import from Orca", "Orca에서 가져올 계정") } else { tr("Claude accounts", "Claude 계정") });
+        theme::put(p.head as Id, EDGE, theme::base(EDGE, Face::Strong.line(), Face::Strong), INNER, None);
+        let wide = if mode == Mode::Import { INNER } else { TABLE };
+        place(p.scroll, EDGE, TOP, wide, LIST);
+        send(p.table as Id, sel("sizeLastColumnToFit\0"));
+
+        name_button(p.side[LOGIN], if status == Status::Is(Login::Stored) { tr("Sign in again", "다시 로그인") } else { tr("Sign in", "로그인") });
+        let can = allowed(at, count, status, !matches!(owner, "battle" | "~/.claude"));
+        // What is drawn of the first and the last ends where the list does.
+        let mut y = TOP - HAIR;
+        for (at, button) in p.side.iter().enumerate() {
+            // Three groups: the login, its place in the list, and its end.
+            if at == RENAME || at == MOVE { y += NEAR; }
+            place(*button, WIDTH - EDGE - BESIDE, y, BESIDE, BUTTON);
+            hide(*button, mode == Mode::Import);
+            send_flag(*button as Id, sel("setEnabled:\0"), mode == Mode::List && can[at]);
+            y += BUTTON;
+        }
+
+        let mut y = TOP + LIST + APART;
+        y = write(p.title, &title, y, TIGHT);
+        hide(p.mark, !naming);
+        hide(p.field, !naming);
+        if naming {
+            set_text(p.mark, if mode == Mode::New { tr("Name:", "이름:") } else { tr("New name:", "새 이름:") });
+            theme::put(p.mark as Id, EDGE, theme::base(y, FIELD, Face::Name), INNER, None);
+            // As wide as its words.
+            let left = EDGE + size_of(p.mark as Id, sel("fittingSize\0")).w.ceil() + TIGHT;
+            place(p.field, left, y, WIDTH - EDGE - left, FIELD);
+            y += FIELD + NEAR;
+        }
+        y = write(p.note, &wrong, y, TIGHT);
+        y = write(p.words, &words, y, TIGHT);
+
+        if mode != Mode::List || !words.is_empty() || !wrong.is_empty() { y += TIGHT; }
+        hide(p.create, mode != Mode::List);
+        hide(p.import, mode != Mode::List || !some);
+        hide(p.ok, mode == Mode::List);
+        // At least so wide, and wider for longer words.
+        let wide = |view: usize, least: f64| size_of(view as Id, sel("fittingSize\0")).w.ceil().max(least);
+        let create = wide(p.create, CREATE);
+        place(p.create, EDGE, y, create, BUTTON);
+        place(p.import, EDGE + create + NEAR, y, wide(p.import, IMPORT), BUTTON);
+        name_button(p.cancel, if mode == Mode::List { tr("Close", "닫기") } else { tr("Cancel", "취소") });
+        name_button(p.ok, if ok.is_empty() { tr("OK", "확인") } else { ok });
+        let (close, answer) = (wide(p.cancel, CLOSE), wide(p.ok, OK));
+        send_id(p.ok as Id, sel("setKeyEquivalent:\0"), string(if mode == Mode::List { "" } else { "\r" }));
+        place(p.ok, WIDTH - EDGE - answer, y, answer, BUTTON);
+        place(p.cancel, WIDTH - EDGE - close - if mode == Mode::List { 0.0 } else { answer + NEAR }, y, close, BUTTON);
+        y += BUTTON + EDGE - HAIR;
+
+        let sheet = p.sheet as Id;
+        let old = get_rect(sheet, sel("frame\0"));
+        let new = frame_for(sheet, sel("frameRectForContentRect:\0"), rect(0.0, 0.0, WIDTH, y));
+        if (old.size.h - new.size.h).abs() > 0.5 {
+            // It hangs from its upper edge.
+            let to = rect(old.origin.x, old.origin.y + old.size.h - new.size.h, new.size.w, new.size.h);
+            send_rect_flag(sheet, sel("setFrame:display:\0"), to, true);
+        }
+        // A button that can't be used any more doesn't keep the keyboard.
+        let at = send(sheet, sel("firstResponder\0")) as usize;
+        if buttons(&p).contains(&at) && !reachable(at as Id, sel("isEnabled\0")) { focus(p.table); }
+    }
+}
+
+fn buttons(p: &Parts) -> Vec<usize> { p.side.iter().copied().chain([p.create, p.import, p.cancel, p.ok]).collect() }
+
+// ---- What the person does ----
+
+/// Starts a session of the account that logs in or shows whose it is. The app then shows that session.
+fn go(name: &str, who: bool) {
+    let Some((start, account)) = with(|s| (s.ways.start, s.all.iter().find(|a| a.name == name).cloned())) else { return };
+    let Some(account) = account else { return };
+    let (argv, what) = if who { (account::who_command(name), tr("Whose it is", "누구인지")) } else { (account::login_command(name), tr("Sign in", "로그인")) };
+    // The next login may be somebody else's.
+    if !who { quota::forget(&account.folder); }
+    close();
+    *LAST.lock() = Some((account.folder, who));
+    start(Request {
+        argv, cwd: std::env::var("HOME").unwrap_or_default(), label: Some(format!("{what}: {}", shown(name))), account: Some(name.to_owned()),
+        branch: None, full_access: None,
+    });
+}
+
+fn shift(by: isize) {
+    let Some((account, at)) = chosen().zip(with(|s| s.picked)) else { return };
+    // The list of `reorder` begins after the default account.
+    if let Err(why) = account::reorder(&account.name, (at as isize - 1 + by).max(0) as usize) { return complain(&why); }
+    reload(&account.folder);
+    say("");
+    fill();
+}
+
+/// Does what the open question asks for.
+fn submit() {
+    let Some(p) = parts() else { return };
+    if composing(&p) { return; }
+    let Some(account) = chosen() else { return };
+    let name = text(p.field).trim().to_owned();
+    match mode() {
+        Mode::List => {}
+        Mode::New => {
+            // `make` would give the one that is there.
+            if account::all().iter().any(|a| a.name == name) { return complain(&say!(("There is an account “{name}” already", "‘{name}’ 계정이 이미 있습니다"))); }
+            match account::make(&name) {
+                Ok(new) => { reload(&new.folder); turn_to(Mode::List); login_if_none(new.name); }
+                Err(why) => complain(&why),
+            }
+        }
+        Mode::Rename => match if name == account.name { Ok(()) } else { account::rename(&account.name, &name) } {
+            Ok(()) => { reload(&account.folder); turn_to(Mode::List); look(); }
+            Err(why) => complain(&why),
+        },
+        Mode::Import => import(),
+        Mode::Move => match account::move_out(&account.name) {
+            Ok(new) => { reload(&new.folder); turn_to(Mode::List); login_if_none(new.name); }
+            Err(why) => complain(&why),
+        },
+        Mode::Remove => match account::remove(&account.name) {
+            Ok(()) => { reload(""); turn_to(Mode::List); look(); }
+            Err(why) => complain(&why),
+        },
+    }
+}
+
+fn import() {
+    let wanted: Vec<Account> = with(|s| s.offers.iter().filter(|(_, on)| *on).map(|(a, _)| a.clone()).collect()).unwrap_or_default();
+    let Some(first) = wanted.first().map(|a| a.folder.clone()) else { return complain(tr("Choose the accounts to import", "가져올 계정을 고르세요")) };
+    let mut wrong = String::new();
+    for account in &wanted {
+        if let Err(why) = account::adopt(account) { wrong = why; break; }
+    }
+    reload(&first);
+    if !wrong.is_empty() && with(|s| s.offers.is_empty()) == Some(false) {
+        fill();
+        return complain(&wrong);
+    }
+    turn_to(Mode::List);
+    look();
+    say(tr("battle can't tell whose they are, so they have numbers. Press “See whose it is”, then give each a name.", "누구 계정인지 몰라 번호를 붙였습니다. ‘누구인지 보기’로 확인하고 이름을 바꾸세요."));
+    if !wrong.is_empty() { complain(&wrong); }
+    // What comes next, so that Enter does it.
+    if let Some(p) = parts() { focus(p.side[WHO]); }
+}
+
+/// Out of the open question, or out of the window.
+fn back() {
+    let Some(p) = parts() else { return };
+    if composing(&p) { return; }
+    if mode() == Mode::List { close(); } else { turn_to(Mode::List); }
+}
+
+fn press(at: usize) {
+    let Some(p) = parts() else { return };
+    let name = chosen().map(|a| a.name).unwrap_or_default();
+    if at == p.cancel { return back(); }
+    if at == p.ok { return submit(); }
+    if mode() != Mode::List { return; }
+    if at == p.create { return turn_to(Mode::New); }
+    if at == p.import { return turn_to(Mode::Import); }
+    match p.side.iter().position(|it| *it == at) {
+        Some(LOGIN) => go(&name, false),
+        Some(WHO) => go(&name, true),
+        Some(RENAME) => turn_to(Mode::Rename),
+        Some(UP) => shift(-1),
+        Some(DOWN) => shift(1),
+        Some(MOVE) => turn_to(Mode::Move),
+        Some(REMOVE) => turn_to(Mode::Remove),
+        _ => {}
+    }
+}
+
+/// [`press`], if the button can be.
+fn press_if_on(at: usize) { if reachable(at as Id, sel("isEnabled\0")) { press(at); } }
+
+fn toggle(at: usize) {
+    with(|s| { if let Some((_, on)) = s.offers.get_mut(at) { *on = !*on; } s.wrong = String::new(); });
+    fill();
+    arrange();
+}
+
+/// Whether the key under way belongs to a syllable. It ends the syllable, and nothing else.
+fn composing(p: &Parts) -> bool {
+    // SAFETY: the open sheet's first responder, asked only for what it has.
+    unsafe {
+        let at = send(p.sheet as Id, sel("firstResponder\0"));
+        let marked = is_text(at) && get_flag(at, sel("hasMarkedText\0"));
+        if marked { send(at, sel("unmarkText\0")); }
+        marked || COMPOSING.load(Ordering::Acquire)
+    }
+}
+
+/// Whether a first responder is the editor of the field.
+unsafe fn is_text(at: Id) -> bool {
+    // SAFETY: an object, or nil.
+    unsafe { !at.is_null() && get_flag_sel(at, sel("respondsToSelector:\0"), sel("hasMarkedText\0")) }
+}
+
+// ---- What AppKit calls ----
+
+extern "C" fn panel_event(panel: Id, me: Sel, event: Id) {
+    // SAFETY: the event goes on to NSPanel's own method.
+    unsafe {
+        if get_int(event, sel("type\0")) == 10 {
+            let code = get_code(event, sel("keyCode\0"));
+            // A key held a moment too long answers one question, not the next one too.
+            if matches!(code, 36 | 53 | 76) && get_flag(event, sel("isARepeat\0")) { return; }
+            let flags = get_int(event, sel("modifierFlags\0")) as usize;
+            let at = send(panel, sel("firstResponder\0"));
+            COMPOSING.store(is_text(at) && get_flag(at, sel("hasMarkedText\0")), Ordering::Release);
+            let done = if flags & (1 << 20) != 0 { get_flag_id(panel, sel("performKeyEquivalent:\0"), event) }
+                else { control_key(panel, at, code, flags) };
+            if done { COMPOSING.store(false, Ordering::Release); return; }
+        }
+        let above = Super { object: panel, class: class("NSPanel\0") };
+        objc_msgSendSuper(&above, me, event);
+    }
+    COMPOSING.store(false, Ordering::Release);
+}
+
+/// A key while no text is edited: Enter does what the button or the row is for, and Space presses.
+fn control_key(panel: Id, at: Id, code: u16, flags: usize) -> bool {
+    let Some(p) = parts() else { return false };
+    // SAFETY: the open sheet and its first responder.
+    unsafe {
+        // Control and Option.
+        if is_text(at) || flags & (3 << 18) != 0 { return false; }
+        let at = at as usize;
+        let (on_table, mode) = (at == p.table, mode());
+        let on_button = buttons(&p).contains(&at);
+        match code {
+            48 if !on_table && !on_button => focus(p.table),
+            48 if flags & (1 << 17) != 0 => { send_id(panel, sel("selectPreviousKeyView:\0"), NIL); }
+            48 => { send_id(panel, sel("selectNextKeyView:\0"), NIL); }
+            36 | 76 if on_button && (mode == Mode::List || at == p.cancel) => press_if_on(at),
+            36 | 76 if mode == Mode::List => press_if_on(p.side[RENAME]),
+            36 | 76 => submit(),
+            53 => back(),
+            49 if on_table => if mode == Mode::Import { toggle(get_int(at as Id, sel("selectedRow\0")).max(0) as usize); },
+            49 if on_button => { send_id(at as Id, sel("performClick:\0"), NIL); }
+            _ => return false,
+        }
+    }
+    true
+}
+
+extern "C" fn key_equivalent(panel: Id, me: Sel, event: Id) -> bool {
+    // SAFETY: a key event; what isn't ours goes on to NSPanel's own method.
+    unsafe {
+        if get_int(event, sel("type\0")) == 10 && get_int(event, sel("modifierFlags\0")) & (15 << 17) == 1 << 20 {
+            let letter = text_of(send(event, sel("charactersIgnoringModifiers\0")));
+            if shortcut(&letter, get_code(event, sel("keyCode\0"))) { return true; }
+            let above = Super { object: panel, class: class("NSPanel\0") };
+            // The menu would ask for a new session behind this sheet.
+            return super_flag(&above, me, event) || letter == "n";
+        }
+        let above = Super { object: panel, class: class("NSPanel\0") };
+        super_flag(&above, me, event)
+    }
+}
+
+/// The keys with Command that no button has by itself.
+fn shortcut(letter: &str, code: u16) -> bool {
+    let Some(p) = parts() else { return false };
+    let list = mode() == Mode::List;
+    match code {
+        _ if letter == "w" => close(),
+        // The menu would go to another session behind this sheet.
+        126 => if list { press_if_on(p.side[UP]); },
+        125 => if list { press_if_on(p.side[DOWN]); },
+        51 if list => press_if_on(p.side[REMOVE]),
+        _ => return false,
+    }
+    true
+}
+
+extern "C" fn command(_: Id, _: Sel, _: Id, _: Id, what: Sel) -> bool {
+    match name_of(what).as_str() {
+        "insertNewline:" => submit(),
+        "cancelOperation:" => back(),
+        _ => return false,
+    }
+    true
+}
+
+extern "C" fn text_changed(_: Id, _: Sel, _: Id) {
+    if with(|s| !std::mem::take(&mut s.wrong).is_empty()) == Some(true) { arrange(); }
+}
+
+extern "C" fn row_changed(_: Id, _: Sel, _: Id) {
+    if FILLING.load(Ordering::Acquire) { return; }
+    let Some(p) = parts() else { return };
+    // SAFETY: the table of the open sheet.
+    let at = unsafe { get_int(p.table as Id, sel("selectedRow\0")) };
+    if at < 0 || mode() == Mode::Import { return; }
+    // Another account ends the question about the one before.
+    let ask = matches!(mode(), Mode::Rename | Mode::Move | Mode::Remove);
+    with(|s| { s.picked = (at as usize).min(s.all.len() - 1); s.wrong = String::new(); });
+    if ask { turn_to(Mode::List); } else { arrange(); }
+}
+
+extern "C" fn row_opened(_: Id, _: Sel, _: Id) {
+    let Some(p) = parts() else { return };
+    // SAFETY: the table of the open sheet.
+    if unsafe { get_int(p.table as Id, sel("clickedRow\0")) } >= 0 { press_if_on(p.side[RENAME]); }
+}
+
+extern "C" fn pressed(_: Id, _: Sel, button: Id) { press(button as usize); }
+
+extern "C" fn checked(_: Id, _: Sel, button: Id) {
+    let Some(p) = parts() else { return };
+    // SAFETY: a checkbox in a row of the open sheet's table.
+    let at = unsafe { get_int_id(p.table as Id, sel("rowForView:\0"), button) };
+    if at >= 0 { toggle(at as usize); }
+}
+
+extern "C" fn row_count(_: Id, _: Sel, _: Id) -> isize {
+    with(|s| if s.mode == Mode::Import { s.offers.len() } else { s.all.len() }).unwrap_or(0) as isize
+}
+
+extern "C" fn row_view(_: Id, _: Sel, _: Id, _: isize) -> Id { theme::row_view() }
+
+extern "C" fn cell(_: Id, _: Sel, _: Id, column: Id, row: isize) -> Id {
+    // SAFETY: a column of our table.
+    let column = text_of(unsafe { send(column, sel("identifier\0")) });
+    let at = row.max(0) as usize;
+    let Some((account, status, on)) = with(|s| {
+        if s.mode == Mode::Import { return s.offers.get(at).map(|(a, on)| (a.clone(), Status::Asked, Some(*on))); }
+        s.all.get(at).map(|a| (a.clone(), s.status(a), None))
+    }).flatten() else { return NIL };
+    if column != "name" { return if on.is_some() { NIL } else { limits_cell(at) }; }
+    let words = shown(&account.name);
+    // SAFETY: views for the table to keep.
+    unsafe {
+        if let Some(on) = on {
+            let holder = made("NSTableCellView\0");
+            send_rect(holder, sel("setFrame:\0"), rect(0.0, 0.0, TABLE, ROW));
+            let check = new_button(class("NSButton\0"), sel("checkboxWithTitle:target:action:\0"), string(words), helper(), sel("battleCheck:\0"));
+            send_int(check, sel("setState:\0"), on as isize);
+            // Space in the row does it.
+            send_flag(check, sel("setRefusesFirstResponder:\0"), true);
+            send_rect(check, sel("setFrame:\0"), rect(0.0, HAIR, TABLE, theme::CHECK));
+            send_int(check, sel("setAutoresizingMask:\0"), 2);
+            send_id(check, sel("setToolTip:\0"), string(&account.folder));
+            send_id(holder, sel("addSubview:\0"), check);
+            return holder;
+        }
+        let cell = tall_cell();
+        let (name, below) = theme::bases();
+        put_in(cell, words, Face::Name, Role::Name, name);
+        // What needs something done stands out from what doesn't.
+        let strong = matches!(status, Status::Is(Login::Missing) | Status::Gone);
+        let small = put_in(cell, &format!("{} · {}", owner_words(owner(&account)), status_words(status)), Face::Small, if strong { Role::Name } else { Role::Quiet }, below);
+        send_id(small, sel("setToolTip:\0"), string(&account.folder));
+        cell
+    }
+}
+
+/// A cell for two lines. Its width changes with the table's.
+fn tall_cell() -> Id {
+    // SAFETY: a view for the table to keep.
+    unsafe {
+        let it = made("NSTableCellView\0");
+        send_rect(it, sel("setFrame:\0"), rect(0.0, 0.0, TABLE, TALL));
+        it
+    }
+}
+
+/// Words across such a cell.
+fn put_in(cell: Id, words: &str, face: Face, role: Role, base: f64) -> Id {
+    let it = theme::label(words, face, role);
+    theme::put(it, HAIR, base, TABLE - HAIR * 2.0, Some(TALL));
+    // SAFETY: a label for the cell to keep.
+    unsafe {
+        send_int(it, sel("setAutoresizingMask:\0"), 2);
+        send_id(it, sel("setToolTip:\0"), string(words));
+        send_id(cell, sel("addSubview:\0"), it);
+    }
+    it
+}
+
+fn limits_cell(at: usize) -> Id {
+    let views = with(|s| s.limits.get(at).map(|it| it.0)).flatten().unwrap_or([View::Unknown; 2]);
+    let (cell, it) = (tall_cell(), quota::picture::picture(views, TABLE, talk::now()));
+    // SAFETY: a view for the cell to keep, in the middle of it.
+    unsafe {
+        send_rect(it, sel("setFrame:\0"), rect(0.0, (TALL - quota::picture::high()) / 2.0, TABLE, quota::picture::high()));
+        send_id(cell, sel("addSubview:\0"), it);
+    }
+    cell
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accounts_buttons_fit_the_account() {
+        let is = Status::Is(Login::Stored);
+        // Of the default account there is only the login.
+        assert_eq!(allowed(0, 3, is, false), [true, true, false, false, false, false, false]);
+        assert_eq!(allowed(1, 3, is, true), [true, true, true, false, true, true, true]);
+        assert_eq!(allowed(2, 3, Status::Is(Login::Missing), false), [true, false, true, true, false, false, true]);
+        // Without its folder nothing starts, but it can still move to a new one.
+        assert_eq!(allowed(2, 3, Status::Gone, true), [false, false, true, true, false, true, true]);
+    }
+
+    #[test]
+    fn accounts_know_a_name_that_says_nothing() {
+        for name in ["Orca 1", "Orca 12", "Orca 1-2"] { assert!(is_numbered(name), "{name}"); }
+        for name in ["Orca", "Orca ", "Orca 회사", "회사 1"] { assert!(!is_numbered(name), "{name}"); }
+    }
+
+    #[test]
+    fn accounts_say_what_becomes_of_a_removed_one() {
+        let of = |name: &str, folder: &str| comes_back(&Account { name: name.to_owned(), folder: folder.to_owned() });
+        assert!(of("Work", "/b/accounts/work"));
+        assert!(!of("회사", "/b/accounts/account"));
+        assert!(!of("Work", "/b/accounts/other"));
+        assert!(remove_words("Orca", false, false, 0).contains("from Orca again"));
+        assert!(!remove_words("battle", false, true, 0).contains("session"));
+        assert!(remove_words("battle", false, true, 1).contains("1 session of this account goes on"));
+        assert!(remove_words("battle", false, true, 2).contains("2 sessions of this account go on"));
+        assert!(!remove_words("Orca", true, false, 0).contains("stay"));
+        assert!(move_words("Orca", 1).contains("1 session of this account still uses") && move_words(OTHER, 0).contains("delete that app"));
+    }
+}

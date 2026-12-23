@@ -1,0 +1,598 @@
+//! Links in a terminal: those that a program marks, addresses in plain text, and names of files.
+//!
+//! What a link says comes from whatever wrote to the terminal, so [`open`] only opens what can't start a program.
+
+use crate::mac::objc::{NIL, class, get_flag_id, sel, send, send_id, string};
+use crate::select::{Written, without_particle};
+use std::ops::Range;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::lang::rust::native::sync::Mutex;
+use yeoul::Term;
+
+/// A link and the cells to underline: the columns of each row that it is in.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Found {
+    pub url: String,
+    pub cells: Vec<(isize, Range<usize>)>,
+}
+
+/// The target of the link at a cell. Lines are yeoul's, as in [`crate::select`].
+pub fn at(term: &Term, line: isize, col: usize) -> Option<String> { Some(find(term, line, col)?.url.clone()) }
+
+/// The link at a cell, marked by the program (OSC 8) or in the text.
+pub fn find(term: &Term, line: isize, col: usize) -> Option<Found> {
+    if let Some(found) = marked(term, line, col) { return Some(found); }
+    let written = Written::around(term, line);
+    let part = address(&written.text, written.offset(line, col)?)?;
+    Some(Found { url: written.text[part.clone()].to_owned(), cells: written.columns(part) })
+}
+
+/// Whether the text at a cell is the address itself, so that it says where it leads.
+pub fn is_plain(term: &Term, line: isize, col: usize, url: &str) -> bool {
+    let written = Written::around(term, line);
+    written.offset(line, col).and_then(|at| address(&written.text, at)).is_some_and(|part| &written.text[part] == url)
+}
+
+/// A link can go on in rows that the program itself broke, so all rows that touch and have it count.
+fn marked(term: &Term, line: isize, col: usize) -> Option<Found> {
+    const MOST_ROWS: isize = 64;
+    let id = term.row(line)?.cells().nth(col)?.pen().link;
+    if id.is_none() { return None; }
+    let url = term.hyperlink(id)?.uri.clone();
+    let columns = |line: isize| {
+        let mut all: Vec<(isize, Range<usize>)> = Vec::new();
+        let Some(row) = term.row(line) else { return all };
+        for (range, pen) in row.runs() {
+            if pen.link.number() != id.number() { continue; }
+            match all.last_mut() {
+                Some((_, last)) if last.end == range.start => last.end = range.end,
+                _ => all.push((line, range)),
+            }
+        }
+        all
+    };
+    let mut first = line;
+    while first > line - MOST_ROWS && !columns(first - 1).is_empty() { first -= 1; }
+    let mut cells = Vec::new();
+    for row in first..line + MOST_ROWS {
+        let more = columns(row);
+        if more.is_empty() { break; }
+        cells.extend(more);
+    }
+    Some(Found { url, cells })
+}
+
+const SCHEMES: [&str; 4] = ["https://", "http://", "file://", "mailto:"];
+/// As long as addresses to log in with get, with room to spare.
+const MOST_BYTES: usize = 8192;
+
+/// The address in `text` that has the byte `at` in it.
+pub(crate) fn address(text: &str, at: usize) -> Option<Range<usize>> {
+    let lower = text.to_ascii_lowercase();
+    let mut before = ' ';
+    let mut from = 0;
+    for (start, c) in text.char_indices() {
+        if start > at { break; }
+        let previous = std::mem::replace(&mut before, c);
+        if start < from || previous.is_ascii_alphanumeric() { continue; }
+        let Some(scheme) = SCHEMES.iter().find(|scheme| lower[start..].starts_with(**scheme)) else { continue };
+        let rest = start + scheme.len();
+        let Some(length) = address_length(&text[rest..], scheme, previous) else { continue };
+        let end = rest + length;
+        if at < end { return Some(start..end); }
+        from = end;
+    }
+    None
+}
+
+/// How much of `rest`, which comes after the scheme, belongs to the address; `None` if that makes no address.
+/// `before` is what the scheme comes after.
+fn address_length(rest: &str, scheme: &str, before: char) -> Option<usize> {
+    let (mut round, mut square) = (0, 0);
+    let mut end = rest.len();
+    for (at, c) in rest.char_indices() {
+        let ends = match c {
+            '(' => { round += 1; false }
+            '[' => { square += 1; false }
+            ')' if round == 0 => true,
+            ']' if square == 0 => true,
+            ')' => { round -= 1; false }
+            ']' => { square -= 1; false }
+            '\'' => before == '\'',
+            '"' | '<' | '>' | '`' | '{' | '}' | '|' | '\\' | '^' => true,
+            _ if c.is_ascii() => !c.is_ascii_graphic(),
+            _ => !c.is_alphanumeric(),
+        };
+        if ends { end = at; break; }
+    }
+    let mut kept = without_signs(&rest[..end]);
+    kept = without_signs(without_particle(kept));
+    let good = match scheme {
+        "mailto:" => kept.contains('@'),
+        "file://" => kept.contains('/'),
+        _ => kept.starts_with(|c: char| c.is_alphanumeric() || c == '['),
+    };
+    if good && kept.len() <= MOST_BYTES { Some(kept.len()) } else { None }
+}
+
+/// Without the signs at the end that belong to the sentence around it.
+fn without_signs(text: &str) -> &str { text.trim_end_matches(['.', ',', ':', ';', '!', '?', '*', '\'', '(', '[']) }
+
+/// A text that may be the name of a file.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Name {
+    pub name: String,
+    /// The line and column in the file, from 1.
+    pub line: Option<usize>,
+    pub column: Option<usize>,
+    /// The cells to underline, as in [`Found`].
+    pub cells: Vec<(isize, Range<usize>)>,
+}
+
+/// What may be the name of a file at a cell, the likeliest first. This looks at no file; [`existing`] does, which can take
+/// a while on a slow disk.
+pub fn names(term: &Term, line: isize, col: usize) -> Vec<Name> {
+    let written = Written::around(term, line);
+    let Some(at) = written.offset(line, col) else { return Vec::new() };
+    if address(&written.text, at).is_some() { return Vec::new(); }
+    parts(&written.text, at).into_iter().map(|part| Name {
+        name: written.text[part.name.clone()].to_owned(),
+        line: part.line,
+        column: part.column,
+        cells: written.columns(part.name.start..part.end),
+    }).collect()
+}
+
+/// The first of `names` that there is, seen from the folder `cwd`, with its whole path as its name.
+pub fn existing(names: &[Name], cwd: &str) -> Option<Name> {
+    for it in names {
+        if let Some(path) = paths(&it.name, cwd).into_iter().find(|path| std::fs::metadata(path).is_ok()) {
+            return Some(Name { name: path, line: it.line, column: it.column, cells: it.cells.clone() });
+        }
+    }
+    None
+}
+
+/// Where a file by this name would be, seen from the folder `cwd`, the likeliest first. This looks at nothing.
+pub fn paths(name: &str, cwd: &str) -> Vec<String> {
+    if let Some(rest) = name.strip_prefix("~/") {
+        std::env::var("HOME").ok().map(|home| format!("{home}/{rest}")).into_iter().collect()
+    } else if name.starts_with('/') {
+        vec![name.to_owned()]
+    } else if cwd.starts_with('/') {
+        let cwd = cwd.trim_end_matches('/');
+        let from_here = |name: &str| format!("{cwd}/{}", name.strip_prefix("./").unwrap_or(name));
+        // The two sides of a diff.
+        let side = name.strip_prefix("a/").or_else(|| name.strip_prefix("b/"));
+        [Some(name), side].into_iter().flatten().map(|name| from_here(name)).collect()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Bytes of a text: the name, and up to where the line and column go.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+struct Part { name: Range<usize>, end: usize, line: Option<usize>, column: Option<usize> }
+
+fn parts(text: &str, at: usize) -> Vec<Part> {
+    let mut all: Vec<Part> = Vec::new();
+    let mut add = |part: Part| {
+        let name = &text[part.name.clone()];
+        if (part.name.start..part.end).contains(&at) && looks_like_name(name) && !all.contains(&part) { all.push(part); }
+    };
+    // In quotes, where a name can have spaces.
+    for quote in ['"', '\'', '`'] {
+        let Some(start) = text[..at].rfind(quote).map(|start| start + 1) else { continue };
+        let Some(end) = text[at..].find(quote).map(|length| at + length) else { continue };
+        let inside = &text[start..end];
+        if inside.trim() != inside { continue; }
+        let mut part = located(text, start..end);
+        // As Python has it: `File "a.py", line 3`.
+        if part.line.is_none() && let Some(after) = text[end + 1..].strip_prefix(", line ") { part.line = number(after).0; }
+        add(part);
+    }
+    let around = |ends: &dyn Fn(char) -> bool| {
+        let start = text[..at].char_indices().rev().find(|(_, c)| ends(*c)).map_or(0, |(start, c)| start + c.len_utf8());
+        let end = text[at..].char_indices().find(|(_, c)| ends(*c)).map_or(text.len(), |(length, _)| at + length);
+        start..end.max(start)
+    };
+    let outside = |c: char| {
+        c.is_whitespace() || c.is_control() || "\"'`<>|".contains(c) || (!c.is_ascii() && !c.is_alphanumeric())
+    };
+    // With brackets, which a name can have, and then without, as in `Read(src/a.rs)` and `--in=src/a.rs`.
+    for range in [around(&outside), around(&|c| outside(c) || "()[]{}=,;".contains(c))] {
+        let start = range.start + usize::from(text[range.clone()].starts_with('@'));
+        if start > at { continue; }
+        let range = start..range.end;
+        add(located(text, range.clone()));
+        let short = without_signs(&text[range.clone()]).trim_end_matches([')', ']', '}']);
+        add(located(text, start..start + without_particle(without_signs(short)).len()));
+    }
+    all
+}
+
+/// Takes `:12:5`, `(12,5)` or `#L12` off the end of a name.
+fn located(text: &str, range: Range<usize>) -> Part {
+    let whole = &text[range.clone()];
+    for (at, sign) in whole.char_indices().filter(|(at, _)| *at > 0) {
+        let after = match sign {
+            ':' | '(' => &whole[at + 1..],
+            '#' => match whole[at + 1..].strip_prefix('L') { Some(after) => after, None => continue },
+            _ => continue,
+        };
+        let (Some(line), rest) = number(after) else { continue };
+        let (column, rest) = match (sign, rest.chars().next()) {
+            (_, None) => (None, rest),
+            (':', Some(':')) | ('(', Some(',')) => match number(&rest[1..]) {
+                (Some(column), rest) => (Some(column), rest),
+                (None, _) => (None, rest),
+            },
+            (':' | '#', Some('-')) | ('(', Some(')')) => (None, rest),
+            _ => continue,
+        };
+        let end = range.end - rest.len() + usize::from(sign == '(' && rest.starts_with(')'));
+        return Part { name: range.start..range.start + at, end, line: Some(line), column };
+    }
+    Part { name: range.clone(), end: range.end, line: None, column: None }
+}
+
+fn number(text: &str) -> (Option<usize>, &str) {
+    let rest = text.trim_start_matches(|c: char| c.is_ascii_digit());
+    (text[..text.len() - rest.len()].parse().ok(), rest)
+}
+
+/// So that not each word that happens to be a folder's name is a link.
+fn looks_like_name(name: &str) -> bool {
+    if name.len() > 1024 || !name.contains(char::is_alphanumeric) { return false; }
+    name.contains('/') || name.trim_end_matches('.').contains('.') || KNOWN.contains(&name)
+}
+
+/// Whether a click alone opens it: it goes to the person's browser or mail, not to something on this Mac.
+pub fn is_web(url: &str) -> bool {
+    let url = url.to_ascii_lowercase();
+    ["https://", "http://", "mailto:"].iter().any(|scheme| url.starts_with(scheme))
+}
+
+/// Files of text whose names don't tell so.
+const KNOWN: &[&str] = &[
+    "Makefile", "README", "LICENSE", "LICENCE", "COPYING", "NOTICE", "AUTHORS", "CHANGELOG", "CONTRIBUTING", "TODO", "Dockerfile",
+    "Gemfile", "Rakefile", "Justfile", "justfile", "Procfile", "CODEOWNERS", ".gitignore", ".gitattributes", ".gitmodules",
+    ".editorconfig", ".dockerignore",
+];
+
+/// Files that some app shows as text. Not here: what a Mac may run when it is opened, such as scripts, and pages, which
+/// can have scripts of their own.
+const TEXT: &[&str] = &[
+    "txt", "text", "md", "markdown", "mdx", "rst", "adoc", "org", "tex", "bib", "log", "csv", "tsv", "json", "jsonl", "json5",
+    "jsonc", "yaml", "yml", "toml", "ini", "cfg", "conf", "lock", "xml", "diff", "patch", "sql", "graphql", "proto", "css", "scss",
+    "sass", "less", "rs", "rt", "c", "h", "cc", "cpp", "cxx", "hpp", "hh", "m", "mm", "swift", "java", "kt", "kts", "scala", "go",
+    "zig", "cs", "fs", "ml", "mli", "hs", "ex", "exs", "erl", "clj", "dart", "js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx",
+    "vue", "svelte", "tf", "nix", "cmake", "gradle", "srt", "vtt",
+];
+
+/// What to give to the system, after a look at whether that is safe.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+enum Target { Web(String), File(String) }
+
+fn check(url: &str) -> Result<Target, String> {
+    if url.len() > MOST_BYTES { return Err("the address is too long".to_owned()); }
+    if url.contains(|c: char| c.is_control() || c.is_whitespace()) { return Err("the address has spaces or control characters".to_owned()); }
+    let (scheme, rest) = url.split_once(':').ok_or_else(|| "not an address".to_owned())?;
+    match scheme.to_ascii_lowercase().as_str() {
+        scheme @ ("http" | "https") => {
+            let rest = rest.strip_prefix("//").ok_or_else(|| "not an address of the web".to_owned())?;
+            let (host, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+            if host.is_empty() || host.contains(|c: char| !c.is_alphanumeric() && !"-._~:@[]%".contains(c)) {
+                return Err("the address has no proper host".to_owned());
+            }
+            Ok(Target::Web(format!("{scheme}://{host}{}", encoded(path))))
+        }
+        "mailto" => {
+            // Some mail programs attach a file that the address names.
+            if rest.to_ascii_lowercase().contains("attach") { return Err("the address wants to attach a file".to_owned()); }
+            Ok(Target::Web(format!("mailto:{}", encoded(rest))))
+        }
+        "file" => Ok(Target::File(harmless(&path_in(rest)?)?)),
+        other => Err(format!("{other}: is not a kind of address that battle opens")),
+    }
+}
+
+/// The path that an address of a file has after `file:`.
+fn path_in(rest: &str) -> Result<String, String> {
+    let rest = rest.strip_prefix("//").unwrap_or(rest);
+    let (host, path) = rest.split_at(rest.find('/').ok_or_else(|| "not a path".to_owned())?);
+    if !(host.is_empty() || host.eq_ignore_ascii_case("localhost") || is_this_mac(host)) {
+        return Err("the file is on another computer".to_owned());
+    }
+    decoded(path.split(['?', '#']).next().unwrap_or(path))
+}
+
+fn is_this_mac(host: &str) -> bool {
+    unsafe extern "C" { fn gethostname(name: *mut u8, size: usize) -> i32; }
+    let mut name = [0u8; 256];
+    // SAFETY: the size is that of the buffer, less the NUL that stays at its end.
+    if unsafe { gethostname(name.as_mut_ptr(), name.len() - 1) } != 0 { return false; }
+    let end = name.iter().position(|byte| *byte == 0).unwrap_or(0);
+    end > 0 && host.as_bytes().eq_ignore_ascii_case(&name[..end])
+}
+
+fn encoded(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_graphic() && !b"\"<>`{}|\\^[]".contains(&byte) { out.push(char::from(byte)); }
+        else { out.push_str(&format!("%{byte:02X}")); }
+    }
+    out
+}
+
+fn decoded(text: &str) -> Result<String, String> {
+    let mut out = Vec::new();
+    let mut bytes = text.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte != b'%' { out.push(byte); continue; }
+        let mut digit = || bytes.next().and_then(|byte| char::from(byte).to_digit(16));
+        let (Some(high), Some(low)) = (digit(), digit()) else { return Err("the address is broken".to_owned()) };
+        out.push((high * 16 + low) as u8);
+    }
+    String::from_utf8(out).map_err(|_| "the path is not UTF-8".to_owned())
+}
+
+/// The path without links in it, if it is a folder or a file of text that nothing runs.
+fn harmless(path: &str) -> Result<String, String> {
+    if !path.starts_with('/') || path.contains(char::is_control) { return Err("not a whole path".to_owned()); }
+    let real = std::fs::canonicalize(path).map_err(|_| format!("there is no {path}"))?;
+    let real = real.to_str().ok_or_else(|| "the path is not UTF-8".to_owned())?.to_owned();
+    let about = std::fs::metadata(&real).map_err(|_| format!("there is no {path}"))?;
+    let end = Path::new(&real).extension().and_then(|end| end.to_str()).unwrap_or("").to_ascii_lowercase();
+    if about.is_dir() {
+        // SAFETY: a question to the workspace, which any thread may ask.
+        let package = unsafe {
+            get_flag_id(send(class("NSWorkspace\0"), sel("sharedWorkspace\0")), sel("isFilePackageAtPath:\0"), string(&real))
+        };
+        return if package || end == "app" { Err("an app or a bundle is not opened from a link".to_owned()) } else { Ok(real) };
+    }
+    let name = real.rsplit('/').next().unwrap_or("");
+    if !about.is_file() || !(TEXT.contains(&end.as_str()) || KNOWN.contains(&name)) {
+        return Err("only folders and files of text are opened from a link".to_owned());
+    }
+    if about.permissions().mode() & 0o111 != 0 || starts_like_a_program(&real) {
+        return Err("a file that can run is not opened from a link".to_owned());
+    }
+    Ok(real)
+}
+
+fn starts_like_a_program(path: &str) -> bool {
+    use std::io::Read;
+    let mut start = [0u8; 512];
+    let read = std::fs::File::open(path).and_then(|mut file| file.read(&mut start));
+    match read {
+        Ok(length) => start[..length].starts_with(b"#!") || start[..length].contains(&0),
+        Err(_) => true,
+    }
+}
+
+/// What would have been opened, for tests.
+static INSTEAD: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+/// From here on nothing is opened, only noted.
+pub fn pretend() { *INSTEAD.lock() = Some(Vec::new()); }
+
+/// What was noted since the last call.
+pub fn pretended() -> Vec<String> { INSTEAD.lock().as_mut().map(|all| std::mem::take(all)).unwrap_or_default() }
+
+/// Whether this is a test, after a note of `what`.
+fn noted(what: &str) -> bool {
+    match INSTEAD.lock().as_mut() {
+        Some(all) => { all.push(what.to_owned()); true }
+        None => false,
+    }
+}
+
+/// Opens a link in the person's browser, if it is of a kind that is safe to open. A file that isn't is shown in the Finder.
+pub fn open(url: &str) -> Result<(), String> {
+    let why = match check(url) { Ok(target) => return launch(target), Err(why) => why };
+    match url.split_once(':') {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("file") && url.len() <= MOST_BYTES => {
+            let path = path_in(rest)?;
+            if path.contains(char::is_control) { return Err(why); }
+            reveal(&path)
+        }
+        _ => Err(why),
+    }
+}
+
+/// Opens a file or folder by its whole path, such as [`existing`] gives, with the same limits.
+pub fn open_path(path: &str) -> Result<(), String> { launch(Target::File(harmless(path)?)) }
+
+fn launch(target: Target) -> Result<(), String> {
+    let (Target::Web(what) | Target::File(what)) = &target;
+    if noted(what) { return Ok(()); }
+    // SAFETY: calls as AppKit's headers have them, on the main thread.
+    let opened = unsafe {
+        let url = match &target {
+            Target::Web(url) => send_id(class("NSURL\0"), sel("URLWithString:\0"), string(url)),
+            Target::File(path) => send_id(class("NSURL\0"), sel("fileURLWithPath:\0"), string(path)),
+        };
+        url != NIL && get_flag_id(send(class("NSWorkspace\0"), sel("sharedWorkspace\0")), sel("openURL:\0"), url)
+    };
+    if opened { Ok(()) } else { Err(format!("nothing could open {what}")) }
+}
+
+/// Shows a file in the Finder, for those that [`open_path`] refuses.
+pub fn reveal(path: &str) -> Result<(), String> {
+    if std::fs::metadata(path).is_err() { return Err(format!("there is no {path}")); }
+    if noted(&format!("reveal {path}")) { return Ok(()); }
+    // SAFETY: as above.
+    unsafe {
+        let url = send_id(class("NSURL\0"), sel("fileURLWithPath:\0"), string(path));
+        let urls = send_id(class("NSArray\0"), sel("arrayWithObject:\0"), url);
+        send_id(send(class("NSWorkspace\0"), sel("sharedWorkspace\0")), sel("activateFileViewerSelectingURLs:\0"), urls);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn term(cols: usize, rows: usize, bytes: &str) -> Term {
+        let mut term = Term::new(cols, rows, 1000);
+        drop(term.feed(bytes.as_bytes()));
+        term
+    }
+
+    /// The address that is found at each `h` or `m` or `f` which starts one.
+    fn first(text: &str) -> Option<String> {
+        let at = ["http", "HTTP", "mailto", "file"].iter().filter_map(|it| text.find(*it)).min()?;
+        address(text, at + 3).map(|part| text[part].to_owned())
+    }
+
+    #[test]
+    fn addresses_end_where_the_sentence_goes_on() {
+        for (text, url) in [
+            ("see https://a.b/c.", "https://a.b/c"),
+            ("(https://a.b/c_(d))", "https://a.b/c_(d)"),
+            ("[x](https://a.b/c), y", "https://a.b/c"),
+            ("[https://a.b](https://c.d)", "https://a.b"),
+            ("https://a.b/c?x=1&y=[2]#z!", "https://a.b/c?x=1&y=[2]#z"),
+            ("'http://a.b/c','http://d.e'", "http://a.b/c"),
+            ("\"HTTP://a.b\"", "HTTP://a.b"),
+            ("│https://a.b/c│", "https://a.b/c"),
+            ("https://a.com을 열어라", "https://a.com"),
+            ("https://a.b/c.html에서", "https://a.b/c.html"),
+            ("주소는 https://ko.wikipedia.org/wiki/한글이다", "https://ko.wikipedia.org/wiki/한글이다"),
+            ("http://[::1]:80/", "http://[::1]:80/"),
+            ("<mailto:a@b.c>", "mailto:a@b.c"),
+            ("file:///tmp/a.txt:", "file:///tmp/a.txt"),
+        ] {
+            assert_eq!(first(text).as_deref(), Some(url), "{text}");
+        }
+        for text in ["http://", "https:// a", "mailto:x", "xhttp://a.b", "javascript:alert(1)"] {
+            assert_eq!(address(text, 0), None, "{text}");
+        }
+        assert_eq!(address("a http://b.c d", 0), None);
+        assert_eq!(address("a http://b.c d", 13), None);
+        assert_eq!(address("http://a.b http://c.d", 12), Some(11..21));
+    }
+
+    #[test]
+    fn a_long_address_is_found_from_each_of_its_rows() {
+        let url = format!("https://example.com/{}/end", "0123456789".repeat(20));
+        let it = term(80, 6, &format!("한글 {url}. x\r\n"));
+        for line in 0..3 {
+            let found = find(&it, line, 10).unwrap();
+            assert_eq!(found.url, url);
+            assert_eq!(found.cells, [(0, 5..80), (1, 0..80), (2, 0..5 + url.len() - 160)]);
+        }
+        assert_eq!(at(&it, 0, 0), None);
+        assert_eq!(at(&it, 2, 79), None);
+        // In the scrollback too.
+        let it = term(80, 2, &format!("{url}\r\n1\r\n2\r\n"));
+        assert_eq!(at(&it, -2, 3), Some(url));
+    }
+
+    #[test]
+    fn a_marked_link_has_the_cells_of_its_rows() {
+        let it = term(20, 4, "a \x1b]8;id=1;https://a.b/x\x1b\\한글\x1b]8;;\x1b\\ b\r\n\x1b]8;id=1;https://a.b/x\x1b\\more\x1b]8;;\x1b\\");
+        let found = find(&it, 0, 3).unwrap();
+        assert_eq!(found, Found { url: "https://a.b/x".to_owned(), cells: vec![(0, 2..6), (1, 0..4)] });
+        assert_eq!(find(&it, 1, 0), Some(found));
+        assert_eq!(find(&it, 0, 7), None);
+    }
+
+    fn named(text: &str, word: &str) -> Vec<(String, Option<usize>, Option<usize>)> {
+        parts(text, text.find(word).unwrap()).iter().map(|it| (text[it.name.clone()].to_owned(), it.line, it.column)).collect()
+    }
+
+    #[test]
+    fn names_of_files_come_with_their_line() {
+        for (text, name, line, column) in [
+            ("error: src/a.rs:12:5: no", "src/a.rs", Some(12), Some(5)),
+            ("src/a.rs:12:let x", "src/a.rs", Some(12), None),
+            ("src/a.rs:12-20", "src/a.rs", Some(12), None),
+            ("src/a.ts(3,7): error", "src/a.ts", Some(3), Some(7)),
+            ("src/a.md#L10", "src/a.md", Some(10), None),
+            ("File \"src/a b.py\", line 42", "src/a b.py", Some(42), None),
+            ("Read(src/a.rs)", "src/a.rs", None, None),
+            ("src/a.rs,src/b.rs", "src/a.rs", None, None),
+            ("(src/a.rs:7)", "src/a.rs", Some(7), None),
+            ("src/a.rs를 고쳤다", "src/a.rs", None, None),
+            ("src/a.rs:12를 고쳤다", "src/a.rs", Some(12), None),
+            ("src/문서.md.", "src/문서.md", None, None),
+            ("--in=src/a.rs", "src/a.rs", None, None),
+            ("@src/(group)/[id].tsx", "src/(group)/[id].tsx", None, None),
+        ] {
+            assert!(named(text, "src").contains(&(name.to_owned(), line, column)), "{text}: {:?}", named(text, "src"));
+        }
+        assert!(named("the word src is none", "src").is_empty());
+        assert!(named("a .. b", "..").is_empty());
+    }
+
+    /// A folder for a test, gone afterwards.
+    fn in_folder(name: &str, body: impl FnOnce(&str) + Drop) {
+        let folder = format!("/tmp/battle-link-{name}-{}", std::process::id());
+        std::fs::create_dir_all(format!("{folder}/src")).unwrap();
+        body(&folder);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_name_is_looked_for_in_the_folder_of_the_session() {
+        in_folder("names", |folder| {
+            std::fs::write(format!("{folder}/src/a.rs"), "x").unwrap();
+            let it = term(10, 4, "+ b/src/a.rs:12 zz.rs");
+            let found = existing(&names(&it, 0, 9), folder).unwrap();
+            assert_eq!((found.name.as_str(), found.line), (format!("{folder}/src/a.rs").as_str(), Some(12)));
+            assert_eq!(found.cells, [(0, 2..10), (1, 0..5)]);
+            assert_eq!(existing(&names(&it, 1, 7), folder), None);
+            assert_eq!(existing(&names(&it, 0, 9), "/"), None);
+        });
+    }
+
+    #[test]
+    fn only_what_cannot_run_is_opened() {
+        pretend();
+        in_folder("open", |folder| {
+            let put = |name: &str, text: &str, mode: u32| {
+                let path = format!("{folder}/{name}");
+                std::fs::write(&path, text).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+                path
+            };
+            let real = std::fs::canonicalize(folder).unwrap().to_str().unwrap().to_owned();
+            put("a b.md", "글", 0o644);
+            open(&format!("file://{folder}/a%20b.md#L3")).unwrap();
+            open(&format!("file://localhost{folder}")).unwrap();
+            open_path(&format!("{folder}/a b.md")).unwrap();
+            assert_eq!(pretended(), [format!("{real}/a b.md"), real.clone(), format!("{real}/a b.md")]);
+            std::fs::create_dir_all(format!("{folder}/X.app/Contents")).unwrap();
+            for path in [
+                put("run.command", "ls", 0o644), put("a.sh", "ls", 0o644), put("b.txt", "ls", 0o755), put("c.txt", "#!/bin/sh\n", 0o644),
+                put("d.webloc", "x", 0o644), put("e.terminal", "x", 0o644), put("f.html", "x", 0o644), put("g", "x", 0o644),
+                format!("{folder}/X.app"), format!("{folder}/none.txt"), "/dev/null".to_owned(), "a.txt".to_owned(),
+            ] {
+                assert!(open_path(&path).is_err(), "{path}");
+            }
+            // A harmless name for something else.
+            std::os::unix::fs::symlink(format!("{folder}/run.command"), format!("{folder}/fine.txt")).unwrap();
+            assert!(open_path(&format!("{folder}/fine.txt")).is_err());
+            assert!(open(&format!("file://elsewhere{folder}/a%20b.md")).is_err());
+        });
+        assert!(pretended().is_empty());
+    }
+
+    #[test]
+    fn only_safe_kinds_of_addresses_are_opened() {
+        pretend();
+        for url in ["https://a.b/한글?q=[1]", "HTTP://a.b", "mailto:a@b.c?subject=x"] { open(url).unwrap(); }
+        assert_eq!(pretended().join(" "), "https://a.b/%ED%95%9C%EA%B8%80?q=%5B1%5D http://a.b mailto:a@b.c?subject=x");
+        for url in [
+            "javascript:alert(1)", "ssh://a.b", "x-apple.systempreferences:x", "vscode://file/x", "https:a.b", "https:///x", "http://a.b\\@c.d/",
+            "https://a.b/ x", "https://a.b/\n", "mailto:a@b.c?attachment=/etc/passwd", "a.b", "", "file:///tmp/%0a", "file:///tmp/%zz",
+        ] {
+            assert!(open(url).is_err(), "{url}");
+        }
+        assert!(pretended().is_empty());
+    }
+}

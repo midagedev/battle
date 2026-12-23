@@ -1,0 +1,349 @@
+//! What was going on in a session that the person comes back to: what they said, and below it one thing: what
+//! is asked now, or what the agent answered, or what it is at. Never a command. `docs/DESIGN.md` chapter 8.
+//!
+//! They are at the bottom, right under where the person types. The terminal goes up by as much and keeps its size, so nothing
+//! of what is said or typed there is covered, only its oldest rows are out of the window. They fold when the person sends
+//! something or clicks on them, or after [`STAYS`], which a ring at the right shows. While the mouse is over them the time stands
+//! still. [`back`] reads them from the record of the conversation, on a thread of its own; nothing here makes anything up.
+
+use crate::back::{self, Back, Now};
+use crate::mac::objc::*;
+use crate::motion::{self, Motion};
+use crate::theme::{self, APART, EDGE, Face, From, Piece, RING, ROW, Role};
+use crate::words::tr;
+use crate::{hover, say, sidebar, tidy};
+use std::lang::rust::native::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+use tarae::client::Client;
+use tarae::json::Value;
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+struct Line {
+    when: String,
+    text: String,
+    kind: Kind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind { Said, Answer, Now, Asks }
+
+#[derive(Drop)]
+struct Panel {
+    view: usize,
+    terminal: usize,
+    /// The session that is on screen, and which time this is: an answer to an earlier one is thrown away.
+    session: String,
+    turn: u64,
+    read: Option<(u64, Back)>,
+    lines: Vec<Line>,
+    /// How high it is, how high it is to be, and since when it goes there.
+    from: f64,
+    to: f64,
+    began: Option<Instant>,
+    link: usize,
+    /// How many seconds it stays, as of when, and whether the mouse is over it.
+    left: f64,
+    seen: Option<Instant>,
+    is_over: bool,
+    /// A look at the time is on its way.
+    ticks: bool,
+}
+
+/// In seconds. Four rows take some seven to read.
+pub const STAYS: f64 = motion::RETURN;
+/// Between two pictures of the ring, whose end moves by half a point then.
+const TICK: f64 = motion::RING;
+
+static PANEL: Mutex<Panel> = Mutex::new(Panel { view: 0, terminal: 0, session: String::new(), turn: 0, read: None, lines: Vec::new(), from: 0.0, to: 0.0, began: None, link: 0, left: 0.0, seen: None, is_over: false, ticks: false });
+/// Something is shown or on its way. Asked at every key.
+static IS_OPEN: AtomicBool = AtomicBool::new(false);
+
+fn with<R>(f: impl FnOnce(&mut Panel) -> R) -> R { f(&mut PANEL.lock()) }
+
+/// The view to put over `terminal`, which has nothing to show yet.
+pub fn create(terminal: Id) -> Id {
+    // SAFETY: the functions have the shape that AppKit's headers give the methods, and the view lives as long as the app.
+    unsafe {
+        let it = subclass("NSView\0", "BattleBack\0");
+        let mut ok = add_draw(it, sel("drawRect:\0"), draw, types::DRAW.as_ptr());
+        ok &= add_flag(it, sel("isFlipped\0"), yes, types::FLAG.as_ptr());
+        ok &= add_flag_one(it, sel("acceptsFirstMouse:\0"), yes_one, types::FLAG_ONE.as_ptr());
+        ok &= add_one(it, sel("mouseDown:\0"), clicked, types::ONE.as_ptr());
+        ok &= add_one(it, sel("battleRead:\0"), was_read, types::ONE.as_ptr());
+        ok &= add_one(it, sel("battleFrame:\0"), next_frame, types::ONE.as_ptr());
+        ok &= add_one(it, sel("battleSettle:\0"), next_frame, types::ONE.as_ptr());
+        ok &= add_one(it, sel("battleTick:\0"), tick, types::ONE.as_ptr());
+        ok &= add_one(it, sel("mouseEntered:\0"), entered, types::ONE.as_ptr());
+        ok &= add_one(it, sel("mouseExited:\0"), exited, types::ONE.as_ptr());
+        assert!(ok, "a method was not added");
+        objc_registerClassPair(it);
+        let view = send_rect(send(it, sel("alloc\0")), sel("initWithFrame:\0"), get_rect(terminal, sel("frame\0")));
+        send_flag(view, sel("setClipsToBounds:\0"), true);
+        send_flag(view, sel("setHidden:\0"), true);
+        // As wide as the terminal, and at the bottom.
+        send_int(view, sel("setAutoresizingMask:\0"), 2 | 32);
+        // Entered and exited; whatever app is in front; the part that is visible.
+        let area = send_rect_int(send(class("NSTrackingArea\0"), sel("alloc\0")), sel("initWithRect:options:owner:userInfo:\0"),
+            Rect::default(), 1 | 0x80 | 0x200, view, NIL);
+        send_id(view, sel("addTrackingArea:\0"), area);
+        send_flag(view, sel("setAccessibilityElement:\0"), true);
+        send_id(view, sel("setAccessibilityRole:\0"), string("AXStaticText"));
+        with(|it| (it.view, it.terminal) = (view as usize, terminal as usize));
+        view
+    }
+}
+
+/// The person opens a session, which they left at `left` if they have been there. On the main thread.
+pub fn open(session: &str, left: Option<u64>) {
+    let is_due = back::is_due(left, tidy::now());
+    // Going to the one that is on screen changes nothing.
+    if !is_due && with(|it| it.session == session) { return; }
+    // Another session is there at once, and so what lay over the last one is gone.
+    IS_OPEN.store(false, Ordering::Release);
+    with(|it| { it.lines.clear(); it.read = None; });
+    go(false);
+    let turn = with(|it| { it.session = session.to_owned(); it.turn += 1; it.turn });
+    if !is_due { return; }
+    IS_OPEN.store(true, Ordering::Release);
+    let id = session.to_owned();
+    std::thread::spawn(move || {
+        let Some(found) = read(&id) else { return };
+        let view = with(|it| if it.turn == turn { it.read = Some((turn, found)); it.view } else { 0 });
+        if view != 0 { later(view as Id, "battleRead:\0"); }
+    });
+}
+
+fn read(id: &str) -> Option<Back> {
+    let session = Client::connect_existing().ok()?.call("get", Value::object([("session", id.into())])).ok()?.ok()?;
+    back::read(&session)
+}
+
+extern "C" fn was_read(_: Id, _: Sel, _: Id) {
+    // Typed meanwhile.
+    if !IS_OPEN.load(Ordering::Acquire) { return; }
+    let found = with(|it| { let turn = it.turn; it.read.take().filter(|read| read.0 == turn) });
+    if let Some((_, found)) = found { show(&found); }
+}
+
+/// Puts these lines there. On the main thread.
+pub fn show(found: &Back) {
+    let lines = lines(found, tidy::now());
+    IS_OPEN.store(!lines.is_empty(), Ordering::Release);
+    let view = with(|it| {
+        it.lines = lines;
+        (it.left, it.seen, it.is_over) = (STAYS, Some(motion::now()), false);
+        it.view as Id
+    });
+    go(true);
+    if !with(|it| std::mem::replace(&mut it.ticks, true)) { sidebar::call_later(view, "battleTick:\0", TICK); }
+}
+
+extern "C" fn entered(_: Id, _: Sel, _: Id) { with(|it| it.is_over = true); }
+extern "C" fn exited(_: Id, _: Sel, _: Id) { with(|it| it.is_over = false); }
+
+/// Some of the time is over. Nothing calls this once the lines are gone.
+extern "C" fn tick(view: Id, _: Sel, _: Id) {
+    if !IS_OPEN.load(Ordering::Acquire) || with(|it| it.lines.is_empty()) { with(|it| it.ticks = false); return; }
+    let now = motion::now();
+    let is_over = with(|it| {
+        // What a Mac that slept or was busy didn't show doesn't count.
+        let since = it.seen.replace(now).map_or(0.0, |seen| now.saturating_duration_since(seen).as_secs_f64()).min(TICK * 2.0);
+        if !it.is_over { it.left -= since; }
+        it.left <= 0.0
+    });
+    if is_over { with(|it| it.ticks = false); return fold(); }
+    // SAFETY: our view, on the main thread.
+    unsafe { send_rect(view, sel("setNeedsDisplayInRect:\0"), ring(get_rect(view, sel("bounds\0")).size.w)); }
+    sidebar::call_later(view, "battleTick:\0", TICK);
+}
+
+/// Where the ring is, on the line of the first words.
+fn ring(wide: f64) -> Rect { rect(wide - EDGE - RING, APART + (ROW - RING) / 2.0, RING, RING) }
+
+/// The session asks nothing any more, or something else than was read.
+pub fn asks_no_more() {
+    if !IS_OPEN.load(Ordering::Acquire) { return; }
+    let is_other = with(|it| { let before = it.lines.len(); it.lines.retain(|line| line.kind != Kind::Asks); it.lines.len() != before });
+    if is_other { go(true); }
+}
+
+/// To the height that it has to have now, from the one that it has.
+fn go(moves: bool) {
+    let moves = moves && sidebar::has_motion();
+    let is_open = IS_OPEN.load(Ordering::Acquire);
+    let now = motion::now();
+    // SAFETY: our terminal, or nil before there is one, which has no size.
+    let wide = unsafe { get_rect(with(|it| it.terminal) as Id, sel("frame\0")).size.w };
+    let view = with(|it| {
+        let to = if is_open && !it.lines.is_empty() { height(&it.lines, wide) } else { 0.0 };
+        it.from = if moves { it.high(now) } else { to };
+        it.to = to;
+        it.began = if moves && it.from != to { Some(now) } else { None };
+        it.view as Id
+    });
+    if view.is_null() { return; }
+    let words: Vec<String> = with(|it| it.lines.iter().map(|it| format!("{}, {}", it.when, it.text)).collect());
+    // SAFETY: our view, on the main thread.
+    unsafe { send_id(view, sel("setAccessibilityLabel:\0"), string(&words.join("\n"))); }
+    place();
+    if with(|it| it.began.is_some() && it.link == 0) {
+        let link = sidebar::follow_screen(view, "battleFrame:\0", sidebar::PICTURES.1);
+        with(|it| it.link = link);
+        // A screen that is off calls for no pictures.
+        sidebar::settle_later(view, 1.0);
+    }
+}
+
+impl Panel {
+    fn high(&self, now: Instant) -> f64 {
+        let part = self.began.map_or(1.0, |began| Motion::Cover.at(now.saturating_duration_since(began).as_secs_f64()));
+        motion::between(self.from, self.to, part)
+    }
+}
+
+/// Where it is now. The lines hang from its upper edge, so that they come up with it.
+fn place() {
+    let now = motion::now();
+    let (view, terminal, high, link) = with(|it| {
+        if it.began.is_some_and(|began| Motion::Cover.is_over(now.saturating_duration_since(began).as_secs_f64())) { it.began = None; }
+        let link = if it.began.is_none() { std::mem::take(&mut it.link) } else { 0 };
+        if it.began.is_none() && it.to == 0.0 { it.lines.clear(); }
+        (it.view as Id, it.terminal as Id, it.high(now).round(), link)
+    });
+    sidebar::let_go(link);
+    // SAFETY: our views, on the main thread.
+    let top = unsafe {
+        let area = get_rect(terminal, sel("frame\0"));
+        send_rect(view, sel("setFrame:\0"), rect(area.origin.x, 0.0, area.size.w, high));
+        if area.origin.y != high { send_rect(terminal, sel("setFrame:\0"), rect(area.origin.x, high, area.size.w, area.size.h)); }
+        send_flag(view, sel("setHidden:\0"), high <= 0.0);
+        send_flag(view, sel("setNeedsDisplay:\0"), true);
+        // From the top of the window, as the list counts.
+        get_rect(send(terminal, sel("superview\0")), sel("bounds\0")).size.h - high
+    };
+    sidebar::set_band(top, high);
+}
+
+/// The terminal is somewhere else.
+pub fn follow() {
+    if !with(|it| it.view != 0 && it.to > 0.0) { return; }
+    // What the person said may need another number of rows now.
+    if with(|it| it.began.is_none()) { go(false); } else { place(); }
+}
+
+extern "C" fn next_frame(_: Id, _: Sel, _: Id) { if with(|it| it.link != 0) { place(); } }
+
+/// The person types into a terminal. While they write they may look at what they said before; it goes when they send it.
+pub fn typed(terminal: Id, bytes: &[u8]) {
+    if !matches!(bytes, b"\r" | b"\n" | b"\x1b[13u") { return; }
+    if IS_OPEN.load(Ordering::Acquire) && with(|it| it.terminal) == terminal as usize { fold(); }
+}
+
+/// Away with it, as the person has begun to do something here.
+pub fn fold() {
+    if !IS_OPEN.swap(false, Ordering::AcqRel) { return; }
+    with(|it| it.read = None);
+    go(true);
+}
+
+unsafe extern "C" {
+    /// `initWithRect:options:owner:userInfo:`.
+    #[link_name = "objc_msgSend"]
+    fn send_rect_int(to: Id, sel: Sel, area: Rect, options: usize, owner: Id, info: Id) -> Id;
+}
+
+/// How many lines can be seen.
+pub fn count() -> usize { if IS_OPEN.load(Ordering::Acquire) { with(|it| it.lines.len()) } else { 0 } }
+
+extern "C" fn yes(_: Id, _: Sel) -> bool { true }
+extern "C" fn yes_one(_: Id, _: Sel, _: Id) -> bool { true }
+extern "C" fn clicked(_: Id, _: Sel, _: Id) { fold(); }
+
+// ---- What the lines say
+
+fn lines(found: &Back, now: u64) -> Vec<Line> {
+    let mut all = Vec::new();
+    if let Some(said) = &found.said {
+        let when = hover::ago(said.at, now);
+        all.push(Line { when: say!(("You, {when}", "나, {when}")), text: said.text.clone(), kind: Kind::Said });
+    }
+    if let Some(asks) = &found.asks { all.push(Line { when: tr("Asks now", "지금 묻는 말").to_owned(), text: asks.clone(), kind: Kind::Asks }); }
+    else if let Some(answer) = &found.answer { all.push(Line { when: tr("It said", "에이전트").to_owned(), text: answer.clone(), kind: Kind::Answer }); }
+    else if let Some(now) = &found.now {
+        let text = match now { Now::Does(it) => it.clone(), Now::Edits(file) => say!(("Editing {file}", "{file} 고치는 중")) };
+        all.push(Line { when: tr("Now", "지금").to_owned(), text, kind: Kind::Now });
+    }
+    all
+}
+
+// ---- How they look: the person's own words are what they look for, so those are strong, and the rest is quiet.
+
+/// The most rows of what the person said, and of the answer.
+const SAID: usize = 2;
+
+/// Where the words begin, right of the longest time.
+fn start(lines: &[Line]) -> f64 { EDGE + lines.iter().map(|it| theme::width(&it.when, Face::Small)).fold(0.0, f64::max).ceil() + APART }
+
+fn room(lines: &[Line], wide: f64) -> f64 { wide - EDGE - RING - APART - start(lines) }
+fn face(kind: Kind) -> Face { if matches!(kind, Kind::Said | Kind::Asks) { Face::Strong } else { Face::Name } }
+fn rows(it: &Line, room: f64) -> Vec<String> { hover::rows(&it.text, face(it.kind), room, if matches!(it.kind, Kind::Said | Kind::Answer) { SAID } else { 1 }) }
+fn high_of(it: &Line, room: f64) -> f64 { ROW + (rows(it, room).len().max(1) - 1) as f64 * face(it.kind).line() }
+fn height(lines: &[Line], wide: f64) -> f64 {
+    let room = room(lines, wide);
+    lines.iter().map(|it| high_of(it, room)).sum::<f64>() + APART * 2.0
+}
+
+extern "C" fn draw(view: Id, _: Sel, _: Rect) {
+    let (lines, left) = with(|it| (it.lines.clone(), it.left));
+    // SAFETY: our view, while AppKit draws it.
+    let area = unsafe { get_rect(view, sel("bounds\0")) };
+    let wide = area.size.w;
+    theme::fill(Role::Strip, area, 0.0);
+    let write = |text: &str, face: Face, role: Role, x: f64, base: f64, room: f64| theme::write(&Piece::plain(text), face, role, From::Left, x, base, room);
+    let (start, room) = (start(&lines), room(&lines, wide));
+    if !lines.is_empty() {
+        theme::arc(Role::Line, ring(wide), 1.0);
+        theme::arc(Role::Quiet, ring(wide), left / STAYS);
+    }
+    let mut top = APART;
+    for it in &lines {
+        let face = face(it.kind);
+        let role = match it.kind { Kind::Said => Role::Name, Kind::Asks => Role::AskWords, Kind::Answer | Kind::Now => Role::Quiet };
+        let base = theme::base(top, ROW, face);
+        // On the same line as the first of the words.
+        write(&it.when, Face::Small, Role::Quiet, EDGE, base, start - EDGE);
+        for (at, text) in rows(it, room).iter().enumerate() { write(text, face, role, start, base + at as f64 * face.line(), room); }
+        top += high_of(it, room);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::back::{Done, End, Said, Says, What};
+
+    #[test]
+    fn back_view_has_the_persons_words_and_one_thing_more() {
+        let minute = 60_000;
+        let found = Back {
+            said: Some(Said { text: "Fix it".into(), at: 2 * minute }), more: 4,
+            done: vec![Done { at: 39 * minute, what: What::Ran { command: "python3 -I - <<'E'".into(), says: Says::Program("python3".into()), end: End::Failed(Some(2)), files: Vec::new() } }],
+            ..Back::default()
+        };
+        let all = |it: &Back| lines(it, 40 * minute).iter().map(|it| format!("{} | {}", it.when, it.text)).collect::<Vec<_>>().join("\n");
+        // What was run is never there.
+        assert_eq!(all(&found), "You, 38m ago | Fix it");
+        let asks = Back { asks: Some("Push?".into()), answer: Some("Fixed.".into()), ..found.clone() };
+        let answered = Back { answer: Some("Fixed.".into()), ..found.clone() };
+        let does = Back { now: Some(Now::Does("Run the tests".into())), ..found.clone() };
+        let edits = Back { now: Some(Now::Edits("a.rt".into())), ..found.clone() };
+        let every = || [&asks, &answered, &does, &edits].iter().map(|it| all(it).lines().skip(1).collect::<Vec<_>>().join("+")).collect::<Vec<_>>().join(", ");
+        assert_eq!(every(), "Asks now | Push?, It said | Fixed., Now | Run the tests, Now | Editing a.rt");
+        crate::words::set_korean(true);
+        let korean = (all(&found), every());
+        crate::words::set_korean(false);
+        assert!(korean == ("나, 38분 전 | Fix it".to_owned(), "지금 묻는 말 | Push?, 에이전트 | Fixed., 지금 | Run the tests, 지금 | a.rt 고치는 중".to_owned()), "{korean:?}");
+        assert_eq!(all(&Back::default()), "");
+    }
+}

@@ -1,0 +1,706 @@
+//! How much room the folders of work take on the disk, and giving back what a build makes again.
+//!
+//! Nothing is measured by itself, only while somebody looks: [`open`] until [`close`]. It goes one folder after another, on a thread
+//! that the system lets wait for all others, and not again for what was measured in the last ten minutes.
+//!
+//! What may go is only what [`worktree::built`] gives, or a whole worktree that [`worktree::remove_folder`] takes. Everything is
+//! looked at again right before, and a folder that is another one than was looked at stays. Links are never followed.
+#![dialect(Rust)]
+
+use crate::options::REPOSITORIES;
+use crate::say;
+use crate::words::tr;
+use crate::worktree::{self, Every, Verdict};
+use crate::{daemon, list, tidy};
+use std::ffi::{c_char, c_int, c_void};
+use std::fs::{self, File};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::lang::rust::native::sync::Mutex;
+use std::time::Instant;
+use tarae::client::Client;
+use tarae::json::Value;
+use tarae::sys::c;
+
+/// A folder of work: a repository's own, or a worktree of it, whoever made it.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Folder {
+    pub path: String,
+    pub branch: Option<String>,
+    /// The repository's own folder and not a worktree.
+    pub is_main: bool,
+    /// battle made it.
+    pub is_ours: bool,
+    /// The sessions that are in it.
+    pub sessions: Vec<String>,
+    /// In bytes: all, and the part that a build or an install makes again. `None` until it was measured.
+    pub size: Option<(u64, u64)>,
+    /// When it was measured, in seconds since 1970.
+    pub measured: u64,
+    /// A command runs in it, so that nothing of it may go.
+    pub is_busy: bool,
+    /// The whole folder may go, as nothing would be lost.
+    pub can_go: bool,
+    /// Why it has to stay, for a person, the most important first.
+    pub keeps: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+pub struct Room {
+    /// The largest first, as they were when this was opened.
+    pub folders: Vec<Folder>,
+    /// Some are still being measured.
+    pub is_measuring: bool,
+}
+
+// ---- What is known
+
+/// How long a size is good for, in seconds.
+const FRESH: u64 = 600;
+
+#[derive(Drop)]
+struct Known { room: Room, sessions: Vec<(String, String)>, changed: Option<fn()> }
+
+static KNOWN: Mutex<Known> = Mutex::new(Known { room: Room { folders: Vec::new(), is_measuring: false }, sessions: Vec::new(), changed: None });
+/// Goes up whenever a measuring is to end, so that each thread knows whether it is still the one that is wanted.
+static TURN: AtomicU64 = AtomicU64::new(0);
+/// Only one measures.
+static MEASURING: Mutex<()> = Mutex::new(());
+/// And only one takes away.
+static TAKING: Mutex<()> = Mutex::new(());
+
+fn with<R>(f: impl FnOnce(&mut Known) -> R) -> R { f(&mut KNOWN.lock()) }
+
+/// What is known now. Cheap, and from any thread.
+pub fn look() -> Room { with(|it| it.room.clone()) }
+
+/// Finds the folders of these sessions (id and folder) and measures them, one after another and out of the way. `changed` is told from
+/// another thread after each.
+pub fn open(sessions: Vec<(String, String)>, changed: fn()) {
+    with(|it| {
+        by_size(&mut it.room.folders);
+        it.sessions = sessions;
+        it.changed = Some(changed);
+    });
+    start();
+}
+
+/// Nobody looks any more: the measuring ends.
+pub fn close() {
+    with(|it| {
+        TURN.fetch_add(1, Ordering::SeqCst);
+        it.changed = None;
+        it.room.is_measuring = false;
+    });
+}
+
+fn start() {
+    let turn = with(|it| {
+        it.room.is_measuring = true;
+        TURN.fetch_add(1, Ordering::SeqCst) + 1
+    });
+    std::thread::spawn(move || measure_all(turn));
+}
+
+fn is_wanted(turn: u64) -> bool { TURN.load(Ordering::SeqCst) == turn }
+
+/// Changes what is known and tells of it, if this turn is still the one that is wanted.
+fn publish(turn: u64, change: impl FnOnce(&mut Room) + Drop) {
+    let changed = with(|it| {
+        if !is_wanted(turn) { return None; }
+        change(&mut it.room);
+        it.changed
+    });
+    if let Some(changed) = changed { changed(); }
+}
+
+/// The largest first, and those without a size after them as they were.
+fn by_size(folders: &mut Vec<Folder>) { folders.sort_by_key(|it| std::cmp::Reverse(it.size.map_or(0, |it| it.0))); }
+
+fn measure_all(turn: u64) {
+    let _one = MEASURING.lock();
+    if !is_wanted(turn) { return; }
+    // SAFETY: about this thread alone: its reads wait for those of others, and it runs when nothing else wants to. The last one says
+    // that a folder that is only in the cloud isn't fetched to be counted.
+    unsafe {
+        setiopolicy_np(0, 1, 3);
+        setiopolicy_np(3, 1, 1);
+        pthread_set_qos_class_self_np(9, 0);
+    }
+    let sessions = with(|it| it.sessions.clone());
+    let all = find(&sessions, turn);
+    let (table, running) = (processes(), running());
+    let mut folders: Vec<Folder> = all.iter().map(|it| Folder {
+        path: it.path.clone(), branch: it.branch.clone(), is_main: it.is_main, is_ours: it.is_ours,
+        sessions: sessions.iter().filter(|(_, at)| home_of(&real(at), &all) == Some(it.path.as_str())).map(|(id, _)| id.clone()).collect(),
+        size: None, measured: 0, is_busy: false, can_go: false, keeps: Vec::new(),
+    }).collect();
+    publish(turn, |room| {
+        // Those that were there keep their places.
+        let mut old = std::mem::take(&mut room.folders);
+        for it in &mut old {
+            let Some(at) = folders.iter().position(|new| new.path == it.path) else { continue };
+            let mut new = folders.remove(at);
+            (new.size, new.measured, new.is_busy, new.can_go) = (it.size, it.measured, it.is_busy, it.can_go);
+            new.keeps = std::mem::take(&mut it.keeps);
+            room.folders.push(new);
+        }
+        room.folders.append(&mut folders);
+    });
+    for path in look().folders.iter().map(|it| it.path.clone()) {
+        if !is_wanted(turn) { return; }
+        let Some(own) = all.iter().find(|it| it.path == path) else { continue };
+        let (is_busy, can_go, keeps) = judge(own, &all, table.as_deref(), running.as_deref());
+        let is_old = with(|it| it.room.folders.iter().find(|it| it.path == path).is_none_or(|it| it.size.is_none() || now().saturating_sub(it.measured) >= FRESH));
+        let size = if is_old && is_wanted(turn) { measure(&path, &all, &|| is_wanted(turn)) } else { None };
+        publish(turn, |room| {
+            let Some(it) = room.folders.iter_mut().find(|it| it.path == path) else { return };
+            (it.is_busy, it.can_go, it.keeps) = (is_busy, can_go, keeps);
+            if size.is_some() { (it.size, it.measured) = (size, now()); }
+        });
+    }
+    publish(turn, |room| room.is_measuring = false);
+}
+
+fn now() -> u64 { tidy::now() / 1000 }
+
+/// The folders of all repositories that a session is in or that battle has made a worktree of.
+fn find(sessions: &[(String, String)], turn: u64) -> Vec<Every> {
+    let mut near: Vec<String> = sessions.iter().map(|(_, at)| real(at)).collect();
+    near.extend(REPOSITORIES.list().iter().map(|it| real(it)));
+    let (mut roots, mut all): (Vec<String>, Vec<Every>) = (Vec::new(), Vec::new());
+    for folder in near {
+        if !is_wanted(turn) { break; }
+        let Some(root) = root_of(&folder) else { continue };
+        if roots.contains(&root) { continue; }
+        for it in worktree::every(&root).unwrap_or_default() {
+            let it = Every { path: real(&it.path), ..it };
+            if !all.iter().any(|old| old.path == it.path) { all.push(it); }
+        }
+        roots.push(root);
+    }
+    all
+}
+
+/// The repository that a folder is in: for a submodule the one around it.
+fn root_of(folder: &str) -> Option<String> {
+    let mut at = folder.to_owned();
+    loop {
+        let place = list::place(&at);
+        let dot = format!("{}/.git", place.root);
+        if place.linked || Path::new(dot.as_str()).is_dir() { return Some(place.root.clone()); }
+        // Outside of all of them.
+        if !Path::new(dot.as_str()).is_file() { return None; }
+        at = place.root.rsplit_once('/').map(|(above, _)| above.to_owned()).filter(|it| !it.is_empty())?;
+    }
+}
+
+fn real(path: &str) -> String {
+    fs::canonicalize(path).ok().and_then(|it| it.to_str().map(|it| it.to_owned())).unwrap_or_else(|| path.to_owned())
+}
+
+fn is_in(path: &str, folder: &str) -> bool { path.strip_prefix(folder).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) }
+
+/// Which of the folders a path belongs to: the innermost, as a worktree can be inside of its repository.
+fn home_of<'a>(path: &str, all: &'a [Every]) -> Option<&'a str> {
+    all.iter().map(|it| it.path.as_str()).filter(|it| is_in(path, it)).max_by_key(|it| it.len())
+}
+
+// ---- Who is in a folder
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+struct Process {
+    pid: i32, parent: i32, group: i32,
+    /// In microseconds since 1970.
+    started: u64,
+    has_terminal: bool,
+    name: String,
+    /// The folder it is in, and its program.
+    cwd: String,
+    program: String,
+    /// It is what a session was started with, and that was a script or a command and no shell to type in.
+    is_script: bool,
+}
+
+/// All of this person that say where they are. None if that can't be found out. Arguments aren't read, see `load.rt`.
+fn processes() -> Option<Vec<Process>> {
+    let mut ids = vec![0i32; 16384];
+    // SAFETY: the kernel writes at most as many bytes as it is told there are.
+    let count = unsafe { c::proc_listallpids(ids.as_mut_ptr().cast(), (ids.len() * 4) as c_int) };
+    if count <= 0 || count as usize >= ids.len() { return None; }
+    let scripts = scripts();
+    let all: Vec<Process> = ids[..count as usize].iter().filter(|it| **it > 1).filter_map(|pid| process(*pid, &scripts)).collect();
+    // This one is among them, or the shape of the answer is another one.
+    let own = std::process::id() as i32;
+    let at = real(std::env::current_dir().ok()?.to_str()?);
+    all.iter().any(|it| it.pid == own && it.cwd == at).then_some(all)
+}
+
+fn process(pid: i32, scripts: &[i32]) -> Option<Process> {
+    // `proc_vnodepathinfo`: the folder's path is 1024 bytes after a `vnode_info`, and then the same for the root.
+    const FOLDER: c_int = 9;
+    const PATH: usize = 152;
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes.split(|b| *b == 0).next().unwrap_or_default()).into_owned();
+    let (mut at, mut program) = ([0u8; 2352], [0u8; 4096]);
+    // SAFETY: zeroed is a valid value, and the kernel writes at most the size that it is given. Another user's program gives nothing.
+    let info = unsafe {
+        let mut info: c::proc_bsdinfo = std::mem::zeroed();
+        let size = size_of::<c::proc_bsdinfo>() as c_int;
+        if c::proc_pidinfo(pid, c::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) != size { return None; }
+        if c::proc_pidinfo(pid, FOLDER, 0, at.as_mut_ptr().cast(), at.len() as c_int) != at.len() as c_int { return None; }
+        proc_pidpath(pid, program.as_mut_ptr(), program.len() as u32);
+        info
+    };
+    let mut name: Vec<u8> = info.pbi_name.iter().map(|it| *it as u8).collect();
+    if name.first() == Some(&0) { name = info.pbi_comm.iter().map(|it| *it as u8).collect(); }
+    Some(Process {
+        pid, parent: info.pbi_ppid as i32, group: info.pbi_pgid as i32,
+        started: info.pbi_start_tvsec.saturating_mul(1_000_000).saturating_add(info.pbi_start_tvusec),
+        has_terminal: info.e_tdev != u32::MAX, name: text(&name), cwd: text(&at[PATH..PATH + 1024]), program: text(&program),
+        is_script: scripts.contains(&pid),
+    })
+}
+
+/// The first processes of the sessions that were given something to run. Without a daemon there are none; it isn't started for this.
+fn scripts() -> Vec<i32> {
+    let Some(all) = Client::connect_existing().ok().and_then(|mut client| daemon::sessions(&mut client).ok()) else { return Vec::new() };
+    all.as_array().into_iter().flatten().filter(|it| {
+        it.get("argv").and_then(Value::as_array).into_iter().flatten().skip(1).any(|word| word.as_str().is_some_and(|it| !it.starts_with('-')))
+    }).filter_map(|it| it.get("pid").and_then(Value::as_u64)).map(|it| it as i32).collect()
+}
+
+/// Where the sessions are that run. None if the daemon doesn't say.
+fn running() -> Option<Vec<String>> {
+    Some(daemon::list().ok()?.iter().filter(|it| !list::over(it)).map(|it| real(&it.cwd)).collect())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Role { /** An agent, or a shell that somebody types in. */ Program, /** What belongs to one, and all of battle's own. */ Helper, Command }
+
+/// The same three as in `load.rt`, for any program and not only for those of sessions. What isn't clear is a command.
+fn role(of: &Process, all: &[Process], own: i32, depth: usize) -> Role {
+    if of.pid == own || of.parent == own { return Role::Helper; }
+    // Claude Code's program is called after its version.
+    if matches!(of.name.as_str(), "claude" | "codex") || of.name.starts_with(|c: char| c.is_ascii_digit()) && of.program.contains("/claude/") { return Role::Program; }
+    if matches!(of.name.as_str(), "battle" | "tarae") { return Role::Helper; }
+    let is_shell = |it: &Process| matches!(it.name.trim_start_matches('-'), "zsh" | "bash" | "sh" | "fish" | "dash" | "ksh" | "tcsh");
+    let parent = all.iter().find(|it| it.pid == of.parent).filter(|_| depth < 50);
+    if is_shell(of) {
+        let is_typed_in = of.has_terminal && of.group == of.pid && !of.is_script && !parent.is_some_and(is_shell);
+        return if is_typed_in { Role::Program } else { Role::Command };
+    }
+    let Some(parent) = parent else { return Role::Command };
+    match role(parent, all, own, depth + 1) {
+        Role::Command => Role::Command,
+        // An agent starts its servers along with itself or in its own group, and its commands in new ones.
+        Role::Program if !is_shell(parent) && of.started < parent.started.saturating_add(10_000_000) => Role::Helper,
+        _ if of.group == parent.group => Role::Helper,
+        _ => Role::Command,
+    }
+}
+
+/// The names of the commands that run in a folder, or whose program is in it.
+fn commands(folder: &str, all: &[Every], table: &[Process]) -> Vec<String> {
+    let own = std::process::id() as i32;
+    let mut names: Vec<String> = Vec::new();
+    for it in table {
+        let is_here = home_of(&it.cwd, all) == Some(folder) && role(it, table, own, 0) == Role::Command;
+        let is_from_here = home_of(&it.program, all) == Some(folder) && it.pid != own && it.parent != own && !matches!(it.name.as_str(), "battle" | "tarae");
+        if (is_here || is_from_here) && !names.contains(&it.name) { names.push(it.name.clone()); }
+    }
+    names
+}
+
+fn some(names: &[String]) -> String {
+    let first = names.iter().take(3).map(|it| it.chars().filter(|c| !c.is_control()).collect::<String>()).collect::<Vec<String>>().join(", ");
+    if names.len() > 3 { format!("{first}, …") } else { first }
+}
+
+fn unknown() -> String { tr("Couldn't find out which programs run", "어떤 프로그램이 도는지 알아내지 못했습니다").to_owned() }
+fn in_use(names: &[String]) -> String { say!(("A command is running in this folder: {}", "이 폴더에서 명령이 돌고 있습니다: {}"), some(names)) }
+
+/// Whether a session or any other program is in it, also one that does nothing.
+fn lives(folder: &str, all: &[Every], table: &[Process], running: &[String]) -> bool {
+    let own = std::process::id() as i32;
+    running.iter().any(|at| home_of(at, all) == Some(folder))
+        || table.iter().any(|it| it.pid != own && it.parent != own && (home_of(&it.cwd, all) == Some(folder) || home_of(&it.program, all) == Some(folder)))
+}
+
+fn age(path: &str) -> u64 {
+    let made = fs::metadata(format!("{path}/.git")).map_or(i64::MAX, |it| it.mtime());
+    tidy::now().saturating_sub((made.max(0) as u64).saturating_mul(1000))
+}
+
+/// Whether a command runs in it, whether all of it may go, and why not.
+fn judge(it: &Every, all: &[Every], table: Option<&[Process]>, running: Option<&[String]>) -> (bool, bool, Vec<String>) {
+    let mut keeps = Vec::new();
+    if it.is_main {
+        keeps.push(tr("It is the repository's own folder", "저장소의 원래 폴더입니다").to_owned());
+    } else if !it.is_ours {
+        keeps.push(tr("battle didn't make this worktree", "battle이 만든 worktree가 아닙니다").to_owned());
+    } else {
+        match worktree::check(&it.path) {
+            Ok(Verdict::Safe) => {}
+            Ok(Verdict::Keep(why)) => keeps.extend(why),
+            Ok(Verdict::NotOurs) => keeps.push(tr("battle didn't make this worktree", "battle이 만든 worktree가 아닙니다").to_owned()),
+            Err(why) => keeps.push(why),
+        }
+    }
+    let Some(table) = table else { keeps.push(unknown()); return (false, false, keeps) };
+    let names = commands(&it.path, all, table);
+    if !names.is_empty() { keeps.push(in_use(&names)); }
+    else if it.is_ours && !it.is_main && let Some(why) = stays(&it.path, all, table, running) { keeps.push(why); }
+    (!names.is_empty(), keeps.is_empty(), keeps)
+}
+
+/// Why a worktree of battle has to stay even if nothing in it would be lost, as `tidy::can_go` has it.
+fn stays(path: &str, all: &[Every], table: &[Process], running: Option<&[String]>) -> Option<String> {
+    let Some(running) = running else { return Some(unknown()) };
+    let (lives, age) = (lives(path, all, table, running), age(path));
+    if tidy::can_go(&Verdict::Safe, lives, age) { return None; }
+    Some(if lives { tr("A session or another program is in it", "세션이나 다른 프로그램이 이 폴더에 있습니다") }
+        else { tr("It was made only a moment ago", "만든 지 얼마 안 됐습니다") }.to_owned())
+}
+
+// ---- Folders as the system has them
+
+unsafe extern "C" {
+    fn proc_pidpath(pid: c_int, out: *mut u8, size: u32) -> c_int;
+    fn setiopolicy_np(kind: c_int, scope: c_int, policy: c_int) -> c_int;
+    fn pthread_set_qos_class_self_np(class: u32, less: c_int) -> c_int;
+    fn statfs(path: *const c_char, out: *mut c_void) -> c_int;
+    #[link_name = "openat"]
+    fn open_at(folder: c_int, path: *const u8, flags: c_int) -> c_int;
+    #[link_name = "unlinkat"]
+    fn unlink_at(folder: c_int, path: *const u8, flags: c_int) -> c_int;
+    fn getattrlistbulk(folder: c_int, wanted: *const List, out: *mut u8, size: usize, options: u64) -> c_int;
+}
+
+/// `struct attrlist`.
+#[repr(C)]
+#[derive(Drop)]
+struct List { count: u16, reserved: u16, common: u32, volume: u32, folder: u32, file: u32, fork: u32 }
+
+const HERE: c_int = -2;
+const REMOVE_FOLDER: c_int = 0x80;
+/// Of C's errors.
+const GONE: c_int = 2;
+const TOO_MANY: [c_int; 2] = [23, 24];
+
+fn error() -> c_int {
+    // SAFETY: a number of this thread's own.
+    unsafe { *c::errno() }
+}
+
+fn ended(name: &str) -> String { format!("{name}\0") }
+
+/// Opens a folder. No part of `name` may be a link: `O_NOFOLLOW_ANY`, with `O_DIRECTORY` and `O_CLOEXEC`.
+fn enter(above: c_int, name: &str) -> Result<File, c_int> {
+    // SAFETY: the name ends with a zero, and the number is one that nobody else has.
+    unsafe {
+        let it = open_at(above, ended(name).as_ptr(), 0x2000_0000 | 0x10_0000 | 0x100_0000);
+        if it < 0 { Err(error()) } else { Ok(File::from_raw_fd(it)) }
+    }
+}
+
+/// The volume and the number of a folder, which no other has while this one is there.
+fn id(of: &File) -> Option<(u64, u64)> { of.metadata().ok().map(|it| (it.dev(), it.ino())) }
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+struct Entry { name: String, is_folder: bool, /** Only in the cloud. */ is_away: bool, number: u64, links: u32, /** On the disk. */ size: u64 }
+
+/// All that is in a folder, with a few calls for all and not one for each.
+fn entries(folder: &File, buffer: &mut Vec<u8>) -> Result<Vec<Entry>, c_int> {
+    // What was returned, the error, the name, the kind, the flags and the number; of files their links and their size.
+    let wanted = List { count: 5, reserved: 0, common: 0x8000_0000 | 0x2000_0000 | 0x200_0000 | 0x4_0000 | 8 | 1, volume: 0, folder: 0, file: 1 | 4, fork: 0 };
+    buffer.resize(128 << 10, 0);
+    let mut all = Vec::new();
+    loop {
+        // SAFETY: the system writes at most the size of the buffer.
+        let count = unsafe { getattrlistbulk(folder.as_raw_fd(), &wanted, buffer.as_mut_ptr(), buffer.len(), 0) };
+        if count < 0 { return Err(error()); }
+        if count == 0 { return Ok(all); }
+        let mut at = 0;
+        for _ in 0..count {
+            let length = four(buffer, at) as usize;
+            if length < 24 { break; }
+            if let Some(it) = buffer.get(at..at + length).and_then(entry) { all.push(it); }
+            at += length;
+        }
+    }
+}
+
+fn four(bytes: &[u8], at: usize) -> u32 { bytes.get(at..at + 4).and_then(|it| it.try_into().ok()).map_or(0, u32::from_ne_bytes) }
+fn eight(bytes: &[u8], at: usize) -> u64 { bytes.get(at..at + 8).and_then(|it| it.try_into().ok()).map_or(0, u64::from_ne_bytes) }
+
+/// One entry: only what the second to sixth number say is there, one after the other.
+fn entry(bytes: &[u8]) -> Option<Entry> {
+    let (common, file) = (four(bytes, 4), four(bytes, 16));
+    let mut at = 24;
+    let mut next = |is: bool, size: usize| { let here = at; if is { at += size; } here };
+    next(common & 0x2000_0000 != 0, 4);
+    let name = next(common & 1 != 0, 8);
+    let kind = next(common & 8 != 0, 4);
+    let flags = next(common & 0x4_0000 != 0, 4);
+    let number = next(common & 0x200_0000 != 0, 8);
+    let links = next(file & 1 != 0, 4);
+    let size = next(file & 4 != 0, 8);
+    let begin = name + four(bytes, name) as usize;
+    let text = bytes.get(begin..begin + (four(bytes, name + 4) as usize).saturating_sub(1))?;
+    if common & 1 == 0 || text.is_empty() || text.contains(&b'/') || matches!(text, b"." | b"..") { return None; }
+    Some(Entry {
+        // On the Mac's own file system all names are text.
+        name: std::str::from_utf8(text).ok()?.to_owned(),
+        is_folder: common & 8 != 0 && four(bytes, kind) == 2, is_away: common & 0x4_0000 != 0 && four(bytes, flags) & 0x4000_0000 != 0,
+        number: if common & 0x200_0000 != 0 { eight(bytes, number) } else { 0 },
+        links: if file & 1 != 0 { four(bytes, links) } else { 1 }, size: if file & 4 != 0 { eight(bytes, size) } else { 0 },
+    })
+}
+
+fn join(above: &str, name: &str) -> String { if above == "." { name.to_owned() } else { format!("{above}/{name}") } }
+
+/// What a folder takes, and the part of it that a build makes again. None if it was told to stop, or couldn't.
+fn measure(path: &str, all: &[Every], goes_on: &dyn Fn() -> bool) -> Option<(u64, u64)> {
+    let built = spare(path, all).unwrap_or_default();
+    add_up(path, all, &built, goes_on)
+}
+
+/// `built` is in order. A file with several names counts once, and as made by a build only if all of its names are there, as
+/// otherwise nothing is gained by removing one.
+fn add_up(path: &str, all: &[Every], built: &[String], goes_on: &dyn Fn() -> bool) -> Option<(u64, u64)> {
+    let root = enter(HERE, path).ok()?;
+    let volume = id(&root)?.0;
+    // Other worktrees inside of this one count for themselves.
+    let others: Vec<&str> = all.iter().filter_map(|it| it.path.strip_prefix(path)?.strip_prefix('/')).collect();
+    let mut open = vec![(".".to_owned(), false)];
+    let (mut sum, mut again) = (0u64, 0u64);
+    let mut shared: Vec<(u64, u32, bool, u64)> = Vec::new();
+    let mut buffer = Vec::new();
+    while let Some((at, is_built)) = open.pop() {
+        if !goes_on() { return None; }
+        // One that is gone by now, or that we may not read, counts for nothing. Without numbers for files all would.
+        let folder = match enter(root.as_raw_fd(), &at) { Ok(it) => it, Err(why) if TOO_MANY.contains(&why) => return None, Err(_) => continue };
+        // Another volume that is mounted there isn't a part of this.
+        if id(&folder).is_none_or(|it| it.0 != volume) { continue; }
+        for it in entries(&folder, &mut buffer).unwrap_or_default() {
+            if it.is_folder {
+                if it.is_away { continue; }
+                let name = join(&at, &it.name);
+                if others.contains(&name.as_str()) { continue; }
+                let is_built = is_built || built.binary_search(&name).is_ok();
+                open.push((name, is_built));
+            } else if it.links > 1 {
+                shared.push((it.number, it.links, is_built, it.size));
+            } else {
+                sum = sum.saturating_add(it.size);
+                if is_built { again = again.saturating_add(it.size); }
+            }
+        }
+    }
+    shared.sort_unstable_by_key(|it| it.0);
+    let mut from = 0;
+    while let Some(first) = shared.get(from) {
+        let number = shared[from..].iter().take_while(|it| it.0 == first.0).count();
+        sum = sum.saturating_add(first.3);
+        let inside = shared[from..from + number].iter().filter(|it| it.2).count();
+        if inside >= first.1 as usize { again = again.saturating_add(first.3); }
+        from += number;
+    }
+    Some((sum, again))
+}
+
+/// What a build makes again in a folder, without what has another worktree in it.
+fn spare(path: &str, all: &[Every]) -> Result<Vec<String>, String> {
+    let mut built = worktree::built(path)?;
+    built.retain(|name| { let own = format!("{path}/{name}"); !all.iter().any(|it| is_in(&it.path, &own)) });
+    Ok(built)
+}
+
+/// How many bytes can be written on the volume with this folder.
+fn free(path: &str) -> u64 {
+    // As in `load.rt`.
+    let mut out = [0u64; 271];
+    // SAFETY: the path ends with a zero, and `out` is as large as what is filled.
+    if unsafe { statfs(ended(path).as_ptr().cast(), out.as_mut_ptr().cast()) } != 0 { return 0; }
+    out[3].saturating_mul(out[0] & 0xffff_ffff)
+}
+
+/// Removes the folder `name` below `root`, if it is still the one with this `id`, and gives how many things in it couldn't be. Each
+/// step begins at a folder that is held open, so that a link that somebody puts in its place meanwhile leads nowhere.
+fn erase(root: &File, name: &str, wanted: (u64, u64)) -> usize {
+    let top = match enter(root.as_raw_fd(), name) { Ok(it) => it, Err(GONE) => return 0, Err(_) => return 1 };
+    if id(&top) != Some(wanted) { return 1; }
+    let mut left = 0;
+    let mut folders = vec![".".to_owned()];
+    let mut buffer = Vec::new();
+    let mut at = 0;
+    while let Some(own) = folders.get(at).cloned() {
+        at += 1;
+        let folder = match enter(top.as_raw_fd(), &own) { Ok(it) => it, Err(GONE) => continue, Err(_) => { left += 1; continue } };
+        if id(&folder).is_none_or(|it| it.0 != wanted.0) { left += 1; continue; }
+        let Ok(all) = entries(&folder, &mut buffer) else { left += 1; continue };
+        for it in all {
+            if it.is_folder { folders.push(join(&own, &it.name)); } else { left += usize::from(!unlink(&folder, &it.name, 0)); }
+        }
+    }
+    // From the innermost out. One that isn't empty stays, and why was counted above.
+    for own in folders.iter().skip(1).rev() {
+        let (above, last) = own.rsplit_once('/').unwrap_or((".", own));
+        if let Ok(above) = enter(top.as_raw_fd(), above) { unlink(&above, last, REMOVE_FOLDER); }
+    }
+    let (above, last) = name.rsplit_once('/').unwrap_or((".", name));
+    let is_gone = enter(root.as_raw_fd(), above).is_ok_and(|above| {
+        enter(above.as_raw_fd(), last).ok().and_then(|it| id(&it)) == Some(wanted) && unlink(&above, last, REMOVE_FOLDER)
+    });
+    if is_gone { left } else { left.max(1) }
+}
+
+fn unlink(folder: &File, name: &str, how: c_int) -> bool {
+    // SAFETY: the name ends with a zero.
+    unsafe { unlink_at(folder.as_raw_fd(), ended(name).as_ptr(), how) == 0 || error() == GONE }
+}
+
+// ---- Taking away
+
+/// The folder of work with exactly this path, along with all of its repository.
+fn known(path: &str) -> Result<(Every, Vec<Every>), String> {
+    let nothing = || tr("This isn't a folder of work of a repository", "저장소의 작업 폴더가 아닙니다").to_owned();
+    // `look` gives them without links and without `..`, so any other path is a mistake, or the folder was exchanged.
+    if !path.starts_with('/') || real(path) != path || !Path::new(path).is_dir() { return Err(nothing()); }
+    let mut all = worktree::every(&root_of(path).ok_or_else(nothing)?)?;
+    for it in &mut all { it.path = real(&it.path); }
+    let own = all.iter().find(|it| it.path == path).cloned().ok_or_else(nothing)?;
+    Ok((own, all))
+}
+
+fn quiet(path: &str, all: &[Every]) -> Result<Vec<Process>, String> {
+    let table = processes().ok_or_else(unknown)?;
+    let names = commands(path, all, &table);
+    if names.is_empty() { Ok(table) } else { Err(in_use(&names)) }
+}
+
+/// Removes what a build makes again from a folder, and says how many bytes the disk has gained. Not for the main thread.
+pub fn clear(path: &str) -> Result<u64, String> {
+    let _one = TAKING.lock();
+    let (_, all) = known(path)?;
+    quiet(path, &all)?;
+    let root = enter(HERE, path).map_err(|_| tr("The folder can't be opened", "폴더를 열 수 없습니다").to_owned())?;
+    let (mut left, mut first) = (0, Vec::new());
+    for name in spare(path, &all)? {
+        match enter(root.as_raw_fd(), &name) {
+            Ok(it) => if let Some(own) = id(&it) { first.push((name, own)); },
+            Err(GONE) => {}
+            Err(_) => left += 1,
+        }
+    }
+    // Again, now that it is known which folders these are: one that was exchanged since has another number.
+    let sure = spare(path, &all)?;
+    let before = free(path);
+    let (mut why, mut looked) = (None, None::<Instant>);
+    for (name, own) in first.iter().filter(|(name, _)| sure.contains(name)) {
+        if looked.is_none_or(|it| it.elapsed().as_millis() >= 500) {
+            if let Err(it) = quiet(path, &all) { why = Some(it); break; }
+            looked = Some(Instant::now());
+        }
+        left += erase(&root, name, *own);
+    }
+    let gained = free(path).saturating_sub(before);
+    changed(path, false);
+    if let Some(why) = why { return Err(why); }
+    if left > 0 { return Err(say!(("Not all of it could be deleted: {left} left", "다 지우지 못했습니다: {left}개가 남았습니다"))); }
+    Ok(gained)
+}
+
+/// Removes a worktree of battle, if nothing would be lost, and says how many bytes the disk has gained. Not for the main thread.
+pub fn remove(path: &str) -> Result<u64, String> {
+    let _one = TAKING.lock();
+    let (own, all) = known(path)?;
+    if own.is_main || !own.is_ours { return Err(tr("battle didn't make this worktree, so it stays", "battle이 만든 worktree가 아니라서 지우지 않습니다").to_owned()); }
+    let table = quiet(path, &all)?;
+    if let Some(why) = stays(path, &all, &table, running().as_deref()) { return Err(why); }
+    let above = path.rsplit_once('/').map_or("/", |(above, _)| above).to_owned() + "/";
+    let before = free(&above);
+    let done = worktree::remove_folder(path);
+    let gained = free(&above).saturating_sub(before);
+    changed(path, done.is_ok());
+    done.map(|()| gained)
+}
+
+/// Something was taken from a folder, or all of it. It alone is measured again, if somebody looks.
+fn changed(path: &str, is_gone: bool) {
+    let tell = with(|it| {
+        if is_gone { it.room.folders.retain(|it| it.path != path); }
+        for it in &mut it.room.folders { if it.path == path { it.measured = 0; } }
+        it.changed
+    });
+    if let Some(tell) = tell { start(); tell(); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn work(paths: &[&str]) -> Vec<Every> {
+        paths.iter().map(|it| Every { path: (*it).to_owned(), branch: None, is_main: false, is_ours: true }).collect()
+    }
+
+    #[test]
+    fn room_knows_whose_a_path_is() {
+        let all = work(&["/a/b", "/a/b/trees/c"]);
+        assert!(home_of("/a/b/x", &all) == Some("/a/b") && home_of("/a/b/trees/c/x", &all) == Some("/a/b/trees/c"));
+        assert!(home_of("/a/bc", &all).is_none() && home_of("/a/b/trees/cd", &all) == Some("/a/b"));
+    }
+
+    #[test]
+    fn room_tells_commands_from_what_only_waits() {
+        let one = |pid: i32, parent: i32, group: i32, name: &str, has_terminal: bool, started: u64| Process {
+            pid, parent, group, started: started * 1_000_000, has_terminal, name: name.to_owned(), cwd: "/w/a".to_owned(), program: String::new(), is_script: false,
+        };
+        let mut all = vec![
+            one(10, 1, 10, "zsh", true, 0), one(11, 10, 11, "claude", true, 0), one(12, 11, 11, "node", true, 60), one(13, 11, 13, "server", false, 5),
+            one(14, 11, 14, "zsh", false, 60), one(15, 14, 14, "cargo", false, 60), one(16, 10, 16, "vim", true, 60), one(17, 1, 17, "vite", false, 60),
+            one(18, 10, 18, "bash", true, 60), one(19, 1, 19, "battle", false, 0), one(20, 99, 20, "git", false, 60), one(21, 13, 21, "cargo", false, 60),
+        ];
+        let is = |all: &[Process], pid: i32| role(all.iter().find(|it| it.pid == pid).unwrap(), all, 99, 0);
+        assert!(is(&all, 10) == Role::Program && is(&all, 11) == Role::Program);
+        for quiet in [12, 13, 19, 20] { assert!(is(&all, quiet) == Role::Helper, "{quiet}"); }
+        for busy in [14, 15, 16, 17, 18, 21] { assert!(is(&all, busy) == Role::Command, "{busy}"); }
+        all[0].is_script = true;
+        assert!(is(&all, 10) == Role::Command);
+        assert!(commands("/w/a", &work(&["/w/a"]), &all).contains(&"cargo".to_owned()));
+        assert!(commands("/w", &work(&["/w", "/w/a"]), &all).is_empty());
+    }
+
+    #[test]
+    fn room_reads_its_own_process() {
+        let all = processes().unwrap();
+        let own = all.iter().find(|it| it.pid == std::process::id() as i32).unwrap();
+        assert!(own.program.ends_with("/tests") && own.parent > 0 && own.started > 1_700_000_000_000_000);
+    }
+
+    #[test]
+    fn room_erases_only_the_folder_that_was_looked_at() {
+        let at = format!("{}/room-erase-{}", real(std::env::temp_dir().to_str().unwrap()), std::process::id());
+        for it in ["target/a", "other/b"] { fs::create_dir_all(format!("{at}/{it}")).unwrap(); fs::write(format!("{at}/{it}/x"), "1").unwrap(); }
+        let root = enter(HERE, &at).unwrap();
+        let own = id(&enter(root.as_raw_fd(), "target").unwrap()).unwrap();
+        // Another folder in its place, and then a link to it.
+        fs::rename(format!("{at}/target"), format!("{at}/aside")).unwrap();
+        fs::rename(format!("{at}/other"), format!("{at}/target")).unwrap();
+        assert!(erase(&root, "target", own) == 1 && Path::new(format!("{at}/target/b/x").as_str()).exists());
+        fs::rename(format!("{at}/target"), format!("{at}/other")).unwrap();
+        std::os::unix::fs::symlink("aside", format!("{at}/target")).unwrap();
+        assert!(erase(&root, "target", own) == 1 && Path::new(format!("{at}/aside/a/x").as_str()).exists());
+        fs::remove_file(format!("{at}/target")).unwrap();
+        fs::rename(format!("{at}/aside"), format!("{at}/target")).unwrap();
+        assert!(erase(&root, "target", own) == 0 && !Path::new(format!("{at}/target").as_str()).exists());
+        fs::remove_dir_all(&at).unwrap();
+    }
+
+    #[test]
+    fn room_takes_no_nonsense_from_the_system() {
+        assert!(entry(&[]).is_none() && entry(&[0xff; 24]).is_none() && entry(&[0xff; 90]).is_none());
+    }
+}

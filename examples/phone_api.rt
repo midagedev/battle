@@ -1,0 +1,310 @@
+//! What a phone can ask for, against a daemon and programs of its own: `tools/drive.sh phone_api`. It calls what is behind the
+//! gate; no port is opened.
+#![dialect(Rust)]
+use battle::drive;
+use battle::phone::api::{self, Answer, Choices};
+use battle::phone::devices::Device;
+use battle::phone::http::Request;
+use std::os::unix::fs::PermissionsExt;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::lang::rust::native::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tarae::client::Client;
+use tarae::json::{self, Value};
+
+/// An input box that takes pastes. It writes all it gets to the file it is given.
+const BOX: &str = r##"#!/usr/bin/perl
+$| = 1; system "stty raw -echo"; open L, ">>", $ARGV[0] || "$0.log"; select((select(L), $| = 1)[0]);
+print "\e[?2004h> ";
+while (sysread STDIN, $b, 65536) { print L $b; $all .= $b;
+  while (length $all) {
+    if ($all =~ s/^\e\[200~//) { $in = 1; next } if ($all =~ s/^\e\[201~//) { $in = 0; next }
+    last if $all =~ /^\e(\[(2(0[01]?)?)?)?$/;
+    $all =~ s/^(.)//s; print $1 ne "\r" ? $1 : $in ? "\r\n" : "\r\ngot it\r\n> " } }
+"##;
+
+/// Asks one question after the other. A USR1 makes it ask the next one by itself. `clock` has a row that counts, `slow`
+/// takes its time to answer a key, `trust` takes pastes but doesn't show them.
+const ASK: &str = r##"#!/usr/bin/perl
+$| = 1; system "stty raw -echo"; $how = $ARGV[1] || ""; open L, ">>", $ARGV[0]; select((select(L), $| = 1)[0]);
+$n = 1; $SIG{USR1} = sub { $n++; draw() }; print "\e[?2004h";
+sub draw { print "\e[2J\e[HRun this command?\r\n  rm file$n\r\n> 1. Yes\r\n  2. No\r\n"; clock() }
+sub clock { print "\e[6;1H* Waiting (${s}s)\e[K" if $how eq "clock" }
+$s = 8; draw();
+while (1) { $r = ""; vec($r, 0, 1) = 1; $k = select $r, undef, undef, 0.3;
+  if ($k > 0) { sysread STDIN, $b, 100 or exit; print L $b; select undef, undef, undef, 1.2 if $how eq "slow"; $n++; draw() }
+  elsif ($k == 0) { $s++; clock() } }
+"##;
+
+fn main() -> ExitCode { drive::main(body) }
+
+fn device(id: &str) -> Device { Device { id: id.to_owned(), name: "phone".to_owned(), login: "me".to_owned(), seen: 0 } }
+
+fn get(path: &str, query: &[(&str, &str)]) -> (u16, Value) {
+    let query = query.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect();
+    told(api::answer(&Request { method: "GET".to_owned(), path: path.to_owned(), query, ..Request::default() }, &device("a")))
+}
+
+fn post_as(who: &str, path: &str, body: &str) -> (u16, Value) {
+    told(api::answer(&Request { method: "POST".to_owned(), path: path.to_owned(), body: body.as_bytes().to_vec(), ..Request::default() }, &device(who)))
+}
+fn post(path: &str, body: Value) -> (u16, Value) { post_as("a", path, &body.to_string()) }
+
+fn told(answer: Answer) -> (u16, Value) { (answer.status, json::parse(&answer.body).unwrap_or(Value::Null)) }
+
+fn word<'a>(value: &'a Value, key: &str) -> &'a str { value[key].as_str().unwrap_or("") }
+
+fn read(id: &str) -> Value { get("/api/read", &[("session", id)]).1 }
+
+fn number() -> String {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!("r{}", LAST.fetch_add(1, Ordering::Relaxed))
+}
+
+fn press(id: &str, key: &str, mark: &str) -> (u16, Value) {
+    let mark = if mark.is_empty() { Value::Null } else { mark.into() };
+    post("/api/answer", Value::object([("request", number().into()), ("session", id.into()), ("key", key.into()), ("mark", mark)]))
+}
+
+fn send(id: &str, text: &str, force: bool, number: &str) -> (u16, Value) {
+    post("/api/send", Value::object([("request", number.into()), ("session", id.into()), ("text", text.into()), ("force", force.into())]))
+}
+
+/// Straight to tarae, as a program or a hook of it would.
+fn tarae(method: &str, params: Value) -> Value {
+    let answer = Client::connect().and_then(|mut client| client.call(method, params));
+    match answer { Ok(Ok(value)) => value, _ => Value::Null }
+}
+fn report(id: &str, state: &str) {
+    tarae("report", Value::object([("session", id.into()), ("state", state.into()), ("kind", "permission".into())]));
+}
+
+fn until(seconds: u64, done: impl Fn() -> bool + Drop) -> bool {
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(seconds) {
+        if done() { return true; }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    false
+}
+
+static GOOD: AtomicBool = AtomicBool::new(true);
+fn check(what: &str, is: bool, got: &dyn std::fmt::Debug) {
+    println!("{} {what}", if is { "ok  " } else { "FAIL" });
+    if !is { println!("     {got:?}"); GOOD.store(false, Ordering::Relaxed); }
+}
+
+fn body(_: &[String]) -> bool {
+    let home = std::env::var("TARAE_HOME").unwrap_or_default();
+    let at = |name: &str| format!("{home}/{name}");
+    let (none, _) = get("/api/sessions", &[]);
+    check("without a daemon: 503", none == 503, &none);
+    let _ = std::fs::create_dir_all(&home);
+    for (name, text) in [("box", BOX), ("ask", ASK)] {
+        if let Err(e) = std::fs::write(at(name), text) { println!("{e}"); return false; }
+        let _ = std::fs::set_permissions(at(name), std::fs::Permissions::from_mode(0o755));
+    }
+    let start = |program: &str, log: &str, how: &str| drive::session(&["/usr/bin/perl", &at(program), &at(log), how], log);
+    let log = |name: &str| std::fs::read(at(name)).unwrap_or_default();
+
+    let typing = start("box", "typed", "");
+    let asking = start("ask", "asked", "");
+    until(5, || word(&read(&asking), "text").contains("file1") && word(&read(&typing), "text").contains("> "));
+    report(&asking, "blocked");
+
+    // The list, and what is wrong with a request.
+    let (_, all) = get("/api/sessions", &[]);
+    let rows: Vec<(&str, &str)> = all["sessions"].as_array().map(|v| v.iter().map(|s| (word(s, "id"), word(s, "need"))).collect()).unwrap_or_default();
+    check("the one that waits is first", rows == [(asking.as_str(), "answer"), (typing.as_str(), "resting")], &all.to_string());
+    let first = &all["sessions"].as_array().map(|v| v[0].clone()).unwrap_or_default();
+    check("state, source and why", (word(first, "state"), word(first, "source"), word(first, "blocked_kind")) == ("blocked", "reported", "permission"), first);
+    let wrong = [
+        get("/api/read", &[("session", "99")]).0, get("/api/read", &[("session", "typed")]).0, get("/api/read", &[]).0,
+        get("/api/read", &[("session", &typing), ("history", "-1")]).0, get("/api/send", &[]).0, get("/api/file", &[]).0,
+        post_as("a", "/api/send", "{").0, post_as("a", "/api/send", "[]").0, post_as("a", "/api/send", "{}").0,
+        send("99", "x", false, "w1").0, press(&asking, "a", "m").0, press(&asking, "1", "").0, press(&asking, "enter", "").0,
+    ];
+    check("wrong requests", wrong == [404, 404, 400, 400, 405, 404, 400, 400, 400, 404, 400, 400, 400], &wrong);
+
+    // A long Korean text, byte by byte.
+    let mut long = String::new();
+    for n in 0..400 { long.push_str(&format!("{n}번째 줄: 다람쥐 헌 쳇바퀴에 타고파 👩\u{200d}💻 \"따옴표\" \\ $HOME\n")); }
+    long.push_str("끝");
+    let (status, sent) = send(&typing, &long, false, "long");
+    let mut want = b"\x1b[200~".to_vec();
+    want.extend(long.replace('\n', "\r").into_bytes());
+    want.extend(b"\x1b[201~\r");
+    until(3, || log("typed").len() >= want.len());
+    check(&format!("{} bytes of Korean arrive as they are: {}", long.len(), word(&sent, "submitted")), status == 200 && log("typed") == want, &(status, &sent, log("typed").len(), want.len()));
+    let again = send(&typing, &long, false, "long");
+    std::thread::sleep(Duration::from_millis(300));
+    check("the same number again: the same answer, nothing typed", again.0 == 200 && again.1.to_string() == sent.to_string() && log("typed").len() == want.len(), &again);
+    check("the same number for another text: 409", word(&send(&typing, "x", false, "long").1, "error") == "request_reused", &());
+    let (_, old) = get("/api/read", &[("session", &typing), ("history", "100000")]);
+    let (rows, older) = (old["rows"].as_u64().unwrap_or(0), old["history"].as_u64().unwrap_or(0));
+    check("older lines, then the screen", older > 100 && word(&old, "text").lines().count() as u64 == rows + older, &(rows, older));
+
+    // At a question, and over somebody's draft.
+    let refused = [send(&asking, "x", false, "b1"), send(&asking, "x", true, "b2")];
+    check("at a question nothing is sent, not even with force", refused.iter().all(|(s, v)| *s == 409 && word(v, "error") == "blocked") && log("asked").is_empty(), &refused);
+
+    // Answers.
+    let seen = read(&asking);
+    let (status, done) = press(&asking, "1", word(&seen, "mark"));
+    check("an answer to what is on screen", status == 200 && log("asked") == b"1" && done["changed"].as_bool() == Some(true) && word(&done["screen"], "text").contains("file2"), &done.to_string());
+    let (status, _) = press(&asking, "1", word(&seen, "mark"));
+    check("the same mark again: 409", status == 409 && log("asked") == b"1", &status);
+    let seen = done["screen"].clone();
+    tarae("signal", Value::object([("session", asking.as_str().into()), ("signal", "USR1".into())]));
+    until(3, || word(&tarae("read", Value::object([("session", asking.as_str().into())])), "text").contains("file3"));
+    let (status, new) = press(&asking, "1", word(&seen, "mark"));
+    check("the question changed: 409 and the new screen", status == 409 && word(&new, "error") == "changed" && word(&new["screen"], "text").contains("file3") && log("asked") == b"1", &new.to_string());
+    let (status, _) = press(&asking, "shift-tab", word(&new["screen"], "mark"));
+    check("an answer to the new one, with a named key", status == 200 && log("asked") == b"1\x1b[Z", &status);
+    let (status, _) = press(&asking, "esc", "");
+    check("stopping needs a mark at a question", status == 409, &status);
+    report(&asking, "working");
+    let (status, _) = press(&asking, "ctrl-c", "");
+    check("and none at work", status == 200 && log("asked").ends_with(b"\x03"), &status);
+
+    // Keys and text without a mark, for a session that asks nothing.
+    let strokes = |id: &str, what: &str| post("/api/keys", Value::object([("request", number().into()), ("session", id.into()), ("do", json::parse(what).unwrap_or(Value::Null))]));
+    let from = log("typed").len();
+    let since = || String::from_utf8_lossy(&log("typed")[from..]).into_owned();
+    let (status, said) = strokes(&typing, r#"[{"text":"가나 1"},{"key":"backspace","times":2},{"text":"다"},{"key":"ctrl-b"},{"key":"shift-tab"},{"key":"alt-p"},{"key":"down","times":3},{"key":"enter"}]"#);
+    let want = "가나 1\x7f\x7f다\x02\x1b[Z\x1bp\x1b[B\x1b[B\x1b[B\r";
+    until(2, || since().len() >= want.len());
+    check("keys and text arrive in order, byte by byte", status == 200 && said["done"].as_u64() == Some(8) && said["stopped"].is_null() && since() == want, &(status, said.to_string(), since()));
+    let started = Instant::now();
+    strokes(&typing, r#"[{"key":"esc"},{"key":"esc"}]"#);
+    check("two Escs are apart", started.elapsed() >= Duration::from_millis(240), &started.elapsed());
+    let mark = word(&read(&typing), "mark").to_owned();
+    strokes(&typing, r#"[{"key":"left"}]"#);
+    check("a mark from before is good for nothing afterwards", press(&typing, "1", &mark).0 == 409, &());
+    let length = log("typed").len();
+    let wrong = [strokes("99", r#"[{"key":"up"}]"#).0, strokes("typed", r#"[{"key":"up"}]"#).0, strokes(&typing, r#"[{"key":"ctrl-1"}]"#).0, strokes(&typing, r#"[{"text":"ok"},{"text":"a\r"}]"#).0,
+        strokes(&typing, "[]").0, strokes(&typing, r#"[{"key":"enter","times":2}]"#).0, post("/api/keys", Value::object([("session", typing.as_str().into())])).0, get("/api/keys", &[]).0];
+    check("wrong ones are refused whole", wrong == [404, 404, 400, 400, 400, 400, 400, 405] && log("typed").len() == length, &wrong);
+    let body = Value::object([("request", "k1".into()), ("session", typing.as_str().into()), ("do", json::parse(r#"[{"text":"once"}]"#).unwrap_or(Value::Null))]);
+    let twice = (post("/api/keys", body.clone()).0, post("/api/keys", body).0);
+    std::thread::sleep(Duration::from_millis(200));
+    check("the same number types once", twice == (200, 200) && log("typed").len() == length + 4, &twice);
+
+    // A question that comes up in the middle of it, again and again at another moment.
+    report(&asking, "blocked");
+    let before = log("asked").len();
+    let refused = strokes(&asking, r#"[{"text":"1"},{"key":"enter"}]"#);
+    check("at a question no key goes without a mark", refused.0 == 409 && word(&refused.1, "error") == "blocked" && log("asked").len() == before, &refused.1.to_string());
+    let mut races = Vec::new();
+    for round in 0..12u64 {
+        report(&typing, "working");
+        let from = log("typed").len();
+        let id = typing.clone();
+        let typist = std::thread::spawn(move || post_as("a", "/api/keys", &Value::object([("request", format!("race{round}").into()), ("session", id.as_str().into()),
+            ("do", json::parse(r#"[{"key":"down","times":50}]"#).unwrap_or(Value::Null))]).to_string()));
+        std::thread::sleep(Duration::from_millis(20 + round * 9));
+        report(&typing, "blocked");
+        let then = (log("typed").len() - from) / 3;
+        let (status, said) = typist.join().unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        races.push((then, (log("typed").len() - from) / 3, status, word(&said, "stopped").to_owned()));
+    }
+    // One may have been on its way at that very moment.
+    check("a question in the middle stops the rest", races.iter().all(|(then, all, status, why)| *all >= 1 && *all < 50 && *all <= then + 1 && *status == 200 && why == "blocked"), &races);
+    println!("     typed when it was asked, and in all: {:?}", races.iter().map(|it| (it.0, it.1)).collect::<Vec<_>>());
+    report(&typing, "idle");
+    report(&asking, "working");
+
+    // A row that counts by itself, and a program that is slow.
+    let ticking = start("ask", "clock", "clock");
+    until(5, || word(&read(&ticking), "text").contains("Waiting"));
+    report(&ticking, "blocked");
+    let seen = read(&ticking);
+    std::thread::sleep(Duration::from_millis(1000));
+    let started = Instant::now();
+    let (status, _) = press(&ticking, "2", word(&seen, "mark"));
+    check(&format!("a clock on the screen is no change ({} ms)", started.elapsed().as_millis()), status == 200 && log("clock") == b"2", &status);
+    let seen = read(&ticking);
+    tarae("signal", Value::object([("session", ticking.as_str().into()), ("signal", "USR1".into())]));
+    std::thread::sleep(Duration::from_millis(200));
+    let (status, _) = press(&ticking, "2", word(&seen, "mark"));
+    check("another figure in the question beside it is one", status == 409 && log("clock") == b"2", &status);
+    let slow = start("ask", "slow", "slow");
+    until(5, || word(&read(&slow), "text").contains("file1"));
+    let mark = word(&read(&slow), "mark").to_owned();
+    let both: Vec<_> = ["a", "b"].iter().map(|who| {
+        let body = Value::object([("request", number().into()), ("session", slow.as_str().into()), ("key", "1".into()), ("mark", mark.as_str().into())]).to_string();
+        let who = (*who).to_owned();
+        std::thread::spawn(move || post_as(&who, "/api/answer", &body))
+    }).collect();
+    let mut both: Vec<u16> = both.into_iter().map(|one| one.join().unwrap().0).collect();
+    both.sort();
+    until(3, || !log("slow").is_empty());
+    check("two phones answer at once: one key", both == [200, 409] && log("slow") == b"1", &both);
+
+    // Changes, until the phone is thrown out.
+    let (heard, known) = (Arc::new(Mutex::new(String::new())), Arc::new(AtomicBool::new(true)));
+    let listener = {
+        let (heard, known, id) = (Arc::clone(&heard), Arc::clone(&known), typing.clone());
+        std::thread::spawn(move || api::events(Some(&id), false, &mut |line| { heard.lock().push_str(line); true }, &|| known.load(Ordering::Relaxed)))
+    };
+    let lines = || heard.lock().lines().filter_map(|line| json::parse(line).ok()).collect::<Vec<Value>>();
+    until(3, || lines().len() >= 2);
+    std::thread::sleep(Duration::from_millis(1200));
+    let before = lines();
+    check("events: the list and the screen once, then silence", before.iter().map(|l| word(l, "type")).collect::<Vec<_>>() == ["sessions", "screen"], &heard.lock().clone());
+    report(&typing, "working");
+    until(3, || lines().len() > before.len());
+    report(&typing, "done");
+    let news = || lines().last().and_then(|l| l["sessions"].as_array().map(|all| all.iter().any(|s| word(s, "id") == typing && word(s, "need") == "look"))) == Some(true);
+    check("events: a turn that ended is news", until(3, news), &heard.lock().clone());
+    read(&typing);
+    check("events: until it is read", until(3, || !news()), &heard.lock().clone());
+    known.store(false, Ordering::Relaxed);
+    let started = Instant::now();
+    let _ = listener.join();
+    check(&format!("events: a phone that is revoked is cut off ({} ms)", started.elapsed().as_millis()), started.elapsed() < Duration::from_secs(1), &());
+
+    // Something new.
+    let (status, offered) = get("/api/choices", &[]);
+    check("choices", status == 200 && offered["programs"].as_array().is_some_and(|all| all.len() == 3), &offered.to_string());
+    let choices = Choices { folders: vec![home.clone()], accounts: Vec::new(), programs: vec![at("box"), at("ask")] };
+    let list = choices.value()["list"].clone();
+    let ask = |program: u64, text: &str| Value::object([("list", (&list).into()), ("folder", 0u64.into()), ("program", program.into()), ("text", text.into())]);
+    let started = api::run(&ask(0, "첫 글입니다\n둘째 줄"), &choices).map(|a| told(a).1).unwrap_or_default();
+    let id = word(&started, "id").to_owned();
+    until(12, || !matches!(word(&read(&id)["first"], "state"), "waiting" | ""));
+    let first = read(&id)["first"].clone();
+    check(&format!("a new session gets its first text: {first}"), word(&first, "state") == "sent" && log("box.log") == "\x1b[200~첫 글입니다\r둘째 줄\x1b[201~\r".as_bytes(), &(&first, log("box.log")));
+    let started = api::run(&ask(1, "안녕하세요"), &choices).map(|a| told(a).1).unwrap_or_default();
+    let id = word(&started, "id").to_owned();
+    until(15, || !matches!(word(&read(&id)["first"], "state"), "waiting" | ""));
+    let first = read(&id)["first"].clone();
+    check(&format!("but no Enter for a question in its place: {first}"), word(&first, "error") == "not_seen", &first);
+
+    // The lead, with a `claude` of our own: a session finds programs in this folder first.
+    let bin = format!("{}/bin", std::env::var("BATTLE_HOME").unwrap_or_default());
+    let _ = std::fs::create_dir_all(&bin);
+    let _ = std::fs::write(format!("{bin}/claude"), "#!/bin/sh\necho ready\nexec cat\n");
+    let _ = std::fs::set_permissions(format!("{bin}/claude"), std::fs::Permissions::from_mode(0o755));
+    let rows = || get("/api/sessions", &[]).1["sessions"].as_array().map(|all| all.to_vec()).unwrap_or_default();
+    check("nobody is the lead", rows().iter().all(|s| s["lead"].is_null()), &());
+    let ask = || post("/api/lead", Value::object([("request", number().into())]));
+    let (first, second) = (ask(), ask());
+    check("the lead starts at one press, and only once", first.0 == 200 && word(&first.1, "id") == word(&second.1, "id"), &(first.1.to_string(), second.1.to_string()));
+    let all = rows();
+    let leads = all.iter().filter(|s| !s["lead"].is_null()).count();
+    check("it is first, before those that wait", leads == 1 && word(&all[0], "id") == word(&first.1, "id") && ["No work given", "맡긴 일 없음"].contains(&word(&all[0], "lead")), &all[0].to_string());
+
+    // Somebody else's computer.
+    let guest = Device { id: "none".to_owned(), name: String::new(), login: String::new(), seen: 0 };
+    check("leaving is only for a POST", api::answer(&Request { method: "GET".to_owned(), path: "/api/leave".to_owned(), ..Request::default() }, &guest).status == 405, &());
+
+    // The daemon goes, and stays gone: starting it is the Mac's to do.
+    tarae("daemon.stop", Value::object([]));
+    std::thread::sleep(Duration::from_millis(1500));
+    let gone = (get("/api/sessions", &[]).0, get("/api/read", &[("session", &typing)]).0, send(&typing, "x", false, "gone").0, Client::connect_existing().is_err());
+    check("the daemon is gone: 503, and nobody starts one", gone == (503, 503, 503, true), &gone);
+    GOOD.load(Ordering::Relaxed)
+}

@@ -1,0 +1,376 @@
+//! The window for phones, from off to revoked, with a real `battle phone`, a phone made of plain HTTP, and a stand-in for
+//! Tailscale: `tools/drive.sh phone_window OUT`. Pictures go to OUT/phones-*.png. Nothing asks the real Tailscale.
+#![dialect(Rust)]
+use battle::drive::{self, CMD, Driver, SHIFT};
+use battle::mac::objc::*;
+use battle::phone::devices;
+use battle::{options, phone, phone_window, settings, words};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::darwin::process::{Command, Stdio};
+use std::os::unix::fs::PermissionsExt;
+use std::process::ExitCode;
+use std::lang::rust::native::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const NAME: &str = "mac.example.test";
+const ME: &str = "user@example.com";
+/// Two services of somebody else, which must stay as they are.
+const THEIRS: &str = r#"{"TCP":{"443":{"HTTPS":true},"8443":{"HTTPS":true}},"Web":{"mac.example.test:443":{"Handlers":{"/a":{"Proxy":"http://127.0.0.1:3000"}}},"mac.example.test:8443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:4000"}}}}}"#;
+
+/// Keeps its settings beside itself, and notes all that it is asked. `mode` says how it is.
+const TAILSCALE: &str = r##"#!/usr/bin/perl
+use JSON::PP; use File::Basename; my $at = dirname($0); my $json = JSON::PP->new->canonical;
+sub get { local $/; open my $f, "<", "$at/$_[0]" or return ""; <$f> }
+sub put { open my $f, ">", "$at/$_[0].new"; print $f $_[1]; close $f; rename "$at/$_[0].new", "$at/$_[0]" }
+open my $log, ">>", "$at/log"; print $log "@ARGV\n"; close $log;
+print STDERR "Warning: client version differs from the daemon's\n";
+my $mode = get("mode"); my $said = "@ARGV"; my $name = "mac.example.test";
+if ($said eq "status --json --peers=false") {
+  print $json->encode({ BackendState => $mode eq "stopped" ? "Stopped" : "Running", Self => { DNSName => "$name." },
+    CertDomains => $mode eq "plain" ? undef : [$name] }); exit 0 }
+if ($said eq "serve status --json") { print get("serve"); exit 0 }
+my $all = $json->decode(get("serve"));
+if ($mode eq "refuse") { print STDERR "error: access denied\n"; exit 1 }
+if ($said =~ /^serve --bg --https=(\d+) (http:\S+)$/) {
+  $all->{TCP}{$1} = { HTTPS => JSON::PP::true }; $all->{Web}{"$name:$1"}{Handlers}{"/"} = { Proxy => $2 }; put("serve", $json->encode($all)); exit 0 }
+if ($said =~ /^serve --https=(\d+) off$/) { delete $all->{TCP}{$1}; delete $all->{Web}{"$name:$1"}; put("serve", $json->encode($all)); exit 0 }
+print $log "UNKNOWN\n"; exit 64;
+"##;
+
+fn main() -> ExitCode {
+    // The server is this same file, as it is in the app.
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    if words.first().is_some_and(|word| word == "phone") { return phone::main(&words[1..]); }
+    drive::main(body)
+}
+
+fn place(name: &str) -> String { format!("{}/ts/{name}", std::env::var("TARAE_HOME").unwrap()) }
+fn put(name: &str, text: &str) { std::fs::write(place(name), text).unwrap(); }
+fn got(name: &str) -> String { std::fs::read_to_string(place(name)).unwrap_or_default() }
+fn port() -> u16 { options::PHONE_PORT.get().and_then(|it| it.parse().ok()).unwrap_or(7397) }
+
+/// The process that the app keeps, from its own note.
+fn server() -> Option<i32> {
+    let text = std::fs::read_to_string(settings::folder()?.join("phone-server")).ok()?;
+    text.split(' ').next()?.parse().ok()
+}
+
+unsafe extern "C" {
+    fn kill(process: i32, signal: i32) -> i32;
+    #[link_name = "objc_msgSend"]
+    fn detector(to: Id, sel: Sel, kind: Id, context: Id, options: Id) -> Id;
+}
+fn is_alive(process: i32) -> bool {
+    // SAFETY: signal 0 only asks.
+    unsafe { kill(process, 0) == 0 }
+}
+
+/// All views of the window, from the top down.
+fn views(window: Id) -> Vec<Id> {
+    // SAFETY: the views of an open window.
+    unsafe {
+        let mut all = vec![send(window, sel("contentView\0"))];
+        let mut at = 0;
+        while at < all.len() {
+            let below = send(all[at], sel("subviews\0"));
+            for n in 0..get_int(below, sel("count\0")) { all.push(send_int(below, sel("objectAtIndex:\0"), n)); }
+            at += 1;
+        }
+        all
+    }
+}
+fn is_a(view: Id, name: &str) -> bool {
+    // SAFETY: any object.
+    unsafe { get_flag_id(view, sel("isKindOfClass:\0"), class(name)) }
+}
+fn buttons() -> Vec<(String, Id)> {
+    let Some(window) = phone_window::window() else { return Vec::new() };
+    // SAFETY: buttons.
+    views(window).into_iter().filter(|v| is_a(*v, "NSButton\0")).map(|v| (text_of(unsafe { send(v, sel("title\0")) }), v)).collect()
+}
+fn button(title: &str) -> Option<Id> { buttons().iter().find(|(name, _)| name == title).map(|(_, it)| *it) }
+fn labels() -> Vec<(String, String)> {
+    let Some(window) = phone_window::window() else { return Vec::new() };
+    // SAFETY: labels.
+    let words = |v: Id| unsafe { (text_of(send(v, sel("stringValue\0"))), text_of(send(v, sel("accessibilityLabel\0")))) };
+    views(window).into_iter().filter(|v| is_a(*v, "NSTextField\0")).map(words).collect()
+}
+fn says(part: &str) -> bool { labels().iter().any(|(text, _)| text.contains(part)) }
+fn named(name: &str) -> Option<String> { labels().iter().find(|(_, own)| own == name).map(|(text, _)| text.clone()) }
+
+fn press(driver: &Driver, title: &str) -> bool {
+    // SAFETY: a button of the open window, that may be pressed.
+    let is_there = driver.until(8.0, || button(title).is_some_and(|it| unsafe { get_flag(it, sel("isEnabled\0")) }));
+    if !is_there { println!("no button {title}: {:?} {:?}", labels(), buttons()); return false; }
+    // SAFETY: as above.
+    unsafe { send_id(button(title).unwrap(), sel("performClick:\0"), NIL); }
+    driver.wait(0.1);
+    true
+}
+
+fn shot(driver: &Driver, out: &str, name: &str) -> bool {
+    let mut good = true;
+    // In both languages, and English afterwards.
+    for (is_korean, name) in [(true, format!("{name}-ko")), (false, name.to_owned())] {
+        words::set_korean(is_korean);
+        phone_window::speak();
+        driver.wait(0.2);
+        let Some(window) = phone_window::window() else { return false };
+        // SAFETY: with the window's own background, which the content view doesn't draw.
+        let frame = unsafe { send(send(window, sel("contentView\0")), sel("superview\0")) };
+        // Those that show the most, in the light and the dark and for both kinds of screen.
+        if matches!(name.trim_end_matches("-ko"), "taken" | "dark" | "code" | "waiting") { good &= drive::looks(frame, &format!("{out}/phones-{name}")); }
+        good &= picture(frame, &format!("{out}/phones-{name}.png"));
+    }
+    good
+}
+
+/// What a camera would read off the picture.
+fn read_code(path: &str) -> String {
+    // SAFETY: calls as CoreImage's headers have them.
+    unsafe {
+        let image = send_id(class("CIImage\0"), sel("imageWithContentsOfURL:\0"), send_id(class("NSURL\0"), sel("fileURLWithPath:\0"), string(path)));
+        let reader = detector(class("CIDetector\0"), sel("detectorOfType:context:options:\0"), string("CIDetectorTypeQRCode"), NIL, NIL);
+        let found = send_id(reader, sel("featuresInImage:\0"), image);
+        if get_int(found, sel("count\0")) != 1 { return String::new(); }
+        text_of(send(send_int(found, sel("objectAtIndex:\0"), 0), sel("messageString\0")))
+    }
+}
+
+/// One request as `tailscale serve` would pass it on. The status, and all of the answer.
+fn ask(method: &str, path: &str, token: &str, body: &str) -> (u16, String) {
+    let host = format!("{NAME}:7443");
+    let mut text = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nOrigin: https://{host}\r\nTailscale-User-Login: {ME}\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
+    if !token.is_empty() { text.push_str(&format!("Authorization: Bearer {token}\r\n")); }
+    text.push_str(&format!("\r\n{body}"));
+    let Ok(mut to) = TcpStream::connect(("127.0.0.1", port())) else { return (0, String::new()) };
+    let _ = to.write_all(text.as_bytes());
+    let mut answer = String::new();
+    let _ = to.read_to_string(&mut answer);
+    (answer.split(' ').nth(1).and_then(|it| it.parse().ok()).unwrap_or(0), answer)
+}
+
+type Answer = Arc<Mutex<Option<(u16, String)>>>;
+/// Pairs on a thread of its own, as the answer comes only after a yes or a no.
+fn pair(code: &str, name: &str) -> Answer {
+    let answer: Answer = Arc::new(Mutex::new(None));
+    let (ours, body) = (Arc::clone(&answer), format!(r#"{{"code":"{code}","name":"{name}"}}"#));
+    std::thread::spawn(move || { let got = ask("POST", "/api/pair", "", &body); *ours.lock() = Some(got); });
+    answer
+}
+fn token(answer: &str) -> String {
+    answer.split_once(r#""token":""#).and_then(|(_, rest)| rest.split('"').next()).unwrap_or("").to_owned()
+}
+
+fn check(good: &mut bool, what: &str, is: bool) {
+    println!("{} {what}", if is { "ok    " } else { "FAILED" });
+    if !is { println!("       {:?}", labels()); }
+    *good &= is;
+}
+
+/// Another battle, started by the one under test. `crash` dies once its server runs; `other` finds that there is one.
+fn another(given: &[String]) -> bool {
+    phone_window::pretend(&place("tailscale"));
+    let driver = Driver::open();
+    words::set_korean(false);
+    if given[0] == "crash" {
+        driver.until(8.0, || server().is_some() && TcpStream::connect(("127.0.0.1", port())).is_ok());
+        // SAFETY: itself.
+        unsafe { kill(std::process::id() as i32, 9); }
+    }
+    phone_window::open(driver.window);
+    driver.until(8.0, || says("Another battle runs the server"))
+}
+fn start_another(what: &str) -> bool {
+    let me = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+    Command::new(&me).arg(what).stdin(Stdio::null()).spawn().unwrap().wait().is_ok_and(|it| it.success())
+}
+
+fn body(given: &[String]) -> bool {
+    if given.first().is_some_and(|it| matches!(it.as_str(), "crash" | "other")) { return another(given); }
+    let started = Instant::now();
+    let out = given.first().cloned().unwrap_or_else(|| ".".to_owned());
+    std::fs::create_dir_all(place("")).unwrap();
+    put("tailscale", TAILSCALE);
+    std::fs::set_permissions(place("tailscale"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    put("serve", THEIRS);
+    put("mode", "");
+    let before = std::process::id();
+    println!("app {before}");
+    let mut good = true;
+    // The usual one may be that of the battle that somebody works with on this Mac.
+    options::PHONE_PORT.set("7397");
+    // Before the app, so that the real one is never asked.
+    phone_window::pretend("/no/such/tailscale");
+    let driver = Driver::open();
+    words::set_korean(false);
+
+    // What is missing.
+    phone_window::open(driver.window);
+    check(&mut good, "no Tailscale", driver.until(5.0, || says("Tailscale isn't on this Mac")) && button("Turn on").is_none());
+    good &= shot(&driver, &out, "missing");
+    phone_window::pretend(&place("tailscale"));
+    put("mode", "stopped");
+    press(&driver, "Check again");
+    check(&mut good, "Tailscale is off", driver.until(5.0, || says("Tailscale is off")));
+    put("mode", "plain");
+    press(&driver, "Check again");
+    check(&mut good, "no HTTPS", driver.until(5.0, || says("HTTPS is off")));
+    good &= shot(&driver, &out, "plain");
+    put("mode", "");
+    phone_window::pretend(&place("tailscale"));
+    // It asks again by itself, too, but only every ten seconds.
+    phone_window::window().map(|w| unsafe { send(w, sel("close\0")) });
+    phone_window::open(driver.window);
+    check(&mut good, "off, with the command", driver.until(5.0, || says("tailscale serve --bg --https=7443 http://127.0.0.1:7397")));
+    good &= shot(&driver, &out, "off");
+    check(&mut good, "nothing was set by looking", got("serve") == THEIRS && !got("log").contains("--bg"));
+
+    // On, by the keyboard alone.
+    let on = Driver { app: driver.app, window: phone_window::window().unwrap() };
+    on.key("\t", 48, 0);
+    on.key(" ", 49, 0);
+    check(&mut good, "on", driver.until(10.0, || named("Address to open on the phone").as_deref() == Some("https://mac.example.test:7443/")));
+    check(&mut good, "ours is set and theirs are as they were", got("serve").contains(r#""mac.example.test:7443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:7397"}}}"#)
+        && got("serve").contains(r#""mac.example.test:443":{"Handlers":{"/a":{"Proxy":"http://127.0.0.1:3000"}}}"#) && got("serve").contains("127.0.0.1:4000"));
+    check(&mut good, "it is remembered", options::PHONE_ON.is_on());
+
+    // A code, a phone, a yes.
+    press(&driver, "Add a phone");
+    check(&mut good, "a code", driver.until(2.0, || named("Code").is_some()));
+    good &= shot(&driver, &out, "code");
+    let code = named("Code").unwrap_or_default();
+    let seen = read_code(&format!("{out}/phones-code.png"));
+    check(&mut good, "the QR code has the address and the code", seen == format!("https://mac.example.test:7443/#/pair/{}", code.replace(' ', "")));
+    let answer = pair(&code.to_lowercase(), "민지의 아이폰");
+    check(&mut good, "the phone waits", driver.until(5.0, || button("Allow").is_some()) && says("민지의 아이폰") && says(ME) && named("Code").is_none());
+    good &= shot(&driver, &out, "waiting");
+    check(&mut good, "and has nothing yet", answer.lock().is_none());
+    press(&driver, "Allow");
+    check(&mut good, "it is in", driver.until(5.0, || answer.lock().is_some()) && driver.until(3.0, || says("is added.")));
+    let key = token(&answer.lock().clone().unwrap_or_default().1);
+    check(&mut good, "its token reads the list", ask("GET", "/api/sessions", &key, "").0 == 200);
+    good &= shot(&driver, &out, "paired");
+
+    // A no.
+    press(&driver, "Add a phone");
+    driver.until(2.0, || named("Code").is_some());
+    let answer = pair(&named("Code").unwrap_or_default(), "모르는 폰");
+    press(&driver, "Deny");
+    check(&mut good, "a no is a no", driver.until(5.0, || answer.lock().is_some()) && answer.lock().as_ref().is_some_and(|a| a.0 == 403) && devices::all().len() == 1);
+
+    // Another battle beside this one leaves the server alone.
+    let first = server();
+    check(&mut good, "a second battle sees that there is a server", start_another("other") && server() == first && first.is_some_and(is_alive));
+
+    // Revoked, by the keyboard: asked first, and with the way back at hand.
+    press(&driver, "Remove…");
+    good &= shot(&driver, &out, "revoke");
+    on.key("\u{1b}", 53, 0);
+    driver.wait(0.1);
+    check(&mut good, "Esc takes the question back, not the window", phone_window::window().is_some() && button("Remove").is_none() && devices::all().len() == 1);
+    // SAFETY: the button that is there.
+    unsafe { send_id(on.window, sel("makeFirstResponder:\0"), button("Remove…").unwrap()); }
+    on.key(" ", 49, 0);
+    driver.wait(0.3);
+    // From "Cancel" back to "Remove", which is made first.
+    on.key("\u{19}", 48, SHIFT);
+    on.key("\r", 36, 0);
+    driver.wait(0.3);
+    check(&mut good, "revoked", devices::all().is_empty() && matches!(ask("GET", "/api/sessions", &key, "").0, 401 | 403));
+
+    // The server dies.
+    // SAFETY: the server that the app started.
+    let end = |process: Option<i32>| if let Some(process) = process { unsafe { kill(process, 9); } };
+    end(first);
+    check(&mut good, "a server that died is started again", driver.until(8.0, || server().is_some() && server() != first) && driver.until(8.0, || named("Address to open on the phone").is_some()));
+    for _ in 0..2 { let now = server(); end(now); driver.until(5.0, || server() != now); driver.until(2.0, || server().is_some()); driver.wait(0.3); }
+    end(server());
+    check(&mut good, "but not for ever", driver.until(8.0, || says("The server has stopped")) && button("Start again").is_some() && named("Address to open on the phone").is_none());
+    good &= shot(&driver, &out, "failed");
+
+    // Another program takes the port that the phones are brought to. The window comes by itself.
+    // SAFETY: the open window.
+    unsafe { send(on.window, sel("close\0")); }
+    driver.wait(0.1);
+    let thief = TcpListener::bind(("127.0.0.1", 7397)).unwrap();
+    check(&mut good, "a taken port opens the window", driver.until(8.0, || phone_window::window().is_some() && says("Don't open battle on a phone")));
+    good &= shot(&driver, &out, "taken");
+    press(&driver, "Disconnect from Tailscale");
+    check(&mut good, "the way there is closed, and theirs stay", driver.until(8.0, || got("serve") == THEIRS));
+    check(&mut good, "the server takes another port", driver.until(8.0, || button("Connect").is_some()) && port() == 7318);
+    good &= shot(&driver, &out, "apart");
+    put("mode", "refuse");
+    press(&driver, "Connect");
+    check(&mut good, "a refusal is said", driver.until(8.0, || says("access denied")));
+    put("mode", "");
+    press(&driver, "Connect");
+    check(&mut good, "and phones find it at the same address", driver.until(8.0, || named("Address to open on the phone").as_deref() == Some("https://mac.example.test:7443/")));
+    drop(thief);
+
+    // This battle ends, and the next one is killed: its server stays behind.
+    let now = server();
+    phone_window::stop();
+    check(&mut good, "the server ends with the app", now.is_some_and(|it| !is_alive(it)) && server().is_none() && options::PHONE_ON.is_on());
+    start_another("crash");
+    let orphan = server();
+    check(&mut good, "a killed battle leaves its server", orphan.is_some_and(is_alive));
+    phone_window::start();
+    check(&mut good, "which the next one replaces", driver.until(8.0, || server().is_some() && server() != orphan && says("On")) && orphan.is_some_and(|it| !is_alive(it)));
+
+    // Many phones, in the dark.
+    for name in ["민지의 아이폰", "아이패드", "아주아주 긴 이름을 가진 회사에서 받은 두 번째 시험용 전화기", "옛 폰", "Pixel", "마지막"] {
+        let code = devices::offer().unwrap();
+        let waits = std::thread::spawn(move || devices::pair(&code, name, ME).is_ok());
+        driver.until(3.0, || !devices::waiting().is_empty());
+        devices::allow(&devices::waiting()[0].id, true).unwrap();
+        waits.join();
+    }
+    let window = phone_window::window().unwrap();
+    // SAFETY: only this window.
+    unsafe { send_id(window, sel("setAppearance:\0"), send_id(class("NSAppearance\0"), sel("appearanceNamed:\0"), string("NSAppearanceNameDarkAqua"))); }
+    press(&driver, "Add a phone");
+    press(&driver, "Remove all…");
+    good &= shot(&driver, &out, "dark");
+    check(&mut good, "the QR code can be read in the dark", read_code(&format!("{out}/phones-dark.png")).starts_with("https://mac.example.test:7443/#/pair/"));
+    press(&driver, "Remove all");
+    check(&mut good, "all revoked", devices::all().is_empty());
+
+    // A file that can't be trusted.
+    std::fs::write(settings::folder().unwrap().join("phone/state"), "x").unwrap();
+    check(&mut good, "a damaged file is said", driver.until(2.0, || says("The list of phones can't be trusted")));
+    good &= shot(&driver, &out, "trouble");
+    press(&driver, "Remove all and start over…");
+    press(&driver, "Remove all");
+    check(&mut good, "and started anew", devices::trouble().is_none());
+
+    // ⌘W takes the code back.
+    press(&driver, "Add a phone");
+    driver.until(2.0, || named("Code").is_some());
+    let code = named("Code").unwrap_or_default();
+    // The app asks its key window this, which an app in the background doesn't have.
+    // SAFETY: an event of our own for the open window.
+    unsafe {
+        let event = new_key(class("NSEvent\0"),
+            sel("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:\0"),
+            10, Point::default(), CMD, 0.0, get_int(window, sel("windowNumber\0")), NIL, string("ㅈ"), string("ㅈ"), false, 13);
+        get_flag_id(window, sel("performKeyEquivalent:\0"), event);
+    }
+    driver.wait(0.1);
+    let answer = pair(&code, "늦은 폰");
+    check(&mut good, "⌘W closes and the code is worth nothing", phone_window::window().is_none() && driver.until(5.0, || answer.lock().is_some())
+        && answer.lock().as_ref().is_some_and(|a| a.0 == 403));
+
+    // Off.
+    phone_window::open(driver.window);
+    let now = server();
+    press(&driver, "Turn off");
+    check(&mut good, "off, and all is as it was", driver.until(8.0, || button("Turn on").is_some()) && got("serve") == THEIRS && now.is_some_and(|it| !is_alive(it))
+        && !options::PHONE_ON.is_on());
+    let known = |line: &str| matches!(line, "status --json --peers=false" | "serve status --json" | "serve --https=7443 off") || line.starts_with("serve --bg --https=7443 http://127.0.0.1:73");
+    check(&mut good, "Tailscale was asked for nothing else", got("log").lines().all(known));
+    println!("{:.0}s", started.elapsed().as_secs_f64());
+    std::thread::sleep(Duration::from_millis(10));
+    good
+}

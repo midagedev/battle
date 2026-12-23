@@ -1,0 +1,246 @@
+//! An agent's own record of a conversation, one JSON object to a line: what `pace.rt` and `back.rt` both need to read it.
+//!
+//! A record can have a gigabyte and a line of it megabytes, so lines are gone through in place, and [`Backward`] goes from the end.
+
+pub mod codex;
+
+use crate::hook;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+
+pub fn find(byte: u8, text: &[u8]) -> Option<usize> {
+    unsafe extern "C" { fn memchr(text: *const u8, byte: i32, size: usize) -> *const u8; }
+    // SAFETY: it reads no further than the text, and gives a place in it or null.
+    let at = unsafe { memchr(text.as_ptr(), i32::from(byte), text.len()) };
+    if at.is_null() { None } else { Some(at as usize - text.as_ptr() as usize) }
+}
+
+/// The hooks name both, and they have to fit. Nothing else is tried: a file that only looks right may be another session's.
+pub fn is_named(it: &hook::Facts) -> bool {
+    !it.conversation.is_empty() && it.transcript.starts_with('/')
+        && it.transcript.rsplit('/').next().and_then(|it| it.strip_suffix(".jsonl")) == Some(it.conversation.as_str())
+}
+
+/// Goes through JSON in place. A line can have megabytes of which a hundred bytes are wanted.
+#[derive(Drop)]
+pub struct Json<'a> { pub text: &'a [u8], pub at: usize }
+
+impl<'a> Json<'a> {
+    /// The next byte that isn't a space, or 0.
+    pub fn peek(&mut self) -> u8 {
+        while let Some(byte) = self.text.get(self.at) {
+            if !matches!(byte, b' ' | b'\t' | b'\r') { return *byte; }
+            self.at += 1;
+        }
+        0
+    }
+
+    pub fn begin(&mut self, open: u8) -> Option<()> {
+        if self.peek() != open { return None; }
+        self.at += 1;
+        Some(())
+    }
+
+    /// The next key of the object, up to its value. `None` at its end.
+    pub fn key(&mut self) -> Option<&'a [u8]> {
+        if self.peek() == b',' { self.at += 1; }
+        if self.peek() == b'}' { self.at += 1; return None; }
+        let key = self.string()?;
+        self.begin(b':')?;
+        Some(key)
+    }
+
+    /// Whether there is another item in the array.
+    pub fn item(&mut self) -> bool {
+        if self.peek() == b',' { self.at += 1; }
+        match self.peek() { b']' => { self.at += 1; false } 0 => false, _ => true }
+    }
+
+    /// As it is written, with its escapes.
+    pub fn string(&mut self) -> Option<&'a [u8]> {
+        self.begin(b'"')?;
+        let from = self.at;
+        loop {
+            let end = self.at + find(b'"', self.text.get(self.at..)?)?;
+            self.at = end + 1;
+            let slashes = self.text.get(from..end)?.iter().rev().take_while(|it| **it == b'\\').count();
+            if slashes % 2 == 0 { return self.text.get(from..end); }
+        }
+    }
+
+    /// A hash of a string; never 0.
+    pub fn id(&mut self) -> Option<u64> {
+        if self.peek() != b'"' { self.skip()?; return Some(0); }
+        Some(id(self.string()?))
+    }
+
+    pub fn number(&mut self) -> Option<u32> {
+        let from = self.at;
+        self.skip()?;
+        std::str::from_utf8(self.text.get(from..self.at)?).ok()?.trim().parse().ok()
+    }
+
+    pub fn skip(&mut self) -> Option<()> {
+        match self.peek() {
+            b'"' => { self.string()?; }
+            b'{' | b'[' => {
+                let mut depth = 0usize;
+                loop {
+                    match *self.text.get(self.at)? {
+                        b'"' => { self.string()?; continue; }
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => depth -= 1,
+                        _ => {}
+                    }
+                    self.at += 1;
+                    if depth == 0 { break; }
+                }
+            }
+            0 | b',' | b':' | b'}' | b']' => return None,
+            _ => while self.text.get(self.at).is_some_and(|it| !matches!(it, b',' | b'}' | b']' | b' ')) { self.at += 1; }
+        }
+        Some(())
+    }
+
+    /// The next value as it is written.
+    pub fn value(&mut self) -> Option<&'a [u8]> {
+        self.peek();
+        let from = self.at;
+        self.skip()?;
+        self.text.get(from..self.at)
+    }
+}
+
+/// The hash that [`Json::id`] gives.
+pub fn id(text: &[u8]) -> u64 {
+    text.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, it| (hash ^ u64::from(*it)).wrapping_mul(0x100_0000_01b3)) | 1
+}
+
+/// `2026-12-23T01:02:03.456Z` in milliseconds since 1970.
+pub fn time(text: &[u8]) -> Option<u64> {
+    let number = |from: usize, to: usize| text.get(from..to)?.iter().try_fold(0u64, |sum, it| {
+        if it.is_ascii_digit() { Some(sum * 10 + u64::from(it - b'0')) } else { None }
+    });
+    if text.last() != Some(&b'Z') || text.get(10) != Some(&b'T') { return None; }
+    let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
+    if year < 1970 || !(1..=12).contains(&month) { return None; }
+    // Years that begin in March, so that the odd day is the last one.
+    let (y, m) = if month > 2 { (year, month - 3) } else { (year - 1, month + 9) };
+    let days = (y * 365 + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + day).checked_sub(719_469)?;
+    let seconds = days * 86_400 + number(11, 13)? * 3600 + number(14, 16)? * 60 + number(17, 19)?;
+    Some(seconds * 1000 + if text.get(19) == Some(&b'.') { number(20, 23)? } else { 0 })
+}
+
+/// The value of `key` in an object, as it is written.
+pub fn field<'a>(object: &'a [u8], key: &str) -> Option<&'a [u8]> {
+    let mut it = Json { text: object, at: 0 };
+    it.begin(b'{')?;
+    while let Some(name) = it.key() {
+        if name == key.as_bytes() { return it.value(); }
+        it.skip()?;
+    }
+    None
+}
+
+/// The items of an array, as they are written. None if it isn't one.
+pub fn items(array: &[u8]) -> Vec<&[u8]> {
+    let mut it = Json { text: array, at: 0 };
+    let mut out = Vec::new();
+    if it.begin(b'[').is_none() { return out; }
+    while it.item() && let Some(value) = it.value() { out.push(value); }
+    out
+}
+
+/// What a string says, without its escapes. None if the value is no string, or a broken one.
+pub fn text(value: &[u8]) -> Option<String> {
+    if value.first() != Some(&b'"') { return None; }
+    tarae::json::parse(std::str::from_utf8(value).ok()?).ok()?.as_str().map(|it| it.to_owned())
+}
+
+const CHUNK: usize = 1 << 18;
+
+/// The lines of a file from its end on, and no more than `most` bytes of it.
+#[derive(Drop)]
+pub struct Backward {
+    file: File,
+    /// What of the file is held begins here.
+    at: u64,
+    least: u64,
+    held: Vec<u8>,
+    /// The part of `held` up to here hasn't been given.
+    end: usize,
+    /// There is no line break in `held` between here and `end`.
+    seen: usize,
+}
+
+impl Backward {
+    pub fn open(path: &str, most: u64) -> Option<Backward> {
+        // Opening a pipe would wait for its other side.
+        if !fs::metadata(path).ok()?.is_file() { return None; }
+        let file = File::open(path).ok()?;
+        let at = file.metadata().ok()?.len();
+        Some(Backward { file, at, least: at.saturating_sub(most), held: Vec::new(), end: 0, seen: 0 })
+    }
+
+    /// The line before the last one that was given. `None` at the beginning, and where the rest is more than `most`.
+    pub fn next(&mut self) -> Option<&[u8]> {
+        loop {
+            if let Some(at) = self.held.get(..self.seen)?.iter().rposition(|it| *it == b'\n') {
+                let line = (at + 1, self.end);
+                (self.end, self.seen) = (at, at);
+                return self.held.get(line.0..line.1);
+            }
+            if self.at == 0 {
+                if self.end == 0 { return None; }
+                let end = std::mem::replace(&mut self.end, 0);
+                self.seen = 0;
+                return self.held.get(..end);
+            }
+            // As much again as is held, so that a long line isn't moved too often.
+            let size = (self.end.max(CHUNK) as u64).min(self.at - self.least) as usize;
+            if size == 0 { return None; }
+            let mut more = vec![0; size];
+            self.file.seek(SeekFrom::Start(self.at - size as u64)).ok()?;
+            self.file.read_exact(&mut more).ok()?;
+            more.extend_from_slice(self.held.get(..self.end)?);
+            self.at -= size as u64;
+            self.held = more;
+            self.end += size;
+            self.seen = size;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn all(path: &str, most: u64) -> String {
+        let mut it = Backward::open(path, most).unwrap();
+        let mut out = Vec::new();
+        while let Some(line) = it.next() { out.push(format!("{}{}", line.len(), char::from(line.first().copied().unwrap_or(b'-')))); }
+        out.join(" ")
+    }
+
+    #[test]
+    fn lines_come_from_the_end() {
+        let path = format!("{}/lines", tarae::home::dir().unwrap().to_str().unwrap());
+        let long = "l".repeat(CHUNK * 3 + 5);
+        fs::write(&path, format!("a\n\nbb\n{long}\nccc\nhalf")).unwrap();
+        assert_eq!(all(&path, u64::MAX), format!("4h 3c {}l 2b 0- 1a", long.len()));
+        // One that is cut isn't given.
+        assert_eq!(all(&path, CHUNK as u64), "4h 3c");
+        assert_eq!(all(&path, 6), "4h");
+        fs::write(&path, "").unwrap();
+        assert_eq!(all(&path, 9), "");
+        assert!(Backward::open(tarae::home::dir().unwrap().to_str().unwrap(), 9).is_none());
+    }
+
+    #[test]
+    fn values_are_found_in_place() {
+        let it = br#"{"a":{"b":1},"b":[1,"x\"]",{}],"c":"\ud55c\n","d":"\ud800"}"#;
+        assert!(field(it, "b") == Some(&br#"[1,"x\"]",{}]"#[..]) && field(it, "e").is_none() && field(b"[]", "a").is_none());
+        assert!(items(field(it, "b").unwrap()).len() == 3 && items(b"{}").is_empty());
+        assert!(text(field(it, "c").unwrap()).as_deref() == Some("한\n") && text(field(it, "d").unwrap()).is_none() && text(b"1").is_none());
+    }
+}

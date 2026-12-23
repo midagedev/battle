@@ -1,0 +1,325 @@
+//! What sessions use, and holding their commands back, with a real daemon and a made-up agent: it starts a helper in its own
+//! process group, and what it is told to run in new ones, as Claude Code does. Nothing here takes more than two cores for ten
+//! seconds, or 300 MB. Only processes that this started are touched.
+#![dialect(Rust)]
+use battle::start::Request;
+use battle::{drive, flow, launch, load, options, talk};
+use std::fs;
+use std::os::darwin::process::Command;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+use tarae::client::Client;
+use tarae::json::Value;
+
+const AGENT: &str = r#"
+import os, sys, time, subprocess
+folder, me = sys.argv[1], os.environ["TARAE_SESSION"]
+helper = subprocess.Popen(["/bin/sleep", "600"])
+def put(name, text):
+    with open(f"{folder}/{name}.new", "w") as f: f.write(str(text))
+    os.rename(f"{folder}/{name}.new", f"{folder}/{name}")
+put(f"helper-{me}", helper.pid)
+put(f"agent-{me}", os.getpid())
+jobs, n = {}, 0
+while True:
+    if os.path.exists(f"{folder}/do-{me}-{n}"):
+        jobs[n] = subprocess.Popen(["/bin/zsh", "-c", open(f"{folder}/do-{me}-{n}").read()], start_new_session=True, stdin=subprocess.DEVNULL)
+        n += 1
+    for k in [k for k, p in jobs.items() if p.poll() is not None]: put(f"code-{me}-{k}", jobs.pop(k).returncode)
+    time.sleep(0.03)
+"#;
+
+/// Counts what it gets done every half second, and notes its number and the CPU that it used.
+const BURN: &str = r#"
+import os, sys, time
+name, seconds = sys.argv[1], float(sys.argv[2])
+open(name + ".pid", "w").write(str(os.getpid()))
+end, n, mark = time.time() + seconds, 0, time.time() + .5
+out = open(name, "w")
+while time.time() < end:
+    for _ in range(20000): pass
+    n += 1
+    if time.time() > mark: out.write(f"{n} {time.process_time()}\n"); out.flush(); n = 0; mark += .5
+"#;
+
+static REPORTS: AtomicU64 = AtomicU64::new(0);
+
+fn main() -> ExitCode {
+    // With LOAD_AS_IS=1 the clock is the real one, to see how much slower "slow" is.
+    load::hurry(if std::env::var_os("LOAD_AS_IS").is_some() { 5000 } else { 500 }, 1500);
+    let words: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    if words.first().is_some_and(|it| it == "load") { return load::main(&words[1..]); }
+    if words.first().is_some_and(|it| it == "start") { return talk::main(&words).unwrap_or(ExitCode::from(1)); }
+    if words.len() == 1 && words[0] == "daemon" { load::tender(); }
+    drive::main(body)
+}
+
+#[derive(Drop)]
+struct Stage { cli: String, folder: String, good: bool, began: Instant }
+
+fn until(seconds: f64, done: impl Fn() -> bool + Drop) -> bool {
+    let started = Instant::now();
+    while started.elapsed().as_secs_f64() < seconds {
+        if done() { return true; }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    done()
+}
+
+fn rest(seconds: f64) { std::thread::sleep(Duration::from_secs_f64(seconds)); }
+fn read(path: &str) -> Option<String> { fs::read_to_string(path).ok() }
+
+/// One column of `ps`; empty if there is no such process.
+fn ps(pid: &str, column: &str) -> String {
+    let out = Command::new("/bin/ps").args(&["-o", &format!("{column}="), "-p", pid]).output().expect("ps");
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+fn is_stopped(pid: &str) -> bool { ps(pid, "stat").starts_with('T') }
+/// In the background a process has a priority of 4.
+fn is_slow(pid: &str) -> bool { ps(pid, "pri").parse::<u32>().is_ok_and(|it| it <= 4) }
+
+impl Stage {
+    fn check(&mut self, what: &str, so: bool) {
+        println!("{} {:5.1}s {what}", if so { "ok    " } else { "FAILED" }, self.began.elapsed().as_secs_f64());
+        self.good &= so;
+    }
+    fn session(&self, argv: &[&str], label: &str) -> String {
+        launch::session(&Request {
+            argv: argv.iter().map(|it| (*it).to_owned()).collect(), cwd: "/tmp".to_owned(), label: Some(label.to_owned()),
+            account: None, branch: None, full_access: None,
+        }).expect("a session")
+    }
+    fn agent(&self, label: &str) -> String {
+        let script = format!("{}/agent.py", self.folder);
+        let id = self.session(&["/usr/bin/python3", "-I", &script, &self.folder], label);
+        until(10.0, || self.file(&format!("agent-{id}")).is_some());
+        id
+    }
+    fn file(&self, name: &str) -> Option<String> { read(&format!("{}/{name}", self.folder)).filter(|it| !it.is_empty()) }
+    /// Waits for a file with a process's number.
+    fn pid(&self, name: &str) -> String {
+        until(8.0, || self.file(name).is_some());
+        self.file(name).unwrap_or_default().trim().to_owned()
+    }
+    fn order(&self, session: &str, n: usize, command: &str) {
+        let at = format!("{}/do-{session}-{n}", self.folder);
+        fs::write(format!("{at}.new").as_str(), format!("D='{}'\nB='{}'\n{command}\n", self.folder, self.cli).as_str()).expect("a file");
+        fs::rename(format!("{at}.new").as_str(), at.as_str()).expect("a file");
+    }
+    fn burn(&self, name: &str, seconds: f64) -> String { format!("/usr/bin/python3 -I $D/burn.py $D/{name} {seconds}") }
+    fn cli(&self, words: &[&str]) -> (bool, String) {
+        let mut all = vec!["-u", "TARAE_SESSION", self.cli.as_str(), "load"];
+        all.extend(words.iter().copied());
+        let out = Command::new("/usr/bin/env").args(&all).output().expect("battle");
+        (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    }
+    fn json(&self, session: &str) -> Option<Value> {
+        let all = tarae::json::parse(self.cli(&["--json"]).1.trim()).ok()?;
+        let one = all.get("sessions")?.as_array()?.iter().find(|it| it.get("id").and_then(Value::as_str) == Some(session)).cloned();
+        one
+    }
+}
+
+fn number(it: &Option<Value>, key: &str) -> f64 {
+    it.as_ref().and_then(|it| it.get(key)).map(|it| it.to_string()).and_then(|it| it.parse().ok()).unwrap_or(-1.0)
+}
+
+fn body(words: &[String]) -> bool {
+    let folder = format!("{}/stage", std::env::var("TARAE_HOME").unwrap_or_default());
+    fs::create_dir_all(folder.as_str()).expect("a folder");
+    fs::write(format!("{folder}/agent.py").as_str(), AGENT).expect("a file");
+    fs::write(format!("{folder}/burn.py").as_str(), BURN).expect("a file");
+    let cli = std::env::current_exe().ok().and_then(|it| it.to_str().map(|s| s.to_owned())).expect("this program");
+    let mut s = Stage { cli, folder, good: true, began: Instant::now() };
+    match words.first().map(|it| it.as_str()) {
+        None => { measured(&mut s); held(&mut s); shells(&mut s); }
+        Some("speed") => speed(&mut s),
+        Some(other) => { println!("no part {other}"); return false; }
+    }
+    s.good
+}
+
+fn measured(s: &mut Stage) {
+    let a = s.agent("one");
+    let b = s.agent("two");
+    rest(1.6);
+    s.order(&a, 0, &format!("{} & {}; wait", s.burn("cpu1", 4.0), s.burn("cpu2", 4.0)));
+    let burner = s.pid("cpu1.pid");
+    let cpu = |s: &Stage| ["cpu1", "cpu2"].iter().filter_map(|it| s.file(it)?.lines().last()?.split(' ').nth(1)?.parse::<f64>().ok()).sum::<f64>();
+    rest(0.7);
+    let before = cpu(s);
+    let began = Instant::now();
+    let it = s.json(&a);
+    let own = (cpu(s) - before) / began.elapsed().as_secs_f64();
+    println!("       {:.2} cores measured, {own:.2} by what it counts itself", number(&it, "cpu"));
+    s.check("two that are busy are about as many cores as they say themselves", (number(&it, "cpu") - own).abs() < 0.45 && own > 0.3);
+    s.check("the program and its helper aren't among the commands", number(&it, "processes") == number(&it, "commands") + 2.0);
+    s.check("the other session uses nothing", number(&s.json(&b), "commands") == 0.0);
+    until(6.0, || ps(&burner, "pid").is_empty());
+
+    // Each lives for a tenth of a second or so. `watch` sees few of them.
+    load::watch(|_| { REPORTS.fetch_add(1, Ordering::Relaxed); });
+    rest(1.2);
+    s.check("nobody measures while the numbers can't be seen", REPORTS.load(Ordering::Relaxed) == 0 && load::latest().is_none());
+    // As with the window about it: otherwise the processes are looked at only twice a minute while the Mac has little to do.
+    flow::watched(true);
+    load::visible(true);
+    load::stir();
+    s.order(&a, 1, "for i in {1..25}; do /usr/bin/python3 -I -c 'for i in range(1500000): pass'; done; times > $D/times");
+    let mut total = 0.0;
+    let mut seen = REPORTS.load(Ordering::Relaxed);
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(12) && s.file(&format!("code-{a}-1")).is_none() {
+        rest(0.02);
+        let now = REPORTS.load(Ordering::Relaxed);
+        if now == seen { continue; }
+        seen = now;
+        if let Some(it) = load::latest() { total += it.over * it.sessions.iter().find(|it| it.id == a).map_or(0.0, |it| it.commands_cpu); }
+    }
+    let told: f64 = s.file("times").unwrap_or_default().lines().nth(1).unwrap_or("").split_whitespace().filter_map(|it| {
+        let (minutes, seconds) = it.trim_end_matches('s').split_once('m')?;
+        Some(minutes.parse::<f64>().ok()? * 60.0 + seconds.parse::<f64>().ok()?)
+    }).sum();
+    println!("       {total:.2} s of CPU seen, the shell says {told:.2} for its children; a look takes {} us", load::latest().map_or(0, |it| it.took));
+    s.check("the time of many short ones isn't lost", total > told * 0.7 && total < told * 1.2 && told > 0.3);
+    load::visible(false);
+    rest(1.0);
+    let seen = REPORTS.load(Ordering::Relaxed);
+    rest(1.2);
+    s.check("and it ends when they are out of sight", REPORTS.load(Ordering::Relaxed) == seen);
+
+    s.order(&a, 2, "/usr/bin/python3 -I -c 'import time; a = b\"x\" * (200 << 20); time.sleep(5)'");
+    until(5.0, || number(&s.json(&a), "commands_memory") > 190e6);
+    let it = s.json(&a);
+    println!("       {:.0} MB for one that took 200", number(&it, "commands_memory") / 1048576.0);
+    s.check("its memory is counted", number(&it, "commands_memory") > 200e6 && number(&it, "commands_memory") < 260e6);
+
+    // One in the shell's session, and one that made its own. Their parents are there for one look and then end. If not even
+    // that, nothing in the system tells any more where such a process is from.
+    load::visible(true);
+    s.order(&b, 0, "sleep 61 & echo $! > $D/orphan1.pid; /bin/sleep 1.5; :");
+    s.order(&b, 1, "/usr/bin/python3 -I -c 'import subprocess, time; print(subprocess.Popen([\"/bin/sleep\", \"62\"], start_new_session=True).pid, flush=True); time.sleep(1.5)' > $D/orphan2.pid");
+    let (one, two) = (s.pid("orphan1.pid"), s.pid("orphan2.pid"));
+    until(5.0, || ps(&one, "ppid") == "1" && ps(&two, "ppid") == "1");
+    rest(1.2);
+    let commands = load::latest().and_then(|it| it.sessions.iter().find(|it| it.id == b).map(|it| it.commands)).unwrap_or(0);
+    s.check("orphans are still known", commands == 2 && ps(&one, "ppid") == "1" && ps(&two, "ppid") == "1");
+    s.check("and by the command line, which looks for the first time", number(&s.json(&b), "commands") == 2.0);
+    load::visible(false);
+    print!("{}", s.cli(&[]).1);
+}
+
+fn held(s: &mut Stage) {
+    let a = s.agent("held");
+    let b = s.agent("other");
+    let (agent, helper) = (s.pid(&format!("agent-{a}")), s.pid(&format!("helper-{a}")));
+    rest(1.6);
+    s.order(&a, 0, "sleep 63 & echo $! > $D/a0.pid; (while :; do sleep 0.3; done) & wait");
+    s.order(&b, 0, "echo $$ > $D/b0.pid; sleep 64; :");
+    let (one, others) = (s.pid("a0.pid"), s.pid("b0.pid"));
+    let (good, text) = s.cli(&["slow", &a]);
+    print!("       {text}");
+    s.check("a command is slowed", good && until(2.0, || is_slow(&one)));
+    s.check("the agent, its helper and another session aren't", !is_slow(&agent) && !is_slow(&helper) && !is_slow(&others));
+    s.order(&a, 1, "echo $$ > $D/a1.pid; sleep 65; :");
+    let later = s.pid("a1.pid");
+    s.check("the agent's next command is slowed, too, by the daemon", until(4.0, || is_slow(&later)));
+    s.check("the table says so", s.cli(&[]).1.contains(" slow "));
+    let (good, text) = s.cli(&["normal", &a]);
+    print!("       {text}");
+    s.check("and all come back", good && !is_slow(&one) && !is_slow(&later));
+    rest(1.2);
+    s.check("and stay so", !until(1.0, || is_slow(&one) || is_slow(&later)) && s.cli(&["normal", &a]).1.starts_with("0 "));
+
+    let (good, text) = s.cli(&["pause", &a]);
+    print!("       {text}");
+    s.check("the commands stop", good && is_stopped(&one) && is_stopped(&later));
+    s.check("the agent, its helper and another session don't", !is_stopped(&agent) && !is_stopped(&helper) && !is_stopped(&others));
+    let daemon = Client::connect_existing().ok().and_then(|mut it| it.call("daemon.info", Value::object([])).ok()?.ok()?.get("pid")?.as_u64())
+        .expect("the daemon").to_string();
+    let _ = Command::new("/bin/kill").args(&["-9", &daemon]).status();
+    until(2.0, || Client::connect_existing().is_err());
+    s.check("they are still stopped when the daemon is gone", is_stopped(&one));
+    let _ = Client::connect();
+    s.check("the next one knows of them", s.cli(&[]).1.contains(" paused "));
+    let (good, _) = s.cli(&["resume", &a]);
+    s.check("and has them go on", good && !is_stopped(&one) && !is_stopped(&later));
+
+    // A shell that waited goes on as if nothing had been.
+    s.order(&a, 2, "echo $$ > $D/a2.pid; /bin/sleep 1.5; echo done > $D/a2.out");
+    let it = s.pid("a2.pid");
+    s.cli(&["pause", &a]);
+    rest(2.0);
+    let was = is_stopped(&it) && s.file("a2.out").is_none();
+    s.cli(&["resume", &a]);
+    until(4.0, || s.file(&format!("code-{a}-2")).is_some());
+    s.check("a command that was stopped for a while ends well", was && s.file("a2.out").is_some() && s.pid(&format!("code-{a}-2")) == "0");
+
+    // One that doesn't listen, and one that does.
+    s.order(&a, 3, "trap '' TERM; echo $$ > $D/a3.pid; while :; do sleep 0.2; done");
+    let deaf = s.pid("a3.pid");
+    let began = Instant::now();
+    let count = load::end_commands(&a).unwrap_or(0);
+    println!("       {count} ended in {:.1} s", began.elapsed().as_secs_f64());
+    s.check("the commands end, also a deaf one", until(1.0, || [&one, &later, &deaf].iter().all(|it| ps(it, "pid").is_empty())));
+    s.check("the agent and its helper go on", !ps(&agent, "pid").is_empty() && !ps(&helper, "pid").is_empty() && !ps(&others, "pid").is_empty());
+
+    // From within a session.
+    s.order(&b, 1, &format!("$B load slow {a} > $D/b1.out 2>&1; echo $? > $D/b1.code; $B load > $D/b1.table"));
+    s.check("a session may not slow one that it didn't start", s.pid("b1.code") == "1" && s.file("b1.out").is_some_and(|it| it.contains("not started by")));
+    s.order(&b, 2, "$B start --label child --cwd /tmp -- /bin/sleep 66 > $D/b2.out 2>$D/b2.err; $B load slow child > $D/b2.out2 2>&1; echo $? > $D/b2.code");
+    s.check("but one that it did", s.pid("b2.code") == "0");
+
+    // Nothing stays stopped when its session ends.
+    s.order(&a, 4, "sleep 67 & echo $! > $D/a4.pid; wait");
+    let it = s.pid("a4.pid");
+    s.cli(&["pause", &a]);
+    let was = is_stopped(&it);
+    let _ = Command::new("/bin/kill").args(&["-9", &agent]).status();
+    s.check("what was stopped goes on when its session ends", was && until(4.0, || !is_stopped(&it)));
+    let _ = Command::new("/bin/kill").args(&[&it]).status();
+    let _ = Command::new("/bin/kill").args(&[&helper]).status();
+}
+
+fn shells(s: &mut Stage) {
+    let shell = s.session(&["/bin/zsh", "-f", "-i"], "shell");
+    rest(0.8);
+    let type_in = |text: &str| {
+        let _ = Client::connect().and_then(|mut it| it.call("type", Value::object([("session", shell.as_str().into()), ("text", text.into())])));
+    };
+    type_in(&format!("/bin/sh -c 'echo $$ > {0}/job.pid; /bin/sleep 5; :'; echo went-$? > {0}/job.out\r", s.folder));
+    let job = s.pid("job.pid");
+    if job.is_empty() { s.check("the shell took its line", false); return; }
+    let child = String::from_utf8_lossy(&Command::new("/usr/bin/pgrep").args(&["-P", &job]).output().expect("pgrep").stdout).trim().to_owned();
+    let (good, _) = s.cli(&["pause", &shell]);
+    s.check("in a person's shell what the job started stops, not the job", good && !is_stopped(&job) && is_stopped(&child));
+    s.check("the shell doesn't notice", s.cli(&["resume", &shell]).0 && until(8.0, || s.file("job.out").is_some()) && s.pid("job.out") == "went-0");
+    type_in("/bin/sleep 6\r");
+    rest(0.6);
+    let (good, text) = s.cli(&["pause", &shell]);
+    print!("       {text}");
+    s.check("a job alone can't be stopped", !good && text.contains("Ctrl-Z"));
+    options::LOAD_SLOW.set(true);
+    rest(1.5);
+    s.check("by itself nothing is slowed that isn't heavy", !s.cli(&[]).1.contains("auto"));
+    options::LOAD_SLOW.reset();
+}
+
+/// How much slower "slow" is: the same work before, during and after, with two at work.
+fn speed(s: &mut Stage) {
+    let a = s.agent("speed");
+    rest(1.6);
+    s.order(&a, 0, &format!("{} & {}; wait", s.burn("speed1", 10.0), s.burn("speed2", 10.0)));
+    s.pid("speed1.pid");
+    rest(2.0);
+    let _ = load::slow(&a);
+    rest(6.5);
+    let _ = load::normal(&a);
+    until(6.0, || s.file(&format!("code-{a}-0")).is_some());
+    for name in ["speed1", "speed2"] {
+        let all: Vec<f64> = s.file(name).unwrap_or_default().lines().filter_map(|it| it.split(' ').next()?.parse().ok()).collect();
+        println!("       {name}: {}", all.iter().map(|it| format!("{it:.0}")).collect::<Vec<String>>().join(" "));
+    }
+    s.check("it ended", s.file(&format!("code-{a}-0")).is_some());
+}

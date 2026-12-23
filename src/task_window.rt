@@ -1,0 +1,566 @@
+//! The window for what the agents hand to each other: a record to read and to trace back, by a person who wants to know. Nothing is
+//! written or decided here. Who asks something is answered in its own session, and `battle task` has the rest.
+//!
+//! The list is made anew when it has changed. Nothing runs while the window is closed. AppKit calls back into this file while a
+//! call to it is under way, so `UI` is never locked across one.
+
+use crate::list::Session;
+use crate::mac::objc::*;
+use crate::talk::Party;
+use crate::task::{self, News, State, Task};
+use crate::theme::{self, APART, BUTTON, EDGE, Face, HAIR, NEAR, Role, TIGHT};
+use crate::words::{is_korean, tr};
+use crate::{app, daemon, say};
+use std::lang::rust::native::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Opens it, or brings it to the front.
+pub fn open(above: Id) { show_window(above); }
+
+/// The window, while it is open.
+pub fn window() -> Option<Id> { with(|ui| ui.window as Id) }
+
+/// Says it all again, for when the language has changed.
+pub fn speak() {
+    let Some(window) = window() else { return };
+    // SAFETY: the window that is open.
+    unsafe { send_id(window, sel("setTitle:\0"), string(name())); }
+    refresh();
+}
+
+fn name() -> &'static str { tr("Handed between agents", "에이전트끼리 맡긴 일") }
+
+// ---- What it knows ----
+
+/// What a button is for. The numbers are those of tasks.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+enum Press {
+    Unfold(u64),
+    DoneOnes,
+    /// The session of this id.
+    Show(String),
+}
+
+/// All that the list shows. It is made anew when this changes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+struct Page {
+    is_korean: bool,
+    tasks: Vec<Task>,
+    there: Vec<Party>,
+    trouble: Option<String>,
+    unfolded: Option<u64>,
+    has_done: bool,
+    /// Minutes since 1970, for how long ago it all was.
+    minute: u64,
+}
+
+#[derive(Drop)]
+struct Ui {
+    window: usize, above: usize, timer: usize,
+    page: Page,
+    /// As it is on screen.
+    shown: Option<Page>,
+    scroll: usize,
+    /// What each button does, by its tag, and the buttons in the order of Tab.
+    acts: Vec<Press>, buttons: Vec<usize>,
+    stamp: (u64, i64, i64),
+    looked: Instant,
+}
+
+/// What a look found: without sessions if the daemon didn't say, and then those from before stay.
+#[derive(Drop)]
+struct Found { tasks: Result<Vec<Task>, String>, there: Option<Vec<Party>> }
+
+static UI: Mutex<Option<Ui>> = Mutex::new(None);
+static HELPER: AtomicUsize = AtomicUsize::new(0);
+static FOUND: Mutex<Option<Found>> = Mutex::new(None);
+
+/// `f` must not call AppKit.
+fn with<R>(f: impl FnOnce(&mut Ui) -> R + Drop) -> Option<R> { UI.lock().as_mut().map(f) }
+
+fn look() {
+    with(|ui| { ui.stamp = task::stamp(); ui.looked = Instant::now(); });
+    std::thread::spawn(|| {
+        let tasks = task::all();
+        let there = daemon::list().ok().map(|all: Vec<Session>| task::parties(&all));
+        *FOUND.lock() = Some(Found { tasks, there });
+        let to = HELPER.load(Ordering::Acquire);
+        if to != 0 { later(to as Id, "battleTasks:\0"); }
+    });
+}
+
+fn minute() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |it| it.as_secs() / 60) }
+
+extern "C" fn told(_: Id, _: Sel, _: Id) {
+    let found = FOUND.lock().take();
+    if let Some(found) = found {
+        with(|ui| {
+            match &found.tasks {
+                Ok(tasks) => { ui.page.tasks = tasks.clone(); ui.page.trouble = None; }
+                Err(why) => ui.page.trouble = Some(why.clone()),
+            }
+            if let Some(there) = &found.there { ui.page.there = there.clone(); }
+        });
+    }
+    refresh();
+}
+
+extern "C" fn tick(_: Id, _: Sel, _: Id) {
+    let now = task::stamp();
+    if with(|ui| ui.stamp != now || ui.looked.elapsed() > Duration::from_secs(2)) == Some(true) { look(); }
+    refresh();
+}
+
+fn press(what: Press) {
+    match what {
+        Press::Unfold(n) => {
+            // Now the person has seen what came of it.
+            let task = with(|ui| ui.page.tasks.iter().find(|it| it.number == n).cloned()).flatten();
+            if let Some(task) = task.filter(|it| it.state == State::Review && it.seen == 0) { std::thread::spawn(move || task::saw(n, task.changed)); }
+            with(|ui| ui.page.unfolded = if ui.page.unfolded == Some(n) { None } else { Some(n) });
+        }
+        Press::DoneOnes => { with(|ui| ui.page.has_done = !ui.page.has_done); }
+        Press::Show(id) => {
+            app::show(&id);
+            // SAFETY: the app's window, which this one closes with.
+            if let Some(above) = with(|ui| ui.above as Id) { unsafe { send_id(above, sel("makeKeyAndOrderFront:\0"), NIL); } }
+        }
+    }
+    refresh();
+}
+
+// ---- The window ----
+
+const WIDTH: f64 = 620.0;
+const INNER: f64 = WIDTH - 2.0 * EDGE;
+/// The list scrolls from here on.
+const HIGHEST: f64 = 520.0;
+
+#[repr(C)]
+#[derive(Drop)]
+struct Super { object: Id, class: Id }
+
+unsafe extern "C" {
+    fn objc_msgSendSuper(to: *const Super, sel: Sel, a: Id) -> Id;
+    #[link_name = "objc_msgSendSuper"]
+    fn super_flag(to: *const Super, sel: Sel, a: Id) -> bool;
+    /// `buttonWithTitle:target:action:`.
+    #[link_name = "objc_msgSend"]
+    fn new_button(to: Id, sel: Sel, title: Id, target: Id, action: Sel) -> Id;
+    /// `setFrame:display:`.
+    #[link_name = "objc_msgSend"]
+    fn send_rect_flag(to: Id, sel: Sel, frame: Rect, flag: bool) -> Id;
+    /// `frameRectForContentRect:`.
+    #[link_name = "objc_msgSend"]
+    fn frame_for(to: Id, sel: Sel, content: Rect) -> Rect;
+    #[link_name = "objc_msgSend"]
+    fn get_code(to: Id, sel: Sel) -> u16;
+    /// `scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:`.
+    #[link_name = "objc_msgSend"]
+    fn new_timer(to: Id, sel: Sel, seconds: f64, target: Id, what: Sel, info: Id, again: bool) -> Id;
+    /// `addObserver:selector:name:object:`.
+    #[link_name = "objc_msgSend"]
+    fn send_observer(to: Id, sel: Sel, who: Id, what: Sel, name: Id, of: Id) -> Id;
+}
+
+fn helper() -> Id {
+    let before = HELPER.load(Ordering::Acquire);
+    if before != 0 { return before as Id; }
+    // SAFETY: each function has the shape that AppKit's headers give the method.
+    unsafe {
+        let it = subclass("NSObject\0", "BattleTasks\0");
+        let mut ok = true;
+        let actions: [(&str, extern "C" fn(Id, Sel, Id)); 5] = [
+            ("battleTasks:\0", told), ("battleTaskTick:\0", tick), ("battleTaskPress:\0", pressed),
+            ("windowWillClose:\0", closes), ("battleTaskAbove:\0", above_closes),
+        ];
+        for (name, f) in actions { ok &= add_one(it, sel(name), f, types::ONE.as_ptr()); }
+        objc_registerClassPair(it);
+        let body = subclass("NSView\0", "BattleTaskBody\0");
+        ok &= add_flag(body, sel("isFlipped\0"), yes, types::FLAG.as_ptr());
+        objc_registerClassPair(body);
+        let panel = subclass("NSPanel\0", "BattleTaskPanel\0");
+        ok &= add_one(panel, sel("sendEvent:\0"), panel_event, types::ONE.as_ptr());
+        ok &= add_flag_one(panel, sel("performKeyEquivalent:\0"), panel_equivalent, types::FLAG_ONE.as_ptr());
+        objc_registerClassPair(panel);
+        // Tab skips these unless a setting of the system is on.
+        let button = subclass("NSButton\0", "BattleTaskButton\0");
+        ok &= add_flag(button, sel("canBecomeKeyView\0"), yes, types::FLAG.as_ptr());
+        ok &= add_flag(button, sel("acceptsFirstResponder\0"), yes, types::FLAG.as_ptr());
+        objc_registerClassPair(button);
+        assert!(ok, "a method was not added");
+        let made = send(send(it, sel("alloc\0")), sel("init\0"));
+        HELPER.store(made as usize, Ordering::Release);
+        made
+    }
+}
+
+extern "C" fn yes(_: Id, _: Sel) -> bool { true }
+
+unsafe fn made(of: &str, frame: Rect) -> Id {
+    // SAFETY: any view.
+    unsafe { send(send_rect(send(class(of), sel("alloc\0")), sel("initWithFrame:\0"), frame), sel("autorelease\0")) }
+}
+
+fn name_in(path: &str) -> &str { path.trim_end_matches('/').rsplit('/').next().unwrap_or("") }
+
+fn show_window(above: Id) {
+    let help = helper();
+    if let Some(window) = window() {
+        // SAFETY: the window that is open.
+        unsafe { send_id(window, sel("makeKeyAndOrderFront:\0"), NIL); }
+        return;
+    }
+    // SAFETY: calls as AppKit's headers have them, on the main thread.
+    unsafe {
+        // Titled and closable. A panel, so that it isn't what keeps the app open.
+        let window = new_window(send(class("BattleTaskPanel\0"), sel("alloc\0")),
+            sel("initWithContentRect:styleMask:backing:defer:\0"), rect(0.0, 0.0, WIDTH, WIDTH), 3, 2, false);
+        send_flag(window, sel("setReleasedWhenClosed:\0"), false);
+        send_flag(window, sel("setHidesOnDeactivate:\0"), false);
+        send_id(window, sel("setTitle:\0"), string(name()));
+        theme::float(window);
+        send_id(window, sel("setDelegate:\0"), help);
+        send_id(window, sel("setContentView:\0"), made("BattleTaskBody\0", rect(0.0, 0.0, WIDTH, WIDTH)));
+        let around = get_rect(above, sel("frame\0"));
+        // Its upper edge stays there when the list is known.
+        let at = rect(around.origin.x + (around.size.w - WIDTH) / 2.0, around.origin.y + around.size.h - theme::LIST - BUTTON * 3.0, WIDTH, theme::LIST);
+        send_rect_flag(window, sel("setFrame:display:\0"), at, false);
+        send_observer(send(class("NSNotificationCenter\0"), sel("defaultCenter\0")), sel("addObserver:selector:name:object:\0"),
+            help, sel("battleTaskAbove:\0"), string("NSWindowWillCloseNotification"), above);
+        let timer = new_timer(class("NSTimer\0"), sel("scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:\0"),
+            0.5, help, sel("battleTaskTick:\0"), NIL, true);
+        *UI.lock() = Some(Ui {
+            window: window as usize, above: above as usize, timer: timer as usize,
+            page: Page::default(), shown: None, scroll: 0, acts: Vec::new(), buttons: Vec::new(),
+            stamp: (0, 0, 0), looked: Instant::now(),
+        });
+        // Shown once it is known who runs, or a task would look stopped for a moment.
+        look();
+        send_id(window, sel("makeKeyAndOrderFront:\0"), NIL);
+    }
+}
+
+extern "C" fn above_closes(_: Id, _: Sel, _: Id) {
+    // SAFETY: the window that is open.
+    if let Some(window) = window() { unsafe { send(window, sel("close\0")); } }
+}
+
+extern "C" fn closes(help: Id, _: Sel, _: Id) {
+    let Some(ui) = UI.lock().take() else { return };
+    // SAFETY: the window goes with the pool of the event under way, and nothing calls it any more.
+    unsafe {
+        send(ui.timer as Id, sel("invalidate\0"));
+        send_ids3(send(class("NSNotificationCenter\0"), sel("defaultCenter\0")), sel("removeObserver:name:object:\0"),
+            help, string("NSWindowWillCloseNotification"), NIL);
+        send_id(ui.window as Id, sel("setDelegate:\0"), NIL);
+        send(ui.window as Id, sel("autorelease\0"));
+    }
+}
+
+extern "C" fn pressed(_: Id, _: Sel, button: Id) {
+    // SAFETY: one of our buttons.
+    let tag = unsafe { get_int(button, sel("tag\0")) };
+    if let Some(what) = with(|ui| ui.acts.get(tag as usize).cloned()).flatten() { press(what); }
+}
+
+extern "C" fn panel_event(panel: Id, me: Sel, event: Id) {
+    // SAFETY: the event goes on to NSPanel's own method, if it isn't a key of ours.
+    unsafe {
+        if get_int(event, sel("type\0")) == 10 {
+            if panel_key(panel, get_code(event, sel("keyCode\0")), get_int(event, sel("modifierFlags\0")) as usize) { return; }
+        }
+        let above = Super { object: panel, class: class("NSPanel\0") };
+        objc_msgSendSuper(&above, me, event);
+    }
+}
+
+/// AppKit asks this for keys with ⌘. By the key's place too, as the letter there is another one in Hangul.
+extern "C" fn panel_equivalent(panel: Id, me: Sel, event: Id) -> bool {
+    // SAFETY: as in `panel_event`.
+    unsafe {
+        let text = text_of(send(event, sel("charactersIgnoringModifiers\0")));
+        // Command, and none of Shift, Control and Option.
+        let is_close = (get_int(event, sel("modifierFlags\0")) >> 17) & 15 == 8 && (text == "w" || get_code(event, sel("keyCode\0")) == 13);
+        if is_close { send(panel, sel("close\0")); return true; }
+        let above = Super { object: panel, class: class("NSPanel\0") };
+        super_flag(&above, me, event)
+    }
+}
+
+fn panel_key(panel: Id, code: u16, flags: usize) -> bool {
+    let Some(buttons) = with(|ui| ui.buttons.clone()) else { return false };
+    // SAFETY: the open window and its first responder.
+    unsafe {
+        let at = send(panel, sel("firstResponder\0")) as usize;
+        let at = buttons.iter().position(|it| *it == at);
+        // Shift, Control, Option, Command.
+        match (code, (flags >> 17) & 15) {
+            (53, 0) => { send(panel, sel("close\0")); }
+            (48, 0 | 1) if buttons.is_empty() => {}
+            (48, 0) => focus(buttons[at.map_or(0, |at| (at + 1) % buttons.len())]),
+            (48, 1) => focus(buttons[at.map_or(buttons.len(), |at| if at == 0 { buttons.len() } else { at }) - 1]),
+            (36 | 76 | 49, 0) => match at { Some(at) => { send_id(buttons[at] as Id, sel("performClick:\0"), NIL); } None => return false },
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn focus(view: usize) {
+    let Some(window) = window() else { return };
+    // SAFETY: a view of the open window.
+    unsafe {
+        send_id(window, sel("makeFirstResponder:\0"), view as Id);
+        send_rect(view as Id, sel("scrollRectToVisible:\0"), get_rect(view as Id, sel("bounds\0")));
+    }
+}
+
+// ---- The list ----
+
+fn ago(minutes: u64) -> String {
+    match minutes {
+        0 => tr("now", "방금").to_owned(),
+        1..=59 => say!(("{minutes} min ago", "{minutes}분 전")),
+        60..=1439 => say!(("{} h ago", "{}시간 전"), minutes / 60),
+        _ => say!(("{} d ago", "{}일 전"), minutes / 1440),
+    }
+}
+
+/// Which part of the list a task is in, from the top down.
+fn part(task: &Task, there: &[Party]) -> usize {
+    match task.state {
+        State::Asking => 0,
+        State::Review => 1,
+        State::Doing if task.is_stopped(there) => 2,
+        State::Doing => 3,
+        State::Waiting => 4,
+        State::Done => 5,
+    }
+}
+const DONE: usize = 5;
+fn part_name(part: usize) -> &'static str {
+    match part {
+        0 => tr("Needs an answer", "답 필요"),
+        1 => tr("To be checked", "확인할 것"),
+        2 => tr("Stopped: the session has ended", "멈춤: 맡은 세션이 끝났습니다"),
+        3 => tr("Working", "작업 중"),
+        4 => tr("Not taken yet", "아직 맡은 세션 없음"),
+        _ => tr("Done", "끝남"),
+    }
+}
+
+/// The session that has a task, if it still runs.
+fn holder<'a>(task: &Task, there: &'a [Party]) -> Option<&'a Party> {
+    there.iter().find(|it| task.has_owner() && it.id == task.owner.id && it.mark == task.owner.mark)
+}
+
+fn called(it: &Party) -> String { if it.name.is_empty() { say!(("session {}", "세션 {}"), it.id) } else { it.name.clone() } }
+
+/// Puts views into the list from the top down.
+#[derive(Drop)]
+struct Builder { on: usize, y: f64, acts: Vec<Press>, buttons: Vec<usize> }
+
+impl Builder {
+    /// Text of at most `most` lines, or as many as it needs for 0.
+    fn text(&mut self, words: &str, most: usize, x: f64, face: Face, role: Role) {
+        let it = theme::paragraph(words, face, role);
+        let mut high = theme::lay(it, x, self.y, INNER - x);
+        // SAFETY: a label for the list to keep.
+        unsafe {
+            if most > 0 {
+                send_int(it, sel("setMaximumNumberOfLines:\0"), most as isize);
+                send_flag(send(it, sel("cell\0")), sel("setTruncatesLastVisibleLine:\0"), true);
+                send_id(it, sel("setToolTip:\0"), string(words));
+                high = high.min(face.line() * most as f64 + HAIR);
+                let frame = get_rect(it, sel("frame\0"));
+                send_rect(it, sel("setFrame:\0"), rect(frame.origin.x, self.y, frame.size.w, high));
+            }
+            send_id(self.on as Id, sel("addSubview:\0"), it);
+        }
+        self.y += high;
+    }
+
+    /// One line, cut at its end.
+    fn line(&mut self, words: &str, x: f64, wide: f64, face: Face, role: Role) {
+        let it = theme::label(words, face, role);
+        theme::put(it, x, theme::base(self.y, face.line(), face), wide, None);
+        // SAFETY: a label for the list to keep.
+        unsafe {
+            send_id(it, sel("setToolTip:\0"), string(words));
+            send_id(self.on as Id, sel("addSubview:\0"), it);
+        }
+        self.y += face.line();
+    }
+
+    /// Gives the button and its width. `about` is for those who don't see what it stands beside.
+    fn button(&mut self, title: &str, what: Press, about: &str) -> (Id, f64) {
+        // SAFETY: a button for the list to keep.
+        unsafe {
+            let it = new_button(class("BattleTaskButton\0"), sel("buttonWithTitle:target:action:\0"), string(title), helper(), sel("battleTaskPress:\0"));
+            send_int(it, sel("setTag:\0"), self.acts.len() as isize);
+            send_int(it, sel("setLineBreakMode:\0"), 4);
+            send(it, sel("sizeToFit\0"));
+            send_id(it, sel("setAccessibilityLabel:\0"), string(&format!("{title}: {about}")));
+            send_id(self.on as Id, sel("addSubview:\0"), it);
+            self.acts.push(what);
+            self.buttons.push(it as usize);
+            (it, get_rect(it, sel("frame\0")).size.w)
+        }
+    }
+
+    fn row(&mut self, page: &Page, task: &Task) {
+        let kind = part(task, &page.there);
+        let is_open = page.unfolded == Some(task.number);
+        self.y += NEAR;
+        let top = self.y;
+        let (title, _) = self.button(&task.title, Press::Unfold(task.number), if is_open { tr("Hide", "접기") } else { tr("Show", "펴기") });
+        let mut right = INNER;
+        if let Some(it) = holder(task, &page.there).filter(|_| kind != DONE) {
+            let (show, wide) = self.button(tr("Show session", "세션 보기"), Press::Show(it.id.clone()), &task.title);
+            right -= wide;
+            // SAFETY: the button just made.
+            unsafe { send_rect(show, sel("setFrame:\0"), rect(right, top + HAIR, wide, BUTTON)); }
+            right -= NEAR;
+        }
+        // SAFETY: as above.
+        unsafe {
+            send_flag(title, sel("setBordered:\0"), false);
+            send_int(title, sel("setAlignment:\0"), 0);
+            send_id(title, sel("setFont:\0"), theme::font(if kind == 0 { Face::Strong } else { Face::Name }));
+            send_id(title, sel("setToolTip:\0"), string(&task.title));
+            send_rect(title, sel("setFrame:\0"), rect(APART, top, right - APART, Face::Name.line() + HAIR));
+        }
+        self.y += Face::Name.line() + HAIR;
+
+        let mut about = vec![format!("{}", task.number)];
+        // Why it went by itself comes first, as the line may be cut.
+        if let Some(why) = task.why_down() { about.push(say!(("taken off: {why}", "내려감: {why}"))); }
+        if task.has_owner() {
+            about.push(called(&task.owner));
+            if task.news != News::Nothing { about.push(tr("not seen yet", "아직 안 봄").to_owned()); }
+        }
+        if !task.is_by_person() { let by = called(&task.by); about.push(say!(("from {by}", "맡긴 이: {by}"))); }
+        if !task.folder.is_empty() { about.push(name_in(&task.folder).to_owned()); }
+        about.push(ago(page.minute.saturating_sub(task.changed / 60_000)));
+        self.line(&about.join(" · "), APART, right - APART, Face::Small, Role::Quiet);
+
+        if is_open && !task.body.is_empty() { self.y += TIGHT; self.text(&task.body, 0, APART, Face::Name, Role::Name); }
+        if kind == 0 {
+            self.y += TIGHT;
+            self.text(&task.question, if is_open { 0 } else { 6 }, APART, Face::Name, Role::Name);
+            if !task.choices.is_empty() { self.text(&task.choices.join(" / "), if is_open { 0 } else { 2 }, APART, Face::Small, Role::Quiet); }
+            let how = if task.is_stopped(&page.there) { tr("The session that asked has ended.", "물은 세션은 끝났습니다.") } else { tr("Answer it in its session.", "그 세션에서 답하세요.") };
+            self.text(how, 0, APART, Face::Small, Role::Quiet);
+        }
+        if (kind == 1 || is_open) && !task.result.is_empty() {
+            self.y += TIGHT;
+            self.text(&task.result, if is_open { 0 } else { 3 }, APART, Face::Name, Role::Name);
+        }
+        if is_open {
+            for (name, words) in [(tr("Folder", "폴더"), &task.folder), (tr("Sent back because", "되돌린 까닭"), &task.note), (tr("Last answer", "마지막 답"), &task.answer)] {
+                if !words.is_empty() { self.y += TIGHT; self.text(&format!("{name}: {words}"), 0, APART, Face::Small, Role::Quiet); }
+            }
+        }
+        self.y = self.y.max(top + if right < INNER { BUTTON + TIGHT } else { 0.0 }) + NEAR;
+    }
+}
+
+/// Makes the list anew if what it shows has changed.
+fn refresh() {
+    let Some((page, is_new)) = with(|ui| {
+        ui.page.minute = minute();
+        ui.page.is_korean = is_korean();
+        (ui.page.clone(), ui.shown.as_ref() != Some(&ui.page))
+    }) else { return };
+    if is_new { build(&page); }
+}
+
+fn build(page: &Page) {
+    let Some((window, scroll, before, acts)) = with(|ui| (ui.window as Id, ui.scroll, ui.buttons.clone(), ui.acts.clone())) else { return };
+    let pixel = theme::pixel(window);
+    // SAFETY: views of the open window, on the main thread.
+    unsafe {
+        // What had the keyboard, and how far the list was scrolled.
+        let at = send(window, sel("firstResponder\0")) as usize;
+        let focused = before.iter().position(|it| *it == at).and_then(|at| acts.get(at).cloned());
+        let scrolled = if scroll == 0 { 0.0 } else { get_rect(scroll as Id, sel("documentVisibleRect\0")).origin.y };
+
+        // Room for the scroller on the right.
+        let list = made("BattleTaskBody\0", rect(0.0, 0.0, INNER + EDGE, WIDTH));
+        let mut b = Builder { on: list as usize, y: 0.0, acts: Vec::new(), buttons: Vec::new() };
+        let mut tasks: Vec<&Task> = page.tasks.iter().collect();
+        // Who waits longest is first; of what is done, the last one.
+        tasks.sort_by_key(|it| match it.state { State::Done => u64::MAX - it.changed, State::Waiting => it.number, _ => it.changed });
+        for kind in 0..=DONE {
+            let here: Vec<&Task> = tasks.iter().copied().filter(|it| part(it, &page.there) == kind).collect();
+            if here.is_empty() { continue; }
+            if b.y > 0.0 { b.y += APART; }
+            let count = here.len();
+            if kind == DONE {
+                let words = if page.has_done { say!(("Hide {count} done", "끝난 것 {count}개 접기")) } else { say!(("Show {count} done", "끝난 것 {count}개 보기")) };
+                let (it, _) = b.button(&words, Press::DoneOnes, name());
+                theme::quiet_button(it, &words);
+                let size = get_rect(it, sel("frame\0")).size;
+                send_rect(it, sel("setFrame:\0"), rect(-TIGHT, b.y, size.w, size.h));
+                b.y += size.h + TIGHT;
+                if !page.has_done { continue; }
+            } else {
+                b.line(&format!("{} {count}", part_name(kind)), 0.0, INNER, Face::SmallStrong, Role::Quiet);
+                b.y += TIGHT;
+            }
+            for task in here.iter().take(50) { theme::area(list, Role::Line, rect(0.0, b.y, INNER, pixel), 0.0); b.row(page, task); }
+            if count > 50 { let more = count - 50; b.line(&say!(("and {more} more", "그리고 {more}개 더")), APART, INNER - APART, Face::Small, Role::Quiet); }
+        }
+        if let Some(why) = &page.trouble { b.text(&say!(("The record can't be read: {why}", "기록을 읽지 못했습니다: {why}")), 0, 0.0, Face::Name, Role::Fail); }
+            else if page.tasks.is_empty() {
+                b.text(tr("Nothing yet. What agents hand to each other is kept here.", "아직 없습니다. 에이전트끼리 맡긴 일이 여기 남습니다."), 0, 0.0, Face::Name, Role::Quiet);
+            }
+        send_rect(list, sel("setFrame:\0"), rect(0.0, 0.0, INNER + EDGE, b.y));
+
+        let body = send(window, sel("contentView\0"));
+        if focused.is_some() { send_id(window, sel("makeFirstResponder:\0"), NIL); }
+        if scroll != 0 { send(scroll as Id, sel("removeFromSuperview\0")); }
+        let high = b.y.min(HIGHEST);
+        let scroll = made("NSScrollView\0", rect(EDGE, EDGE, INNER + EDGE, high));
+        send_flag(scroll, sel("setHasVerticalScroller:\0"), true);
+        send_flag(scroll, sel("setAutohidesScrollers:\0"), true);
+        send_flag(scroll, sel("setDrawsBackground:\0"), false);
+        send_id(scroll, sel("setDocumentView:\0"), list);
+        send_id(body, sel("addSubview:\0"), scroll);
+        send_point(list, sel("scrollPoint:\0"), Point { x: 0.0, y: scrolled });
+
+        let next = focused.and_then(|act| b.acts.iter().position(|it| *it == act)).map(|at| b.buttons[at]);
+        with(|ui| { ui.shown = Some(page.clone()); ui.acts = b.acts.clone(); ui.buttons = b.buttons.clone(); ui.scroll = scroll as usize; });
+        let old = get_rect(window, sel("frame\0"));
+        let new = frame_for(window, sel("frameRectForContentRect:\0"), rect(0.0, 0.0, WIDTH, high + EDGE * 2.0));
+        // Its upper edge stays.
+        if (old.size.h - new.size.h).abs() > 0.5 {
+            send_rect_flag(window, sel("setFrame:display:\0"), rect(old.origin.x, old.origin.y + old.size.h - new.size.h, new.size.w, new.size.h), true);
+        }
+        if let Some(it) = next { focus(it); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_window_shows_where_a_task_is() {
+        let me = Party { id: "1".to_owned(), mark: "1.1".to_owned(), name: String::new() };
+        let task = |state: State| Task {
+            number: 1, state, title: "일".to_owned(), body: String::new(), folder: String::new(),
+            owner: me.clone(), by: Party::default(), result: String::new(),
+            question: String::new(), choices: Vec::new(), answer: String::new(), note: String::new(), news: News::Nothing, made: 1, changed: 1,
+            down: String::new(), spot: Default::default(), seen: 0, gone: 0, was: String::new(), request: String::new(),
+        };
+        let there = [me.clone()];
+        assert!(part(&task(State::Doing), &there) == 3 && part(&task(State::Doing), &[]) == 2 && part(&task(State::Asking), &[]) == 0);
+        assert!(holder(&task(State::Asking), &there).is_some() && holder(&task(State::Asking), &[]).is_none());
+        // Another session that has the number now isn't the one that had it.
+        assert!(holder(&task(State::Doing), &[Party { mark: "1.2".to_owned(), ..me.clone() }]).is_none());
+        assert!(called(&me) == "session 1" && ago(0) == "now" && ago(61) == "1 h ago");
+    }
+}

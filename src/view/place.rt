@@ -1,0 +1,307 @@
+//! Where things are in a terminal that keeps moving: how far up it is scrolled, what is selected, which cell is under the
+//! mouse. No window here.
+//!
+//! A line has a number that stays its own while others come after it and leave at the far end of the scrollback: how many
+//! rows there were before it, as [`top`] counts them. Only another width numbers them anew.
+
+use crate::select::{self, Selection, top};
+use yeoul::{CellWidth, Term};
+
+fn number(term: &Term, line: isize) -> u64 { top(term).saturating_add_signed(line as i64) }
+
+fn line_of(term: &Term, number: u64) -> isize { number as i64 as isize - top(term) as i64 as isize }
+
+/// What the person scrolled to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Hold {
+    /// The line at the top of the view; none if it follows the newest.
+    top: Option<u64>,
+}
+
+impl Hold {
+    /// Lines up from the newest.
+    pub fn scroll(&self, term: &Term) -> usize {
+        match self.top {
+            Some(line) if !term.modes().alt_screen => (top(term).saturating_sub(line) as usize).min(term.grid().history_len()),
+            _ => 0,
+        }
+    }
+
+    pub fn set(&mut self, term: &Term, scroll: usize) {
+        let scroll = scroll.min(term.grid().history_len());
+        self.top = if scroll == 0 { None } else { Some(top(term) - scroll as u64) };
+    }
+
+    /// Moves by `lines`, up if they are positive. False if there is nothing more that way.
+    pub fn by(&mut self, term: &Term, lines: isize) -> bool {
+        let before = self.scroll(term);
+        self.set(term, before.saturating_add_signed(lines));
+        self.scroll(term) != before
+    }
+
+    /// After output: once nothing is above, as after `clear`, it follows the newest again.
+    pub fn settle(&mut self, term: &Term) {
+        if !term.modes().alt_screen { self.set(term, self.scroll(term)); }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grain { Cell, Word, Line }
+
+/// A place between two cells: the number of the line, and the column that comes after it.
+type Edge = (u64, usize);
+
+/// A selection that stays on its text.
+#[derive(Clone, Debug, Drop)]
+pub struct Pick {
+    grain: Grain,
+    /// What the first click took. It stays selected wherever the mouse goes.
+    start: (Edge, Edge),
+    span: (Edge, Edge),
+    alt: bool,
+    cols: usize,
+    /// The selected text in the rows that a program can still change, to see whether it did.
+    kept: Vec<(u64, String)>,
+}
+
+fn unit(term: &Term, grain: Grain, line: isize, spot: Spot) -> (Edge, Edge) {
+    let chosen = match grain {
+        Grain::Cell => {
+            let edge = (number(term, line), spot.edge);
+            return (edge, edge);
+        }
+        Grain::Word => select::word(term, line, spot.col),
+        Grain::Line => select::line(term, line),
+    };
+    ends(term, chosen)
+}
+
+fn ends(term: &Term, it: Selection) -> (Edge, Edge) {
+    ((number(term, it.first.0), it.first.1), (number(term, it.last.0), it.last.1 + 1))
+}
+
+fn is_second_half(term: &Term, line: isize, col: usize) -> bool {
+    term.row(line).and_then(|row| row.cells().nth(col)).is_some_and(|cell| matches!(cell.width, CellWidth::Continuation))
+}
+
+impl Pick {
+    pub fn new(term: &Term, grain: Grain, line: isize, spot: Spot) -> Pick {
+        let start = unit(term, grain, line, spot);
+        Pick { grain, start, span: start, alt: term.modes().alt_screen, cols: term.cols(), kept: Vec::new() }
+    }
+
+    pub fn all(term: &Term) -> Pick {
+        let span = ends(term, select::all(term));
+        let mut pick = Pick { grain: Grain::Cell, start: span, span, alt: term.modes().alt_screen, cols: term.cols(), kept: Vec::new() };
+        pick.keep(term);
+        pick
+    }
+
+    pub fn extend(&mut self, term: &Term, line: isize, spot: Spot) {
+        let to = unit(term, self.grain, line, spot);
+        self.span = (self.start.0.min(to.0), self.start.1.max(to.1));
+    }
+
+    /// As the lines are now; none if nothing is in it.
+    pub fn selection(&self, term: &Term) -> Option<Selection> {
+        let ((first, start), (last, end)) = self.span;
+        if self.span.0 >= self.span.1 || !self.fits(term) { return None; }
+        // What has left the scrollback leaves the selection too.
+        let oldest = term.grid().dropped_rows();
+        let (first, start) = if first < oldest { (oldest, 0) } else { (first, start) };
+        let (first, last) = (line_of(term, first), line_of(term, last));
+        let start = if is_second_half(term, first, start) { start.saturating_sub(1) } else { start };
+        let end = if is_second_half(term, last, end) { end + 1 } else { end };
+        let first = if start >= self.cols { (first + 1, 0) } else { (first, start) };
+        let last = if end == 0 { (last - 1, self.cols - 1) } else { (last, end - 1) };
+        (first <= last).then_some(Selection { first, last })
+    }
+
+    fn fits(&self, term: &Term) -> bool {
+        self.alt == term.modes().alt_screen && self.cols == term.cols() && self.span.1.0 >= term.grid().dropped_rows()
+    }
+
+    /// Remembers the text that is selected now.
+    pub fn keep(&mut self, term: &Term) {
+        let Some(it) = self.selection(term) else { self.kept.clear(); return };
+        self.kept = (it.first.0.max(0)..it.last.0 + 1).map(|line| (number(term, line), piece(term, &it, line))).collect();
+    }
+
+    /// After output: whether the same text is still there.
+    pub fn holds(&mut self, term: &Term) -> bool {
+        let Some(it) = self.selection(term) else { return false };
+        let same = self.kept.iter().all(|(number, text)| piece(term, &it, line_of(term, *number)) == *text);
+        // Rows that have left the screen don't change any more.
+        let screen = top(term);
+        self.kept.retain(|(number, _)| *number >= screen);
+        same
+    }
+}
+
+fn piece(term: &Term, it: &Selection, line: isize) -> String {
+    let columns = it.columns(line, term.cols());
+    match term.row(line) {
+        Some(row) => row.cells().skip(columns.start).take(columns.len()).map(|cell| cell.ch).collect(),
+        None => String::new(),
+    }
+}
+
+/// What is under the mouse.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Spot {
+    pub row: usize,
+    pub col: usize,
+    /// The gap between cells that a selection would begin or end at: a cell is in it once the mouse is past 60% of it.
+    pub edge: usize,
+}
+
+/// `x` and `y` are from the corner of the first cell. Outside of the terminal it is the nearest cell.
+pub fn spot((x, y): (f64, f64), (w, h): (f64, f64), (cols, rows): (usize, usize)) -> Spot {
+    let (across, down) = ((x / w).max(0.0), (y / h).max(0.0));
+    let col = across as usize;
+    let edge = if across - across.floor() >= 0.6 { col + 1 } else { col };
+    Spot { row: (down as usize).min(rows - 1), col: col.min(cols - 1), edge: edge.min(cols) }
+}
+
+/// How many lines a drag to `y` scrolls each time, up if positive; `height` is that of the rows. The room below the last
+/// row counts as outside, since the mouse can't go further when the window is at the end of the display.
+pub fn pull(y: f64, height: f64, cell: f64) -> isize {
+    let speed = |past: f64| (1.0 + past / cell * 2.0).min(15.0) as isize;
+    if y < 0.0 { speed(-y) } else if y >= height { -speed(y - height) } else { 0 }
+}
+
+/// Collects the parts of lines that a trackpad scrolls.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Wheel { rest: f64 }
+
+impl Wheel {
+    pub fn stop(&mut self) { self.rest = 0.0; }
+
+    /// Whole lines to scroll. A trackpad (`precise`) gives points, a wheel notches.
+    pub fn lines(&mut self, delta: f64, precise: bool, cell: f64) -> isize {
+        if !precise {
+            self.rest = 0.0;
+            // A slow notch is a fraction, and still a notch.
+            return if delta == 0.0 { 0 } else { (delta.abs().max(1.0).round() * 3.0 * delta.signum()) as isize };
+        }
+        if self.rest * delta < 0.0 { self.rest = 0.0; }
+        self.rest += delta / cell;
+        let whole = self.rest.trunc();
+        self.rest -= whole;
+        whole as isize
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(col: usize) -> Spot { Spot { row: 0, col, edge: col } }
+
+    fn lines(term: &mut Term, from: usize, to: usize) {
+        for n in from..to { term.feed(format!("line {n}\r\n").as_bytes()); }
+    }
+
+    fn first(term: &Term, hold: &Hold) -> String { term.row(-(hold.scroll(term) as isize)).unwrap().text() }
+
+    #[test]
+    fn output_does_not_move_what_is_read() {
+        let mut term = Term::new(20, 4, 30);
+        let mut hold = Hold::default();
+        lines(&mut term, 0, 20);
+        assert!(hold.by(&term, 5));
+        let seen = first(&term, &hold);
+        // Past the first time that the scrollback is full, and on until just before the line itself has to go.
+        for n in 20..38 {
+            lines(&mut term, n, n + 1);
+            hold.settle(&term);
+            assert_eq!(first(&term, &hold), seen, "after line {n}");
+        }
+        lines(&mut term, 38, 100);
+        hold.settle(&term);
+        assert_eq!(hold.scroll(&term), 30);
+    }
+
+    #[test]
+    fn scrolling_ends_at_both_ends_and_after_a_clear() {
+        let mut term = Term::new(20, 4, 30);
+        let mut hold = Hold::default();
+        lines(&mut term, 0, 10);
+        assert!(!hold.by(&term, -3));
+        assert!(hold.by(&term, 100));
+        assert!(!hold.by(&term, 1));
+        assert_eq!(first(&term, &hold), "line 0");
+        term.feed(b"\x1b[3J");
+        hold.settle(&term);
+        lines(&mut term, 10, 20);
+        assert_eq!(hold.scroll(&term), 0);
+    }
+
+    #[test]
+    fn a_selection_stays_on_its_text() {
+        let mut term = Term::new(20, 4, 10);
+        lines(&mut term, 0, 3);
+        let mut pick = Pick::new(&term, Grain::Cell, 1, at(0));
+        pick.extend(&term, 2, at(6));
+        assert_eq!(pick.selection(&term), Some(Selection { first: (1, 0), last: (2, 5) }));
+        pick.keep(&term);
+        for n in 3..11 {
+            lines(&mut term, n, n + 1);
+            assert!(pick.holds(&term), "after line {n}");
+            let it = pick.selection(&term).unwrap();
+            assert_eq!((piece(&term, &it, it.first.0).trim_end(), piece(&term, &it, it.last.0).as_str()), ("line 1", "line 2"));
+        }
+        // And is gone with it.
+        lines(&mut term, 11, 30);
+        assert!(!pick.holds(&term));
+    }
+
+    #[test]
+    fn a_selection_ends_when_its_text_changes() {
+        let mut term = Term::new(20, 4, 10);
+        term.feed(b"one two\r\nthree");
+        let mut pick = Pick::new(&term, Grain::Cell, 0, at(0));
+        pick.extend(&term, 0, at(3));
+        pick.keep(&term);
+        term.feed(b"\x1b[1;5HTWO\x1b[2;1Hother");
+        assert!(pick.holds(&term));
+        term.feed(b"\x1b[1;2HN");
+        assert!(!pick.holds(&term));
+        let mut pick = Pick::new(&term, Grain::Cell, 0, at(0));
+        pick.extend(&term, 0, at(3));
+        term.feed(b"\x1b[?1049h");
+        assert!(!pick.holds(&term));
+    }
+
+    #[test]
+    fn both_ways_and_both_halves() {
+        let mut term = Term::new(10, 3, 10);
+        term.feed("a한글b".as_bytes());
+        let mut pick = Pick::new(&term, Grain::Cell, 0, at(4));
+        assert_eq!(pick.selection(&term), None);
+        pick.extend(&term, 0, at(2));
+        assert_eq!(pick.selection(&term), Some(Selection { first: (0, 1), last: (0, 4) }));
+        // From the end of a row to the start of a later one is the rows between them.
+        let mut pick = Pick::new(&term, Grain::Cell, 0, at(10));
+        pick.extend(&term, 2, at(0));
+        assert_eq!(pick.selection(&term), Some(Selection { first: (1, 0), last: (1, 9) }));
+    }
+
+    #[test]
+    fn cells_under_the_mouse() {
+        let it = |x, y| spot((x, y), (10.0, 20.0), (8, 3));
+        assert_eq!(it(25.0, 30.0), Spot { row: 1, col: 2, edge: 2 });
+        assert_eq!(it(26.0, 30.0), Spot { row: 1, col: 2, edge: 3 });
+        assert_eq!(it(-5.0, -5.0), Spot { row: 0, col: 0, edge: 0 });
+        assert_eq!(it(500.0, 500.0), Spot { row: 2, col: 7, edge: 8 });
+        assert_eq!([pull(-1.0, 60.0, 20.0), pull(30.0, 60.0, 20.0), pull(61.0, 60.0, 20.0), pull(999.0, 60.0, 20.0)], [1, 0, -1, -15]);
+    }
+
+    #[test]
+    fn a_trackpad_adds_up() {
+        let mut wheel = Wheel::default();
+        let moved: Vec<isize> = [8.0, 8.0, 8.0, -8.0, -8.0, -8.0].into_iter().map(|d| wheel.lines(d, true, 20.0)).collect();
+        assert_eq!(moved, [0, 0, 1, 0, 0, -1]);
+        assert_eq!([wheel.lines(0.1, false, 20.0), wheel.lines(-2.0, false, 20.0), wheel.lines(0.0, false, 20.0)], [3, -6, 0]);
+    }
+}

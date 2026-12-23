@@ -1,0 +1,268 @@
+//! Who changed which settings, when, and from what to what: `settings.history`, beside the settings, a line for each time.
+//! What was changed together is undone together.
+#![dialect(Rust)]
+
+use crate::words::tr;
+use crate::options::{self, By, Setting};
+use crate::settings::{self, Held};
+use std::io::ErrorKind;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// How many are kept.
+const MOST: usize = 50;
+const FILE: &str = "settings.history";
+/// What a person does to one setting on the screen, step by step, is one change as long as the steps follow each other so.
+const STEPS_MS: u64 = 60_000;
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub enum Who { App, Cli, Session(String) }
+
+impl Who {
+    fn read(text: &str) -> Who {
+        match text.strip_prefix("session ") {
+            Some(id) => Who::Session(id.to_owned()),
+            None if text == "app" => Who::App,
+            None => Who::Cli,
+        }
+    }
+    fn write(&self) -> String {
+        match self { Who::App => "app".to_owned(), Who::Cli => "cli".to_owned(), Who::Session(id) => format!("session {id}") }
+    }
+    /// For a person.
+    pub fn words(&self) -> String {
+        match self { Who::App => tr("the app", "화면").to_owned(), Who::Cli => "CLI".to_owned(), Who::Session(id) => [tr("session ", "세션 "), id].concat() }
+    }
+}
+
+/// As the file had it, or `None` where it had nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Change { pub name: String, pub before: Option<String>, pub after: Option<String> }
+
+#[derive(Clone, Debug, Drop)]
+pub struct Bundle {
+    pub number: u64,
+    /// Milliseconds since 1970.
+    pub at: u64,
+    pub who: Who,
+    /// The one that this one took back, or 0.
+    pub undoes: u64,
+    pub changes: Vec<Change>,
+}
+
+/// `12\t1797993631010\tsession 4\t0`, and three more for each change: its name, and what was and is, after a `=` if there
+/// was anything.
+impl Bundle {
+    fn read(line: &str) -> Option<Bundle> {
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() < 4 || parts.len() % 3 != 1 { return None; }
+        let number = |n: usize| parts[n].parse::<u64>().unwrap_or(0);
+        let mut changes = Vec::new();
+        for it in parts[4..].chunks(3) { changes.push(Change { name: it[0].to_owned(), before: value(it[1]), after: value(it[2]) }); }
+        Some(Bundle { number: number(0), at: number(1), who: Who::read(parts[2]), undoes: number(3), changes }).filter(|it| it.number != 0)
+    }
+
+    fn write(&self, out: &mut String) {
+        for it in [&self.number.to_string(), "\t", &self.at.to_string(), "\t", &self.who.write(), "\t", &self.undoes.to_string()] { out.push_str(it); }
+        for it in &self.changes {
+            out.push('\t');
+            out.push_str(&it.name);
+            for it in [&it.before, &it.after] {
+                out.push('\t');
+                let Some(text) = it else { continue };
+                out.push('=');
+                for c in text.chars() { match c { '\\' => out.push_str("\\\\"), '\n' => out.push_str("\\n"), '\t' => out.push_str("\\t"), c => out.push(c) } }
+            }
+        }
+        out.push('\n');
+    }
+}
+
+fn value(part: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut is_after = false;
+    for c in part.strip_prefix('=')?.chars() {
+        if c == '\\' && !is_after { is_after = true; continue; }
+        out.push(match (is_after, c) { (true, 'n') => '\n', (true, 't') => '\t', _ => c });
+        is_after = false;
+    }
+    Some(out)
+}
+
+pub fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |it| it.as_millis() as u64) }
+
+/// The oldest first. A line that can't be read is left out.
+pub fn all() -> Vec<Bundle> { settings::folder().and_then(|it| load(&it.join(FILE)).ok()).unwrap_or_default() }
+
+fn load(path: &Path) -> Result<Vec<Bundle>, String> {
+    let mut all = Vec::new();
+    match std::fs::read(path) {
+        Ok(bytes) => for line in String::from_utf8_lossy(&bytes).lines() { if let Some(it) = Bundle::read(line) { all.push(it); } },
+        Err(e) => if e.kind() != ErrorKind::NotFound { return Err(e.to_string()); },
+    }
+    Ok(all)
+}
+
+/// Notes what has just been changed.
+pub fn add(held: &Held, who: &Who, undoes: u64, changes: Vec<Change>) -> Result<(), String> {
+    let path = held.beside(FILE);
+    let mut all = load(&path)?;
+    let at = now();
+    let mut number = 1;
+    if let Some(last) = all.last_mut() {
+        number = last.number.checked_add(1).ok_or_else(|| "the list of changes has no number left".to_owned())?;
+        if let ([before], [new], Who::App, Who::App, 0, 0) = (last.changes.as_mut_slice(), changes.as_slice(), &last.who, who, last.undoes, undoes) {
+            if before.name == new.name && before.after == new.before && at.saturating_sub(last.at) < STEPS_MS {
+                before.after = new.after.clone();
+                last.at = at;
+                number = 0;
+            }
+        }
+        // There and back again.
+        if last.changes.iter().all(|it| it.before == it.after) { all.pop(); }
+    }
+    if number != 0 { all.push(Bundle { number, at, who: who.clone(), undoes, changes }); }
+    let mut text = String::new();
+    for it in all.iter().skip(all.len().saturating_sub(MOST)) { it.write(&mut text); }
+    settings::replace(&path, text.as_bytes()).map_err(|e| e.to_string())
+}
+
+/// Whether it was taken back, and that hasn't been taken back itself.
+pub fn is_undone(all: &[Bundle], number: u64) -> bool {
+    all.iter().any(|it| it.undoes == number && number != 0 && !is_undone(all, it.number))
+}
+
+/// The one that gave a setting the value that it has now.
+pub fn maker<'a>(all: &'a [Bundle], change: &Change) -> Option<&'a Bundle> {
+    all.iter().rev().find(|it| it.changes.iter().any(|own| own.name == change.name && own.after == change.after))
+}
+
+/// Why nothing was undone.
+#[derive(Debug, Drop)]
+pub enum Stop {
+    Nothing,
+    Unknown,
+    Already,
+    /// These have another value by now, the one in `after`, than this change gave them. With all that came later.
+    Since(Bundle, Vec<Change>, Vec<Bundle>),
+    /// Only the person can change this one.
+    Person(&'static Setting),
+    /// A name from another version of battle.
+    Gone,
+    Failed(String),
+}
+
+/// Takes back the last change that still stands, or the one with this number, wholly or not at all.
+pub fn undo(who: &Who, number: Option<u64>) -> Result<(Bundle, Option<String>), Stop> {
+    let mut held = settings::hold().map_err(Stop::Failed)?;
+    let mut all = load(&held.beside(FILE)).map_err(Stop::Failed)?;
+    let place = which(&all, number)?;
+    let bundle = all.remove(place);
+    let mut back = bundle.changes.clone();
+    let since = turned(&mut back, &held, who)?;
+    if !since.is_empty() { return Err(Stop::Since(bundle, since, all.split_off(place))); }
+    held.put(&mut back).map_err(Stop::Failed)?;
+    let unrecorded = add(&held, who, bundle.number, back).err();
+    Ok((bundle, unrecorded))
+}
+
+fn which(all: &[Bundle], number: Option<u64>) -> Result<usize, Stop> {
+    for (n, it) in all.iter().enumerate().rev() {
+        let undone = is_undone(all, it.number);
+        match number {
+            Some(number) if it.number == number => return if undone { Err(Stop::Already) } else { Ok(n) },
+            None if it.undoes == 0 && !undone => return Ok(n),
+            _ => {}
+        }
+    }
+    Err(if number.is_some() { Stop::Unknown } else { Stop::Nothing })
+}
+
+/// Turns each around, and gives those that have another value by now.
+fn turned(back: &mut [Change], held: &Held, who: &Who) -> Result<Vec<Change>, Stop> {
+    let mut since = Vec::new();
+    for it in back {
+        // A theme's file is anybody's to change.
+        if !it.name.starts_with(settings::THEMES) {
+            let Some(setting) = options::named(&it.name) else { return Err(Stop::Gone) };
+            let may = match setting.by { By::Anyone => true, By::Person => !matches!(who, Who::Session(_)), By::Screen => *who == Who::App };
+            if !may { return Err(Stop::Person(setting)); }
+        }
+        let now = held.text(&it.name);
+        if now == it.after { std::mem::swap(&mut it.before, &mut it.after); } else { it.after = now; since.push(it.clone()); }
+    }
+    Ok(since)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::options::{FONT_SIZE, LEAD_WAKE, NOTIFY_BELL, SIDEBAR_WIDTH};
+
+    fn cli(all: &[(&'static Setting, &str)]) {
+        let all: Vec<_> = all.iter().map(|(it, value)| (*it, Some((*value).to_owned()))).collect();
+        assert!(options::write(&Who::Cli, &all).unwrap().unrecorded.is_none());
+    }
+
+    #[test]
+    fn what_was_changed_together_goes_back_together() {
+        settings::afresh();
+        cli(&[(FONT_SIZE.setting(), "15")]);
+        cli(&[(FONT_SIZE.setting(), "18"), (SIDEBAR_WIDTH.setting(), "400")]);
+        undo(&Who::Session("4".to_owned()), None).unwrap();
+        assert_eq!((FONT_SIZE.get(), SIDEBAR_WIDTH.get()), (15.0, 280));
+        undo(&Who::Cli, None).unwrap();
+        assert_eq!(FONT_SIZE.get(), 13.0);
+        assert!(matches!(undo(&Who::Cli, None), Err(Stop::Nothing)));
+        assert!(matches!(undo(&Who::Cli, Some(2)), Err(Stop::Already)));
+        assert!(matches!(undo(&Who::Cli, Some(9)), Err(Stop::Unknown)));
+        // Undoing can be undone, by its number, and then there is something to undo again.
+        undo(&Who::Cli, Some(4)).unwrap();
+        assert_eq!(FONT_SIZE.get(), 15.0);
+        assert_eq!(undo(&Who::Cli, None).unwrap().0.number, 1);
+        assert!(settings::names().is_empty());
+    }
+
+    #[test]
+    fn what_changed_since_is_left_alone() {
+        settings::afresh();
+        cli(&[(FONT_SIZE.setting(), "18"), (NOTIFY_BELL.setting(), "off")]);
+        FONT_SIZE.set(16.0);
+        let Err(Stop::Since(bundle, since, later)) = undo(&Who::Cli, Some(1)) else { panic!("it was undone") };
+        assert!(bundle.number == 1 && since.len() == 1 && since[0].after.as_deref() == Some("16"));
+        assert!(maker(&later, &since[0]).is_some_and(|it| it.who == Who::App));
+        assert!(FONT_SIZE.get() == 16.0 && !NOTIFY_BELL.is_on());
+    }
+
+    #[test]
+    fn a_session_undoes_nothing_that_is_the_persons() {
+        settings::afresh();
+        cli(&[(LEAD_WAKE.setting(), "on")]);
+        assert!(matches!(undo(&Who::Session("1".to_owned()), None), Err(Stop::Person(_))));
+        assert!(LEAD_WAKE.is_on());
+    }
+
+    #[test]
+    fn a_line_has_all_of_it() {
+        let changes = vec![Change { name: "a".to_owned(), before: None, after: Some("one\n\ttwo\\n\\".to_owned()) }, Change { name: "b".to_owned(), before: Some(String::new()), after: None }];
+        let it = Bundle { number: 7, at: 9, who: Who::Session("4".to_owned()), undoes: 3, changes };
+        let mut line = String::new();
+        it.write(&mut line);
+        assert!(line.lines().count() == 1);
+        let again = Bundle::read(line.trim_end_matches('\n')).unwrap();
+        assert!((again.number, again.at, again.undoes) == (7, 9, 3) && again.who == it.who && again.changes == it.changes);
+        assert!(Bundle::read("7\t9\tcli\t0\tname").is_none() && Bundle::read("").is_none());
+    }
+
+    #[test]
+    fn steps_are_one_change_and_fifty_are_kept() {
+        settings::afresh();
+        for size in [14.0, 15.0, 16.0] { FONT_SIZE.set(size); }
+        assert!(all().len() == 1 && all()[0].changes[0].before.is_none() && all()[0].changes[0].after.as_deref() == Some("16"));
+        FONT_SIZE.reset();
+        assert!(all().is_empty());
+        for n in 0..60 { cli(&[(SIDEBAR_WIDTH.setting(), &(300 + n).to_string())]); }
+        let all = all();
+        assert!(all.len() == MOST && all[0].number == 11 && all[49].number == 60);
+    }
+}

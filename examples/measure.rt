@@ -1,0 +1,244 @@
+//! What battle costs: memory, time, and what it does while nothing happens. Use `tools/measure.sh`, which builds it, runs
+//! it, and compares what it prints (`name value`) with the limits. `start` prints only how long it took to the first picture.
+//! `DETAIL=folder` leaves there what `footprint`, `heap` and `vmmap` say at each point.
+#![dialect(Rust)]
+use battle::drive::{self, Driver};
+use battle::mac::objc::{Id, class, sel, send};
+use battle::{app, daemon, view};
+use std::os::darwin::process::{Command, Stdio};
+use std::process::ExitCode;
+use std::time::Instant;
+use tarae::client::Client;
+use tarae::json::Value;
+
+unsafe extern "C" {
+    fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
+    fn mach_timebase_info(info: *mut u32) -> i32;
+    fn mach_absolute_time() -> u64;
+}
+
+const SESSIONS: usize = 10;
+/// 10,000 lines as a build or an agent leaves them: 20 to 110 columns, and colours in every fourth. Always the same.
+const LINES: &str = r#"$| = 1; print "waiting\n"; <STDIN>; srand 7; for $n (1..10000) { $l = 20 + int rand 90; $t = ""; $t .= substr("the quick brown fox jumps over lazy dogs ", int rand 30, 1 + int rand 9) . " " while length $t < $l; $t = "\e[32m" . substr($t, 0, 9) . "\e[0m" . substr($t, 9) unless $n % 4; print "$t\n" } print "ready\n"; sleep 1000"#;
+/// Counts the keys that it got, on the first row.
+const COUNTS: &str = r#"system "stty raw -echo"; $| = 1; print "\e[H\e[2J0"; while (sysread STDIN, $c, 1) { $n++; print "\e[H\e[2J$n" }"#;
+const FLOOD: &str = "echo waiting; read l; yes 'the quick brown fox jumps over the lazy dog, and then it does it all again' | head -c 100000000; \
+    echo; echo over; sleep 1000";
+
+/// What a process has used: ticks of the clock, times it was woken, and bytes. `proc_pid_rusage` has them.
+#[derive(Clone, Copy, Drop, Default)]
+struct Used { cpu: u64, wakes: u64, footprint: u64, started: u64 }
+
+fn used(pid: i32) -> Used {
+    let mut info = [0u64; 64];
+    // SAFETY: `rusage_info_v4` is 296 bytes.
+    if unsafe { proc_pid_rusage(pid, 4, info.as_mut_ptr()) } != 0 { return Used::default(); }
+    // After the uuid: user, system, wakes from idle, wakes by interrupts, page-ins, wired, resident, footprint, start.
+    Used { cpu: info[2] + info[3], wakes: info[4] + info[5], footprint: info[9], started: info[10] }
+}
+
+fn ms(ticks: u64) -> f64 {
+    let mut base = [0u32; 2];
+    // SAFETY: two numbers of 32 bits.
+    unsafe { mach_timebase_info(base.as_mut_ptr()); }
+    ticks as f64 * f64::from(base[0]) / f64::from(base[1]) / 1e6
+}
+
+fn me() -> i32 { std::process::id() as i32 }
+
+fn call(method: &str, params: Value) -> Value {
+    Client::connect().and_then(|mut c| c.call(method, params)).ok().and_then(|it| it.ok()).unwrap_or(Value::Null)
+}
+
+fn host() -> i32 { call("daemon.info", Value::object([]))["pid"].as_u64().expect("no daemon") as i32 }
+
+/// The keepers of this program's own sessions: they are this same file.
+fn keepers() -> Vec<i32> {
+    let own = std::env::current_exe().ok().and_then(|it| it.to_str().map(|it| it.to_owned())).unwrap_or_default();
+    let found = Command::new("/usr/bin/pgrep").args(&["-f", &format!("^{own} __keeper")]).output();
+    let text = found.map(|it| String::from_utf8_lossy(&it.stdout).into_owned()).unwrap_or_default();
+    text.lines().filter_map(|it| it.parse().ok()).collect()
+}
+
+fn median(mut all: Vec<f64>) -> f64 {
+    all.sort_by(|a, b| a.total_cmp(b));
+    all.get(all.len() / 2).copied().unwrap_or(f64::NAN)
+}
+
+fn say(name: &str, value: f64) { println!("{name} {value:.1}"); }
+
+fn detail(name: &str, pid: i32) {
+    let Ok(folder) = std::env::var("DETAIL") else { return };
+    for tool in ["footprint", "heap", "vmmap"] {
+        let out = Command::new(&format!("/usr/bin/{tool}")).args(&[&pid.to_string()]).stderr(Stdio::null()).output();
+        if let Ok(out) = out { let _ = std::fs::write(format!("{folder}/{name}.{tool}"), &out.stdout); }
+    }
+}
+
+/// MB as Activity Monitor counts them, which leaves out what is shared with other programs.
+fn memory(name: &str, pid: i32) {
+    detail(name, pid);
+    say(&format!("memory.{name}"), used(pid).footprint as f64 / 1048576.0);
+}
+
+/// `false` if `fine` is, and says so.
+fn check(what: &str, fine: bool) -> bool {
+    if !fine { eprintln!("not as it should be: {what}"); }
+    fine
+}
+
+fn terminal(on: &Driver) -> Id {
+    // SAFETY: our window. The terminal is the first to get keys.
+    unsafe { send(on.window, sel("firstResponder\0")) }
+}
+
+/// Draws now what there is to draw.
+fn draw(on: &Driver) {
+    // SAFETY: our window, on the main thread.
+    unsafe {
+        send(on.window, sel("displayIfNeeded\0"));
+        send(class("CATransaction\0"), sel("flush\0"));
+    }
+}
+
+/// Shows a session once the app has it in its list. Until then the app would go back to one that it knows.
+fn show(on: &Driver, id: &str, first: &str) -> bool {
+    let at = terminal(on);
+    let began = Instant::now();
+    while began.elapsed().as_secs_f64() < 10.0 {
+        app::show(id);
+        on.wait(0.3);
+        if view::top_line(at).trim() == first { return check("the session is shown", true); }
+    }
+    check("the session is shown", false)
+}
+
+/// The system takes back what it used for drawing about two seconds after the last picture.
+fn rest(on: &Driver) { on.wait(4.0); }
+
+fn text(id: &str) -> String { call("read", Value::object([("session", id.into())]))["text"].as_str().unwrap_or("").to_owned() }
+
+/// From the start of the process until the window has a session's screen.
+fn start() -> bool {
+    let on = Driver::open();
+    let at = terminal(&on);
+    let good = on.until(20.0, || !view::top_line(at).trim().is_empty());
+    draw(&on);
+    // SAFETY: a clock.
+    say("time.start", ms(unsafe { mach_absolute_time() } - used(me()).started));
+    good
+}
+
+fn main() -> ExitCode { drive::main(body) }
+
+fn body(words: &[String]) -> bool {
+    if words.first().is_some_and(|it| it == "start") { return start(); }
+    let on = Driver::open();
+    let at = terminal(&on);
+    let mut good = on.until(10.0, || Client::connect().is_ok());
+    on.wait(2.0);
+    memory("app.empty", me());
+    memory("daemon.0", host());
+
+    let mut ids: Vec<String> = Vec::new();
+    for n in 0..SESSIONS {
+        let id = drive::session(&["/usr/bin/perl", "-e", LINES], &format!("{n}"));
+        good &= show(&on, &id, "waiting");
+        on.write("\n");
+        good &= check("the output came", on.until(20.0, || text(&id).contains("ready")));
+        draw(&on);
+        ids.push(id);
+        if n > 0 { continue; }
+        rest(&on);
+        memory("app.1", me());
+        memory("daemon.1", host());
+        let of = keepers();
+        good &= check("one keeper", of.len() == 1);
+        memory("keeper", of[0]);
+    }
+    rest(&on);
+    memory("app.10", me());
+    memory("daemon.10", host());
+    let all: u64 = keepers().iter().map(|pid| used(*pid).footprint).sum();
+    say("memory.keepers.10", all as f64 / 1048576.0);
+    say("memory.all.10", (all + used(me()).footprint + used(host()).footprint) as f64 / 1048576.0);
+
+    let mut took = Vec::new();
+    for _ in 0..5 {
+        for id in &ids {
+            let began = Instant::now();
+            app::show(id);
+            draw(&on);
+            took.push(began.elapsed().as_secs_f64() * 1e3);
+            on.wait(0.01);
+        }
+    }
+    say("time.switch", median(took));
+    rest(&on);
+
+    // Nobody types, and no program writes. The app is behind other windows, so its cursor doesn't blink.
+    // In three parts, of which the middle one counts: AppKit does things of its own now and then.
+    let part = std::env::var("IDLE").ok().and_then(|it| it.parse().ok()).unwrap_or(15.0) / 3.0;
+    let (host_pid, keeper_pids) = (host(), keepers());
+    let look = || {
+        let keepers = keeper_pids.iter().map(|pid| used(*pid)).fold((0, 0), |sum, it| (sum.0 + it.cpu, sum.1 + it.wakes));
+        let (app, host) = (used(me()), used(host_pid));
+        [(app.cpu, app.wakes), (host.cpu, host.wakes), keepers]
+    };
+    on.wait(0.5);
+    let looks: Vec<[(u64, u64); 3]> = (0..4).map(|n| { if n > 0 { on.wait(part); } look() }).collect();
+    for (at, name) in ["app", "daemon", "keepers"].iter().enumerate() {
+        let minute = 60.0 / part;
+        say(&format!("idle.cpu.{name}"), median(looks.windows(2).map(|two| ms(two[1][at].0 - two[0][at].0) * minute).collect()));
+        say(&format!("idle.wakes.{name}"), median(looks.windows(2).map(|two| (two[1][at].1 - two[0][at].1) as f64 * minute).collect()));
+    }
+
+    let keys = drive::session(&["/usr/bin/perl", "-e", COUNTS], "keys");
+    good &= show(&on, &keys, "0");
+    let mut took = Vec::new();
+    for n in 1..=60 {
+        let (began, want) = (Instant::now(), n.to_string());
+        on.key("x", 7, 0);
+        while view::top_line(at).trim() != want && began.elapsed().as_secs_f64() < 2.0 { on.wait(0.0002); }
+        view::changed(at);
+        draw(&on);
+        took.push(began.elapsed().as_secs_f64() * 1e3);
+        on.wait(0.01);
+    }
+    good &= check("all keys came", view::top_line(at).trim() == "60");
+    say("memory.app.drawing", used(me()).footprint as f64 / 1048576.0);
+    rest(&on);
+    say("time.key", median(took));
+
+    let flood = drive::session(&["/bin/sh", "-c", FLOOD], "flood");
+    good &= show(&on, &flood, "waiting");
+    rest(&on);
+    let (before, before_host) = (used(me()).footprint, used(host()).footprint);
+    let began = Instant::now();
+    on.write("\n");
+    let (mut most, mut looks, mut done) = (0, 0, false);
+    while !done && began.elapsed().as_secs_f64() < 60.0 {
+        on.wait(0.004);
+        most = most.max(used(me()).footprint);
+        looks += 1;
+        if looks % 20 == 0 { done = text(&flood).contains("\nover"); }
+    }
+    good &= check("100 MB came", done);
+    say("time.flood", began.elapsed().as_secs_f64());
+    say("memory.app.flood", most as f64 / 1048576.0);
+    rest(&on);
+    let grown = |now: u64, was: u64| (now as f64 - was as f64) / 1048576.0;
+    say("memory.flood.app", grown(used(me()).footprint, before));
+    say("memory.flood.daemon", grown(used(host()).footprint, before_host));
+    // Its ring is full, as that of every session is that was used for a while.
+    say("memory.keeper.full", keepers().iter().map(|pid| used(*pid).footprint).max().unwrap_or(0) as f64 / 1048576.0);
+
+    ids.push(keys);
+    ids.push(flood);
+    for id in &ids { good &= check("sessions end", daemon::end(id).is_ok() && daemon::forget(id).is_ok()); }
+    good &= check("no session is left", on.until(10.0, || daemon::list().is_ok_and(|all| all.is_empty())));
+    rest(&on);
+    memory("app.closed", me());
+    memory("daemon.closed", host());
+    good
+}

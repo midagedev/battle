@@ -1,0 +1,270 @@
+//! The phone's HTTP server against real sockets, all on 127.0.0.1.
+//!   phone_http                the checks
+//!   phone_http PORT SECONDS   only answers, with fixed words, for curl or a proxy in front
+#![dialect(Rust)]
+use battle::phone::http::{self, Reply, Request};
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Streams that ended because the other side had gone.
+static LEFT: AtomicU32 = AtomicU32::new(0);
+
+fn pause(millis: u64) { thread::sleep(Duration::from_millis(millis)); }
+
+fn handle(request: &Request, reply: &mut Reply<'_>) {
+    let _ = match request.path.as_str() {
+        "/" => reply.send(200, "text/plain", &[], b"hello"),
+        "/length" => reply.send(200, "text/plain", &[], format!("{}", request.body.len()).as_bytes()),
+        "/big" => reply.send(200, "text/plain", &[], "x".repeat(8 << 20).as_bytes()),
+        "/silent" => Ok(()),
+        "/headers" => reply.send(200, "text/plain", &[], shapes(request).as_bytes()),
+        "/ticks" => ticks(reply, 5, 1000),
+        "/slow" => ticks(reply, 3, 15_000),
+        "/quiet" => quiet(reply),
+        _ => reply.send(404, "text/plain", &[], b""),
+    };
+}
+
+fn ticks(reply: &mut Reply<'_>, count: u32, millis: u64) -> io::Result<()> {
+    reply.stream(200, "text/plain", &[])?;
+    reply.chunk(b"first\n")?;
+    for _ in 1..count {
+        pause(millis);
+        reply.chunk(b"\n")?;
+    }
+    Ok(())
+}
+
+/// Says one thing, and then only asks whether the other side is there.
+fn quiet(reply: &mut Reply<'_>) -> io::Result<()> {
+    reply.stream(200, "text/plain", &[])?;
+    reply.chunk(b"first\n")?;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(60) {
+        pause(50);
+        if let Err(e) = reply.chunk(b"") {
+            LEFT.fetch_add(1, Ordering::SeqCst);
+            let _ = io::stderr().write_all(format!("left after {}ms: {:?}\n", start.elapsed().as_millis(), e.kind()).as_bytes());
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// The names of the headers. Of the values only the shape, and that not for who it is.
+fn shapes(request: &Request) -> String {
+    let mut out = String::new();
+    for (name, value) in &request.headers {
+        let shape = if value.contains("forged") {
+            "FORGED".to_owned()
+        } else if name == "host" || name.starts_with("x-forwarded") {
+            let mut shape = String::new();
+            for c in value.chars() {
+                let c = if c.is_ascii_digit() { '9' } else if c.is_alphabetic() { 'a' } else { c };
+                if !(matches!(c, 'a' | '9') && shape.ends_with(c)) { shape.push(c); }
+            }
+            shape
+        } else {
+            format!("({} bytes)", value.len())
+        };
+        out.push_str(&format!("{name}: {shape}\n"));
+    }
+    out
+}
+
+// ---- The other side
+
+fn connect(port: u16) -> TcpStream {
+    let stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    stream.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+    stream
+}
+
+fn get(path: &str) -> Vec<u8> { format!("GET {path} HTTP/1.1\r\nHost: a\r\n\r\n").into_bytes() }
+
+/// One answer with a length: the status, and the body. 0 if there was none.
+fn answer(stream: &TcpStream) -> (u16, String) {
+    let mut from = stream;
+    let mut all: Vec<u8> = Vec::new();
+    let mut some = [0u8; 4096];
+    loop {
+        let text = String::from_utf8_lossy(&all).into_owned();
+        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+            let length = head.lines().find_map(|line| line.strip_prefix("Content-Length: ")).and_then(|n| n.parse::<usize>().ok());
+            if body.len() >= length.unwrap_or(0) {
+                let status = head.split(' ').nth(1).and_then(|n| n.parse::<u16>().ok()).unwrap_or(0);
+                return (status, body.to_owned());
+            }
+        }
+        match from.read(&mut some) {
+            Ok(count) if count > 0 => all.extend_from_slice(&some[..count]),
+            _ => return (0, String::new()),
+        }
+    }
+}
+
+fn ask(port: u16, bytes: &[u8]) -> (u16, String) {
+    let stream = connect(port);
+    let _ = (&stream).write_all(bytes);
+    answer(&stream)
+}
+
+/// Reads until these words have come.
+fn until(stream: &TcpStream, words: &str) -> bool {
+    let mut from = stream;
+    let mut all: Vec<u8> = Vec::new();
+    let mut some = [0u8; 4096];
+    while !String::from_utf8_lossy(&all).contains(words) {
+        match from.read(&mut some) {
+            Ok(count) if count > 0 => all.extend_from_slice(&some[..count]),
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Threads and open files of this process.
+fn held() -> (i32, i32) {
+    unsafe extern "C" {
+        fn getpid() -> i32;
+        fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut u8, bytes: i32) -> i32;
+    }
+    let mut task = [0u8; 96];
+    let mut files = [0u8; 8 * 1024];
+    let bytes = unsafe {
+        proc_pidinfo(getpid(), 4, 0, task.as_mut_ptr(), 96);
+        proc_pidinfo(getpid(), 1, 0, files.as_mut_ptr(), 8 * 1024)
+    };
+    (i32::from_le_bytes([task[84], task[85], task[86], task[87]]), bytes / 8)
+}
+
+fn check(name: &str, is_right: bool, said: String) -> bool {
+    println!("{} {name}: {said}", if is_right { "ok    " } else { "FAILED" });
+    is_right
+}
+
+fn main() -> ExitCode {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    let number = |at: usize| words.get(at).and_then(|word| word.parse::<u64>().ok());
+    let listener = TcpListener::bind(("127.0.0.1", number(0).unwrap_or(0) as u16)).expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    thread::spawn_endless(move || {
+        let result = http::serve(listener, handle);
+        println!("the server ended: {result:?}");
+    });
+    if let Some(seconds) = number(1) {
+        println!("127.0.0.1:{port} for {seconds}s");
+        pause(seconds * 1000);
+        return ExitCode::SUCCESS;
+    }
+    if checks(port) { ExitCode::SUCCESS } else { ExitCode::from(1) }
+}
+
+fn checks(port: u16) -> bool {
+    let mut good = true;
+
+    let quiet = connect(port);
+    quiet.set_read_timeout(Some(Duration::from_millis(100))).expect("timeout");
+    let start = Instant::now();
+    let kind = (&quiet).read(&mut [0u8; 1]).map_err(|e| (e.kind(), e.raw_os_error()));
+    good &= check("a read's time limit", matches!(kind, Err((io::ErrorKind::WouldBlock, _))), format!("{kind:?} after {:?}", start.elapsed()));
+    drop(quiet);
+
+    good &= check("a request", ask(port, &get("/")) == (200, "hello".to_owned()), String::new());
+    pause(100);
+    let before = held();
+
+    let slowly = connect(port);
+    let _ = slowly.set_nodelay(true);
+    for byte in b"POST /length HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n0123456789" { let _ = (&slowly).write_all(&[*byte]); pause(1); }
+    let first = answer(&slowly);
+    let _ = (&slowly).write_all(&[get("/"), get("/nothing")].concat());
+    let both = (answer_exactly(&slowly), answer(&slowly).0);
+    good &= check("a byte at a time, then two at once", first == (200, "10".to_owned()) && both == (200, 404), format!("{first:?} {both:?}"));
+    drop(slowly);
+
+    let polite = connect(port);
+    let _ = (&polite).write_all(b"POST /length HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nExpect: 100-continue\r\n\r\n");
+    let goes_on = until(&polite, "100 Continue\r\n\r\n");
+    let _ = (&polite).write_all(b"abc");
+    good &= check("100-continue", goes_on && answer(&polite) == (200, "3".to_owned()), String::new());
+    drop(polite);
+
+    let largest = [b"POST /length HTTP/1.1\r\nHost: a\r\nContent-Length: 1048576\r\n\r\n".to_vec(), vec![b'x'; 1 << 20]].concat();
+    let more = [b"POST /length HTTP/1.1\r\nHost: a\r\nContent-Length: 1048577\r\n\r\n".to_vec(), vec![b'x'; 1 + (1 << 20)]].concat();
+    let sizes = (ask(port, &largest), ask(port, &more).0);
+    good &= check("bodies of 1MB and a byte more", sizes == ((200, "1048576".to_owned()), 413), format!("{sizes:?}"));
+    good &= check("no answer from the handler", ask(port, &get("/silent")).0 == 500, String::new());
+
+    let start = Instant::now();
+    let stream = connect(port);
+    let _ = (&stream).write_all(&get("/ticks"));
+    let came = until(&stream, "first\n");
+    let first = start.elapsed();
+    let ended = until(&stream, "0\r\n\r\n");
+    good &= check("a stream", came && ended && first < Duration::from_millis(100) && start.elapsed() > Duration::from_secs(3),
+        format!("first chunk after {first:?}, the end after {:?}", start.elapsed()));
+    drop(stream);
+
+    // More slow ones than there are places.
+    let slow: Vec<TcpStream> = (0..40).map(|_| { let it = connect(port); let _ = (&it).write_all(b"GET / HTTP/1.1\r\nHo"); it }).collect();
+    pause(200);
+    let start = Instant::now();
+    let got = ask(port, &get("/")).0;
+    good &= check("40 slow ones", got == 200, format!("a new one is answered after {:?}, with {} threads", start.elapsed(), held().0));
+    let start = Instant::now();
+    let late = slow.last().map(|it| { let _ = it.set_read_timeout(Some(Duration::from_secs(15))); answer(it).0 });
+    good &= check("the head's time limit", late == Some(408), format!("{late:?} after {:?}", start.elapsed()));
+    drop(slow);
+    pause(300);
+
+    // Every place is at work.
+    let busy: Vec<TcpStream> = (0..32).map(|_| { let it = connect(port); let _ = (&it).write_all(&get("/quiet")); until(&it, "first\n"); it }).collect();
+    let start = Instant::now();
+    let got = ask(port, &get("/")).0;
+    good &= check("32 streams and one more", got == 503, format!("{got} after {:?}", start.elapsed()));
+    LEFT.store(0, Ordering::SeqCst);
+    drop(busy);
+    pause(300);
+    let left = LEFT.load(Ordering::SeqCst);
+    good &= check("they leave without a word", left == 32 && ask(port, &get("/")).0 == 200, format!("{left} noticed within 300ms"));
+
+    // Gone in the middle of a large answer.
+    for _ in 0..20 { let it = connect(port); let _ = (&it).write_all(&get("/big")); let _ = (&it).read(&mut [0u8; 10]); let _ = it.shutdown(Shutdown::Both); }
+    good &= check("gone during an answer", ask(port, &get("/")).0 == 200, String::new());
+
+    let mut seed = 0x1234_5678_9abc_def1u64;
+    for _ in 0..1500 {
+        let mut bytes = if seed & 1 == 0 { get("/length") } else { Vec::new() };
+        for _ in 0..seed % 300 { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; bytes.push((seed >> 20) as u8); }
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let it = connect(port);
+        let _ = (&it).write_all(&bytes);
+    }
+    good &= check("1500 connections of random bytes", ask(port, &get("/")).0 == 200, String::new());
+
+    let start = Instant::now();
+    let mut right = 0;
+    for _ in 0..10 { let it = connect(port); for _ in 0..400 { let _ = (&it).write_all(&get("/")); right += u32::from(answer(&it).0 == 200); } }
+    for _ in 0..1000 { right += u32::from(ask(port, &get("/")).0 == 200); }
+    good &= check("5000 requests", right == 5000, format!("{right} in {:?}", start.elapsed()));
+    pause(1500);
+    let after = held();
+    good &= check("nothing is left", after == before, format!("threads and files {before:?}, then {after:?}"));
+    good
+}
+
+/// The status of an answer with the body "hello", with not a byte read of what follows.
+fn answer_exactly(stream: &TcpStream) -> u16 {
+    let mut from = stream;
+    let mut all: Vec<u8> = Vec::new();
+    let mut one = [0u8; 1];
+    while !all.ends_with(b"\r\n\r\nhello") {
+        match from.read(&mut one) { Ok(1) => all.push(one[0]), _ => return 0 }
+    }
+    String::from_utf8_lossy(&all).split(' ').nth(1).and_then(|n| n.parse::<u16>().ok()).unwrap_or(0)
+}

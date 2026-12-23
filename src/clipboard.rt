@@ -1,0 +1,312 @@
+//! The clipboard: text both ways, and pictures as files that an agent can read.
+
+use crate::mac::objc::{
+    Id, class, get_int, objc_autoreleasePoolPop, objc_autoreleasePoolPush, sel, send, send_id, send_ids, send_int, send_int_id, string,
+    text_of,
+};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::lang::rust::native::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Another clipboard than the person's own, for tests.
+static BOARD: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn use_board(name: &str) { *BOARD.lock() = Some(name.to_owned()); }
+
+fn board() -> Id {
+    let name = BOARD.lock().clone();
+    // SAFETY: on the main thread.
+    unsafe {
+        match name {
+            Some(name) => send_id(class("NSPasteboard\0"), sel("pasteboardWithName:\0"), string(&name)),
+            None => send(class("NSPasteboard\0"), sel("generalPasteboard\0")),
+        }
+    }
+}
+
+pub fn copy(text: &str) {
+    // SAFETY: as above.
+    unsafe {
+        let board = board();
+        send(board, sel("clearContents\0"));
+        send_ids(board, sel("setString:forType:\0"), string(text), string("public.utf8-plain-text"));
+    }
+}
+
+/// What to paste: the paths of the files that are there, or else the text, or else the path of a file made from the picture.
+pub fn paste() -> Option<String> { taken().unwrap_or(None) }
+
+/// The same as [`paste`], with the reason if what is there can't be pasted.
+pub fn taken() -> Result<Option<String>, String> { taken_from(board()) }
+
+/// The same for another `NSPasteboard`, such as that of something dropped on a view.
+pub fn taken_from(board: Id) -> Result<Option<String>, String> {
+    // SAFETY: on the main thread. Pictures can be large, so they go with a pool of their own; what is returned is no object.
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let taken = take(board);
+        objc_autoreleasePoolPop(pool);
+        taken
+    }
+}
+
+fn take(board: Id) -> Result<Option<String>, String> {
+    let files = files(board);
+    if !files.is_empty() {
+        let text = paths(&files);
+        return if text.is_empty() { Err("the name of the file has control characters".to_owned()) } else { Ok(Some(text)) };
+    }
+    // SAFETY: as above.
+    let text = text_of(unsafe { send_id(board, sel("stringForType:\0"), string("public.utf8-plain-text")) });
+    if !text.is_empty() { return Ok(Some(text)); }
+    for kind in ["public.png", "public.tiff", "public.jpeg", "public.heic", "org.webmproject.webp", "com.compuserve.gif"] {
+        // SAFETY: as above.
+        let data = unsafe { send_id(board, sel("dataForType:\0"), string(kind)) };
+        if data.is_null() { continue; }
+        let path = save(bytes_of(&png(data)?))?;
+        return Ok(Some(paths(&[path])));
+    }
+    Ok(None)
+}
+
+fn files(board: Id) -> Vec<String> {
+    let mut all = Vec::new();
+    // SAFETY: as above; a message to nil gives nil or 0.
+    unsafe {
+        let items = send(board, sel("pasteboardItems\0"));
+        for index in 0..get_int(items, sel("count\0")) {
+            let item = send_int(items, sel("objectAtIndex:\0"), index);
+            let url = text_of(send_id(item, sel("stringForType:\0"), string("public.file-url")));
+            if url.is_empty() { continue; }
+            // The Finder gives the number of a file, which `filePathURL` turns into its path.
+            let url = send(send_id(class("NSURL\0"), sel("URLWithString:\0"), string(&url)), sel("filePathURL\0"));
+            let path = text_of(send(url, sel("path\0")));
+            if !path.is_empty() { all.push(path); }
+        }
+    }
+    all
+}
+
+/// Files as they are typed in a shell, with a space between them. Backslashes and no quotes around, as agents look for a
+/// picture's path in this form. A name with control characters is left out: it could press keys.
+pub fn paths(files: &[String]) -> String {
+    let mut out = String::new();
+    for path in files {
+        if path.is_empty() || path.contains(char::is_control) { continue; }
+        if !out.is_empty() { out.push(' '); }
+        let path = lasting(path).unwrap_or_else(|| composed(path));
+        for c in path.chars() {
+            if c.is_whitespace() || "\\()[]{}<>\"'`!#$&;|*?~^=".contains(c) { out.push('\\'); }
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A copy of a picture in the system's folder for temporary files, where the thumbnail of a screenshot is only until it is
+/// dropped. `None` for other files.
+fn lasting(path: &str) -> Option<String> {
+    let temporary = path.starts_with("/var/folders/") || path.starts_with("/private/var/folders/");
+    let end = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
+    if !temporary || !matches!(end.as_str(), "png" | "tiff" | "tif" | "jpg" | "jpeg" | "heic") { return None; }
+    if std::fs::metadata(path).ok()?.len() > MOST_SOURCE as u64 { return None; }
+    // SAFETY: reads a file into an object of the pool around the caller.
+    let data = unsafe { send_id(class("NSData\0"), sel("dataWithContentsOfFile:\0"), string(path)) };
+    if data.is_null() { return None; }
+    save(bytes_of(&png(data).ok()?)).ok()
+}
+
+/// The Finder gives Korean names in single letters, which a terminal may not put together. Most disks take either form.
+fn composed(path: &str) -> String {
+    if path.is_ascii() { return path.to_owned(); }
+    // SAFETY: a string of ours.
+    let whole = text_of(unsafe { send(string(path), sel("precomposedStringWithCanonicalMapping\0")) });
+    if std::fs::symlink_metadata(&whole).is_ok() { whole } else { path.to_owned() }
+}
+
+/// A screenshot of the largest screens is some 80 MB before it is compressed.
+const MOST_SOURCE: usize = 256 << 20;
+const MOST_PIXELS: u64 = 100_000_000;
+const MOST_PNG: usize = 64 << 20;
+
+/// An `NSData`, alive for as long as the pool around it.
+#[derive(Drop)]
+struct Data(Id);
+
+fn bytes_of(data: &Data) -> &[u8] {
+    unsafe extern "C" {
+        #[link_name = "objc_msgSend"]
+        fn get_bytes(to: Id, sel: *const u8) -> *const u8;
+    }
+    // SAFETY: the bytes live as long as the object, which nobody changes.
+    unsafe {
+        let (start, length) = (get_bytes(data.0, sel("bytes\0")), get_int(data.0, sel("length\0")) as usize);
+        if start.is_null() { &[] } else { std::slice::from_raw_parts(start, length) }
+    }
+}
+
+/// The picture in `data`, as a PNG of a size that isn't absurd.
+fn png(data: Id) -> Result<Data, String> {
+    let given = Data(data);
+    let bytes = bytes_of(&given);
+    if bytes.len() > MOST_SOURCE { return Err("the picture is too large".to_owned()); }
+    let fits = |width: u64, height: u64| width > 0 && height > 0 && width.saturating_mul(height) <= MOST_PIXELS;
+    if let Some((width, height)) = png_size(bytes) {
+        if !fits(width, height) { return Err("the picture is too large".to_owned()); }
+        if bytes.len() <= MOST_PNG { return Ok(given); }
+    }
+    // SAFETY: calls as AppKit's headers have them.
+    let made = unsafe {
+        let image = send_id(class("NSBitmapImageRep\0"), sel("imageRepWithData:\0"), data);
+        if image.is_null() { return Err("the picture can't be read".to_owned()); }
+        let side = |name: &str| u64::try_from(get_int(image, sel(name))).unwrap_or(0);
+        if !fits(side("pixelsWide\0"), side("pixelsHigh\0")) { return Err("the picture is too large".to_owned()); }
+        Data(send_int_id(image, sel("representationUsingType:properties:\0"), 4, send(class("NSDictionary\0"), sel("dictionary\0"))))
+    };
+    match bytes_of(&made).len() {
+        0 => Err("the picture can't be made a PNG".to_owned()),
+        length if length > MOST_PNG => Err("the picture is too large".to_owned()),
+        _ => Ok(made),
+    }
+}
+
+/// Width and height, if the bytes start as a PNG does.
+fn png_size(bytes: &[u8]) -> Option<(u64, u64)> {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.get(12..16)? != b"IHDR" { return None; }
+    let number = |at: usize| Some(bytes.get(at..at + 4)?.iter().fold(0, |sum, byte| sum << 8 | u64::from(*byte)));
+    Some((number(16)?, number(20)?))
+}
+
+/// Where the pictures go, for this user only.
+fn folder() -> Result<PathBuf, String> {
+    let set = |name: &str| std::env::var_os(name).filter(|it| !it.is_empty()).map(|it| PathBuf::from(it));
+    let above = match set("BATTLE_HOME") {
+        Some(home) => home,
+        None => set("HOME").ok_or_else(|| "HOME is not set".to_owned())?.join("Library/Caches/battle"),
+    };
+    let folder = above.join("paste");
+    let ready = || -> std::io::Result<bool> {
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&folder)?;
+        if !std::fs::symlink_metadata(&folder)?.is_dir() { return Ok(false); }
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700))?;
+        Ok(true)
+    };
+    match ready() {
+        Ok(true) if folder.is_absolute() => Ok(folder),
+        Ok(_) => Err(format!("{} is no folder to keep pictures in", folder.display())),
+        Err(why) => Err(format!("{}: {why}", folder.display())),
+    }
+}
+
+fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_millis() as u64) }
+
+/// Writes a picture into a new file and gives its path.
+fn save(png: &[u8]) -> Result<String, String> {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let folder = folder()?;
+    let now = now();
+    let name = format!("battle-{now}-{}-{}.png", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
+    let path = folder.join(&name);
+    let written = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)
+        .and_then(|mut file| file.write_all(png));
+    if let Err(why) = written {
+        if why.kind() != ErrorKind::AlreadyExists { drop(std::fs::remove_file(&path)); }
+        return Err(format!("{}: {why}", path.display()));
+    }
+    tidy(&folder, now, &name);
+    path.to_str().map(|path| path.to_owned()).ok_or_else(|| "the path is not UTF-8".to_owned())
+}
+
+const MOST_FILES: usize = 200;
+const MOST_TOTAL: u64 = 512 << 20;
+/// A week, in milliseconds. An agent may read a picture again when its conversation goes on.
+const MOST_AGE: u64 = 7 * 24 * 60 * 60 * 1000;
+
+/// Removes old pictures. For when the app starts; each new picture does it too.
+pub fn clean() {
+    if let Ok(folder) = folder() { tidy(&folder, now(), ""); }
+}
+
+/// The time in the name of a file that `save` made.
+fn time_of(name: &str) -> Option<u64> {
+    let mut parts = name.strip_prefix("battle-")?.strip_suffix(".png")?.split('-');
+    let mut number = || parts.next().filter(|it| !it.is_empty() && it.bytes().all(|b| b.is_ascii_digit()))?.parse::<u64>().ok();
+    let (time, _, _) = (number()?, number()?, number()?);
+    if parts.next().is_none() { Some(time) } else { None }
+}
+
+/// Removes our own files, the oldest first, until none is too old and they are neither too many nor too large. Not `keep`.
+fn tidy(folder: &Path, now: u64, keep: &str) {
+    let Ok(entries) = std::fs::read_dir(folder) else { return };
+    let mut ours: Vec<(u64, u64, PathBuf)> = Vec::new();
+    let (mut count, mut total) = (0, 0);
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(time) = time_of(name) else { continue };
+        let Ok(about) = std::fs::symlink_metadata(entry.path()) else { continue };
+        if !about.is_file() { continue; }
+        count += 1;
+        total += about.len();
+        if name != keep { ours.push((time, about.len(), entry.path())); }
+    }
+    ours.sort();
+    for (time, size, path) in &ours {
+        if now.saturating_sub(*time) <= MOST_AGE && count <= MOST_FILES && total <= MOST_TOTAL { return; }
+        if std::fs::remove_file(path).is_ok() {
+            count -= 1;
+            total -= *size;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn quoted(path: &str) -> String { paths(&[path.to_owned()]) }
+
+    #[test]
+    fn paths_are_safe_in_a_shell() {
+        assert_eq!(quoted("/a/b-c_1.png"), "/a/b-c_1.png");
+        assert_eq!(quoted("/a b/$(x)'\"`;&|"), "/a\\ b/\\$\\(x\\)\\'\\\"\\`\\;\\&\\|");
+        assert_eq!(quoted("/한글/그림 1.png"), "/한글/그림\\ 1.png");
+        assert_eq!(quoted("/a\nrm"), "");
+        assert_eq!(quoted("/a\x1b[201~"), "");
+        assert_eq!(paths(&["/a".to_owned(), "/b\n".to_owned(), "/c d".to_owned()]), "/a /c\\ d");
+        assert_eq!(paths(&[]), "");
+    }
+
+    #[test]
+    fn only_old_pictures_of_ours_are_removed() {
+        let folder = PathBuf::from(format!("/tmp/battle-tidy-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let there = |name: &str| std::fs::symlink_metadata(folder.join(name)).is_ok();
+        let now = MOST_AGE * 3;
+        for name in ["battle-1-1-1.png", "battle-1-1.png", "battle-1-1-x.png", "mine.png", "battle-1-1-1-1.png"] {
+            std::fs::write(folder.join(name), "x").unwrap();
+        }
+        std::os::unix::fs::symlink("/etc/hosts", folder.join("battle-2-1-1.png")).unwrap();
+        for index in 0..MOST_FILES + 3 { std::fs::write(folder.join(format!("battle-{}-1-1.png", now + index as u64)), "x").unwrap(); }
+        tidy(&folder, now, &format!("battle-{now}-1-1.png"));
+        assert!(!there("battle-1-1-1.png"));
+        for name in ["battle-1-1.png", "battle-1-1-x.png", "mine.png", "battle-1-1-1-1.png", "battle-2-1-1.png"] { assert!(there(name), "{name}"); }
+        // The oldest is kept, as it is the one that was just made; the three after it go.
+        assert!(there(&format!("battle-{now}-1-1.png")));
+        for index in 1..4 { assert!(!there(&format!("battle-{}-1-1.png", now + index))); }
+        assert!(there(&format!("battle-{}-1-1.png", now + 4)));
+        // Too large together: files with nothing in them, so that they take no room on the disk.
+        for index in 0..2 {
+            let file = std::fs::File::create(folder.join(format!("battle-{}-2-2.png", now + 1000 + index))).unwrap();
+            file.set_len(MOST_TOTAL / 2 + 1).unwrap();
+        }
+        tidy(&folder, now, "");
+        assert!(!there(&format!("battle-{}-2-2.png", now + 1000)));
+        assert!(there(&format!("battle-{}-2-2.png", now + 1001)));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+}

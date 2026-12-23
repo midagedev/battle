@@ -1,0 +1,178 @@
+//! What the app asks of tarae's daemon apart from the screens: the sessions, and what happens to them.
+
+use crate::instant;
+use crate::list::Session;
+use crate::theme::Terminal;
+use crate::themes::hex;
+use std::io::BufRead;
+use std::lang::rust::native::sync::Mutex;
+use std::time::Duration;
+use tarae::client::Client;
+use tarae::json::Value;
+
+fn text(value: &Value, key: &str) -> Option<String> {
+    value.get(key).and_then(Value::as_str).map(|s| s.to_owned())
+}
+
+fn session(value: &Value) -> Session {
+    let none = Value::Null;
+    let status = value.get("status").unwrap_or(&none);
+    let first = value.get("argv").and_then(Value::as_array).and_then(|argv| argv.first()).and_then(Value::as_str);
+    let id = text(value, "id").unwrap_or_default();
+    Session {
+        account: crate::account::of(&id),
+        limit: crate::quota::limit_of(&id),
+        mark: crate::talk::mark(&id),
+        id,
+        label: text(value, "label"),
+        program: first.unwrap_or("").rsplit('/').next().unwrap_or("").to_owned(),
+        cwd: text(value, "cwd").unwrap_or_default(),
+        state: text(status, "state").unwrap_or_default(),
+        source: text(status, "source").unwrap_or_default(),
+        blocked_kind: text(status, "blocked_kind"),
+        message: text(status, "message"),
+        tasks: status.get("tasks").and_then(Value::as_u64).unwrap_or(0) as usize,
+        exited: value.get("exit").is_some_and(|exit| !exit.is_null()),
+    }
+}
+
+/// tarae's own list, without the terminals that are open for a moment: those are in no list of battle.
+pub fn sessions(client: &mut Client) -> Result<Value, String> {
+    client.call("list", Value::object([])).map_err(|e| e.to_string())?.map_err(|refused| refused.message).map(instant::without)
+}
+
+/// Where a session began, also one that `list` leaves out.
+pub fn folder(id: &str) -> Option<String> { text(&call("get", Value::object([("session", id.into())])).ok()?, "cwd") }
+
+pub fn list() -> Result<Vec<Session>, String> {
+    let mut client = Client::connect().map_err(|e| format!("cannot reach the daemon: {e}"))?;
+    list_from(&mut client)
+}
+
+pub fn list_from(client: &mut Client) -> Result<Vec<Session>, String> {
+    let sessions = sessions(client)?;
+    Ok(sessions.as_array().map(|all| all.iter().map(session).collect()).unwrap_or_default())
+}
+
+fn call(method: &str, params: Value) -> Result<Value, String> {
+    let mut client = Client::connect().map_err(|e| format!("cannot reach the daemon: {e}"))?;
+    client.call(method, params).map_err(|e| e.to_string())?.map_err(|refused| refused.message)
+}
+
+/// What the terminals look like here, as the daemon's `colors` takes it: text, background, cursor, and whether it is dark.
+/// `None` in a program that shows none.
+static COLORS: Mutex<Option<([String; 3], bool)>> = Mutex::new(None);
+/// Held while the daemon is told, so that what was so last is also said last.
+static TELLING: Mutex<()> = Mutex::new(());
+
+/// Tells the daemon what the terminals look like now. It answers the programs that ask, also while there is no app, and tells
+/// those that want to hear when it turns dark or light. A daemon that comes later hears it from [`watch`].
+pub fn set_colors(now: &Terminal, dark: bool) {
+    let now = Some(([hex(now.fore), hex(now.back), hex(now.cursor.unwrap_or(now.fore))], dark));
+    {
+        let mut colors = COLORS.lock();
+        if *colors == now { return; }
+        *colors = now;
+    }
+    std::thread::spawn(|| { if let Ok(mut client) = Client::connect_existing() { tell_colors(&mut client); } });
+}
+
+fn tell_colors(client: &mut Client) {
+    let _one = TELLING.lock();
+    let colors = COLORS.lock().clone();
+    let Some(([fore, back, cursor], dark)) = colors else { return };
+    // One from before there was this refuses, and goes on answering that it is dark.
+    let _ = client.call("colors", Value::object([
+        ("foreground", fore.as_str().into()), ("background", back.as_str().into()), ("cursor", cursor.as_str().into()), ("dark", dark.into()),
+    ]));
+}
+
+/// Calls `changed` with all sessions, from a thread of its own, now and whenever one of them changes. It goes on with
+/// the next daemon when this one goes away, and starts one if there is none.
+pub fn watch(changed: fn(Vec<Session>)) {
+    std::thread::spawn(move || {
+        let mut pause = 100;
+        loop {
+            if follow(changed).is_ok() { pause = 100; }
+            std::thread::sleep(Duration::from_millis(pause));
+            // A daemon that can't start is not asked to three times a second for ever.
+            pause = (pause * 2).min(5000);
+        }
+    });
+}
+
+/// Tells of changes until the daemon goes away. An error is one that could not be asked at all.
+fn follow(changed: fn(Vec<Session>)) -> Result<(), String> {
+    let mut client = Client::connect().map_err(|e| e.to_string())?;
+    tell_colors(&mut client);
+    client.call("events", Value::object([])).map_err(|e| e.to_string())?.map_err(|refused| refused.message)?;
+    // Listed after asking for the events, so that nothing falls between the two.
+    changed(list()?);
+    let mut events = client.into_stream();
+    let mut line = String::new();
+    while matches!(events.read_line(&mut line), Ok(n) if n > 0) {
+        // What came meanwhile is in the same list.
+        while events.buffer().contains(&b'\n') {
+            if !matches!(events.read_line(&mut line), Ok(n) if n > 0) { return Ok(()); }
+        }
+        line.clear();
+        if let Ok(all) = list() { changed(all); }
+    }
+    Ok(())
+}
+
+/// How the daemon that runs compares with the one that this app would start.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub enum Fit {
+    /// The same version, or none was running: the next call starts ours.
+    Ours,
+    /// Another version had nothing to look after, and is gone. The next call starts ours.
+    Replaced(String),
+    /// Another version, which keeps programs that run. It is left alone.
+    Other { version: String, running: usize },
+}
+
+/// Compares the daemon that runs with this app's, and stops another one if no program runs in it. Call it before
+/// anything else here, and not on the main thread, as it can wait for the daemon for a moment.
+pub fn fit() -> Result<Fit, String> {
+    let Ok(mut client) = Client::connect_existing() else { return Ok(Fit::Ours) };
+    let mut ask = |method: &str| -> Result<Value, String> {
+        client.call(method, Value::object([])).map_err(|e| e.to_string())?.map_err(|refused| refused.message)
+    };
+    let version = text(&ask("daemon.info")?, "version").unwrap_or_default();
+    if version == tarae::daemon::VERSION { return Ok(Fit::Ours); }
+    let sessions = ask("list")?;
+    let running = sessions.as_array().map_or(0, |all| all.iter().filter(|s| !session(s).exited).count());
+    if running > 0 { return Ok(Fit::Other { version, running }); }
+    // It exits right after this answer. Its connection closes with it, and only then is its lock free for the next.
+    let _ = ask("daemon.stop");
+    let _ = client.next_line();
+    Ok(Fit::Replaced(version))
+}
+
+/// Starts a program and gives the session's id. `env` has `NAME=value`.
+pub fn run(argv: &[String], cwd: &str, label: Option<&str>, env: &[String]) -> Result<String, String> {
+    let words = |all: &[String]| Value::Array(all.iter().map(|word| Value::from(word.as_str())).collect());
+    let cell = crate::image::expected_cell();
+    let answer = call("run", Value::object([
+        ("argv", words(argv)),
+        ("cwd", cwd.into()),
+        ("label", label.map_or(Value::Null, Value::from)),
+        ("env", words(env)),
+        ("images", true.into()),
+        ("cell_width", u64::from(cell.0).into()),
+        ("cell_height", u64::from(cell.1).into()),
+    ]))?;
+    text(&answer, "id").ok_or_else(|| "the daemon gave no id".to_owned())
+}
+
+/// Ends the program.
+pub fn end(id: &str) -> Result<(), String> { call("kill", Value::object([("session", id.into())])).map(drop) }
+
+/// Removes a session that has ended.
+pub fn forget(id: &str) -> Result<(), String> { call("remove", Value::object([("session", id.into())])).map(drop) }
+
+/// Calls a session something else. An empty label takes the old one away.
+pub fn rename(id: &str, label: &str) -> Result<(), String> {
+    call("label", Value::object([("session", id.into()), ("label", label.trim().into())])).map(drop)
+}

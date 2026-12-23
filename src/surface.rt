@@ -1,0 +1,294 @@
+//! What a view shows, drawn by us into memory that the window server reads (`IOSurface`), instead of by `drawRect:`.
+//! AppKit draws that with the graphics card, for which the system keeps over 100 MB for as long as something moves.
+//!
+//! The server may be reading what was given to it last, so the next picture goes to another surface. That one is a picture
+//! or more behind: each surface knows the areas that it has missed, and only those are drawn.
+
+use crate::mac::objc::*;
+use crate::mac::text::{self, CFRelease};
+
+/// With more areas than this everything is drawn, which is quicker.
+const AREAS: usize = 16;
+/// One that is shown, one to draw into, and for programs that write more often than the screen shows it, two on their way.
+/// They are only made when the others are in use.
+const SURFACES: usize = 4;
+/// The four letters `BGRA` as a number.
+const BGRA: isize = 0x4247_5241;
+/// `kCGImageAlphaNoneSkipFirst` in the byte order of this processor. Without transparency, letters are as in a window.
+const OPAQUE: u32 = 6 | 2 << 12;
+
+unsafe extern "C" {
+    fn CGBitmapContextCreate(data: Id, w: usize, h: usize, bits: usize, row: usize, space: Id, info: u32) -> Id;
+    fn CGBitmapContextCreateImage(context: Id) -> Id;
+    fn CGContextDrawImage(context: Id, area: Rect, image: Id);
+    fn CGContextTranslateCTM(context: Id, x: f64, y: f64);
+    fn CGContextScaleCTM(context: Id, x: f64, y: f64);
+    fn CGContextSetInterpolationQuality(context: Id, quality: i32);
+    fn CGColorSpaceCreateWithName(name: Id) -> Id;
+    fn CGColorSpaceCopyPropertyList(space: Id) -> Id;
+    fn CFEqual(a: Id, b: Id) -> bool;
+    fn CFRetain(it: Id) -> Id;
+    /// `lockWithOptions:seed:` and `unlockWithOptions:seed:`.
+    #[link_name = "objc_msgSend"]
+    fn lock(to: Id, sel: Sel, options: u32, seed: *mut u32) -> i32;
+}
+
+/// Areas to draw again, in points from the top left.
+#[derive(Clone, Debug, Default, PartialEq, Drop)]
+pub struct Stale { all: bool, areas: Vec<Rect> }
+
+impl Stale {
+    pub fn everything() -> Stale { Stale { all: true, areas: Vec::new() } }
+
+    pub fn is_empty(&self) -> bool { !self.all && self.areas.is_empty() }
+
+    pub fn add(&mut self, area: Rect) {
+        if self.all || self.areas.iter().any(|it| holds(*it, area)) { return; }
+        self.areas.retain(|it| !holds(area, *it));
+        self.areas.push(area);
+        if self.areas.len() > AREAS { *self = Stale::everything(); }
+    }
+
+    pub fn add_all(&mut self, other: &Stale) {
+        if other.all { *self = Stale::everything(); }
+        for area in &other.areas { self.add(*area); }
+    }
+}
+
+fn holds(a: Rect, b: Rect) -> bool {
+    a.origin.x <= b.origin.x && a.origin.y <= b.origin.y && a.origin.x + a.size.w >= b.origin.x + b.size.w
+        && a.origin.y + a.size.h >= b.origin.y + b.size.h
+}
+
+#[derive(Drop)]
+struct Surface {
+    /// An `IOSurface`.
+    it: usize,
+    stale: Stale,
+}
+
+/// The surfaces of one view. The one that its layer was given last comes last, and the one before that was given earlier.
+#[derive(Default)]
+pub struct Surfaces {
+    all: Vec<Surface>,
+    /// In pixels.
+    size: (usize, usize),
+    scale: f64,
+    /// The CGColorSpace of the window, and the one drawn in, which is another if one can't draw in the window's. Or 0.
+    window: usize,
+    space: usize,
+}
+
+impl Drop for Surfaces {
+    fn drop(&mut self) { self.clear(); }
+}
+
+fn release(it: usize) {
+    // SAFETY: something of ours, or nothing.
+    if it != 0 { unsafe { CFRelease(it as Id); } }
+}
+
+impl Surfaces {
+    /// Lets go of all.
+    pub fn clear(&mut self) {
+        // The layer and the server keep what they still show.
+        for one in &self.all { release(one.it); }
+        self.all.clear();
+        release(self.window);
+        release(self.space);
+        (self.window, self.space) = (0, 0);
+    }
+
+    /// How many there are, which is what they cost.
+    pub fn count(&self) -> usize { self.all.len() }
+
+    /// Lets go of those that aren't shown. The next picture makes a new one and draws everything.
+    pub fn rest(&mut self) {
+        while self.all.len() > 1 { release(self.all.remove(0).it); }
+    }
+
+    /// The surface with everything on it, for the layer. `stale` is what has changed since the last call, `space` is the
+    /// window's CGColorSpace, and `draw` draws the area that it is given, in points from the top left.
+    pub fn update(&mut self, size: Size, scale: f64, space: Id, stale: &Stale, draw: impl Fn(Id, Rect) + Drop) -> Option<Id> {
+        let pixels = |points: f64| (points * scale).ceil().clamp(1.0, 16384.0) as usize;
+        self.become_like((pixels(size.w), pixels(size.h)), scale, space);
+        for one in &mut self.all { one.stale.add_all(stale); }
+        if let Some(front) = self.all.last() {
+            if front.stale.is_empty() { return Some(front.it as Id); }
+        }
+        let next = self.free()?;
+        let context = self.open(next.it as Id, self.space as Id);
+        if context.is_null() { release(next.it); return None; }
+        // To the last pixel, of which the view may only have a part.
+        let bounds = rect(0.0, 0.0, self.size.0 as f64 / scale, self.size.1 as f64 / scale);
+        let areas = if next.stale.all { vec![bounds] } else { next.stale.areas.clone() };
+        for area in areas {
+            text::clip(context, area);
+            draw(context, area);
+            text::unclip(context);
+        }
+        close(next.it as Id, context);
+        let it = next.it;
+        self.all.push(Surface { it, stale: Stale::default() });
+        Some(it as Id)
+    }
+
+    /// Begins anew if the size or the colours are others.
+    fn become_like(&mut self, size: (usize, usize), scale: f64, window: Id) {
+        // SAFETY: two colour spaces. The second isn't asked about if there is none.
+        let same = self.window != 0 && (window.is_null() || unsafe { CFEqual(self.window as Id, window) });
+        if same && self.size == size && self.scale == scale { return; }
+        self.clear();
+        (self.size, self.scale) = (size, scale);
+        // SAFETY: the window's colour space, which is kept until `clear`, or one that is made here. The name is what
+        // CoreGraphics' constant holds.
+        unsafe {
+            let usual = CGColorSpaceCreateWithName(string("kCGColorSpaceSRGB"));
+            self.window = CFRetain(if window.is_null() { usual } else { window }) as usize;
+            // A screen can have colours that no picture of 8 bits is drawn in.
+            let trial = CGBitmapContextCreate(NIL, 1, 1, 8, 0, self.window as Id, OPAQUE);
+            self.space = CFRetain(if trial.is_null() { usual } else { self.window as Id }) as usize;
+            release(trial as usize);
+            release(usual as usize);
+        }
+    }
+
+    /// One to draw into: the oldest that nobody reads, or a new one. If the server still has them all, the oldest is left to
+    /// it, so nothing ever waits and nothing is drawn while it is read.
+    fn free(&mut self) -> Option<Surface> {
+        let before = self.all.len().saturating_sub(1);
+        // SAFETY: surfaces of ours.
+        let idle = (0..before).find(|at| !unsafe { get_flag(self.all[*at].it as Id, sel("isInUse\0")) });
+        if let Some(at) = idle { return Some(self.all.remove(at)); }
+        if self.all.len() >= SURFACES { release(self.all.remove(0).it); }
+        self.make()
+    }
+
+    fn make(&self) -> Option<Surface> {
+        // SAFETY: as IOSurface's headers have it. The names are what its constants hold. The surface is ours to release.
+        unsafe {
+            let of = send(class("NSMutableDictionary\0"), sel("dictionary\0"));
+            for (name, value) in [("IOSurfaceWidth", self.size.0 as isize), ("IOSurfaceHeight", self.size.1 as isize),
+                ("IOSurfaceBytesPerElement", 4), ("IOSurfacePixelFormat", BGRA)] {
+                send_ids(of, sel("setObject:forKey:\0"), send_int(class("NSNumber\0"), sel("numberWithInteger:\0"), value), string(name));
+            }
+            let it = send_id(send(class("IOSurface\0"), sel("alloc\0")), sel("initWithProperties:\0"), of);
+            if it.is_null() { return None; }
+            // Or its numbers would be shown as those of another screen's colours.
+            let list = CGColorSpaceCopyPropertyList(self.space as Id);
+            if !list.is_null() {
+                send_ids(it, sel("setAttachment:forKey:\0"), list, string("IOSurfaceColorSpace"));
+                CFRelease(list);
+            }
+            Some(Surface { it: it as usize, stale: Stale::everything() })
+        }
+    }
+
+    /// What draws into a surface, in points from the top left, until `close`. Or nil.
+    fn open(&self, it: Id, space: Id) -> Id {
+        // SAFETY: the memory of the surface is there while it is locked.
+        unsafe {
+            if lock(it, sel("lockWithOptions:seed:\0"), 0, std::ptr::null_mut()) != 0 { return NIL; }
+            let context = CGBitmapContextCreate(send(it, sel("baseAddress\0")), self.size.0, self.size.1, 8,
+                get_int(it, sel("bytesPerRow\0")) as usize, space, OPAQUE);
+            if context.is_null() {
+                lock(it, sel("unlockWithOptions:seed:\0"), 0, std::ptr::null_mut());
+                return NIL;
+            }
+            CGContextTranslateCTM(context, 0.0, self.size.1 as f64);
+            CGContextScaleCTM(context, self.scale, -self.scale);
+            context
+        }
+    }
+
+    /// Draws what is shown into a view's own context: for a picture of the window, which has to be of what is really there.
+    pub fn draw_front(&self, context: Id) {
+        let Some(front) = self.all.last() else { return };
+        let from = self.open(front.it as Id, self.space as Id);
+        if from.is_null() { return; }
+        // SAFETY: a context that AppKit set up, for a view that counts from the top. The image has a copy.
+        unsafe {
+            let image = CGBitmapContextCreateImage(from);
+            close(front.it as Id, from);
+            let (w, h) = (self.size.0 as f64 / self.scale, self.size.1 as f64 / self.scale);
+            let area = rect(0.0, 0.0, w, h);
+            text::clip(context, area);
+            CGContextSetInterpolationQuality(context, 1);
+            CGContextTranslateCTM(context, 0.0, h);
+            CGContextScaleCTM(context, 1.0, -1.0);
+            CGContextDrawImage(context, area, image);
+            text::unclip(context);
+            CFRelease(image);
+        }
+    }
+}
+
+fn close(it: Id, context: Id) {
+    // SAFETY: both from `open`.
+    unsafe {
+        CFRelease(context);
+        lock(it, sel("unlockWithOptions:seed:\0"), 0, std::ptr::null_mut());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_stale() {
+        let row = |y: f64| rect(0.0, y, 100.0, 10.0);
+        let mut it = Stale::default();
+        assert!(it.is_empty());
+        for y in [10.0, 30.0, 10.0] { it.add(row(y)); }
+        it.add(rect(20.0, 32.0, 5.0, 5.0));
+        assert_eq!(it.areas.len(), 2);
+        // One that has others in it takes their place.
+        it.add(rect(0.0, 0.0, 100.0, 35.0));
+        assert_eq!(it.areas.len(), 2);
+        for n in 0..AREAS { it.add(row(100.0 + 20.0 * n as f64)); }
+        assert!(it.all && it.areas.is_empty());
+    }
+
+    #[test]
+    fn each_surface_catches_up() {
+        // SAFETY: loads AppKit, whose classes `update` uses.
+        let _ = class("NSObject\0");
+        let (size, bounds) = (Size { w: 40.0, h: 40.0 }, rect(0.0, 0.0, 40.0, 40.0));
+        let mut it = Surfaces::default();
+        let mut whole = Stale::default();
+        whole.add(bounds);
+        let row = |n: usize| rect(0.0, 10.0 * n as f64, 40.0, 10.0);
+        let one = |n: usize| { let mut stale = Stale::default(); stale.add(row(n)); stale };
+        // What it should look like, by row. Drawing depends on the state only.
+        let state = std::cell::RefCell::new([1u8, 2, 3, 4]);
+        let mut show = |it: &mut Surfaces, stale: &Stale| {
+            it.update(size, 2.0, NIL, stale, |context, area| {
+                for n in 0..4 {
+                    let v = state.borrow()[n];
+                    let touches = row(n).origin.y < area.origin.y + area.size.h && area.origin.y < row(n).origin.y + 10.0;
+                    if touches { text::fill(context, (v, v, v), row(n)); }
+                }
+            }).unwrap()
+        };
+        let seen = |surface: Id| unsafe {
+            let (start, across) = (send(surface, sel("baseAddress\0")) as *const u8, get_int(surface, sel("bytesPerRow\0")) as usize);
+            [0usize, 1, 2, 3].map(|n| *start.add((n * 20 + 10) * across + 40))
+        };
+        let first = show(&mut it, &whole);
+        assert_eq!(seen(first), [1, 2, 3, 4]);
+        assert!(show(&mut it, &Stale::default()) == first);
+        for step in 0..9usize {
+            state.borrow_mut()[step % 4] = 20 + step as u8;
+            let before = it.all.last().map(|it| it.it);
+            let now = show(&mut it, &one(step % 4));
+            assert!(before != Some(now as usize), "drawn into what is shown");
+            assert_eq!(seen(now), *state.borrow());
+        }
+        assert_eq!(it.count(), 2);
+        it.rest();
+        assert_eq!(it.count(), 1);
+        state.borrow_mut()[0] = 99;
+        assert_eq!(seen(show(&mut it, &one(0))), *state.borrow());
+    }
+}

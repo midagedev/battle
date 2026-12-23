@@ -1,0 +1,207 @@
+//! How much sessions do and which have come to a stand, with a real daemon and a made-up `claude` that writes a record and calls
+//! its hooks: `tools/drive.sh pace`. `pace mine FILE...` measures how long records take to read; it prints only counts.
+#![dialect(Rust)]
+use battle::pace::{self, Source, Watch};
+use battle::{drive, hook, talk};
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+use tarae::client::Client;
+use tarae::json::Value;
+
+/// Takes pastes, notes them, and rests when Escape is pressed.
+const AGENT: &str = r#"
+import os, subprocess, sys, tty
+cli, me = os.environ["CLI"], os.environ["TARAE_SESSION"]
+tty.setraw(0)
+os.write(1, b"\x1b[?2004h> ")
+while True:
+    data = os.read(0, 65536)
+    if not data: break
+    with open(os.environ["NOTES"] + me, "ab") as f: f.write(data)
+    if data == b"\x1b": subprocess.run([cli, "report", "idle"], stdout=subprocess.DEVNULL)
+    elif b"\r" in data: subprocess.run([cli, "report", "working"], stdout=subprocess.DEVNULL)
+    os.write(1, b"\r\n> ")
+"#;
+
+fn main() -> ExitCode {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    match words.first().map(|it| it.as_str()) {
+        Some("hook") => return hook::main(&words[1..]),
+        Some("report") => return tarae::cli::main(words),
+        Some("daemon") if words.len() == 1 => talk::carrier(),
+        _ => {}
+    }
+    drive::main(body)
+}
+
+fn check(good: &mut bool, what: &str, is: bool) {
+    println!("{} {what}", if is { "ok    " } else { "WRONG " });
+    *good &= is;
+}
+
+fn until(seconds: u64, done: impl Fn() -> bool + Drop) -> bool {
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(seconds) {
+        if done() { return true; }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    done()
+}
+
+fn call(method: &str, params: Value) -> Value {
+    Client::connect().ok().and_then(|mut client| client.call(method, params).ok()).and_then(|it| it.ok()).unwrap_or(Value::Null)
+}
+fn list() -> Value { call("list", Value::object([])) }
+fn report(id: &str, state: &str) { call("report", Value::object([("session", id.into()), ("state", state.into()), ("kind", "permission".into())])); }
+
+fn stamp(at: u64) -> String {
+    let (days, ms) = (at / 86_400_000, at % 86_400_000);
+    // Civil from days, for years after 1970.
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    format!("{year:04}-{month:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z", doy - (153 * mp + 2) / 5 + 1, ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)
+}
+fn said(minutes: u64, id: &str, tokens: u32, tool: bool) -> String {
+    let part = if tool { format!("{{\"type\":\"tool_use\",\"id\":\"t{id}\",\"name\":\"Bash\",\"input\":{{}}}}") } else { "{\"type\":\"text\",\"text\":\"x\"}".to_owned() };
+    format!("{{\"parentUuid\":null,\"message\":{{\"id\":\"{id}\",\"content\":[{part}],\"usage\":{{\"output_tokens\":{tokens}}}}},\"type\":\"assistant\",\"timestamp\":\"{}\"}}\n",
+        stamp(talk::now() - minutes * 60_000))
+}
+
+#[derive(Drop)]
+struct Place { home: String, records: String }
+
+impl Place {
+    fn record(&self, name: &str) -> String { format!("{}/{name}.jsonl", self.records) }
+    fn add(&self, name: &str, text: &str) {
+        fs::OpenOptions::new().create(true).append(true).open(self.record(name).as_str()).unwrap().write_all(text.as_bytes()).unwrap();
+    }
+    /// What the hooks note, as if the turn had begun `minutes` ago.
+    fn names(&self, id: &str, name: &str, minutes: u64, is_over: bool) {
+        let it = Value::object([("conversation", name.into()), ("transcript", self.record(name).into()), ("is_over", is_over.into()),
+            ("since", (talk::now() - minutes * 60_000).into()), ("turns", 1u64.into())]);
+        fs::write(format!("{}/sessions/{id}/battle.json", self.home).as_str(), it.to_string()).unwrap();
+    }
+}
+
+fn body(words: &[String]) -> bool {
+    if words.first().is_some_and(|it| it == "mine") { return mine(&words[1..]); }
+    let home = std::env::var("TARAE_HOME").unwrap();
+    let place = Place { records: format!("{home}/records"), home: home.clone() };
+    fs::create_dir_all(format!("{}/one/subagents", place.records).as_str()).unwrap();
+    let program = format!("{home}/claude");
+    let me = std::env::current_exe().unwrap().to_str().unwrap().to_owned();
+    fs::write(format!("{home}/agent.py").as_str(), AGENT).unwrap();
+    fs::write(&program, format!("#!/bin/sh\nCLI='{me}' NOTES='{home}/notes-' exec python3 -I '{home}/agent.py'\n")).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let claude = |name: &str| drive::session(&[program.as_str()], name);
+
+    let mut good = true;
+    let (works, stands, builds, asks, rests) = (claude("일함"), claude("멎음"), claude("명령"), claude("물음"), claude("쉼"));
+    let (nobody, shell) = (claude("모름"), drive::session(&["/bin/cat"], "셸"));
+    check(&mut good, "(they came up)", until(10, || list().as_array().is_some_and(|all| all.iter().filter(|it| it["status"]["bracketed_paste"].as_bool() == Some(true)).count() == 6)));
+    place.add("one", &(said(20, "a", 900, false) + &said(9, "b", 300, true)));
+    place.add("one/subagents/agent-x", &said(1, "c", 600, false));
+    place.names(&works, "one", 21, false);
+    place.add("two", &(said(20, "a", 900, false) + &said(14, "b", 300, false)));
+    place.names(&stands, "two", 21, false);
+    place.add("three", &said(14, "a", 100, true));
+    place.names(&builds, "three", 15, false);
+    place.add("four", &said(14, "a", 100, false));
+    place.names(&asks, "four", 15, false);
+    place.add("five", &said(14, "a", 100, false));
+    place.names(&rests, "five", 14, true);
+    for id in [&works, &stands, &builds, &nobody] { report(id, "working"); }
+    report(&asks, "blocked");
+    report(&rests, "idle");
+
+    let mut watch = Watch::default();
+    let all = watch.look(&list(), &|_| None);
+    let of = |all: &[pace::Pace], id: &String| all.iter().find(|it| it.session == *id).cloned().unwrap();
+    let it = of(&all, &works);
+    check(&mut good, "an agent's record counts with its session's", it.source == Source::Record && it.tokens.iter().sum::<u32>() == 1800
+        && it.calls.iter().sum::<u32>() == 1 && it.per_minute == 120 && it.still.is_none());
+    check(&mut good, "one that waits for the model for 14 minutes stands", of(&all, &stands).still.map(pace::words).as_deref() == Some("nothing for 14 min"));
+    check(&mut good, "of one with a command nothing is said, as nobody knows what it uses", of(&all, &builds).still.is_none());
+    check(&mut good, "nor of one that asks or rests", of(&all, &asks).still.is_none() && of(&all, &rests).still.is_none());
+    check(&mut good, "what isn't known is said to be so", of(&all, &nobody).source == Source::Unknown && of(&all, &shell).source == Source::Terminal);
+    check(&mut good, "a command that uses nothing stands", of(&watch.look(&list(), &|_| Some(0.0)), &builds).still.is_some());
+    let busy = watch.look(&list(), &|_| Some(2.0));
+    let after = watch.look(&list(), &|_| Some(0.0));
+    check(&mut good, "one that builds doesn't, nor right after", of(&busy, &builds).still.is_none() && of(&after, &builds).still.is_none());
+    let one = list().as_array().unwrap().iter().find(|it| it["id"].as_str() == Some(&stands)).cloned().unwrap();
+    check(&mut good, "the same for one session alone", pace::still(&one, None).is_some() && pace::still(&one, None).is_some());
+
+    println!("--- battle pace");
+    pace::main(&[], &|_| None);
+    pace::main(&["--json".to_owned()], &|_| None);
+
+    // The real way of a hook.
+    let input = Value::object([("session_id", "six".into()), ("transcript_path", place.record("six").into()), ("source", "startup".into())]).to_string();
+    fs::write(format!("{home}/hook").as_str(), format!("#!/bin/sh\nprintf '%s' '{input}' | TARAE_SESSION={nobody} '{me}' hook start\n")).unwrap();
+    let _ = std::os::darwin::process::Command::new("/bin/sh").args(&[format!("{home}/hook").as_str()]).status();
+    check(&mut good, "after its first hook a session is known, with nothing done yet", {
+        let it = of(&watch.look(&list(), &|_| None), &nobody);
+        it.source == Source::Record && it.tokens.iter().sum::<u32>() == 0
+    });
+
+    // What a person can do.
+    check(&mut good, "stopping one that rests is refused", pace::again(&rests).is_err());
+    let done = pace::again(&stands);
+    let notes = || fs::read_to_string(format!("{home}/notes-{stands}").as_str()).unwrap_or_default();
+    check(&mut good, "one that stands is stopped, and told to go on", done.is_ok() && until(3, || notes().starts_with('\u{1b}') && notes().contains("go on from there") && notes().ends_with('\r')));
+    if let Err(why) = done { println!("       {why}"); }
+    check(&mut good, "a letter asks how it goes", { pace::ask(&rests); true }
+        && until(8, || fs::read_to_string(format!("{home}/notes-{rests}").as_str()).unwrap_or_default().contains("something is in the way")));
+
+    // Twenty, six of them with an hour of records.
+    let mut text = String::new();
+    let blob = format!("{{\"type\":\"attachment\",\"timestamp\":\"{}\",\"x\":\"{}\"}}\n", stamp(talk::now()), "y\\\"".repeat(3000));
+    for n in 0..600u64 { text += &said(60 - n / 10, &format!("m{n}"), 100, n % 2 == 0); text += &blob; }
+    for n in 0..13 { drive::session(&["/bin/cat"], &format!("많음{n}")); }
+    for id in [&works, &stands, &builds, &asks, &rests, &nobody] { place.add(&format!("big{id}"), &text); place.names(id, &format!("big{id}"), 5, false); }
+    let sessions = list();
+    let started = Instant::now();
+    let mut fresh = Watch::default();
+    fresh.look(&sessions, &|_| None);
+    let first = started.elapsed();
+    let started = Instant::now();
+    for _ in 0..20 { fresh.look(&sessions, &|_| None); }
+    println!("{} sessions, 6 records of {} MB: first look {first:?}, each next {:?}", sessions.as_array().map_or(0, |it| it.len()), text.len() / 1_000_000, started.elapsed() / 20);
+    good
+}
+
+/// Records of the person's own, by name of a file that lists them: how long it takes, and how many tokens.
+fn mine(files: &[String]) -> bool {
+    let home = std::env::var("TARAE_HOME").unwrap();
+    fs::create_dir_all(format!("{home}/sessions").as_str()).unwrap();
+    let paths: Vec<String> = files.iter().filter_map(|it| fs::read_to_string(it.as_str()).ok()).flat_map(|it| it.lines().map(|it| it.to_owned()).collect::<Vec<_>>()).collect();
+    let all: Vec<Value> = paths.iter().enumerate().map(|(n, path)| {
+        let id = format!("{}", n + 1);
+        fs::create_dir_all(format!("{home}/sessions/{id}").as_str()).unwrap();
+        let name = path.rsplit('/').next().unwrap_or("").trim_end_matches(".jsonl");
+        let it = Value::object([("conversation", name.into()), ("transcript", path.as_str().into()), ("since", 0u64.into()), ("turns", 1u64.into())]);
+        fs::write(format!("{home}/sessions/{id}/battle.json").as_str(), it.to_string()).unwrap();
+        Value::object([("id", id.into()), ("pid", 1u64.into()), ("argv", Value::Array(vec!["claude".into()])), ("status", Value::object([("state", "working".into())]))])
+    }).collect();
+    let all = Value::Array(all);
+    let mut watch = Watch::default();
+    for what in ["first", "next", "next"] {
+        let started = Instant::now();
+        let seen = watch.look(&all, &|_| None);
+        let took = started.elapsed();
+        println!("{what}: {took:?} for {} sessions; known {}, tokens {:?}, calls {:?}, still {:?}", seen.len(), seen.iter().filter(|it| it.source == Source::Record).count(),
+            seen.iter().map(|it| it.tokens.iter().sum::<u32>()).collect::<Vec<_>>(), seen.iter().map(|it| it.calls.iter().sum::<u32>()).collect::<Vec<_>>(),
+            seen.iter().map(|it| it.still.map(|it| it / 60_000)).collect::<Vec<_>>());
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    true
+}

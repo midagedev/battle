@@ -1,0 +1,475 @@
+//! Sessions that come back: what is written down while they run, then a daemon that is replaced, then everything killed as by
+//! a restart of the Mac. Each start of the app is a process of its own, as it has to know nothing but what is on the disk.
+//! `claude` is a script here that keeps `sessions/PID.json` as the real one does, in a home folder made up for this. Pictures as
+//! OUT/restore-*.png.
+#![dialect(Rust)]
+use battle::drive::{self, CMD, Driver};
+use battle::mac::objc::*;
+use battle::list::{self, Session};
+use battle::options::SESSION_FULL_ACCESS;
+use battle::order::{self, Beside};
+use battle::start::Request;
+use battle::{account, back, daemon, launch, pace, restore, words};
+use std::ffi::{CString, c_char};
+use std::fs;
+use std::io::Write;
+use std::os::darwin::process::{Command, Stdio};
+use std::os::unix::fs::PermissionsExt;
+use std::process::ExitCode;
+use std::time::Duration;
+use tarae::client::Client;
+use tarae::json::Value;
+
+/// Those that run, by age.
+fn running() -> Vec<Session> {
+    let mut all: Vec<Session> = daemon::list().unwrap_or_default().into_iter().filter(|it| !list::over(it)).collect();
+    all.sort_by_key(|it| it.id.parse::<u64>().unwrap_or(0));
+    all
+}
+/// Their names as the order of the list has them. One without a place there isn't among them.
+fn by_hand() -> Vec<String> {
+    let order = order::now();
+    let mut all: Vec<(usize, String)> = running().iter().map(|it| (order.of_session(it.mark.as_deref()), it.label.clone().unwrap_or_default())).filter(|it| it.0 != usize::MAX).collect();
+    all.sort();
+    all.into_iter().map(|it| it.1.clone()).collect()
+}
+fn kept_order() -> String { format!("{}/order-before", std::env::var("TARAE_HOME").unwrap()) }
+
+const CLAUDE: &str = r#"#!/bin/sh
+cfg=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
+mkdir -p "$cfg/sessions"
+before= id=
+for word in "$@"; do [ "$before" = --resume ] && id=$word; before=$word; done
+new() { id=$(uuidgen | tr A-Z a-z); }
+[ -n "$id" ] || new
+started=$(date +%s)000
+file=$cfg/sessions/$$.json
+say() { printf '{"pid":%s,"sessionId":"%s","cwd":"%s","startedAt":%s}' $$ "$id" "$PWD" "$started" > "$file"; }
+trap 'rm -f "$file"; exit 129' HUP
+[ "$1" = auth ] || say
+echo ready
+while read -r line; do
+  case $line in
+    /clear) new; say ;;
+    /exit) rm -f "$file"; exit 0 ;;
+    *) at=$cfg/projects/$(pwd -P | LC_ALL=C sed 's/[^A-Za-z0-9]/-/g'); mkdir -p "$at"; echo "$line" >> "$at/$id.jsonl" ;;
+  esac
+  echo "did $line"
+done
+rm -f "$file"
+exit 129
+"#;
+
+/// The conversation of its `codex`.
+const ID: &str = "01a2a10c-d395-7081-812d-398c3283209e";
+
+/// Says how to bring it back as the real one does, and `tool` something that isn't known.
+const CODEX: &str = r#"#!/bin/sh
+say() { front="pid=$$:time=$(date +%s):$1"; mac=$(printf '%s:%s' "$front" "$OSC7577_TOKEN" | shasum -a 256 | cut -c1-64); printf '\033]7577;%s:mac=%s\033\\' "$front" "$mac"; }
+coded() { printf %s "$1" | base64 | tr -d '\n'; }
+name=$(basename "$0")
+list=$(coded "/elsewhere/$name")
+if [ "$name" = codex ]; then
+  id=01a2a10c-d395-7081-812d-398c3283209e
+  for it in resume $id --dangerously-bypass-approvals-and-sandbox --no-daemon; do list=$list,$(coded "$it"); done
+else
+  for it in --session "my work" --yolo; do list=$list,$(coded "$it"); done
+fi
+echo ready
+while read -r line; do
+  case $line in
+    /rename) say "argv=$list:cwd=$(coded "$PWD")" ;;
+    /quit) say clear=1; exit 0 ;;
+  esac
+  echo "did $line"
+done
+"#;
+
+/// For an app that doesn't do it by itself yet; in one that does, its own function is called.
+fn started_again(ids: Vec<String>) { println!("again: {}", ids.join(" ")); }
+
+fn main() -> ExitCode { drive::main(body) }
+fn var(name: &str) -> String { std::env::var(name).unwrap_or_default() }
+
+fn body(words: &[String]) -> bool {
+    let test = var("TARAE_HOME");
+    let home = format!("{test}/home");
+    let out = words.last().cloned().unwrap_or_else(|| ".".to_owned());
+    if words.len() < 2 {
+        put(&format!("{home}/bin/claude"), CLAUDE);
+        fs::set_permissions(format!("{home}/bin/claude").as_str(), fs::Permissions::from_mode(0o755)).unwrap();
+        for name in ["codex", "tool"] {
+            put(&format!("{home}/bin/{name}"), CODEX);
+            fs::set_permissions(format!("{home}/bin/{name}").as_str(), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for file in [".zprofile", ".bash_profile", ".profile"] { put(&format!("{home}/{file}"), "PATH=\"$HOME/bin:/usr/bin:/bin\"; export PATH\n"); }
+        put(&format!("{home}/repo/.git/HEAD"), "ref: refs/heads/login\n");
+        for name in ["notes", "gone", ".claude/projects"] { fs::create_dir_all(format!("{home}/{name}").as_str()).unwrap(); }
+        let me = std::env::args_os().next().and_then(|it| it.into_string().ok()).unwrap_or_default();
+        let part = |name: &str| Command::new(&me).args(&[name, &out]).env("HOME", &home).status().is_ok_and(|it| it.success());
+        let mut good = part("runs");
+        kill(number(&ask("daemon.info"), "pid"));
+        good &= part("later");
+        everything_ends(&test);
+        fs::remove_dir_all(format!("{home}/gone").as_str()).unwrap();
+        return part("restart") & good;
+    }
+    if test.is_empty() || var("HOME") != home { eprintln!("not in the made-up home"); return false; }
+    let driver = Driver::open();
+    words::set_korean(true);
+    restore::begin(driver.window, started_again);
+    restore::look();
+    let mut test = Test { driver, out, home, good: true };
+    match words[0].as_str() { "runs" => test.runs(), "later" => test.daemon(), _ => test.restart() }
+    test.good
+}
+
+fn put(path: &str, text: &str) {
+    if let Some(at) = path.rfind('/') { fs::create_dir_all(&path[..at]).unwrap(); }
+    fs::write(path, text).unwrap();
+}
+
+fn call(method: &str, params: Value) -> Value {
+    match Client::connect().and_then(|mut it| it.call(method, params)) { Ok(Ok(it)) => it, _ => Value::Null }
+}
+fn ask(method: &str) -> Value { call(method, Value::object([])) }
+fn number(it: &Value, key: &str) -> u64 { it.get(key).and_then(Value::as_u64).unwrap_or(0) }
+fn all() -> Vec<Value> { ask("list").as_array().cloned().unwrap_or_default() }
+fn runs(it: &Value) -> bool { it.get("exit").is_some_and(|exit| exit.is_null()) && !it.to_string().contains("\"lost\"") }
+
+fn kill(pid: u64) { if pid > 1 { let _ = Command::new("/bin/kill").args(&["-9", &pid.to_string()]).stderr(Stdio::null()).status(); } }
+fn alive(pid: u64) -> bool { Command::new("/bin/kill").args(&["-0", &pid.to_string()]).stderr(Stdio::null()).status().is_ok_and(|it| it.success()) }
+
+unsafe extern "C" { fn shm_unlink(name: *const c_char) -> i32; }
+
+/// The keepers and the daemon at once, and then what the programs wrote, for some of them: a restart takes that from all, and a
+/// keeper that dies alone from none.
+fn everything_ends(home: &str) {
+    let sessions = all();
+    let mut pids = vec![number(&ask("daemon.info"), "pid")];
+    for it in &sessions {
+        let said = Command::new("/bin/ps").args(&["-o", "ppid=", "-p", &number(it, "pid").to_string()]).output();
+        pids.extend(said.ok().and_then(|it| String::from_utf8_lossy(&it.stdout).trim().parse::<u64>().ok()));
+    }
+    for pid in pids { kill(pid); }
+    for it in &sessions {
+        let pid = number(it, "pid");
+        for _ in 0..40 { if !alive(pid) { break; } std::thread::sleep(Duration::from_millis(25)); }
+        kill(pid);
+        let id = it.get("id").and_then(Value::as_str).unwrap_or("");
+        let name = CString::new(tarae::home::ring_name(std::path::Path::new(home), id)).unwrap();
+        // SAFETY: the name of the ring of a session of this test.
+        if id.parse::<u64>().is_ok_and(|n| n <= 3) { unsafe { shm_unlink(name.as_ptr()); } }
+    }
+}
+
+fn state_of(test: &Test, id: &str) -> String { test.record(id).get("state").and_then(Value::as_str).unwrap_or("").to_owned() }
+
+/// Every text in a view, one to a line; what can't be used is in brackets.
+fn texts(view: Id, all: &mut String) {
+    // SAFETY: views of the open sheet.
+    unsafe {
+        if get_flag(view, sel("isHidden\0")) { return; }
+        let has = |what: &str| get_flag_sel(view, sel("respondsToSelector:\0"), sel(what));
+        if has("title\0") {
+            let title = text_of(send(view, sel("title\0")));
+            all.push_str(&if get_flag(view, sel("isEnabled\0")) { format!("{title}\n") } else { format!("[{title}]\n") });
+            return;
+        }
+        if has("placeholderString\0") { all.push_str(&text_of(send(view, sel("stringValue\0")))); all.push('\n'); return; }
+        let below = send(view, sel("subviews\0"));
+        for at in 0..get_int(below, sel("count\0")) { texts(send_int(below, sel("objectAtIndex:\0"), at), all); }
+    }
+}
+
+/// A key with Command, straight to the window: in the background AppKit would only ask the menu.
+unsafe fn command_key(window: Id, key: &str, code: u16) {
+    // SAFETY: an event for a window of this process.
+    unsafe {
+        let event = new_key(class("NSEvent\0"),
+            sel("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:\0"),
+            10, Point::default(), CMD, 0.0, get_int(window, sel("windowNumber\0")), NIL, string(key), string(key), false, code);
+        get_flag_id(window, sel("performKeyEquivalent:\0"), event);
+    }
+}
+
+#[derive(Drop)]
+struct Test { driver: Driver, out: String, home: String, good: bool }
+
+impl Test {
+    fn check(&mut self, what: &str, so: bool) {
+        println!("{} {what}", if so { "ok    " } else { "FAILED" });
+        self.good &= so;
+    }
+
+    fn start(&self, argv: &[&str], folder: &str, label: Option<&str>, account: Option<&str>) -> String {
+        launch::session(&Request {
+            argv: argv.iter().map(|it| (*it).to_owned()).collect(), cwd: format!("{}/{folder}", self.home),
+            label: label.map(|it| it.to_owned()), account: account.map(|it| it.to_owned()), branch: None, full_access: None,
+        }).unwrap()
+    }
+
+    fn written(&self) -> String { fs::read_to_string(format!("{}/restore/sessions.json", var("TARAE_HOME")).as_str()).unwrap_or_default() }
+
+    fn record(&self, id: &str) -> Value {
+        let all = tarae::json::parse(&self.written()).unwrap_or(Value::Null);
+        all.as_array().and_then(|all| all.iter().find(|it| it.get("id").and_then(Value::as_str) == Some(id)).cloned()).unwrap_or(Value::Null)
+    }
+
+    /// Types a line and waits until the program has taken it.
+    fn say(&self, id: &str, line: &str) {
+        call("type", Value::object([("session", id.into()), ("text", format!("{line}\n").into())]));
+        let end = format!("did {line}");
+        self.driver.until(5.0, || call("read", Value::object([("session", id.into())])).to_string().contains(&end));
+    }
+
+    /// The sheet as a window to send keys to, and what it says.
+    fn sheet(&self) -> (Driver, String) {
+        self.driver.wait(0.4);
+        let Some(window) = restore::sheet() else { return (self.driver, String::new()) };
+        let mut said = String::new();
+        // SAFETY: the sheet's window.
+        texts(unsafe { send(window, sel("contentView\0")) }, &mut said);
+        (Driver { app: self.driver.app, window }, said)
+    }
+
+    fn picture(&mut self, name: &str) {
+        for (kind, look) in [("light", "NSAppearanceNameAqua"), ("dark", "NSAppearanceNameDarkAqua")] {
+            let on = self.sheet().0;
+            // SAFETY: the sheet's window, with the background that its content view doesn't draw.
+            let frame = unsafe {
+                send_id(on.window, sel("setAppearance:\0"), send_id(class("NSAppearance\0"), sel("appearanceNamed:\0"), string(look)));
+                on.wait(0.3);
+                send(send(on.window, sel("contentView\0")), sel("superview\0"))
+            };
+            let done = picture(frame, &format!("{}/restore-{name}-{kind}.png", self.out));
+            self.check(&format!("a picture, {name} {kind}"), done);
+        }
+    }
+
+    fn runs(&mut self) {
+        account::make("Work").unwrap();
+        let one = self.start(&["claude", "--dangerously-skip-permissions", "--model", "opus", "--permission-mode", "bypassPermissions"],
+            "repo", Some("로그인 고치기"), Some("Work"));
+        let fresh = self.start(&["claude"], "notes", None, None);
+        let shell = self.start(&["/bin/zsh", "-l"], "repo", Some("셸"), None);
+        let cat = self.start(&["/bin/cat", "-u"], "notes", Some("로그 보기"), None);
+        let gone = self.start(&["/bin/zsh", "-l"], "gone", Some("실험"), None);
+        let login = self.start(&["claude", "auth", "login"], "notes", Some("로그인 명령"), None);
+        let closed = self.start(&["claude"], "notes", Some("실수로 닫음"), None);
+        let left = self.start(&["claude"], "repo", Some("다른 데서 엶"), None);
+        // Others that say themselves what brings them back, one that took it back, and one that said nothing.
+        let codex = self.start(&["codex"], "repo", Some("코덱스 일"), None);
+        let tool = self.start(&["tool"], "notes", Some("모르는 도구"), None);
+        let quit = self.start(&["codex"], "notes", Some("끝낸 코덱스"), None);
+        let silent = self.start(&["codex"], "notes", Some("말 없는 코덱스"), None);
+        for id in [&codex, &tool, &quit] { self.say(id, "/rename"); }
+        let command = |test: &Test, id: &str| test.record(id).get("command").map(|it| it.to_string()).unwrap_or_default();
+        self.driver.until(4.0, || [&codex, &tool, &quit].iter().all(|id| command(self, id).contains('"')));
+        println!("{} {}", command(self, &codex), command(self, &tool));
+        self.check("what a program says is written down, without what skips questions", command(self, &codex).contains("\"resume\"")
+            && command(self, &codex).contains("--no-daemon") && command(self, &tool).contains("my work"));
+        // By that number its record is found, and what was done is read there. One that said nothing has none.
+        let said = Command::new("/bin/date").args(&["-u", "+%Y/%m/%d %Y-%m-%dT%H:%M:%S.000Z"]).output().map(|it| String::from_utf8_lossy(&it.stdout).trim().to_owned()).unwrap();
+        let (day, time) = said.split_once(' ').unwrap();
+        let row = |kind: &str, payload: &str| format!("{{\"timestamp\":\"{time}\",\"type\":\"{kind}\",\"payload\":{{{payload}}}}}\n");
+        put(&format!("{}/.codex/sessions/{day}/rollout-2026-12-23T10-00-00-{ID}.jsonl", self.home), &[
+            row("session_meta", "\"history_mode\":\"paginated\""), row("event_msg", "\"type\":\"task_started\",\"turn_attribution\":{\"turn_trigger\":\"user\"}"),
+            row("event_msg", "\"type\":\"item_completed\",\"item\":{\"type\":\"UserMessage\",\"content\":[{\"type\":\"text\",\"text\":\"고쳐 줘\"}]}"),
+            row("token_usage_record", &format!("\"thread_id\":\"{ID}\",\"response_id\":\"r\",\"usage\":{{\"output_tokens\":70}}")),
+        ].concat());
+        let list = ask("list");
+        let listed = |id: &str| list.as_array().and_then(|all| all.iter().find(|it| it.get("id").and_then(Value::as_str) == Some(id)).cloned()).unwrap_or(Value::Null);
+        self.check("what the person said to codex is read in its record", back::read(&listed(&codex)).and_then(|it| it.said.map(|it| it.text.clone())).as_deref() == Some("고쳐 줘")
+            && back::read(&listed(&silent)).is_none());
+        let paces = pace::Watch::default().look(&list, &|_| None);
+        let pace = |id: &str| paces.iter().find(|it| it.session == id).map(|it| (it.source, it.tokens.iter().sum::<u32>()));
+        self.check("and how much it wrote", pace(&codex) == Some((pace::Source::Record, 70)) && pace(&silent) == Some((pace::Source::Terminal, 0)));
+        call("type", Value::object([("session", quit.as_str().into()), ("text", "/quit\n".into())]));
+        let took = self.driver.until(4.0, || state_of(self, &quit) == "closed" && command(self, &quit) == "null");
+        self.check("and gone when it takes it back", took && command(self, &silent) == "null");
+        // As `battle kill` in a terminal does it, which says nothing to the app.
+        let outside = self.start(&["/bin/cat"], "repo", Some("밖에서 끝냄"), None);
+        self.driver.until(4.0, || state_of(self, &outside) == "running");
+        daemon::end(&outside).unwrap();
+        self.driver.until(4.0, || state_of(self, &outside) != "running");
+        self.check("one that was told to end could be a shutdown", state_of(self, &outside) == "lost");
+        // Of two that begin while full access is on, one is let have less.
+        SESSION_FULL_ACCESS.set(true);
+        let limited = launch::session(&Request {
+            argv: vec!["claude".to_owned()], cwd: format!("{}/notes", self.home), label: Some("묻는 것".to_owned()), account: None, branch: None, full_access: Some(false),
+        }).unwrap();
+        let free = self.start(&["claude"], "notes", Some("묻지 않는 것"), None);
+        SESSION_FULL_ACCESS.set(false);
+        for id in [&one, &closed, &left, &limited, &free] { self.say(id, "hello"); }
+        self.driver.until(4.0, || [&limited, &free].iter().all(|id| self.record(id).to_string().contains("-")));
+        self.driver.wait(1.0);
+        self.check("which is written down, and of the other nothing", self.record(&limited).get("asks") == Some(&Value::Bool(true))
+            && self.record(&free).get("asks") == Some(&Value::Bool(false)));
+        for id in [&limited, &free] { restore::end(id).unwrap(); }
+        let state = |test: &Test, id: &str, key: &str| test.record(id).get(key).and_then(Value::as_str).unwrap_or("").to_owned();
+        let conversation = |test: &Test, id: &str| state(test, id, "conversation");
+        let wait = |test: &Test, id: &str| { test.driver.until(4.0, || conversation(test, id).len() == 36); conversation(test, id) };
+        let before = wait(self, &one);
+        self.say(&one, "/clear");
+        self.say(&one, "after");
+        let followed = self.driver.until(4.0, || conversation(self, &one) != before);
+        self.check("the number of the conversation is known", before.len() == 36);
+        self.check("and follows /clear", followed && conversation(self, &one).len() == 36);
+        for id in [&fresh, &closed, &left] { let known = wait(self, id).len() == 36; self.check("the others' too", known); }
+        self.driver.until(3.0, || state(self, &one, "account") == "Work");
+        self.check("with its account, branch and name", state(self, &one, "account") == "Work" && state(self, &one, "branch") == "login"
+            && state(self, &one, "label") == "로그인 고치기");
+        daemon::rename(&shell, "내 셸").unwrap();
+        let renamed = self.driver.until(3.0, || state(self, &shell, "label") == "내 셸");
+        self.check("a new name is written down", renamed);
+
+        let said = self.written();
+        self.check("nothing about permissions is", !said.contains("dangerous") && !said.contains("bypass") && !said.contains("yolo") && said.contains("--model=opus"));
+        let mode = fs::metadata(format!("{}/restore/sessions.json", var("TARAE_HOME")).as_str()).unwrap().permissions().mode();
+        self.check("for this user only", mode & 0o777 == 0o600);
+
+        restore::end(&closed).unwrap();
+        restore::end(&login).unwrap();
+        self.say(&left, "/exit");
+        let ended = self.driver.until(4.0, || state(self, &closed, "state") == "closed" && state(self, &left, "state") == "closed");
+        self.check("those that the person ended are closed ones", ended);
+        self.check("a command of claude's is none", self.record(&login).is_null());
+        let running = [&one, &fresh, &shell, &cat, &gone].iter().all(|id| state(self, id, "state") == "running");
+        self.check("the others run", running);
+        let settled = self.driver.until(14.0, || state_of(self, &outside) == "closed");
+        self.check("until the Mac has gone on for a while", settled);
+        self.check("no sheet meanwhile", restore::sheet().is_none());
+        // Then it goes away as the app does, with everything still running.
+    }
+
+    fn daemon(&mut self) {
+        self.driver.wait(2.5);
+        self.check("after another daemon nothing is offered", restore::sheet().is_none() && !self.written().contains("\"lost\""));
+        self.check("as all of them still run", all().iter().filter(|it| runs(it)).count() == 8);
+        // The person has put the last one first.
+        let marks: Vec<String> = running().iter().filter_map(|it| it.mark.clone()).collect();
+        let (first, last) = (marks[0].clone(), marks[marks.len() - 1].clone());
+        order::change(|it| { it.put_session(&marks, &last, &Beside::Before(first.clone())); });
+        order::save();
+        fs::write(kept_order().as_str(), by_hand().join("\n")).unwrap();
+        self.check("the order of the list is another one", by_hand()[0] == running()[marks.len() - 1].label.clone().unwrap_or_default());
+    }
+
+    fn restart(&mut self) {
+        let shown = self.driver.until(8.0, || restore::sheet().is_some());
+        self.check("after a restart they are offered", shown);
+        let (on, said) = self.sheet();
+        println!("{said}");
+        self.check("nothing starts by itself", !all().iter().any(|it| runs(it)));
+        self.check("with what will come back", said.contains("모두 되살리기 (6)") && said.contains("대화 이어서") && said.contains("새 대화"));
+        self.check("and that a folder is gone", said.contains("폴더 없음"));
+        self.check("without those that were closed", !said.contains("실수로 닫음") && !said.contains("끝낸 코덱스") && !said.contains("로그인 명령"));
+        self.picture("lost");
+
+        on.key("\r", 36, 0);
+        let back = self.driver.until(20.0, || all().iter().filter(|it| runs(it)).count() == 6 && self.sheet().1.contains("다시 열기"));
+        self.check("one press brings them back", back);
+        // The command that nobody knows is left. It is to be read, and Return isn't enough.
+        let (on, said) = self.sheet();
+        println!("{said}");
+        self.check("a command to read is still there, as it would run", said.contains("tool --session 'my work'\n") && said.contains("명령 다시"));
+        self.picture("command");
+        on.key("\r", 36, 0);
+        self.driver.wait(1.0);
+        self.check("Return doesn't run it", restore::sheet().is_some() && all().iter().filter(|it| runs(it)).count() == 6);
+        // SAFETY: an event of our own for our own window.
+        unsafe { command_key(on.window, "\r", 36); }
+        let back = self.driver.until(8.0, || restore::sheet().is_none() && all().iter().filter(|it| runs(it)).count() == 7);
+        self.check("Command-Return does", back);
+        self.driver.wait(0.5);
+        // SAFETY: the app's window.
+        println!("the window shows: {}", text_of(unsafe { send(self.driver.window, sel("title\0")) }));
+        let running: Vec<Value> = all().into_iter().filter(|it| runs(it)).collect();
+        let find = |label: &str| running.iter().find(|it| it.get("label").and_then(Value::as_str) == Some(label)).map(|it| it.to_string()).unwrap_or_default();
+        self.check("all of them", running.len() == 7);
+        let (now, before) = (by_hand(), fs::read_to_string(kept_order().as_str()).unwrap());
+        self.check("each where it was in the list, under another number", now.len() == 7 && now == before.lines().filter(|it| now.iter().any(|own| own == it)).map(|it| it.to_owned()).collect::<Vec<_>>());
+        let one = find("로그인 고치기");
+        self.check("the conversation goes on", one.contains("\"--resume\"") && one.contains("--model=opus") && one.contains("/repo\""));
+        self.check("nothing skips questions", !running.iter().any(|it| it.to_string().contains("dangerous") || it.to_string().contains("bypass")));
+        let back = daemon::list().unwrap_or_default();
+        self.check("as the same account", back.iter().any(|s| s.label.as_deref() == Some("로그인 고치기") && !s.exited && s.account.as_deref() == Some("Work")));
+        self.check("one without words is a new one", running.iter().any(|it| it.to_string().contains("claude\"") && !it.to_string().contains("--resume")));
+        self.check("a program gets a shell in its folder", find("로그 보기").contains("\"-l\"") && !find("로그 보기").contains("/bin/cat"));
+
+        let bin = format!("{}/bin/", self.home);
+        let ran = |label: &str| find(label).replace(&bin, "").replace("/private", "");
+        println!("{}\n{}", ran("코덱스 일"), ran("모르는 도구"));
+        self.check("one that said how goes on, with its own program", ran("코덱스 일").contains(
+            "[\"codex\",\"resume\",\"01a2a10c-d395-7081-812d-398c3283209e\",\"--no-daemon\"]"));
+        self.check("so does the one that isn't known", ran("모르는 도구").contains("[\"tool\",\"--session\",\"my work\"]"));
+        self.check("one that said nothing gets a shell", find("말 없는 코덱스").contains("\"-l\""));
+
+        // A conversation that is open in another terminal is not opened twice.
+        let left = tarae::json::parse(&self.written()).unwrap_or(Value::Null).as_array().and_then(|all| {
+            all.iter().find(|it| it.to_string().contains("다른 데서 엶")).and_then(|it| it.get("conversation")).and_then(Value::as_str).map(|s| s.to_owned())
+        }).unwrap_or_default();
+        let mut other = Command::new(&format!("{}/bin/claude", self.home)).args(&["--resume", &left])
+            // Not the folder of whoever runs this test.
+            .env("CLAUDE_CONFIG_DIR", &format!("{}/.claude", self.home)).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        self.driver.wait(0.5);
+        restore::open();
+        self.driver.until(4.0, || restore::sheet().is_some());
+        let (on, said) = self.sheet();
+        println!("{said}");
+        self.check("the menu has the closed ones", said.contains("닫은 것") && said.contains("실수로 닫음") && said.contains("실험"));
+        self.check("not one that is open elsewhere", !left.is_empty() && !said.contains("다른 데서 엶"));
+        self.check("the one without its folder can't be opened", said.contains("[다시 열기]"));
+        self.picture("closed");
+        on.key("\u{f701}", 125, 1 << 23 | 1 << 21);
+        let said = self.sheet().1;
+        self.check("the closed one can", said.contains("\n다시 열기"));
+        on.key("\r", 36, 0);
+        let back = self.driver.until(8.0, || restore::sheet().is_none()
+            && all().iter().any(|it| runs(it) && it.to_string().contains("실수로 닫음") && it.to_string().contains("--resume")));
+        self.check("and comes back", back);
+        if let Some(mut input) = other.stdin.take() { let _ = input.write_all(b"/exit\n"); }
+        let _ = other.wait();
+
+        restore::open();
+        self.driver.until(4.0, || restore::sheet().is_some());
+        let (on, said) = self.sheet();
+        self.check("once it is closed there it can be had again", said.contains("다른 데서 엶") && !said.contains("실수로 닫음"));
+        // SAFETY: an event of our own for our own window.
+        unsafe { command_key(on.window, "\u{7f}", 51); }
+        let said = self.sheet().1;
+        self.check("one can be taken off", !said.contains("실험"));
+        on.key("\u{1b}", 53, 0);
+        self.driver.wait(0.3);
+        self.check("Esc closes", restore::sheet().is_none());
+
+        words::set_korean(false);
+        restore::open();
+        self.driver.until(4.0, || restore::sheet().is_some());
+        let (on, said) = self.sheet();
+        self.check("in English too", said.contains("Past Sessions") && said.contains("Open Again") && said.contains("Goes on"));
+        self.picture("english");
+        on.key("\u{1b}", 53, 0);
+        self.driver.wait(0.3);
+        words::set_korean(true);
+
+        // The setting alone gives full access, and never to one that was let have less.
+        SESSION_FULL_ACCESS.set(true);
+        let find = |label: &str| all().into_iter().find(|it| runs(it) && it.get("label").and_then(Value::as_str) == Some(label)).map(|it| it.to_string());
+        for label in ["묻는 것", "묻지 않는 것"] {
+            restore::open();
+            self.driver.until(4.0, || restore::sheet().is_some());
+            let (on, said) = self.sheet();
+            // Each row ends with when it was closed.
+            let above = said.split(&format!("\n{label}\n")).next().unwrap_or("").matches("\n방금\n").count();
+            for _ in 0..above { on.key("\u{f701}", 125, 1 << 23 | 1 << 21); }
+            on.key("\r", 36, 0);
+            self.driver.until(5.0, || restore::sheet().is_none() && find(label).is_some());
+        }
+        let (limited, free) = (find("묻는 것").unwrap_or_default(), find("묻지 않는 것").unwrap_or_default());
+        println!("{limited}\n{free}");
+        self.check("with full access on, one comes back with it", free.contains("--resume") && free.matches("--dangerously-skip-permissions").count() == 1);
+        self.check("and one that was let have less does not", limited.contains("--resume") && !limited.contains("--dangerously"));
+    }
+}

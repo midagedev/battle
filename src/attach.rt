@@ -1,0 +1,739 @@
+//! One session on screen: what the program writes goes into a terminal, and what a person types goes back. Nothing here
+//! knows about the window; `wake` is called, from another thread, when there is something new to look at.
+//!
+//! Two threads for each session. One reads, and joins the session again when the daemon goes away; the other writes, so
+//! that a program that doesn't read can't hold up the window.
+//!
+//! **What is typed goes out once or not at all.** When the connection breaks, nobody knows whether the piece that was
+//! being written reached the program. It isn't sent again: a prompt or a "yes" given twice does harm, and one that is
+//! missing is seen and typed again. What had not been begun waits for the next daemon, for [`BLIND`] at most. After that
+//! the person has been typing at a picture that stands still, and Enter could land on a question never seen.
+
+use crate::image;
+use std::collections::VecDeque;
+use std::io::{self, BufReader, Write};
+use std::net::Shutdown;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::lang::rust::native::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+use tarae::client::Client;
+use tarae::json::Value;
+use tarae::sys::c;
+use tarae::wire::{self, from_client, to_client};
+use yeoul::{Event, Term};
+
+const SCROLLBACK: usize = 10_000;
+/// How long a program that is drawing a frame (mode 2026) can keep it from being looked at.
+const HOLD: Duration = Duration::from_millis(150);
+/// How long after the connection broke what is typed is still taken.
+const BLIND: Duration = Duration::from_secs(2);
+/// How long the next daemon is looked for.
+const GIVE_UP: Duration = Duration::from_secs(30);
+/// What may wait to be sent. One `send` that doesn't fit is refused whole.
+const OUT_MAX: usize = 16 << 20;
+/// What the terminal takes in before the main thread can have it.
+const BITE: usize = 16 << 10;
+const PASTE: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+
+/// How things are between the app and the session.
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub enum Link {
+    /// Joined, and the first picture is on its way.
+    Joining,
+    Live,
+    /// The daemon went away and the next one is being looked for. The last screen is still there.
+    Rejoining,
+    /// Given up on, with the reason. The program may still run; `open` tries again.
+    Lost(String),
+    /// The program is gone.
+    Ended,
+}
+
+#[derive(Drop)]
+struct Out {
+    /// What was typed, one entry for each `send`.
+    typed: VecDeque<Vec<u8>>,
+    /// The bytes in `typed`.
+    waiting: usize,
+    /// Only the last size matters: columns and rows, and the width and height of a cell in pixels.
+    size: Option<[u16; 4]>,
+    /// A person went to this session in the window.
+    here: bool,
+    stream: Option<Arc<UnixStream>>,
+    /// Since when there is no connection.
+    cut: Option<Instant>,
+    /// Bytes typed that did not go, or may not have.
+    dropped: usize,
+    /// A paste was cut short. The program would take all that follows for more of it, so its end goes out first.
+    unclosed: bool,
+    over: bool,
+}
+
+#[derive(Drop)]
+struct Shared {
+    term: Mutex<Term>,
+    /// Held only while waiting for `term`. A lock goes to whoever is there first, and that would be the thread that reads
+    /// again and again. Whoever has the turn is next.
+    turn: Mutex<()>,
+    /// The size of a cell in pixels.
+    cell: Mutex<(u16, u16)>,
+    size: Mutex<Sizes>,
+    /// Titles, bells and what a program wants on the clipboard, for the main thread to take: the last of each kind.
+    events: Mutex<Vec<Event>>,
+    told: AtomicBool,
+    changed: AtomicBool,
+    shown: AtomicBool,
+    link: Mutex<Link>,
+    out: Mutex<Out>,
+    more: Condvar,
+    wake: fn(),
+}
+
+/// A session has one size. A phone can have borrowed it, and then the terminal here has that size too, as the program draws for
+/// it. The daemon returns it: see tarae's `docs/design.md`.
+#[derive(Clone, Copy, Drop)]
+struct Sizes {
+    /// Columns and rows of the window.
+    own: (usize, usize),
+    lent: Option<(usize, usize)>,
+    /// Whether the terminal has the size that was lent. It keeps that until the next picture.
+    is_worn: bool,
+}
+
+impl Shared {
+    /// There is another screen to look at.
+    fn tell(&self) {
+        // One call until the main thread has looked, however much comes, and none for what nobody sees.
+        // In one order for all, with `set_shown`: one of the two sees what the other did.
+        if !self.changed.swap(true, Ordering::SeqCst) && self.shown.load(Ordering::SeqCst) { (self.wake)(); }
+    }
+
+    /// What came while it was hidden woke nobody, and is still marked: without a call now, nothing after it would wake
+    /// anybody either, and the screen would stand still while the person types.
+    fn set_shown(&self, shown: bool) {
+        let before = self.shown.swap(shown, Ordering::SeqCst);
+        if shown && !before && self.changed.load(Ordering::SeqCst) { (self.wake)(); }
+    }
+
+    fn set_link(&self, link: Link) {
+        *self.link.lock() = link;
+        self.changed.store(true, Ordering::Release);
+        (self.wake)();
+    }
+
+    fn keep(&self, event: Event) {
+        {
+            let mut events = self.events.lock();
+            events.retain(|old| !matches!((old, &event),
+                (Event::Title(_), Event::Title(_)) | (Event::Bell, Event::Bell) | (Event::Copy(_), Event::Copy(_))));
+            events.push(event);
+        }
+        if !self.told.swap(true, Ordering::AcqRel) { (self.wake)(); }
+    }
+
+    fn term(&self) -> MutexGuard<'_, Term> {
+        let _turn = self.turn.lock();
+        self.term.lock()
+    }
+
+    /// A terminal for a picture to be painted on.
+    fn blank(&self, cols: usize, rows: usize) -> Term {
+        let cell = *self.cell.lock();
+        let mut term = Term::new(cols, rows, SCROLLBACK);
+        image::enable(&mut term, cell);
+        term
+    }
+
+    /// Takes in live output, and says whether the program is in the middle of drawing a frame.
+    fn feed(&self, bytes: &[u8]) -> bool {
+        let mut drawing = false;
+        for bite in bytes.chunks(BITE) {
+            let events = {
+                let mut term = self.term();
+                let events = term.feed(bite);
+                drawing = term.modes().synchronized_output;
+                events
+            };
+            for event in events {
+                // The daemon has answered what the program asked. A second answer would be typed text.
+                if !matches!(event, Event::Reply(_)) { self.keep(event); }
+            }
+        }
+        drawing
+    }
+
+    /// Puts a terminal made from a picture in the place of the one there is, scrollback and all.
+    fn replace(&self, mut made: Term) -> bool {
+        let title = made.title().to_owned();
+        let drawing = made.modes().synchronized_output;
+        let cell = *self.cell.lock();
+        made.set_cell_size(cell.0, cell.1);
+        let before = {
+            let mut term = self.term();
+            // The window may have changed since the picture was made.
+            let mut sizes = self.size.lock();
+            let size = match (sizes.lent, sizes.is_worn) {
+                (Some(lent), _) => lent,
+                (None, true) => sizes.own,
+                (None, false) => (term.cols(), term.rows()),
+            };
+            sizes.is_worn = sizes.lent.is_some();
+            drop(sizes);
+            if (made.cols(), made.rows()) != size { made.resize(size.0, size.1); }
+            std::mem::replace(&mut *term, made)
+        };
+        if before.title() != title { self.keep(Event::Title(title)); }
+        drawing
+    }
+
+    /// `stream` is of no use any more.
+    fn cut(&self, stream: &Arc<UnixStream>) {
+        let mut out = self.out.lock();
+        if out.stream.as_ref().is_some_and(|now| Arc::ptr_eq(now, stream)) {
+            out.stream = None;
+            out.cut = Some(Instant::now());
+        }
+        drop(out);
+        // For the other thread to notice.
+        let _ = stream.shutdown(Shutdown::Both);
+    }
+
+    fn is_over(&self) -> bool { self.out.lock().over }
+
+    /// No more is sent, and both threads end.
+    fn finish(&self) {
+        let mut out = self.out.lock();
+        out.over = true;
+        out.forget_typed();
+        if let Some(stream) = out.stream.take() { let _ = stream.shutdown(Shutdown::Both); }
+        drop(out);
+        self.more.notify_all();
+    }
+}
+
+impl Out {
+    fn forget_typed(&mut self) {
+        self.dropped += self.waiting;
+        self.waiting = 0;
+        self.typed.clear();
+    }
+    fn is_blind(&self) -> bool { self.cut.is_some_and(|since| since.elapsed() > BLIND) }
+}
+
+/// Joined to a session until it is dropped. The session goes on.
+pub struct Attached {
+    session: String,
+    shared: Arc<Shared>,
+}
+
+impl Drop for Attached {
+    fn drop(&mut self) { self.shared.finish(); }
+}
+
+/// Why there is no connection: the daemon said no, or there is none to ask.
+#[derive(Drop)]
+enum Not { Allowed(String), Reached(io::Error) }
+
+fn join(session: &str, cols: u16, rows: u16, cell: (u16, u16)) -> Result<BufReader<UnixStream>, Not> {
+    let mut client = Client::connect().map_err(Not::Reached)?;
+    let params = Value::object([
+        ("session", session.into()),
+        ("cols", u64::from(cols).into()),
+        ("rows", u64::from(rows).into()),
+        ("history", (SCROLLBACK as u64).into()),
+        ("images", true.into()),
+        ("cell_width", u64::from(cell.0).into()),
+        ("cell_height", u64::from(cell.1).into()),
+    ]);
+    match client.call("attach", params).map_err(Not::Reached)? {
+        Ok(_) => Ok(client.into_stream()),
+        Err(refused) => Err(Not::Allowed(refused.message)),
+    }
+}
+
+/// `cell` is the size of a cell in pixels, which pictures need.
+pub fn open(session: &str, cols: u16, rows: u16, cell: (u16, u16), wake: fn()) -> io::Result<Attached> {
+    let mut term = Term::new(cols.into(), rows.into(), SCROLLBACK);
+    image::enable(&mut term, cell);
+    let shared = Arc::new(Shared {
+        term: Mutex::new(term),
+        turn: Mutex::new(()),
+        cell: Mutex::new(cell),
+        size: Mutex::new(Sizes { own: (cols.into(), rows.into()), lent: None, is_worn: false }),
+        events: Mutex::new(Vec::new()),
+        told: AtomicBool::new(false),
+        changed: AtomicBool::new(false),
+        shown: AtomicBool::new(true),
+        link: Mutex::new(Link::Joining),
+        out: Mutex::new(Out {
+            typed: VecDeque::new(), waiting: 0, size: None, here: false, stream: None, cut: None, dropped: 0,
+            unclosed: false, over: false,
+        }),
+        more: Condvar::new(),
+        wake,
+    });
+    let (a, b, id) = (Arc::clone(&shared), Arc::clone(&shared), session.to_owned());
+    std::thread::spawn(move || { hurry(); read(&a, &id) });
+    std::thread::spawn(move || { hurry(); write(&b) });
+    Ok(Attached { session: session.to_owned(), shared })
+}
+
+/// Before the builds and tests that the agents run. A thread that loses its turn to them while it has the terminal holds
+/// up the window, and a lock here doesn't lend the main thread's priority.
+fn hurry() {
+    unsafe extern "C" { fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32; }
+    // SAFETY: about this thread only. The number is QOS_CLASS_USER_INITIATED.
+    unsafe { pthread_set_qos_class_self_np(0x19, 0); }
+}
+
+fn read(shared: &Shared, session: &str) {
+    // Since when daemons come and go, and how long to wait before the next try.
+    let mut trouble: Option<Instant> = None;
+    let mut nap = Duration::from_millis(50);
+    loop {
+        // Not where it was asked for: the main thread would stand still as long as the daemon has other things to do.
+        let since = *trouble.get_or_insert_with(Instant::now);
+        let (mut stream, writer) = loop {
+            let (cols, rows) = {
+                let term = shared.term();
+                let mut sizes = shared.size.lock();
+                // The next daemon says whether it still is.
+                sizes.lent = None;
+                let (cols, rows) = if sizes.is_worn { sizes.own } else { (term.cols(), term.rows()) };
+                (cols as u16, rows as u16)
+            };
+            let cell = *shared.cell.lock();
+            let why = match join(session, cols, rows, cell) {
+                Ok(stream) => match stream.get_ref().try_clone() {
+                    Ok(writer) => break (stream, Arc::new(writer)),
+                    Err(e) => e.to_string(),
+                },
+                Err(Not::Allowed(why)) => return lose(shared, why),
+                Err(Not::Reached(e)) => e.to_string(),
+            };
+            if since.elapsed() > GIVE_UP { return lose(shared, why); }
+            let until = Instant::now() + nap;
+            while Instant::now() < until {
+                if shared.is_over() { return; }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            nap = (nap * 2).min(Duration::from_secs(2));
+        };
+        {
+            let mut out = shared.out.lock();
+            if out.over { return; }
+            if out.is_blind() { out.forget_typed(); }
+            out.cut = None;
+            out.stream = Some(Arc::clone(&writer));
+        }
+        shared.more.notify_all();
+        let joined = Instant::now();
+        let ended = follow(shared, &mut stream);
+        shared.cut(&writer);
+        if ended {
+            shared.finish();
+            shared.set_link(Link::Ended);
+            return;
+        }
+        if shared.is_over() { return; }
+        shared.set_link(Link::Rejoining);
+        // One that dies as soon as it is asked is no better than none.
+        if joined.elapsed() > Duration::from_secs(5) {
+            trouble = None;
+            nap = Duration::from_millis(50);
+        }
+    }
+}
+
+fn lose(shared: &Shared, why: String) {
+    if shared.is_over() { return; }
+    shared.finish();
+    shared.set_link(Link::Lost(why));
+}
+
+/// Takes in what the daemon sends until the connection ends, and says whether that is because the program did.
+fn follow(shared: &Shared, stream: &mut BufReader<UnixStream>) -> bool {
+    // A terminal that a picture is being painted on, out of sight, and how many bytes of it are to come.
+    let mut making: Option<(Term, usize)> = None;
+    // When a frame that is still being drawn has to be shown anyway.
+    let mut hold: Option<Instant> = None;
+    loop {
+        if let Some(until) = hold {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() || (stream.buffer().is_empty() && !readable(stream.get_ref(), left)) {
+                hold = None;
+                shared.tell();
+                continue;
+            }
+        }
+        let Ok((kind, bytes)) = tarae::attach::read_frame(stream) else { return false };
+        let drawing = match (kind, &bytes[..]) {
+            // The picture for it follows.
+            (to_client::SIZE, &[a, b, c, d, whose]) => {
+                let size = (u16::from_le_bytes([a, b]).into(), u16::from_le_bytes([c, d]).into());
+                shared.size.lock().lent = if whose == 0 { None } else { Some(size) };
+                continue;
+            }
+            (to_client::PICTURE, &[a, b, c, d, e, f, g, h]) => {
+                let (cols, rows) = (u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]));
+                let term = shared.blank(cols.into(), rows.into());
+                making = Some((term, u32::from_le_bytes([e, f, g, h]) as usize));
+                continue;
+            }
+            (to_client::REPAINT | to_client::OUTPUT, bytes) => {
+                if kind == to_client::REPAINT && making.is_none() {
+                    // A daemon from before there was `history`: one frame, of the size asked for.
+                    let (cols, rows) = { let term = shared.term(); (term.cols(), term.rows()) };
+                    making = Some((shared.blank(cols, rows), bytes.len()));
+                }
+                match making.take() {
+                    None => shared.feed(bytes),
+                    Some((mut term, left)) => {
+                        // The bells and copies in it, if any, are of the past.
+                        drop(term.feed(bytes));
+                        if left > bytes.len() {
+                            making = Some((term, left - bytes.len()));
+                            continue;
+                        }
+                        let drawing = shared.replace(term);
+                        let is_new = !matches!(*shared.link.lock(), Link::Live);
+                        if is_new { shared.set_link(Link::Live); }
+                        drawing
+                    }
+                }
+            }
+            (to_client::ENDED, _) => return true,
+            _ => continue,
+        };
+        if drawing {
+            if hold.is_none() { hold = Some(Instant::now() + HOLD); }
+        } else {
+            hold = None;
+            shared.tell();
+        }
+    }
+}
+
+/// Waits for something to read, `patience` at most. This is what stands in for a `Condvar` with a time limit.
+fn readable(stream: &UnixStream, patience: Duration) -> bool {
+    let mut it = c::pollfd { fd: stream.as_raw_fd(), events: c::POLLIN, revents: 0 };
+    // SAFETY: one valid pollfd. An error counts as readable, and reading then says what it is.
+    unsafe { c::poll(&mut it, 1, patience.as_millis() as i32 + 1) != 0 }
+}
+
+fn write(shared: &Shared) {
+    loop {
+        let (stream, size, here, close, typed) = {
+            let mut out = shared.out.lock();
+            loop {
+                if out.over { return; }
+                if let Some(stream) = out.stream.clone() {
+                    let size = out.size.take();
+                    let here = std::mem::take(&mut out.here);
+                    let close = std::mem::take(&mut out.unclosed);
+                    let typed = if close { None } else { out.typed.pop_front() };
+                    if size.is_some() || here || close || typed.is_some() { break (stream, size, here, close, typed.unwrap_or_default()); }
+                }
+                out = shared.more.wait(out);
+            }
+        };
+        let mut frame = Vec::new();
+        if let Some(size) = size {
+            let all: Vec<u8> = size.iter().flat_map(|it| it.to_le_bytes()).collect();
+            // A daemon from before there were pictures knows only the second.
+            wire::frame(from_client::RESIZE_PIXELS, &all, &mut frame);
+            wire::frame(from_client::RESIZE, &all[..4], &mut frame);
+        }
+        if here { wire::frame(from_client::HERE, &[], &mut frame); }
+        if close { wire::frame(from_client::INPUT, PASTE_END, &mut frame); }
+        let mut sent = 0;
+        let mut good = frame.is_empty() || (&*stream).write_all(&frame).is_ok();
+        while good && sent < typed.len() {
+            let part = &typed[sent..typed.len().min(sent + (64 << 10))];
+            frame.clear();
+            wire::frame(from_client::INPUT, part, &mut frame);
+            good = (&*stream).write_all(&frame).is_ok();
+            if good { sent += part.len(); }
+        }
+        let mut out = shared.out.lock();
+        out.waiting = out.waiting.saturating_sub(typed.len());
+        if good { continue; }
+        out.dropped += typed.len() - sent;
+        out.unclosed |= typed.starts_with(PASTE) || (typed.is_empty() && close);
+        drop(out);
+        shared.cut(&stream);
+    }
+}
+
+impl Attached {
+    pub fn session(&self) -> &str { &self.session }
+
+    /// The terminal. The thread that reads waits while this is held, so copy what is needed and let go.
+    pub fn term(&self) -> MutexGuard<'_, Term> { self.shared.term() }
+
+    /// Whether something changed since the last call.
+    pub fn take_changed(&self) -> bool { self.shared.changed.swap(false, Ordering::AcqRel) }
+
+    /// The last title, bell and copy since the last call. They come with a `wake` also from a session that isn't shown.
+    pub fn take_events(&self) -> Vec<Event> {
+        self.shared.told.store(false, Ordering::Release);
+        std::mem::take(&mut *self.shared.events.lock())
+    }
+
+    /// Whether anybody looks at it. While nobody does, output is taken in without a `wake`. It begins as shown.
+    pub fn set_shown(&self, shown: bool) { self.shared.set_shown(shown); }
+
+    pub fn link(&self) -> Link { self.shared.link.lock().clone() }
+
+    /// The program is gone. A daemon that went away is something else: see [`Attached::link`].
+    pub fn is_ended(&self) -> bool { matches!(*self.shared.link.lock(), Link::Ended) }
+
+    /// Types `bytes` at the program. A paste, with its brackets, has to be one call: a call goes out whole, or is cut
+    /// short by a daemon's death and closed properly.
+    pub fn send(&self, bytes: &[u8]) {
+        if bytes.is_empty() { return; }
+        let mut out = self.shared.out.lock();
+        if out.over || out.is_blind() || out.waiting + bytes.len() > OUT_MAX {
+            out.dropped += bytes.len();
+            return;
+        }
+        out.waiting += bytes.len();
+        out.typed.push_back(bytes.to_vec());
+        drop(out);
+        self.shared.more.notify_all();
+    }
+
+    /// How many of the typed bytes did not reach the program, or may not have, since the last call.
+    pub fn take_dropped(&self) -> usize { std::mem::take(&mut self.shared.out.lock().dropped) }
+
+    /// The size of a cell in pixels, as it was said last.
+    pub fn cell(&self) -> (u16, u16) { *self.shared.cell.lock() }
+
+    /// A person goes to it here. If a phone has it in its own size, it gets that of the window again, as when they type.
+    pub fn here(&self) {
+        let mut out = self.shared.out.lock();
+        if out.over { return; }
+        out.here = true;
+        drop(out);
+        self.shared.more.notify_all();
+    }
+
+    pub fn resize(&self, cols: u16, rows: u16, cell: (u16, u16)) {
+        *self.shared.cell.lock() = cell;
+        {
+            let mut term = self.term();
+            term.set_cell_size(cell.0, cell.1);
+            let mut sizes = self.shared.size.lock();
+            sizes.own = (cols.into(), rows.into());
+            // The window's is for later while a phone has the session. The view may have tried it on already.
+            let (cols, rows) = sizes.lent.unwrap_or(sizes.own);
+            sizes.is_worn = sizes.lent.is_some();
+            drop(sizes);
+            term.resize(cols, rows);
+        }
+        self.shared.out.lock().size = Some([cols, rows, cell.0, cell.1]);
+        self.shared.more.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    static WAKES: AtomicUsize = AtomicUsize::new(0);
+    fn wake() { WAKES.fetch_add(1, Ordering::SeqCst); }
+    fn wakes() -> usize { WAKES.load(Ordering::SeqCst) }
+
+    /// A session whose daemon is the test. The thread gives what `follow` gave.
+    fn fake() -> (UnixStream, Arc<Shared>, std::thread::JoinHandle<bool>) {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let writer = Arc::new(theirs.try_clone().unwrap());
+        let shared = Arc::new(Shared {
+            term: Mutex::new(Term::new(20, 4, SCROLLBACK)),
+            turn: Mutex::new(()),
+            cell: Mutex::new((8, 16)),
+            size: Mutex::new(Sizes { own: (20, 4), lent: None, is_worn: false }),
+            events: Mutex::new(Vec::new()),
+            told: AtomicBool::new(false),
+            changed: AtomicBool::new(false),
+            shown: AtomicBool::new(true),
+            link: Mutex::new(Link::Joining),
+            out: Mutex::new(Out {
+                typed: VecDeque::new(), waiting: 0, size: None, here: false, stream: Some(writer), cut: None, dropped: 0,
+                unclosed: false, over: false,
+            }),
+            more: Condvar::new(),
+            wake,
+        });
+        let it = Arc::clone(&shared);
+        let thread = std::thread::spawn(move || follow(&it, &mut BufReader::new(theirs)));
+        (ours, shared, thread)
+    }
+    fn say(to: &UnixStream, kind: u8, payload: &[u8]) {
+        let mut out = Vec::new();
+        wire::frame(kind, payload, &mut out);
+        (&*to).write_all(&out).unwrap();
+    }
+    fn pause(ms: u64) { std::thread::sleep(Duration::from_millis(ms)); }
+    fn line(shared: &Shared, line: isize) -> String {
+        let term = shared.term.lock();
+        let text: String = term.row(line).map(|row| row.cells().map(|cell| cell.ch).collect()).unwrap_or_default();
+        text.trim_end().to_owned()
+    }
+
+    #[test]
+    fn a_picture_is_put_up_whole_and_what_it_rings_is_not_heard() {
+        let (daemon, shared, thread) = fake();
+        for _ in 0..2 {
+            // Made at another size than the window has by now.
+            say(&daemon, to_client::PICTURE, &[30, 0, 3, 0, 39, 0, 0, 0]);
+            say(&daemon, to_client::REPAINT, b"1\r\n2\r\n3\r\n4\r\n5\x07\x1b]52;c;aGk=\x07");
+            pause(50);
+            assert!(line(&shared, 0) != "5");
+            say(&daemon, to_client::OUTPUT, b"\x1b]2;name\x07\x1b[1m");
+            pause(50);
+        }
+        assert!(*shared.link.lock() == Link::Live);
+        let (cols, rows) = { let term = shared.term.lock(); (term.cols(), term.rows()) };
+        assert_eq!((cols, rows), (20, 4));
+        // Twice the picture, and the lines above the screen are there once.
+        assert_eq!(shared.term.lock().grid().history_len(), 1);
+        assert_eq!(line(&shared, -1), "1");
+        assert!(matches!(&shared.events.lock()[..], [Event::Title(name)] if name == "name"));
+        say(&daemon, to_client::OUTPUT, b"\x07\x07\x1b[c");
+        say(&daemon, to_client::ENDED, b"{}");
+        assert!(thread.join().unwrap());
+        assert!(matches!(&shared.events.lock()[..], [Event::Title(_), Event::Bell]));
+    }
+
+    #[test]
+    fn what_came_while_nobody_looked_does_not_keep_the_next_from_being_seen() {
+        let (daemon, shared, _thread) = fake();
+        let wakes = || WAKES.load(Ordering::SeqCst);
+        say(&daemon, to_client::REPAINT, b"a");
+        pause(50);
+        shared.changed.store(false, Ordering::SeqCst);
+        shared.set_shown(false);
+        let before = wakes();
+        say(&daemon, to_client::OUTPUT, b"b");
+        pause(50);
+        assert_eq!(wakes(), before);
+        // The main thread looks when it is woken, and only then.
+        shared.set_shown(true);
+        if wakes() > before { shared.changed.store(false, Ordering::SeqCst); }
+        let before = wakes();
+        say(&daemon, to_client::OUTPUT, b"c");
+        pause(50);
+        assert_eq!(wakes(), before + 1);
+    }
+
+    #[test]
+    fn a_session_that_a_phone_has_is_drawn_as_it_has_it_and_then_as_the_window() {
+        let (daemon, shared, _thread) = fake();
+        let it = Attached { session: "1".to_owned(), shared: Arc::clone(&shared) };
+        let size = || { let term = shared.term.lock(); (term.cols(), term.rows()) };
+        let picture = |cols: u8, rows: u8, whose: u8| {
+            say(&daemon, to_client::SIZE, &[cols, 0, rows, 0, whose]);
+            say(&daemon, to_client::PICTURE, &[cols, 0, rows, 0, 1, 0, 0, 0]);
+            say(&daemon, to_client::REPAINT, b"x");
+            pause(50);
+        };
+        picture(20, 4, 0);
+        assert_eq!(size(), (20, 4));
+        picture(12, 7, 1);
+        assert_eq!(size(), (12, 7));
+        // Another window meanwhile.
+        it.resize(30, 5, (8, 16));
+        assert_eq!(size(), (12, 7));
+        picture(30, 5, 0);
+        assert_eq!(size(), (30, 5));
+        // The view tries its new size on first, and says it later.
+        shared.term.lock().resize(31, 5);
+        picture(30, 5, 0);
+        assert_eq!(size(), (31, 5));
+    }
+
+    #[test]
+    fn a_daemon_that_knows_no_history_is_understood() {
+        let (daemon, shared, thread) = fake();
+        for _ in 0..2 { say(&daemon, to_client::REPAINT, b"a\r\nb\r\nc\r\nd\r\ne"); }
+        say(&daemon, to_client::OUTPUT, b"!");
+        drop(daemon);
+        assert!(!thread.join().unwrap());
+        assert_eq!(line(&shared, 3), "e!");
+        assert_eq!(shared.term.lock().grid().history_len(), 1);
+    }
+
+    #[test]
+    fn a_frame_is_looked_at_when_it_is_done_or_late() {
+        let (daemon, shared, _thread) = fake();
+        say(&daemon, to_client::REPAINT, b"x");
+        pause(50);
+        shared.changed.store(false, Ordering::SeqCst);
+        let before = wakes();
+        say(&daemon, to_client::OUTPUT, b"\x1b[?2026hhalf");
+        pause(60);
+        assert_eq!(wakes(), before);
+        say(&daemon, to_client::OUTPUT, b" whole\x1b[?2026l");
+        pause(30);
+        assert_eq!(wakes(), before + 1);
+        shared.changed.store(false, Ordering::SeqCst);
+        say(&daemon, to_client::OUTPUT, b"\x1b[?2026hnever done");
+        pause(100);
+        assert_eq!(wakes(), before + 1);
+        pause(100);
+        assert_eq!(wakes(), before + 2);
+    }
+
+    #[test]
+    fn nobody_is_woken_for_the_output_of_a_hidden_session() {
+        let (daemon, shared, _thread) = fake();
+        say(&daemon, to_client::REPAINT, b"x");
+        pause(50);
+        shared.changed.store(false, Ordering::SeqCst);
+        shared.shown.store(false, Ordering::SeqCst);
+        let before = wakes();
+        say(&daemon, to_client::OUTPUT, b"more");
+        pause(50);
+        assert_eq!(wakes(), before);
+        assert!(shared.changed.load(Ordering::SeqCst));
+        for _ in 0..3 { say(&daemon, to_client::OUTPUT, b"\x07"); }
+        pause(50);
+        assert_eq!(wakes(), before + 1);
+    }
+
+    #[test]
+    fn a_paste_cut_short_is_closed_and_not_repeated() {
+        let (daemon, shared, thread) = fake();
+        let it = Attached { session: "1".to_owned(), shared: Arc::clone(&shared) };
+        let mut paste = PASTE.to_vec();
+        paste.resize(300_000, b'p');
+        it.send(&paste);
+        it.send(b"after");
+        let writing = { let shared = Arc::clone(&shared); std::thread::spawn(move || write(&shared)) };
+        pause(50);
+        // Nobody reads, so it stands in the middle of the paste.
+        drop(daemon);
+        thread.join();
+        pause(50);
+        assert!(it.take_dropped() > 200_000);
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        { let mut out = shared.out.lock(); out.cut = None; out.stream = Some(Arc::new(theirs)); }
+        shared.more.notify_all();
+        let mut ours = BufReader::new(ours);
+        assert!(tarae::attach::read_frame(&mut ours).unwrap() == (from_client::INPUT, PASTE_END.to_vec()));
+        assert!(tarae::attach::read_frame(&mut ours).unwrap() == (from_client::INPUT, b"after".to_vec()));
+        // Too much at once is refused whole, and so is what is typed long after the connection broke.
+        it.send(&vec![b'x'; OUT_MAX + 1]);
+        assert_eq!(it.take_dropped(), OUT_MAX + 1);
+        shared.out.lock().cut = Instant::now().checked_sub(BLIND * 2);
+        it.send(b"y");
+        assert_eq!(it.take_dropped(), 1);
+        drop(it);
+        writing.join();
+    }
+}
