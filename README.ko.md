@@ -17,6 +17,17 @@ brew install --cask midagedev/tap/battle
 
 **[Mac용 내려받기](https://github.com/midagedev/battle/releases/download/v0.1.0/battle-0.1.0-arm64.dmg)** · Apple silicon, macOS 15 이상 · [English](README.md)
 
+### Orca를 쓰고 있다면, Orca 세션에 이렇게 말하세요
+
+```text
+Orca에서 battle로 옮기고 싶어. 이 글을 읽고 그대로 해 줘.
+https://github.com/midagedev/battle/blob/main/docs/FROM-ORCA.md
+battle이 없으면 먼저 설치해 줘. 그다음 Orca에 열려 있는 것을 보여 주고,
+무엇이든 닫기 전에 나한테 물어봐.
+```
+
+폴더와 worktree는 그 자리에 그대로 있고, 열려 있던 Claude Code 대화는 battle에서 이어집니다.
+
 <sub>싸움이 아니라 베틀입니다. 실은 여러 가닥, 자리는 하나.</sub>
 
 ## 왜 만들었나
@@ -153,15 +164,6 @@ Apple silicon Mac과 macOS 15 이상이 필요합니다. **지금까지 써 본 
 
 설정은 나도, 앱도, 에이전트도 고칠 수 있는 글 파일입니다: `battle config`, `battle theme`.
 Ghostty의 테마도 읽습니다.
-
-## Orca에서 옮겨 온다면
-
-폴더와 워크트리는 그 자리에 그대로 두고, 열려 있는 Claude Code 대화를 battle에서 이어 갈 수 있습니다. 에이전트에게 이렇게 부탁하세요.
-
-```text
-Orca에서 battle로 옮기려고 해. https://github.com/midagedev/battle/blob/main/docs/FROM-ORCA.md 를 읽고 그대로 해 줘.
-Orca에 열려 있는 것을 먼저 보여 주고, 무엇이든 닫기 전에 나한테 물어봐.
-```
 
 ## 함께 일하는 에이전트
 

@@ -13,6 +13,17 @@ It was made for one Mac and worked there. Orca changes often: if something here 
 - Don't read logins or the Keychain. Don't print whole environments, or what is said in the conversations.
 - One at a time. After the first, let the person look at it before you go on.
 
+## 0. battle itself
+
+If there is no `battle.app` in `/Applications` or `~/Applications`, install it. It needs Apple silicon and macOS 15 or newer:
+
+```bash
+brew install --cask midagedev/tap/battle
+```
+
+Without Homebrew, the person takes the disk image from <https://github.com/midagedev/battle/releases/latest> and drags battle to Applications.
+Then `open -a battle`, and let the person answer what it asks at its first start. Orca stays open beside it.
+
 ## 1. The account
 
 If Claude Code in Orca runs with an account that Orca manages, the person opens *Accounts…* (⌘,) in battle, and *Import from Orca…*.

@@ -17,6 +17,17 @@ brew install --cask midagedev/tap/battle
 
 **[Download for Mac](https://github.com/midagedev/battle/releases/download/v0.1.0/battle-0.1.0-arm64.dmg)** · Apple silicon, macOS 15 or newer · [한국어](README.ko.md)
 
+### Using Orca? Say this to a session there
+
+```text
+I want to move from Orca to battle. Read this and follow it:
+https://github.com/midagedev/battle/blob/main/docs/FROM-ORCA.md
+Install battle if it isn't here yet. Then show me what is open in Orca,
+and ask me before you close anything.
+```
+
+Your folders and worktrees stay where they are, and your open Claude Code conversations go on in battle.
+
 <sub>Not a fight: 베틀 (*beteul*) is Korean for a loom. One place, many threads.</sub>
 
 ## Why
@@ -156,15 +167,6 @@ that hands work to the others and keeps the threads; you don't need it to begin 
 
 Settings are a text file that you, the app and an agent can change: `battle config`, `battle theme`. It reads the themes of
 Ghostty too.
-
-## Coming from Orca
-
-Your folders and worktrees stay where they are, and open conversations of Claude Code can go on in battle. Give this to an agent:
-
-```text
-I'm moving from Orca to battle. Read https://github.com/midagedev/battle/blob/main/docs/FROM-ORCA.md and follow it.
-Show me what is open in Orca first, and ask me before you close anything.
-```
 
 ## Agents that work together
 
