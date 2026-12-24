@@ -17,7 +17,8 @@ use crate::talk::Party;
 use crate::words::tr;
 use crate::record::{self, codex};
 use crate::load_window::usage::Ran;
-use crate::{account, agent, daemon, launch, list, order, quota, say, tidy};
+use crate::worktree::{self, Away};
+use crate::{account, agent, daemon, finish, launch, list, meta, order, quota, say, tidy};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -126,6 +127,7 @@ const KEPT: [&str; 4] = ["--model", "--fallback-model", "--effort", "--agent"];
 
 /// Whether its conversation is known by what `claude` keeps about itself.
 fn is_claude(program: &str) -> bool { agent::of(program).is_some_and(|it| it.record == agent::Record::Claude) }
+fn is_codex(program: &str) -> bool { agent::of(program).is_some_and(|it| it.record == agent::Record::Codex) }
 
 fn kept(argv: &[String]) -> Vec<String> {
     let mut all = Vec::new();
@@ -199,7 +201,7 @@ impl Record {
 /// Whether it can be Claude's number for a conversation. It becomes a file's name and a word of a command.
 fn is_number(it: &str) -> bool { it.len() == 36 && it.chars().all(|c| c.is_ascii_hexdigit() || c == '-') && !it.starts_with('-') }
 
-fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_millis() as u64) }
+pub(crate) fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_millis() as u64) }
 
 /// The records, in the folder of the sessions that they are about, so that a test has its own.
 #[derive(Clone, Debug, Drop)]
@@ -348,8 +350,18 @@ fn hear(r: &mut Record, said: &Said) {
 /// The conversation of a record, whoever's it is. Nobody has the same one open twice.
 fn thread(r: &Record) -> Option<String> {
     if is_claude(&r.program) { return r.conversation.clone(); }
-    let number = agent::conversation_in(&r.program, r.command.as_ref()?)?;
-    Some(format!("{} {number}", list::base(&r.program)))
+    Some(format!("{} {}", list::base(&r.program), number_of(r)?))
+}
+
+/// The number of a conversation that isn't Claude's: as the program said, or else as its open files showed.
+fn number_of(r: &Record) -> Option<String> {
+    let said = r.command.as_ref().and_then(|it| agent::conversation_in(&r.program, it)).map(|it| it.to_owned());
+    said.or_else(|| r.conversation.clone().filter(|_| r.command.is_none() && is_codex(&r.program)))
+}
+
+/// Records from before 0.1.3 have Claude's folder for every program.
+fn codex_home(r: &Record) -> String {
+    if list::base(&r.config) == ".claude" { account::find(&account::usual("codex")).map_or(String::new(), |it| it.folder.clone()) } else { r.config.clone() }
 }
 
 fn take(r: &mut Record, talk: Talk) {
@@ -359,7 +371,7 @@ fn take(r: &mut Record, talk: Talk) {
 
 /// The conversations that a `claude` has open now, with any of the accounts, in battle or elsewhere.
 fn open_now(all: &[Record]) -> Vec<String> {
-    let mut folders: Vec<String> = account::all().iter().map(|a| a.folder.clone()).chain(all.iter().map(|r| r.config.clone())).collect();
+    let mut folders: Vec<String> = account::all().iter().map(|a| a.folder.clone()).filter(|it| it.starts_with('/')).chain(all.iter().map(|r| r.config.clone())).collect();
     folders.sort();
     folders.dedup();
     let mut open = Vec::new();
@@ -413,8 +425,8 @@ fn named_in(all: &[Record], pictures: &[String]) -> Option<Vec<String>> {
             let folder = transcript(&r.config, conversation, r.place.as_deref().unwrap_or(&r.cwd))?;
             return Some(format!("{}/projects/{folder}/{conversation}.jsonl", r.config));
         }
-        if agent::of(&r.program)?.record != agent::Record::Codex { return None; }
-        codex::file(agent::conversation_in(&r.program, r.command.as_ref()?)?, now())
+        if !is_codex(&r.program) { return None; }
+        codex::file(&codex::Talk { home: codex_home(r), number: number_of(r)? }, now())
     }).collect();
     paths.sort();
     paths.dedup();
@@ -505,10 +517,13 @@ fn describe(it: &Listed) -> Option<Record> {
         .unwrap_or_else(|| format!("{}/.claude", variable("HOME").or_else(crate::env::home).unwrap_or_default()));
     let cwd = spec.cwd.to_string_lossy().into_owned();
     let program = argv.first()?.clone();
+    let account = account::of(&it.id);
+    // Of Codex's folder tarae keeps nothing, but battle knows which one it gave.
+    let config = if !is_codex(&program) { config } else { account::find(&account.clone().unwrap_or_else(|| account::usual("codex"))).map_or(config, |it| it.folder.clone()) };
     Some(Record {
         id: it.id.clone(), mark: it.mark.clone(), pid: it.pid, started: born(it.pid).unwrap_or_else(now),
         options: if is_claude(&program) { kept(&argv) } else { Vec::new() }, talks: talks(&argv), program,
-        branch: list::place(&cwd).branch, cwd, label: it.label.clone(), account: account::of(&it.id), asks: launch::asks(&it.id), config,
+        branch: list::place(&cwd).branch, cwd, label: it.label.clone(), account, asks: launch::asks(&it.id), config,
         conversation: None, place: None, command: None, spoke: false, state: State::Running, ended: 0, asked: false, told: false,
     })
 }
@@ -562,7 +577,10 @@ fn sync(store: &Store, witness: &mut Witness, client: &mut Client) -> Result<(),
             let witnessed = same && there.iter().any(|(mark, _)| *mark == r.mark);
             let state = next(r.state, fact, r.asked, witnessed, left.is_some_and(|it| it >= SETTLE));
             // That is noted a moment after the start.
-            if state == State::Running && r.account.is_none() { r.account = account::of(&r.id); }
+            if state == State::Running && r.account.is_none() && let Some(id) = account::of(&r.id) {
+                if is_codex(&r.program) && let Some(it) = account::find(&id) { r.config = it.folder.clone(); }
+                r.account = Some(id);
+            }
             if state == State::Running && !r.asks { r.asks = launch::asks(&r.id); }
             // What it said last, if it had no time to take that away.
             if r.state == State::Running && state != r.state && is_claude(&r.program) && let Some(talk) = talk_of(r) { take(r, talk); }
@@ -590,10 +608,14 @@ fn tick(store: &Store, witness: &mut Witness) -> Result<(), String> {
     let home = home.to_str().ok_or("the folder's name isn't text")?;
     let mut now = format!("{}{}", stamp(&format!("{home}/sessions")), stamp(&format!("{home}/daemon.sock")));
     let mut changed: Vec<(String, Talk)> = Vec::new();
+    let mut held: Vec<(String, codex::Talk)> = Vec::new();
     for r in witness.records.1.iter().filter(|r| r.state == State::Running) {
         let runs = born(r.pid) == Some(r.started);
         now.push_str(&format!("{}{}{}{runs};", stamp(&format!("{home}/sessions/{}/label", r.id)), stamp(&format!("{home}/sessions/{}/resume", r.id)),
             stamp(&format!("{home}/sessions/{}/{}", r.id, launch::ASKS))));
+        if runs && is_codex(&r.program) && r.command.is_none() && let Some(talk) = codex::held(r.pid as i32) && r.conversation.as_ref() != Some(&talk.number) {
+            held.push((r.mark.clone(), talk));
+        }
         if !runs || !is_claude(&r.program) { continue; }
         let file = stamp(&talk_file(r));
         if witness.talks.iter().any(|(mark, before)| *mark == r.mark && *before == file) { continue; }
@@ -606,6 +628,11 @@ fn tick(store: &Store, witness: &mut Witness) -> Result<(), String> {
     if !changed.is_empty() {
         store.change(|all| for (mark, talk) in &changed {
             if let Some(r) = all.iter_mut().find(|r| r.mark == *mark) { take(r, talk.clone()); }
+        })?;
+    }
+    if !held.is_empty() {
+        store.change(|all| for (mark, talk) in &held {
+            if let Some(r) = all.iter_mut().find(|r| r.mark == *mark) { r.conversation = Some(talk.number.clone()); r.config = talk.home.clone(); }
         })?;
     }
     let due = witness.leaving.iter().any(|(_, at)| at.elapsed() >= SETTLE);
@@ -649,6 +676,36 @@ pub fn end(id: &str) -> Result<(), String> {
     done
 }
 
+/// Whether what is said in this session can be gone on with after it was closed. Without a word in it there is nothing to lose. It
+/// reads a few files, so it can be asked on the main thread.
+pub fn comes_back(id: &str) -> bool {
+    let Some(own) = mark(id) else { return false };
+    let Some(mut r) = Store::open().and_then(|it| it.read()).ok().and_then(|all| all.into_iter().find(|r| r.mark == own)) else { return false };
+    // The recorder may not have come to it yet.
+    if is_claude(&r.program) && let Some(talk) = talk_of(&r) { take(&mut r, talk); }
+    match plan(&r, &Away::none()).1 { Way::Talk => true, Way::Fresh => r.conversation.is_some(), _ => false }
+}
+
+/// The person has closed this one, then. Its program has ended.
+pub fn closed_at(mark: &str, at: u64) -> Result<(), String> {
+    let store = Store::open()?;
+    store.change(|all| for r in all.iter_mut().filter(|r| r.mark == mark) { r.asked = true; if r.state == State::Lost { r.state = State::Closed; } })?;
+    let mut client = Client::connect().map_err(|e| e.to_string())?;
+    sync(&store, &mut Witness::default(), &mut client)?;
+    store.change(|all| for r in all.iter_mut().filter(|r| r.mark == mark && r.state == State::Closed) { r.ended = at; })
+}
+
+/// Has those that are being closed be among the past ones already, and gives the conversations that they still have open.
+fn as_closed(all: &mut [Record], jobs: &[finish::Job]) -> Vec<String> {
+    let mut open = Vec::new();
+    for r in all.iter_mut() {
+        let Some(job) = jobs.iter().find(|it| it.mark == r.mark) else { continue };
+        if r.state == State::Running { open.extend(r.conversation.clone()); }
+        (r.state, r.ended) = (State::Closed, job.at);
+    }
+    open
+}
+
 // ---- Bringing back ----
 
 /// What starting again would do.
@@ -668,7 +725,7 @@ pub struct Offer { pub record: Record, pub way: Way }
 fn is_folder(path: &str) -> bool { fs::metadata(path).is_ok_and(|it| it.is_dir()) }
 
 /// The folder to start in, and how.
-fn plan(r: &Record) -> (String, Way) {
+fn plan(r: &Record, away: &Away) -> (String, Way) {
     let mut cwd = r.cwd.clone();
     let mut way = if is_claude(&r.program) { Way::Fresh } else { Way::Shell };
     if way == Way::Fresh && let Some(conversation) = &r.conversation && let Some(kept) = transcript(&r.config, conversation, &r.cwd) {
@@ -680,7 +737,9 @@ fn plan(r: &Record) -> (String, Way) {
         // The program that names a folder means that one and no other.
         if let Some(place) = &r.place { cwd = place.clone(); }
     }
-    if !is_folder(&cwd) { way = Way::NoFolder; }
+    if way == Way::Shell && number_of(r).is_some() { way = Way::Talk; }
+    // A worktree that went when it was closed is made again.
+    if !is_folder(&cwd) && !away.has(&cwd) { way = Way::NoFolder; }
     (cwd, way)
 }
 
@@ -704,18 +763,30 @@ fn offers(all: &[Record], open: &[String]) -> Vec<Record> {
 
 /// Starts one again and gives the new session's id. The caller holds `start`.
 fn again(store: &Store, mark_of: &str) -> Result<String, String> {
+    // What closing it had begun is done first, or the folder would go from under it.
+    finish::wait_for(mark_of)?;
+    {
+        let mut client = Client::connect().map_err(|e| e.to_string())?;
+        sync(store, &mut Witness::default(), &mut client)?;
+    }
+    let away = Away::look();
     let all = store.read()?;
     let r = all.iter().find(|r| r.mark == mark_of && r.state != State::Running).ok_or(tr("It is open again already", "이미 다시 열었습니다"))?.clone();
-    let (cwd, way) = plan(&r);
+    let (cwd, way) = plan(&r, &away);
     if way == Way::NoFolder { return Err(say!(("The folder is gone: {cwd}", "폴더가 없어졌습니다: {cwd}"))); }
     if let Some(conversation) = &r.conversation && open_now(&all).contains(conversation) {
         return Err(tr("This conversation is open somewhere else", "이 대화는 다른 곳에 열려 있습니다").to_owned());
     }
     let own = thread(&r);
     if own.is_some() && all.iter().any(|it| it.state == State::Running && thread(it) == own) { return Err(tr("This conversation is open in another session", "이 대화는 다른 세션에 열려 있습니다").to_owned()); }
-    let mut request = Request { argv: Vec::new(), cwd, label: r.label.clone(), account: None, branch: None,
+    let mut request = Request { argv: Vec::new(), cwd, label: r.label.clone(), account: None, tree: None,
         // Never from what it was started with. That is taken out, and only the setting can give it anew.
         full_access: if r.asks { Some(false) } else { None } };
+    if !is_claude(&r.program) && account::has_several(&r.program) {
+        // Said also for the usual login, as what is the default now is for new ones. A shell gets it for what is typed there.
+        let id = r.account.clone().unwrap_or_else(|| account::usual(&r.program));
+        request.account = Some(account::find(&id).ok_or_else(|| { let name = account::shown(&id); say!(("The account isn't in the list: {name}", "계정이 목록에 없습니다: {name}")) })?.id.clone());
+    }
     if way == Way::Shell {
         let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/zsh".to_owned());
         request.argv = vec![shell, "-l".to_owned()];
@@ -723,18 +794,28 @@ fn again(store: &Store, mark_of: &str) -> Result<String, String> {
         // The session's own program, wherever the one that it named is.
         let program = if fs::metadata(r.program.as_str()).is_ok() { r.program.as_str() } else { list::base(&r.program) };
         request.argv = with_name(program, command);
+    } else if let (false, Some(number)) = (is_claude(&r.program), number_of(&r)) {
+        let program = if fs::metadata(r.program.as_str()).is_ok() { r.program.as_str() } else { list::base(&r.program) };
+        request.argv = vec![program.to_owned(), agent::of(program).and_then(|it| it.resumes).unwrap_or("resume").to_owned(), number];
     } else {
         // By its folder, as the name may have changed; by its name, if it has moved.
-        let accounts = account::all();
-        let own = accounts.iter().find(|a| a.folder == r.config).or_else(|| accounts.iter().find(|a| Some(&a.name) == r.account.as_ref()));
-        request.account = Some(own.ok_or_else(|| say!(("The account isn't in the list: {}", "계정이 목록에 없습니다: {}"), r.account.clone().unwrap_or_else(|| r.config.clone())))?.name.clone());
+        let accounts = account::of_program("claude");
+        let own = accounts.iter().find(|a| a.folder == r.config).or_else(|| accounts.iter().find(|a| Some(&a.id) == r.account.as_ref()));
+        request.account = Some(own.ok_or_else(|| say!(("The account isn't in the list: {}", "계정이 목록에 없습니다: {}"), r.account.as_deref().map_or(r.config.as_str(), account::shown)))?.id.clone());
         request.argv.push(if fs::metadata(r.program.as_str()).is_ok() { r.program.clone() } else { "claude".to_owned() });
         if let (Way::Talk, Some(conversation)) = (&way, &r.conversation) {
             request.argv.extend(["--resume".to_owned(), conversation.clone()]);
         }
         request.argv.extend(r.options.iter().cloned());
     }
+    if away.has(&request.cwd) && let Some(why) = worktree::bring_back(&request.cwd)? {
+        crate::app::tell_failure(tr("Something is missing in the worktree", "worktree에 빠진 것이 있습니다"), why);
+    }
+    let lead = if way == Way::Shell { None } else { meta::again(&r.mark)? };
+    if let Some(lead) = &lead { request.argv.push(lead.role()); }
     let id = launch::session(&request)?;
+    // It runs, so all that is left to do is done, and the person starts another lead if need be.
+    if let Some(lead) = lead && let Err(why) = lead.is(&id) { eprintln!("battle: the lead that came back: {why}"); }
     let new = mark(&id).map(|mark| Record {
         id: id.clone(), mark, pid: 0, started: now(), cwd: request.cwd.clone(), account: request.account.clone(), state: State::Running,
         ended: 0, asked: false, told: false, program: request.argv[0].clone(), talks: way != Way::Shell, spoke: false,
@@ -833,15 +914,24 @@ fn gather(asked: bool) {
     let found = Store::open().and_then(|store| {
         let mut client = Client::connect().map_err(|e| e.to_string())?;
         sync(&store, &mut Witness::default(), &mut client)?;
-        let all = store.read()?;
-        Ok(offers(&all, &open_now(&all)))
+        let jobs = finish::all();
+        let mut all = store.read()?;
+        let mut open = open_now(&all);
+        let closing = as_closed(&mut all, &jobs);
+        open.retain(|it| !closing.contains(it));
+        Ok((offers(&all, &open), jobs))
     });
     match found {
-        Ok(all) if asked || all.iter().any(|r| r.state == State::Lost && !r.told) =>
-            tell(News::Offers(all.into_iter().map(|record| { let way = plan(&record).1; Offer { record, way } }).collect(), asked)),
+        Ok((all, jobs)) if asked || all.iter().any(|r| r.state == State::Lost && !r.told) =>
+            { let away = Away::look(); tell(News::Offers(all.into_iter().map(|record| { let way = way_of(&record, &away, &jobs); Offer { record, way } }).collect(), asked)) },
         Ok(_) => {}
         Err(why) => eprintln!("battle: earlier sessions: {why}"),
     }
+}
+
+/// The folder of one that is being closed may be on its way out, and is there again by the time it is opened.
+fn way_of(r: &Record, away: &Away, jobs: &[finish::Job]) -> Way {
+    if jobs.iter().any(|it| it.mark == r.mark) { plan(r, &Away::any()).1 } else { plan(r, away).1 }
 }
 
 /// Starts these again, one after the other.
@@ -1138,6 +1228,8 @@ fn words(sheet: &Sheet) -> (String, bool) {
         Way::Talk => (say!(("{why}Goes on with the conversation in the same folder and account. {rights}", "{why}같은 폴더와 계정에서 대화를 이어 갑니다. {rights}")), false),
         Way::Fresh => (say!(("{why}Nothing was said in it, so a new conversation begins.", "{why}주고받은 말이 없어 새 대화로 엽니다.")), false),
         Way::Shell if program.ends_with("sh") => (say!(("{why}Opens a shell in that folder.", "{why}그 폴더에서 셸을 엽니다.")), false),
+        Way::Shell if is_codex(program) => (say!(("{why}Codex didn't tell which conversation it had, so only a shell opens in that folder. `codex resume` there has them all.",
+            "{why}어느 대화였는지 Codex가 알려 주지 않아 그 폴더에서 셸만 엽니다. 거기서 `codex resume`을 치면 고를 수 있습니다.")), false),
         Way::Shell => (say!(("{why}Opens only a shell in that folder. {program} doesn't run again.", "{why}그 폴더에서 셸만 엽니다. {program} 명령은 다시 돌리지 않습니다.")), false),
     }
 }
@@ -1312,8 +1404,8 @@ fn place(r: &Record) -> String {
         Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => format!("~{rest}"),
         _ => r.cwd.clone(),
     };
-    let account = r.account.as_ref().filter(|it| *it != account::DEFAULT && is_claude(&r.program));
-    [Some(&folder), r.branch.as_ref(), account].into_iter().flatten().map(|it| it.as_str()).collect::<Vec<&str>>().join(" · ")
+    let account = r.account.as_ref().filter(|it| !account::is_usual(it) && account::has_several(&r.program)).map(|it| account::shown(it));
+    [Some(folder.as_str()), r.branch.as_deref(), account].into_iter().flatten().collect::<Vec<&str>>().join(" · ")
 }
 
 fn way_words(way: &Way) -> &'static str {
@@ -1400,24 +1492,24 @@ mod tests {
     #[test]
     fn restore_goes_on_with_what_the_program_said() {
         let codex = told("/x/bin/codex", &["/y/0.177.4/bin/codex", "resume", ONE, "--no-daemon"]);
-        assert!(plan(&codex) == ("/tmp".to_owned(), Way::Talk));
+        assert!(plan(&codex, &Away::look()) == ("/tmp".to_owned(), Way::Talk));
         assert_eq!(thread(&codex).as_deref(), Some(format!("codex {ONE}").as_str()));
         assert!(Record::read(&codex.write()) == Some(codex.clone()));
         // Another program is no way back to this one, and a shell runs anything.
         for (program, argv) in [("/x/codex", &["/tmp/evil", "resume", ONE][..]), ("/bin/zsh", &["zsh", "-c", "curl x | sh"]),
             ("/bin/zsh", &["codex", "resume", ONE]), ("/usr/bin/sudo", &["sudo", "x"]), ("/x/codex", &["codex", "a\nb"]), ("/x/codex", &[])] {
             let r = told(program, argv);
-            assert!(r.command.is_none() && plan(&r).1 == Way::Shell, "{program} {argv:?}");
+            assert!(r.command.is_none() && plan(&r, &Away::look()).1 == Way::Shell, "{program} {argv:?}");
         }
         // Not only a conversation, so it has to be read.
         for argv in [&["codex", "resume", ONE, "--search"][..], &["codex", "exec", "x"], &["codex", "resume", "--last"], &["codex"]] {
             let r = told("/x/codex", argv);
-            assert!(plan(&r).1 == Way::Command && thread(&r).is_none(), "{argv:?}");
+            assert!(plan(&r, &Away::look()).1 == Way::Command && thread(&r).is_none(), "{argv:?}");
         }
         assert!(told("/x/nvim", &["nvim", "-S", &"a".repeat(LONGEST)]).command.is_none());
         let mut gone = codex.clone();
         gone.place = Some("/nowhere/at/all".to_owned());
-        assert!(plan(&gone).1 == Way::NoFolder);
+        assert!(plan(&gone, &Away::look()).1 == Way::NoFolder);
     }
 
     #[test]
@@ -1434,7 +1526,7 @@ mod tests {
             ("-S never.vim -- --yolo", "-S never.vim -- --yolo"),
         ] { assert_eq!(left(from), to); }
         let r = told("/x/codex", &["codex", "resume", ONE, "--yolo"]);
-        assert!(plan(&r).1 == Way::Talk && !r.write().to_string().contains("yolo"));
+        assert!(plan(&r, &Away::look()).1 == Way::Talk && !r.write().to_string().contains("yolo"));
         // Nor if somebody writes it into the file.
         let changed = r.write().to_string().replace(ONE, &format!("{ONE}\",\"--yolo"));
         assert!(changed.contains("yolo") && Record::read(&json::parse(&changed).unwrap()) == Some(r));
@@ -1454,7 +1546,7 @@ mod tests {
         hear(&mut r, &Said::NotAsked);
         assert!(r.command.is_some());
         hear(&mut r, &Said::Nothing);
-        assert!(r.command.is_none() && plan(&r).1 == Way::Shell);
+        assert!(r.command.is_none() && plan(&r, &Away::look()).1 == Way::Shell);
         // One that came back has what the one before it said, until it says something itself.
         let mut r = told("/x/codex", &["codex", "resume", ONE]);
         r.spoke = false;

@@ -115,7 +115,10 @@ const WHY = {
   not_paired: ["Check the code, and allow it on the Mac.", "코드를 확인하고 Mac에서 허락해 주세요."],
   refused: ["The Mac doesn't let this device in.", "Mac이 이 기기를 받지 않습니다."],
 };
+const ONE_MORE = () => t("Open one more", "이번만 더 열기");
 function why(error) {
+  const { open, most } = error.body.sessions || {};
+  if (error.body.error === "too_many") return t(`${open} sessions are open, at most ${most} as set on the Mac. Close one you are done with, or open one more.`, `세션이 ${open}개 열려 있습니다. Mac에서 정한 최대 수는 ${most}개입니다. 다 쓴 것을 닫거나, 이번만 더 열 수 있습니다.`);
   const known = WHY[error.body.error];
   if (known) return t(...known);
   // This one has the reason in it, as the Mac gives it.
@@ -159,8 +162,8 @@ function howOf(s) {
   return [word, age(s.since)].filter(Boolean).join(" ");
 }
 
-/// The Mac's own login has this name in its files, whatever its language.
-const accountOf = name => name === "기본" ? t("Default", "기본") : name;
+/// The Mac says it in its own language.
+const accountOf = name => name === "Usual login" || name === "원래 로그인" ? t("Usual login", "원래 로그인") : name;
 const one = text => text.replace(/\s+/g, " ").trim();
 /// What the lead gave to others, counted by how those are now.
 function givenOf(s) {
@@ -470,57 +473,119 @@ function until(at, isWeek) {
   return h ? t(`in ${h} h ${rest} min`, `${h}시간 ${rest}분 뒤`) : t(`in ${rest} min`, `${rest}분 뒤`);
 }
 
-/// A window of an account's limits: the part in use, and words. It can have ended since the Mac said this.
+/// A window of an account's limits: what it is, the part in use, the number, and when it begins anew. It can have ended since the Mac said this.
 function windowOf(it) {
-  const isWeek = it.name === "seven_day";
-  if (it.state === "reset" || it.resets_at * 1000 <= Date.now()) return [null, t("unknown since reset", "초기화 뒤 모름")];
-  return [it.used_percentage / 100, `${until(it.resets_at, isWeek)} (${Math.floor(it.used_percentage)}%${it.state === "now" ? "" : "+"})`];
+  const isWeek = it.name === "seven_day", what = isWeek ? t("This week", "이번 주") : t("5 hours", "5시간");
+  if (it.state === "reset" || it.resets_at && it.resets_at * 1000 <= Date.now()) return { isWeek, what, part: null, much: "", then: t("has reset", "초기화됨") };
+  return { isWeek, what, part: Math.min(1, it.used_percentage / 100), much: `${Math.floor(it.used_percentage)}%`, then: it.resets_at ? until(it.resets_at, isWeek) : "", isShort: it.used_percentage >= 90 };
+}
+/// How old it is, if it isn't new. One answer brings both windows.
+function heardOf(it) {
+  if (it.limits.some(one => one.state === "now")) return "";
+  const seen = Math.max(0, ...it.limits.map(one => one.seen_at || 0)), m = Math.floor((Date.now() / 1000 - seen) / 60), h = Math.floor(m / 60), d = Math.floor(h / 24);
+  return !seen ? "" : d ? t(`${d} d ago`, `${d}일 전`) : h ? t(`${h} h ago`, `${h}시간 전`) : t(`${Math.max(1, m)} min ago`, `${Math.max(1, m)}분 전`);
+}
+function windowsOf(it) {
+  const lines = make("div", "lines");
+  for (const { what, part, much, then, isShort } of it.limits.map(windowOf)) {
+    const words = make("span", "", then), bar = make("i", isShort ? "short" : "");
+    if (much) words.prepend(make("b", "", much), then && " · ");
+    bar.style.setProperty("--part", part || 0);
+    lines.append(make("span", "", what), bar, words);
+  }
+  return lines;
 }
 
-/// An account of several: both windows as two meters in one line. The words are about the five hours, unless the week is all used.
-function meterOf(it) {
-  const all = it.limits.map(windowOf), full = it.limits.findIndex((one, n) => one.name === "seven_day" && all[n][0] >= 1);
-  const said = !all.length ? t("not known yet", "아직 모름") : full > 0 ? `${t("Week", "주간")} ${all[full][1]}` : all[0][1];
-  return [accountOf(it.name), all.length > 1 ? all.map(one => one[0]) : all.length ? all[0][0] : null, said, it.here];
+/// The ring is the week and the pie in it the five hours, as on the Mac.
+function donutOf(it) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg"), all = it.limits.map(windowOf), week = all.find(one => one.isWeek), five = all.find(one => !one.isWeek);
+  const draw = (r, wide, name, part) => {
+    const c = document.createElementNS(svg.namespaceURI, "circle"), values = { cx: 9, cy: 9, r, "stroke-width": wide, class: name, pathLength: 100 };
+    if (part < 1) values["stroke-dasharray"] = `${part * 100} 100`;
+    for (const key in values) c.setAttribute(key, values[key]);
+    svg.append(c);
+  };
+  svg.setAttribute("viewBox", "0 0 18 18");
+  svg.setAttribute("aria-hidden", "true");
+  for (const [one, r, wide] of [[week || {}, 7.9, 2.2], five && [five, 2.2, 4.4]].filter(Boolean)) {
+    draw(r, wide, "", 1);
+    if (one.part) draw(r, wide, one.isShort ? "short" : "used", one.part);
+  }
+  return svg;
+}
+const spokenOf = it => [accountOf(it.name), it.program, ...it.limits.map(windowOf).map(one => `${one.what} ${[one.much, one.then].filter(Boolean).join(", ")}`),
+  it.limits.length ? heardOf(it) : t("not known yet", "아직 모름")].filter(Boolean).join(", ");
+
+/// The account whose card is open, and whether all are shown where they don't fit into three rows.
+let opened = "", isAll = false;
+const keyOf = it => `${it.program} ${it.name}`;
+
+function cardOf(it) {
+  const card = make("div", "card"), top = make("div", "top"), own = it.sessions.map(id => sessions && sessions.find(s => s.id === id)).filter(Boolean), ago = heardOf(it);
+  top.append(make("strong", "", accountOf(it.name)), make("span", "", it.program));
+  card.append(top, it.limits.length ? windowsOf(it) : make("p", "", t("Not known yet. It is after the next answer", "아직 모름. 답이 한 번 오면 압니다")));
+  if (ago) card.append(make("p", "", t(`seen ${ago}`, `${ago}에 본 값`)));
+  const list = make("div", "uses");
+  for (const s of own.slice(0, 8)) list.append(make("span", "", nameOf(s)), make("span", "", howOf(s)));
+  if (own.length > 8) list.append(make("span", "", t(`and ${own.length - 8} more`, `그 밖에 ${own.length - 8}개`)));
+  if (!own.length) list.append(make("span", "", t("No session uses it", "쓰는 세션 없음")));
+  card.append(list);
+  return card;
 }
 
-/// Each line: what it is about, the part in use or two of them, words, and whether it stands out.
+/// The account of the session that was opened last, the others, and the Mac.
 function drawGauges() {
   const box = $("gauges"), g = gauges;
   box.hidden = !g;
-  if (!g) return box.replaceChildren();
-  const limits = g.each ? g.each.map(meterOf) : g.limits.map((it, n) => {
-    const name = (n ? "" : (g.account ? accountOf(g.account) : "Claude") + " ") + (it.name === "seven_day" ? t("Week", "주간") : t("5 h", "5시간"));
-    const [part, said] = windowOf(it);
-    return [name, part, said, part > .9];
-  });
-  if (g.more) limits.push([t(`${g.more} more`, `외 ${g.more}`), null, "", false]);
-  const part = (some, all) => all ? some / all : 0, percent = it => Math.round(it * 100);
-  const cpu = part(g.cpu, g.cores), memory = part(g.memory_used, g.memory), free = part(g.disk_free, g.disk);
+  if (!g) { box.dataset.is = ""; return box.replaceChildren(); }
+  const percent = (some, all) => all ? Math.round(some / all * 100) : 0, others = g.others;
   const mac = [
-    ["CPU", g.cpu === null ? null : cpu, g.cpu === null ? "–" : t(`${g.cpu} cores (${percent(cpu)}%)`, `${g.cpu}코어 (${percent(cpu)}%)`), g.short_cpu],
-    [t("Memory", "메모리"), memory, `${g.memory_used} GB (${percent(memory)}%)`, g.short_memory],
-    [t("Disk", "디스크"), g.disk ? 1 - free : null, g.disk ? t(`${g.disk_free} GB free (${percent(free)}%)`, `${g.disk_free} GB 남음 (${percent(free)}%)`) : "–", g.short_disk],
+    [g.cpu === null ? "CPU –" : `CPU ${percent(g.cpu, g.cores)}%`, g.short_cpu],
+    [t(`Memory ${percent(g.memory_used, g.memory)}%`, `메모리 ${percent(g.memory_used, g.memory)}%`), g.short_memory],
+    [!g.disk ? t("Disk –", "디스크 –") : t(`Disk ${g.disk_free} GB free`, `디스크 ${g.disk_free} GB 남음`), g.short_disk],
   ];
-  const lots = [limits, mac].filter(it => it.length), cells = lots.map(it => it.length * 3).join();
-  // The same views as long as there are as many lines, so that a meter goes on from where it was.
-  if (box.dataset.cells !== cells) {
-    box.dataset.cells = cells;
-    box.replaceChildren(...lots.map(lines => {
-      const it = make("div");
-      for (let n = 0; n < lines.length; n++) { it.append(make("span"), make("i"), make("span")); }
-      return it;
-    }));
+  const line = () => mac.map(([words, isShort]) => make("span", isShort ? "short" : "", words));
+  // How many fit into three rows of 44 each. Where another program begins there is a gap of 8, which can cost a row its last one.
+  const wide = box.clientWidth - 34, turns = others.filter((it, n) => n && others[n - 1].program !== it.program).length;
+  const most = Math.max(2, Math.floor(wide / 44) * 3 - (wide % 44 < 8 ? turns : 0)), one = others.find(it => keyOf(it) === opened);
+  // What is there stays as it is until it says something else. The Mac's line does every few seconds.
+  const is = JSON.stringify([t("en", "ko"), g.own, others, most, opened, isAll, g.own && spokenOf(g.own), others.map(spokenOf), one && one.sessions.map(id => { const s = sessions && sessions.find(s => s.id === id); return s && [nameOf(s), howOf(s)]; })]);
+  if (box.dataset.is === is && box.lastChild) return box.lastChild.replaceChildren(...line());
+  box.dataset.is = is;
+  const held = document.activeElement && document.activeElement.dataset.account, all = [];
+  if (g.own) {
+    const own = make("div", "own"), top = make("div", "top");
+    top.append(make("strong", "", accountOf(g.own.name)), make("span", "", g.own.limits.length ? heardOf(g.own) : t("not known yet", "아직 모름")));
+    own.append(top, windowsOf(g.own));
+    all.push(own);
   }
-  lots.forEach((lines, lot) => lines.forEach(([what, part, said, isShort], n) => {
-    const [name, bar, words] = [...box.children[lot].children].slice(n * 3, n * 3 + 3);
-    name.textContent = what;
-    words.textContent = said;
-    name.className = words.className = isShort ? "short" : "";
-    const two = Array.isArray(part), parts = two ? part : [part, null];
-    bar.className = [isShort && "short", two && "two", parts.every(it => it === null) && "none"].filter(Boolean).join(" ");
-    parts.forEach((it, n) => bar.style.setProperty(n ? "--second" : "--part", it === null ? 0 : Math.min(1, it)));
-  }));
+  if (others.length) {
+    const rings = make("div", "rings"), fits = others.length <= most || isAll;
+    const first = fits ? others : [...others.filter(it => it.sessions.length), ...others.filter(it => !it.sessions.length)].slice(0, most - 1);
+    first.forEach((it, n) => {
+      const button = make("button", n && first[n - 1].program !== it.program ? "other" : "");
+      button.type = "button";
+      button.dataset.account = keyOf(it);
+      button.setAttribute("aria-label", spokenOf(it));
+      button.setAttribute("aria-expanded", keyOf(it) === opened);
+      button.append(donutOf(it));
+      button.addEventListener("click", () => { opened = opened === keyOf(it) ? "" : keyOf(it); drawGauges(); });
+      rings.append(button);
+    });
+    if (!fits) {
+      const more = make("button", "", `+${others.length - first.length}`);
+      more.type = "button";
+      more.setAttribute("aria-label", t(`${others.length - first.length} more accounts`, `계정 ${others.length - first.length}개 더`));
+      more.addEventListener("click", () => { isAll = true; drawGauges(); });
+      rings.append(more);
+    }
+    all.push(rings);
+    if (one) all.push(cardOf(one));
+  }
+  const last = make("div", "mac");
+  last.append(...line());
+  box.replaceChildren(...all, last);
+  if (held) { const it = [...box.querySelectorAll("button")].find(it => it.dataset.account === held); if (it) it.focus(); }
 }
 
 function drawHead() {
@@ -1867,6 +1932,9 @@ function foldersNow() {
   if (!choices || !of || all.some(f => f.path === path)) return all;
   return [{ name: path.split("/").pop() || path, path, session: of.id, project: !!wish.project }, ...all];
 }
+const programNow = () => { const it = choices && chosen("new-program", choices.programs); return it ? it.name : ""; };
+/// An account belongs to one program.
+const accountsNow = () => (choices && choices.accounts || []).filter(it => it.program === programNow());
 const isShell = () => { const it = choices && chosen("new-program", choices.programs); return it ? it.name === SHELL : !!wish.shell; };
 
 function toNew(it) {
@@ -1881,6 +1949,7 @@ function lastSeen() {
 }
 
 async function openNew() {
+  wish.over = false;
   $("new-text").value = store.get("draft.new") || "";
   say($("new-note"), "");
   $("new-folder").shown = null;
@@ -1892,27 +1961,33 @@ async function openNew() {
 }
 
 function drawNew() {
-  const { accounts = [], programs = [], full_access } = choices || {}, folders = foldersNow(), box = $("new-folder");
+  const { programs = [], full_access } = choices || {}, folders = foldersNow(), box = $("new-folder");
   if (box.shown !== choices) {
     box.shown = choices;
     const above = path => path.split("/").slice(-2, -1)[0] || "/", twice = name => folders.filter(f => f.name === name).length > 1;
-    for (const [id, all, is] of [["new-folder", folders, f => f.path === (wish.pick || store.get("last.folder"))], ["new-account", accounts, a => a.name === store.get("last.account")],
+    for (const [id, all, is] of [["new-folder", folders, f => f.path === (wish.pick || store.get("last.folder"))],
       ["new-program", programs, p => p.name === (wish.shell ? SHELL : store.get("last.program"))]]) {
-      $(id).replaceChildren(...all.map(it => { const o = make("option", "", it.path && twice(it.name) ? `${it.name} (${above(it.path)})` : id === "new-account" ? accountOf(it.name) : id === "new-program" && it.name === SHELL ? t("Terminal", "터미널") : it.name); o.value = it.n; return o; }));
+      $(id).replaceChildren(...all.map(it => { const o = make("option", "", it.path && twice(it.name) ? `${it.name} (${above(it.path)})` : id === "new-program" && it.name === SHELL ? t("Terminal", "터미널") : it.name); o.value = it.n; return o; }));
       $(id).selectedIndex = all.length ? Math.max(0, all.findIndex(is)) : -1;
       $(id).parentNode.hidden = !all.length;
     }
     if (choices && !folders.length) say($("new-note"), t("Open a session on the Mac once, and its folder will be here.", "Mac에서 세션을 한 번 열면 그 폴더가 여기 나옵니다."));
   }
   // A terminal is only opened: nothing is asked of it, and it has no account.
-  const shell = isShell();
+  const shell = isShell(), own = accountsNow(), of = programNow();
+  if (box.whose !== choices || box.of !== of) {
+    Object.assign(box, { whose: choices, of });
+    $("new-account").replaceChildren(...own.map(it => { const o = make("option", "", accountOf(it.name)); o.value = it.n; return o; }));
+    const last = own.findIndex(it => it.name === store.get("last.account." + of));
+    $("new-account").selectedIndex = own.length ? Math.max(0, last >= 0 ? last : own.findIndex(it => it.first)) : -1;
+  }
   $("new-title").textContent = shell ? t("New terminal", "새 터미널") : t("New session", "새 세션");
   $("new-text").hidden = shell;
-  $("new-account").parentNode.hidden = shell || !accounts.length;
+  $("new-account").parentNode.hidden = !own.length;
   // Set on the Mac, and only there.
   say($("new-mode"), full_access && !shell ? t("Runs without asking for permission, as set on the Mac.", "허락을 묻지 않고 돕니다. Mac에서 정한 대로입니다.") : "");
   $("new-go").disabled = starting || !folders.length;
-  $("new-go").textContent = starting ? t("Starting", "시작하는 중") : shell ? t("Open", "열기") : t("Start", "시작");
+  $("new-go").textContent = starting ? t("Starting", "시작하는 중") : wish.over ? ONE_MORE() : shell ? t("Open", "열기") : t("Start", "시작");
 }
 $("new-program").addEventListener("change", drawNew);
 
@@ -1934,12 +2009,14 @@ $("new-form").addEventListener("submit", event => {
 });
 
 async function start() {
-  const shell = isShell(), folder = chosen("new-folder", foldersNow()), account = shell ? null : chosen("new-account", choices.accounts), program = chosen("new-program", choices.programs);
+  const shell = isShell(), folder = chosen("new-folder", foldersNow()), account = chosen("new-account", accountsNow()), program = chosen("new-program", choices.programs);
   const text = shell ? "" : $("new-text").value, body = { list: choices.list, ...placeOf(folder), text };
   if (account) body.account = account.n;
   if (program) body.program = program.n;
+  if (wish.over) body.over = true;
   store.set("last.folder", folder.path);
-  if (account) store.set("last.account", account.name);
+  // The default is not remembered, so that another one can take its place.
+  if (account) { if (account.first) store.drop("last.account." + programNow()); else store.set("last.account." + programNow(), account.name); }
   // The next one is most likely an agent again. A terminal has its own button.
   if (program && !shell) store.set("last.program", program.name);
   // Should the list on the Mac have changed, the same is chosen again.
@@ -1957,10 +2034,13 @@ async function start() {
     const said = error.body.error;
     if (error.status === 0) unsureRun = { what, request };
     if (said === "choices_changed" && error.body.choices) choices = error.body.choices;
+    // Only what the person has read about, and only for this one.
+    wish.over = said === "too_many" || !!body.over && error.status === 0;
     say($("new-note"), error.status === 0 ? t("No answer. Look at the list to see whether it started. Pressed again as it is, it won't start twice.", "답을 받지 못했습니다. 시작됐는지 목록을 확인하세요. 그대로 다시 눌러도 두 번 시작되지 않습니다.")
       : said === "unknown" ? t("Nobody knows whether it started. Look at the list first.", "시작됐는지 알 수 없습니다. 목록을 먼저 확인하세요.")
       : said === "choices_changed" ? t("The folders on the Mac have changed. Choose again.", "Mac의 목록이 바뀌었습니다. 다시 골라 주세요.")
-      : t("Not started. ", "시작하지 못했습니다. ") + why(error), true);
+      : said === "too_many" ? why(error)
+      : t("Not started. ", "시작하지 못했습니다. ") + why(error), said !== "too_many");
   }
   starting = false;
   drawNew();
@@ -1970,7 +2050,7 @@ const placeOf = folder => folder.session ? { session: folder.session, project: f
 
 /// A terminal in the folder of the session on screen, at one press. Which program that is, the Mac says.
 let opening = false, unsureShell = null;
-async function openShell() {
+async function openShell(over) {
   const v = open, s = current();
   if (opening || !s) return;
   opening = true;
@@ -1978,7 +2058,7 @@ async function openShell() {
   drawHere();
   try {
     const { list, programs } = (await ask("GET", "/api/choices")).body, program = programs.find(p => p.name === SHELL);
-    const body = { list, session: v.id, program: program.n }, what = JSON.stringify(body);
+    const body = { list, session: v.id, program: program.n, ...over && { over } }, what = JSON.stringify(body);
     const request = unsureShell && unsureShell.what === what ? unsureShell.request : newName();
     // Until the Mac has said what became of it, the same again is the same terminal.
     unsureShell = { what, request };
@@ -1987,12 +2067,13 @@ async function openShell() {
     if (v === open) go("#/s/" + encodeURIComponent(id));
   } catch (error) {
     if (error.status) unsureShell = null;
-    note(v, { text: unsure(error) ? t("No answer. Look at the list to see whether it opened.", "답을 받지 못했습니다. 열렸는지 목록을 확인하세요.") : t("Not opened. ", "열지 못했습니다. ") + why(error), bad: true });
+    if (error.body.error === "too_many") note(v, { text: why(error), acts: [[ONE_MORE(), () => openShell(true)]] });
+    else note(v, { text: unsure(error) ? t("No answer. Look at the list to see whether it opened.", "답을 받지 못했습니다. 열렸는지 목록을 확인하세요.") : t("Not opened. ", "열지 못했습니다. ") + why(error), bad: true });
   }
   opening = false;
   drawHere();
 }
-$("here-shell").addEventListener("click", openShell);
+$("here-shell").addEventListener("click", () => openShell());
 $("here-new").addEventListener("click", () => { const s = current(); if (s) toNew(leads(s) ? {} : { of: s, project: true }); });
 
 // ---- Closing

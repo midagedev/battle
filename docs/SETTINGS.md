@@ -7,7 +7,7 @@
 1. **표 하나에서 모두 나온다.** 설정마다 이름, 종류, 기본값, 범위, 묶음, 한 줄 설명, 누가 바꿀 수 있나가 `src/options.rt`의 표 한 줄이다. 설정 화면, `battle config`, 오류 문장, 스킬 안내가
    이 표에서 나온다. 표에 없는 이름은 코드가 읽을 수 없다.
 2. **파일이 정본이다.** `settings.txt`와 `themes/*.theme`. 화면도 CLI도 사람의 편집기도 같은 파일을 고치고, 켜진 앱은 바로 따라 바뀐다. 다시 켜야 하는 설정을 만들지 않는다.
-3. **바꾼 것이 보이고 되돌아온다.** 기본값과 다른 줄은 굵고 "기본값으로"가 붙는다. 누가 언제 바꿨는지 남고, 한 번에 되돌린다. `claude`가 바꾸면 화면이 그렇게 말한다.
+3. **바꾼 것이 보이고 되돌아온다.** 기본값과 다른 줄에는 "기본값으로"가 붙는다(포인터나 키보드가 그 줄에 있을 때. 단축키는 늘). 누가 언제 바꿨는지 남고, 한 번에 되돌린다. `claude`가 바꾸면 화면이 그렇게 말한다.
 4. **보면서 고친다.** 설정은 따로 뜨는 창이 아니라 터미널 자리에 열린다. 왼쪽의 진짜 목록과 위의 견본이 고치는 대로 바뀐다. "저장"과 "적용"은 없다.
 5. **설정은 늘리기 쉽고 줄이기 어렵다.** 더하려면 누가 왜 바꾸는지 한 줄로 적는다. 못 적으면 기본값을 잘 고르는 쪽이 답이다.
 
@@ -18,13 +18,20 @@
 | 글자 | `font.name` 글꼴 · `font.korean` 한글 글꼴 · `font.size` · `font.weight` 굵기 · `font.leading` 줄 간격(%) · `font.tracking` 자간(pt) · `font.korean.width` 한글이 두 칸을 채우는 만큼 · `font.ligatures` 합자 |
 | 색과 테마 | `theme.mode` Mac을 따라·밝게·어둡게 · `theme.light` · `theme.dark` · `theme.contrast` · `theme.ask` 기다림의 색 |
 | 화면 | `language` 언어(system·en·ko) · `screen.pad` 여백(8) · `cursor.shape` · `cursor.blink` · `sidebar.width` 목록의 너비(280) · `sidebar.resting` 쉬는 세션을 맨 아래 한 줄로, 또는 저장소마다 · `sidebar.bars` 일한 양 막대 · `copy.tidy` 복사할 때 다듬기(기본 켬) · `screen.motion` 새로 기다릴 때의 움직임 |
-| 키보드 | `option.left` · `option.right` · `key.*` 단축키(겹치면 말한다). `key.move`(`cmd+alt+shift+arrow`)는 목록에서 세션을 옮기고, `arrow`는 위아래 화살표를 뜻한다. 집중은 `key.focus`(⇧⌘F) · `hints` ⌘를 누르고 있으면 단축키 보기(기본 켬) |
+| 키보드 | `option.left` · `option.right` · `key.*` 단축키(아래) · `hints` ⌘를 누르고 있으면 단축키 보기(기본 켬) |
 | 알림 | `notify.question` 물음 · `notify.done` 끝남 · `notify.bell` 벨 · `notify.badge` 배지 · `notify.phone.done` 폰에 끝남도(기본 끔) · `notify.phone.quiet` Mac 앞에서는 폰 조용히 |
-| 세션 | `worktree.folder` worktree 자리 · `worktree.disposable` 지워도 되는 폴더 · `session.limits` 내 상태줄과 함께 한도 보기(기본 끔. 직접 만든 상태줄이 없으면 꺼져 있어도 목록 맨 아래에 한도가 보인다) · `session.full-access` 풀 액세스(기본 끔. 켜면 새 세션·되살린 세션·폰·리드가 묻지 않고 돈다) |
-| 리소스 · 폰 · 리드 | `load.slow` · `phone.on` · `meta.model` · `meta.account` · `lead.wake`. 저절로 하는 것은 모두 기본이 꺼짐 |
+| 세션 | `session.most` 세션 최대 수(기본 8, 0이면 제한 없음. 이만큼 열려 있으면 하나 더 열기 전에 묻고, 에이전트는 열지 못한다. 사람만 바꾼다) · `worktree.folder` worktree 자리 · `worktree.disposable` 지워도 되는 폴더 · `session.limits` 내 상태줄과 함께 한도 보기(기본 끔. 직접 만든 상태줄이 없으면 꺼져 있어도 목록 맨 아래에 한도가 보인다) · `session.full-access` 풀 액세스(기본 끔. 켜면 새 세션·되살린 세션·폰·리드가 묻지 않고 돈다) |
+| 계정 | `account.claude` · `account.codex` 새 세션의 기본 계정(비우면 원래 로그인. 별칭이나 이메일로 적어도 된다. 사람만) |
+| 리소스 · 폰 · 리드 | `load.slow` · `phone.on` · `meta.model` · `meta.account`(비우면 Claude의 기본 계정) · `lead.wake`. 저절로 하는 것은 모두 기본이 꺼짐 |
 
-이름만 있고 아직 듣지 않는 것: `font.list` · `key.new` · `key.find` · `key.next` · `key.lead` · `key.past` · `key.terminal` · `key.terminal.keep` · `notify.sound` · `session.program` · `session.model` ·
-`session.folder` · `session.rest`. `battle config --all`이 지금 것을 모두 보인다.
+이름만 있고 아직 듣지 않는 것: `font.list` · `notify.sound`. `battle config --all`이 지금 것을 모두 보인다.
+
+없앤 이름: `session.program` · `session.model` · `session.folder` · `session.rest`(0.1.2까지 이름만 있고 한 일이 없다). 파일에 있어도 오류가 아니고 그대로 남는다. `battle config`가 예전 설정이라고 말한다(`options::GONE`).
+
+**단축키**: `key.new`(⌘N) · `key.close`(⌘W) · `key.past`(⇧⌘T) · `key.terminal`(⌘T) · `key.terminal.keep`(⌃⇧`) · `key.next`(⌘J) · `key.find`(⌘K) · `key.lead`(⇧⌘L) · `key.up`(⌘↑) · `key.down`(⌘↓) ·
+`key.move`(⌥⇧⌘↑↓) · `key.focus`(⇧⌘F) · `key.copy.plain`(⌥⌘C) · `key.phone`(⇧⌘P). `cmd+shift+f`처럼 적고, 글자는 미국 자판의 자리다. `none`이면 키가 없다. `key.move`의 `arrow`는 위아래 화살표다.
+⌘가 꼭 들고, ⌘C나 ⌘Q처럼 굳은 키는 받지 않는다. 다른 것이 쓰는 키면 하나도 바꾸지 않고 누가 쓰는지 말한다. 옮기려면 한 번에 적는다: `battle config key.focus cmd+j key.next none`.
+규칙은 `docs/DESIGN.md`의 "단축키", 표는 `src/chords.rt`에 있다.
 
 글자의 범위와 기본값은 `src/letters.rt`에 있다: 크기 6~72(13), 굵기 100~900(400, 그 글꼴에 있는 것 가운데 가까운 것), 줄 간격 90~200%(124, 글꼴 자신의 높이에 대한 값), 자간 -2~8pt(0, 장치 픽셀로 맞춘다),
 한글 폭 70~100%(기본 90). 줄이 낮으면 한글은 잘리지 않는 데까지만 커진다. 고정폭이 아닌 글꼴은 `font.name`에 쓸 수 없다. `font.ligatures`는 기본이 꺼짐이고 자간이 0일 때만 된다.
@@ -74,7 +81,7 @@ battle look out.png [--theme …] [font.size=14 …]      견본을 그림으로
   `app.rt`의 `follow`에 바뀌었을 때 할 일을 더한다.
 - 제목·설명·묶음·고르는 말은 `(영어, 한국어)` 쌍이다. 화면은 `options::said(it.title)`로 읽는다. 받는 값과 틀린 까닭(`accepts`, `check`)도 앱에서는 앱의 언어로 나온다.
   `battle config`가 내는 글은 늘 영어다. 설정을 찾는 것은 두 언어 모두로 된다.
-- 앱만 기억하는 것(최근 폴더, 리드의 세션, 폰의 포트)은 같은 파일의 `Memory`다. `battle config`에도 되돌리기에도 없다.
+- 앱만 기억하는 것(최근 폴더와 거기서 worktree를 껐는지, 리드의 세션, 폰의 포트)은 같은 파일의 `Memory`다. `battle config`에도 되돌리기에도 없다.
 - 켜진 앱은 kqueue로 파일과 폴더, 링크가 가리키는 곳을 본다. 읽기는 메모리에서 한다. 앱이 아닌 프로세스는 읽을 때마다 파일이 그대로인지만 묻는다.
 
 ## 설정 화면
@@ -82,13 +89,16 @@ battle look out.png [--theme …] [font.size=14 …]      견본을 그림으로
 `src/settings_view.rt`. ⌘,나 메뉴 battle → 설정…으로 터미널 자리에 열린다. esc나 ⌘,로 닫으면 보던 세션에 키보드가 돌아가고, 목록에서 세션을 고르거나 ⌘J로 가도 닫힌다.
 열려 있는 동안 뒤의 프로그램은 아무것도 듣지 못한다.
 
-- **처음에는 자주 바꾸는 여덟만**: 글자 크기, 글꼴, 밝기, 밝을 때와 어두울 때의 테마, 언어, 물음과 끝남의 알림(`common()`). 그 아래에 풀 액세스, 계정과 폰의 창을 여는 단추, 나머지는 묶음마다 접혀 있고
-  몇 개인지(바꾼 것이 있으면 몇 개를 바꿨는지) 적혀 있다. 편 묶음은 앱이 켜져 있는 동안 기억한다.
-- **표에서 저절로 나온다.** 표에 줄을 더하면 그 묶음에 나타난다. `ready: false`와 `By::Screen`은 나오지 않고, `notify.phone.*`은 폰이 켜져 있을 때만 나온다.
-- 위의 견본에는 한글·영문·숫자, diff, 헷갈리는 글자(0O 1lI)가 있고, 굴려도 그 자리에 있다. 진짜 세션의 글은 넣지 않는다.
-- 수는 칸과 위아래 단추다. 칸에서 화살표로 한 칸씩, 숫자를 쳐서 Enter. 안 되는 값이면 까닭이 그 아래에 뜨고 설정은 그대로다. esc는 치던 것을 먼저 버린다.
+- **탭 여섯**: 모양 · 단축키 · 알림 · 세션 · 계정 · 폰. 마지막에 보던 탭에서 열린다. 접힌 묶음은 없다.
+- 무엇이 어느 탭의 어느 묶음에 있고 어느 줄이 설명을 갖는지는 `content()` 한 곳에 있다. 이름과 글은 표에서 온다. **표에 줄을 더하면 `content()`에도 넣는다.** 빠지면 시험이 말한다
+  (일부러 뺀 것은 시험의 `FILE_ONLY`: `sidebar.width`는 끌어서 정하고, `screen.motion`은 Mac의 "동작 줄이기"가 먼저다. 파일과 `battle config`에서는 듣는다). `ready: false`는 나오지 않고, `notify.phone.*`은 폰이 켜져 있을 때만 나온다.
+- **폰 탭은 `src/phone_tab.rt`가 만든다.** 쪽은 자리만 준다: `open(settled)`이 뷰를, `lay(x, 폭)`이 높이를, `keys()`가 Tab의 차례를 준다. ⇧⌘P와 메뉴의 "폰 연결…"은 이 탭을 연다.
+- **계정 탭은 `src/account_tab.rt`가 같은 길로 만든다**(`settings_view.rt`의 `OWN`). 메뉴의 "계정…"은 이 탭을 연다. `account.claude`와 `account.codex`는 거기서 "기본으로"가 정하고, 이름으로 찾으면 메뉴로도 고른다.
+- macOS가 알림을 막았는지는 알림 탭을 열 때와 앱으로 돌아올 때 묻는다(`notify::look_up`). 허락을 청하지는 않는다. 시스템 설정에서 풀고 돌아오면 다시 켜지 않아도 알림이 간다.
+- 위의 견본에는 한글·영문·숫자, diff, 헷갈리는 글자(0O 1lI)가 있고, 굴려도 그 자리에 있다(모양 탭). 진짜 세션의 글은 넣지 않는다.
+- 수는 − 칸 + 이다. 칸에서 화살표로 한 칸씩, 숫자를 쳐서 Enter. 안 되는 값이면 까닭이 그 아래에 뜨고 설정은 그대로다. esc는 치던 것을 먼저 버린다.
 - 테마는 그 테마의 색으로 그린 작은 그림이다. 사람이 만든 것도 함께 나온다. 글꼴의 목록은 처음 펼 때 읽는다(이 Mac의 글꼴을 모두 열어 보아 0.2~0.5초).
-- 기본값과 다른 줄은 제목이 굵고 "기본값: 13 pt"가 붙는다. 누르면 돌아간다. 설정의 이름(`font.size`)이 줄 끝에 옅게 있어 화면에서 본 것을 그대로 Claude에게 말할 수 있다.
+- 기본값과 다른 줄은 포인터나 키보드가 그 줄에 있으면 "기본값으로"가 나온다. 설정의 이름(`font.size`)도 그때 보여서 화면에서 본 것을 그대로 Claude에게 말할 수 있다.
 - 에이전트나 명령줄이 준 값이면 "세션 7번이 바꿈 · 3분 전"과 "되돌리기"가 붙는다. 그때 함께 바꾼 것을 모두 되돌리고, 그 뒤에 또 바뀐 것이 있으면 이 줄만 되돌린다.
-- 찾는 칸은 열 때 키보드를 갖는다. 다른 곳에서도 글자를 치면 그 칸으로 간다. 두 언어의 제목과 설명, 묶음, 파일에 쓰는 이름에서 찾고, 한글은 조합하는 동안에도 찾는다(`find::has`).
-- Tab이 모든 것을 차례로 지나고, 가려진 것은 굴러 나온다. 컨트롤은 AppKit의 것이고 저마다 설정의 제목이 이름으로 붙어 있다.
+- 어디서든 글자를 치면 찾는 칸으로 간다. 모든 탭에서 찾는다: 두 언어의 제목과 설명, 묶음과 탭의 이름, 파일에 쓰는 이름. 한글은 조합하는 동안에도 찾는다(`find::has`).
+- Tab이 모든 것을 차례로 지나고, 가려진 것은 굴러 나온다. 컨트롤은 AppKit의 것에 그림만 입힌 것이고(`src/knob.rt`) 저마다 설정의 제목이 이름으로 붙어 있다.

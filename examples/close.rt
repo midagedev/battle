@@ -1,0 +1,290 @@
+//! Closing a session: at once and without a word where nothing is lost, with one small card where something is, by ⌘W, by the × of
+//! its row and by VoiceOver, and the way back. `claude` is a script here that keeps the files that the real one keeps, in a home folder
+//! made up for this. Pictures go to OUT/close-*.png.
+#![dialect(Rust)]
+use battle::drive::{self, CMD, Driver};
+use battle::mac::objc::*;
+use battle::options::LANGUAGE;
+use battle::sidebar::{self, Choice};
+use battle::{app, aloud, ask, daemon, hover, restore, theme, worktree};
+use std::os::darwin::process::Command;
+use std::os::unix::fs::PermissionsExt;
+use std::process::ExitCode;
+use std::lang::rust::native::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use tarae::client::Client;
+use tarae::json::Value;
+
+const CLAUDE: &str = r#"#!/bin/sh
+cfg=$HOME/.claude; mkdir -p "$cfg/sessions"
+before= id=
+for word in "$@"; do [ "$before" = --resume ] && id=$word; before=$word; done
+[ -n "$id" ] || id=$(uuidgen | tr A-Z a-z)
+file=$cfg/sessions/$$.json
+printf '{"pid":%s,"sessionId":"%s","cwd":"%s","startedAt":%s}' $$ "$id" "$PWD" "$(date +%s)000" > "$file"
+trap 'rm -f "$file"; exit 129' HUP
+at=$cfg/projects/$(pwd -P | LC_ALL=C sed 's/[^A-Za-z0-9]/-/g'); mkdir -p "$at"; echo '{}' >> "$at/$id.jsonl"
+say() { printf '\033]7501;state=%s\007' "$1"; }
+say idle; echo ready
+while read -r line; do
+  case $line in work) say working ;; ask) say 'blocked:kind=question' ;; rest) say idle ;; esac
+  echo "did $line"
+done
+rm -f "$file"; exit 129
+"#;
+
+static BAD: AtomicBool = AtomicBool::new(false);
+static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static MODAL: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+unsafe extern "C" {
+    #[link_name = "objc_msgSend"]
+    fn new_mouse(to: Id, sel: Sel, kind: usize, at: Point, flags: usize, time: f64, window: isize, context: Id,
+        number: isize, clicks: isize, pressure: f32) -> Id;
+}
+
+fn main() -> ExitCode { drive::main(body) }
+fn hears(words: &str) { SAID.lock().push(words.to_owned()); }
+fn modal(what: &str, why: &str) { MODAL.lock().push(format!("{what}: {why}")); }
+fn heard(what: &str) -> bool { SAID.lock().iter().any(|it| it.contains(what)) }
+fn check(what: &str, is: bool) {
+    println!("{} {what}", if is { "ok    " } else { "FAILED" });
+    if !is { BAD.store(true, Ordering::Relaxed); }
+}
+fn sh(folder: &str, script: &str) -> String {
+    let out = Command::new("/bin/sh").args(&["-ec", script]).current_dir(folder).output().expect("sh");
+    assert!(out.status.success(), "{script}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+fn is_there(path: &str) -> bool { std::fs::symlink_metadata(path).is_ok() }
+fn ids() -> Vec<String> { sidebar::looks().into_iter().map(|it| it.0.clone()).collect() }
+fn in_list(id: &str) -> bool { ids().iter().any(|it| it == id) }
+fn runs(id: &str) -> bool { daemon::list().unwrap_or_default().iter().any(|it| it.id == id && !it.exited) }
+fn in_folder(path: &str) -> Vec<String> { daemon::list().unwrap_or_default().into_iter().filter(|it| it.cwd == path && !it.exited).map(|it| it.id.clone()).collect() }
+fn start(argv: &[&str], folder: &str, name: &str) -> String {
+    daemon::run(&argv.iter().map(|it| (*it).to_owned()).collect::<Vec<_>>(), folder, Some(name), &battle::env::for_sessions()).unwrap()
+}
+fn say(id: &str, line: &str) {
+    let _ = Client::connect().and_then(|mut it| it.call("type", Value::object([("session", id.into()), ("text", format!("{line}\n").into())])));
+}
+
+#[derive(Drop)]
+struct Try { on: Driver, side: Id, out: String }
+
+impl Try {
+    fn card(&self) -> Option<Driver> { ask::panel().map(|window| Driver { app: self.on.app, window }) }
+    /// ⌘W as the menu gets it.
+    fn command_w(&self) { self.on.command("w", 13); }
+    fn mouse(&self, kind: usize, at: Point, clicks: isize) {
+        // SAFETY: an event of our own for our own window. Where the pointer is, is told to the list by its area.
+        unsafe {
+            let event = new_mouse(class("NSEvent\0"), sel("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:\0"),
+                kind, at, 0, 0.0, get_int(self.on.window, sel("windowNumber\0")), NIL, 0, clicks, 1.0);
+            if kind == 5 { send_id(self.side, sel("mouseMoved:\0"), event); } else { send_id(self.on.app, sel("sendEvent:\0"), event); }
+        }
+    }
+    fn cross(&self, id: &str) -> Point { let at = sidebar::cross_area(id).expect("its row"); Point { x: at.origin.x + at.size.w / 2.0, y: at.origin.y + at.size.h / 2.0 } }
+    fn row(&self, id: &str) -> Point { let at = sidebar::area_of(id).expect("its row"); Point { x: at.origin.x + 60.0, y: at.origin.y + at.size.h / 2.0 } }
+    fn click(&self, at: Point, clicks: isize) { self.mouse(5, at, clicks); self.mouse(1, at, clicks); self.mouse(2, at, clicks); }
+    fn state(&self, id: &str, line: &str, state: theme::State) { say(id, line); self.on.until(5.0, || sidebar::looks().iter().any(|it| it.0 == id && it.1 == state)); }
+    fn shown(&self) -> String {
+        // The title of the window is the name of the session on screen.
+        // SAFETY: our window.
+        unsafe { text_of(send(self.on.window, sel("title\0"))) }
+    }
+    fn both(&self, name: &str) {
+        for (is_dark, word) in [(false, "light"), (true, "dark")] {
+            self.on.wear(is_dark);
+            self.on.wait(0.4);
+            self.on.picture(&format!("{}/close-{name}-{word}.png", self.out));
+            let Some(card) = self.card() else { continue };
+            // SAFETY: our panel, whose look is that of its window from when it opened.
+            unsafe { send_id(card.window, sel("setAppearance:\0"), send(self.on.window, sel("appearance\0"))); }
+            self.on.wait(0.2);
+            drive::save(drive::image_of(unsafe { send(card.window, sel("contentView\0")) }, 2.0), &format!("{}/close-{name}-card-{word}.png", self.out));
+        }
+    }
+}
+
+fn body(given: &[String]) -> bool {
+    let test = std::env::var("TARAE_HOME").unwrap();
+    let home = format!("{test}/home");
+    if std::env::var("HOME").unwrap_or_default() != home {
+        std::fs::create_dir_all(&format!("{home}/bin")).unwrap();
+        std::fs::write(&format!("{home}/bin/claude"), CLAUDE).unwrap();
+        std::fs::set_permissions(format!("{home}/bin/claude").as_str(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        for file in [".zprofile", ".bash_profile", ".profile"] { std::fs::write(&format!("{home}/{file}"), "PATH=\"$HOME/bin:/usr/bin:/bin\"; export PATH\n").unwrap(); }
+        let me = std::env::args_os().next().and_then(|it| it.into_string().ok()).unwrap();
+        return Command::new(&me).args(&given.iter().map(|it| it.as_str()).collect::<Vec<_>>()).env("HOME", &home).status().is_ok_and(|it| it.success());
+    }
+    let out = given.first().cloned().unwrap_or_else(|| ".".to_owned());
+    std::fs::create_dir_all(&format!("{test}/r/shop")).unwrap();
+    let shop = sh(&format!("{test}/r/shop"), "pwd -P");
+    sh(&shop, "git init -q -b main; git config user.name t; git config user.email t@example.invalid; git config commit.gpgsign false; echo 1 > a; git add .; git commit -qm first");
+    LANGUAGE.set("ko");
+    app::complain_to(modal);
+    aloud::tell_instead(hears);
+    let trees: Vec<String> = ["login", "cart", "search", "notes", "mail", "stash"].iter().map(|it| worktree::make(&shop, it).unwrap()).collect();
+    let claude = format!("{home}/bin/claude");
+    let names = ["로그인", "장바구니", "검색", "메모", "메일", "선반"];
+    let all: Vec<String> = trees.iter().zip(names).map(|(folder, name)| start(&[&claude], folder, name)).collect();
+    let shell = start(&["/bin/cat"], &shop, "셸");
+    let on = Driver::open();
+    on.resize(1100.0, 720.0);
+    // SAFETY: the views of our window.
+    let side = unsafe {
+        let views = send(send(on.window, sel("contentView\0")), sel("subviews\0"));
+        (0..get_int(views, sel("count\0"))).map(|at| send_int(views, sel("objectAtIndex:\0"), at)).find(|it| get_flag_sel(*it, sel("respondsToSelector:\0"), sel("battleTidied:\0"))).unwrap()
+    };
+    let t = Try { on, side, out };
+    check("they are all there", on.until(10.0, || ids().len() == 7 && all.iter().all(|id| restore::comes_back(id))));
+    on.wait(0.5);
+    println!("in the list: {:?}", sidebar::looks().iter().map(|it| it.2.clone()).collect::<Vec<_>>());
+
+    // ---- ⌘W, and back while it is still being cleaned up
+    let order = ids();
+    let at = order.iter().position(|id| *id == all[1]).unwrap();
+    let (one, below, folder) = (order[at].clone(), order[at + 1].clone(), trees[1].clone());
+    sh(&folder, "echo new > new; echo changed > a; echo secret > .env");
+    let before = sh(&folder, "git status --porcelain=v2; cat a .env new");
+    app::show(&one);
+    on.wait(0.5);
+    let began = Instant::now();
+    t.command_w();
+    let took = began.elapsed().as_millis();
+    println!("⌘W took {took} ms");
+    check("⌘W closes the one on screen at once, without a question", !in_list(&one) && took < 100 && ask::panel().is_none());
+    let name_of = |id: &str| daemon::list().unwrap().into_iter().find(|it| it.id == id).and_then(|it| it.label.clone()).unwrap_or_default();
+    check("and the one below it is on screen", t.shown() == name_of(&below));
+    // SAFETY: the app's own delegate, as the menu has it.
+    unsafe { send_id(send(on.app, sel("delegate\0")), sel("openPast:\0"), NIL); }
+    on.until(5.0, || restore::sheet().is_some());
+    println!("past sessions came after {} ms, the folder is {}", began.elapsed().as_millis(), if is_there(&folder) { "still there" } else { "gone" });
+    on.wait(0.3);
+    let sheet = Driver { app: on.app, window: restore::sheet().unwrap() };
+    sheet.key("\r", 36, 0);
+    check("opened again right after, it is whole", on.until(15.0, || in_folder(&folder).len() == 1) && sh(&folder, "git status --porcelain=v2; cat a .env new") == before);
+    check("and is on screen without anything else said", on.until(5.0, || t.shown() == "장바구니") && MODAL.lock().is_empty());
+    let one = in_folder(&folder).pop().unwrap_or_default();
+    on.until(5.0, || restore::comes_back(&one) && sidebar::looks().iter().any(|it| it.0 == one && it.1 == theme::State::Resting || it.1 == theme::State::News));
+
+    // ---- The ×
+    app::show(&shell);
+    on.wait(0.5);
+    let other = all[2].clone();
+    t.mouse(5, t.row(&other), 1);
+    on.wait(0.3);
+    check("a row under the pointer has a ×, which isn't lit yet", !sidebar::is_on_cross());
+    t.both("row");
+    t.mouse(5, t.cross(&other), 1);
+    on.wait(0.3);
+    check("the pointer on it lights it", sidebar::is_on_cross());
+    t.both("cross");
+    on.wait(1.0);
+    check("the card of the row is there, and not over it", hover::area().is_some_and(|it| it.origin.x >= sidebar::width(side)));
+    t.mouse(1, t.cross(&other), 1);
+    check("which goes at the press", hover::area().is_none());
+    t.mouse(2, t.row(&other), 1);
+    check("let go of beside it, nothing is closed", in_list(&other) && t.shown() == "셸");
+    let order = ids();
+    let below = order.get(order.iter().position(|it| *it == other).unwrap() + 1).cloned().unwrap_or_default();
+    let (place, count) = (t.cross(&other), order.len());
+    t.click(place, 1);
+    check("a click on it closes that row at once, and the one on screen stays", !in_list(&other) && ids().len() == count - 1 && t.shown() == "셸" && ask::panel().is_none());
+    check("the next one is under the pointer, which didn't move", (t.cross(&below).y - place.y).abs() < 1.0 && sidebar::is_on_cross());
+    t.mouse(1, place, 2);
+    t.mouse(2, place, 2);
+    check("and the second click of a double one doesn't close it", in_list(&below) && ids().len() == count - 1 && t.shown() == "셸");
+    // SAFETY: what VoiceOver asks a row for.
+    let names = unsafe {
+        let row = send_point(side, sel("hitTest:\0"), place);
+        let actions = send(row, sel("accessibilityCustomActions\0"));
+        (0..get_int(actions, sel("count\0"))).map(|at| text_of(send(send_int(actions, sel("objectAtIndex:\0"), at), sel("name\0")))).collect::<Vec<_>>()
+    };
+    check("VoiceOver has it as an action of the row", names.iter().any(|it| it == "닫기"));
+    t.mouse(5, Point { x: 700.0, y: 300.0 }, 1);
+    // SAFETY: as the area tells it.
+    unsafe { send_id(side, sel("mouseExited:\0"), NIL); }
+
+    // ---- Several, without waiting
+    let two = [all[0].clone(), all[3].clone()];
+    let began = Instant::now();
+    for id in &two { sidebar::choose(id, Choice::Finish); }
+    let took = began.elapsed().as_millis();
+    check("two at once are gone at once", two.iter().all(|id| !in_list(id)) && took < 200);
+    println!("both took {took} ms");
+    check("and both are finished", on.until(20.0, || two.iter().all(|id| !runs(id)) && !is_there(&trees[0]) && !is_there(&trees[3])));
+
+    // ---- The card
+    let mail = all[4].clone();
+    app::show(&mail);
+    t.state(&mail, "work", theme::State::Working);
+    sh(&trees[4], "echo 1 > one; echo 2 > two");
+    // The card of the row has looked at the folder.
+    t.mouse(5, t.row(&mail), 1);
+    on.until(8.0, || hover::uncommitted(&mail).is_some());
+    // SAFETY: as the area tells it.
+    unsafe { send_id(side, sel("mouseExited:\0"), NIL); }
+    t.command_w();
+    check("one at work is asked about in a card, and stays meanwhile", ask::question().is_some_and(|it| it.title.contains("일하는 중") && it.body.contains("다시 열 수 있습니다") && it.body.contains("파일 2개")) && in_list(&mail));
+    check("which is said", heard("일하는 중"));
+    let card = t.card().unwrap();
+    card.key("\r", 36, 0);
+    check("Return right away is none for it", ask::panel().is_some() && in_list(&mail));
+    t.both("working");
+    card.key("\u{1b}", 53, 0);
+    check("Esc leaves it", ask::panel().is_none() && in_list(&mail) && runs(&mail));
+    t.command_w();
+    on.wait(0.6);
+    // SAFETY: the window's own news, as after a click on it.
+    unsafe { send_ids(send(class("NSNotificationCenter\0"), sel("defaultCenter\0")), sel("postNotificationName:object:\0"), string("NSWindowDidBecomeKeyNotification"), on.window); }
+    check("so does a click elsewhere", ask::panel().is_none() && in_list(&mail));
+    t.state(&mail, "ask", theme::State::Call);
+    t.command_w();
+    check("one that waits for an answer says so", ask::question().is_some_and(|it| it.title.contains("답을 기다리는 중")));
+    t.both("waiting");
+    on.wait(0.3);
+    let began = Instant::now();
+    t.card().unwrap().key("\r", 36, 0);
+    check("Return closes it at once", ask::panel().is_none() && !in_list(&mail) && began.elapsed().as_millis() < 100);
+    check("and all of it goes on behind", on.until(20.0, || !is_there(&trees[4])));
+
+    app::show(&shell);
+    on.wait(0.3);
+    t.command_w();
+    check("a shell can't come back, and the card says that", ask::question().is_some_and(|it| it.title.contains("되살릴 수 없습니다") && !it.body.contains("다시 열 수 있습니다")));
+    t.both("shell");
+    t.card().unwrap().key("w", 13, CMD);
+    ask::close();
+    check("no is no", in_list(&shell));
+
+    // ---- What doesn't work out
+    let last = all[5].clone();
+    // It begins to work, and the app hasn't heard of it.
+    say(&last, "work");
+    std::thread::sleep(Duration::from_millis(400));
+    sidebar::choose(&last, Choice::Finish);
+    check("one that has just begun to work is off the list without a question", ask::panel().is_none() && !in_list(&last));
+    check("and comes back, as it works", on.until(10.0, || in_list(&last)) && runs(&last) && on.until(3.0, || heard("일을 시작해서")));
+    on.wait(0.3);
+    t.both("stayed");
+    check("its row says it until the person goes there", sidebar::shown(&last).is_some_and(|it| format!("{it:?}").contains("일을 시작해서")));
+    app::show(&last);
+    on.wait(0.5);
+    check("and no longer then", sidebar::shown(&last).is_some_and(|it| !format!("{it:?}").contains("below: [(Below { text: \"그 사이") || !format!("{it:?}").contains("Below { text: \"그 사이 일을 시작해서 닫지 않았습니다\", kept: \"\" }, 1.0")));
+    t.state(&last, "rest", theme::State::Resting);
+    sh(&trees[5], "echo 2 > a; git stash -q");
+    on.wait(0.5);
+    t.command_w();
+    check("a worktree that stays is said quietly", !in_list(&last) && on.until(10.0, || heard("worktree는 남겼습니다")) && is_there(&trees[5]) && !in_list(&last));
+    t.both("kept");
+    check("nothing ever came in a window of its own", MODAL.lock().is_empty());
+
+    // The last one of all.
+    for id in ids() { app::show(&id); on.wait(0.3); t.command_w(); if let Some(card) = t.card() { on.wait(0.4); card.key("\r", 36, 0); } }
+    check("the last one goes too, and the list is empty", on.until(5.0, || ids().is_empty()));
+    t.command_w();
+    check("and ⌘W does nothing then", ask::panel().is_none());
+    !BAD.load(Ordering::Relaxed)
+}

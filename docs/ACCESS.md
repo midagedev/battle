@@ -22,7 +22,7 @@ can only be told by somebody who works with it. Please say so in [issue 4](https
 
 ## Where the keys lead
 
-⌘1 to ⌘9, ⌘J, ⌘↑ and ⌘↓ go to sessions, ⌘K finds one, ⌘N starts one, and the menus have the rest. Tab stays in the terminal, as its
+⌘1 to ⌘9, ⌘J, ⌘↑ and ⌘↓ go to sessions, ⌘K finds one, ⌘N starts one, ⌘W closes the one on screen (so does the action *Close* of a row), and the menus have the rest. Tab stays in the terminal, as its
 program needs it, so it doesn't lead into the list: that is for the keys above or VoiceOver's own cursor.
 
 ## What is still open

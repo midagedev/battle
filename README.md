@@ -15,7 +15,7 @@ one needs you.
 brew install --cask midagedev/tap/battle
 ```
 
-**[Download for Mac](https://github.com/midagedev/battle/releases/download/v0.1.2/battle-0.1.2-arm64.dmg)** · Apple silicon, macOS 15 or newer · [한국어](README.ko.md)
+**[Download for Mac](https://github.com/midagedev/battle/releases/download/v0.2.0/battle-0.2.0-arm64.dmg)** · Apple silicon, macOS 15 or newer · [한국어](README.ko.md)
 
 ### Using Orca? Say this to a session there
 
@@ -42,7 +42,7 @@ battle keeps track of that for you.
 - **Close the window, quit the app, update it.** The agents go on.
 - **Answer from your phone**, in the same terminal, over your own Tailscale network.
 - **Your agents, as they are.** Claude Code, Codex, or anything else that runs in a terminal, with its own interface.
-- **Small and private.** 8.6 MB, no web view, no telemetry, no account.
+- **Small and private.** 9.6 MB, no web view, no telemetry, no account.
 
 ## Made for minds that wander
 
@@ -117,7 +117,7 @@ minutes. This is one Mac on one day, and the apps don't all do the same: [docs/C
 measured, has more apps, and what speaks against battle. battle was measured there shortly before the release; the released one has
 142 MB in [our own test](docs/SIZE.md), which gives it more to hold.
 
-The app is 8.6 MB on disk and 3.4 MB to download. It is AppKit and CoreText, without a web view or a package. The terminal
+The app is 9.6 MB on disk and 3.6 MB to download. It is AppKit and CoreText, without a web view or a package. The terminal
 engine is [yeoul](https://github.com/midagedev/yeoul), and [tarae](https://github.com/midagedev/tarae) keeps the sessions.
 
 ## Install
@@ -126,7 +126,7 @@ engine is [yeoul](https://github.com/midagedev/yeoul), and [tarae](https://githu
 brew install --cask midagedev/tap/battle
 ```
 
-Or [download the disk image](https://github.com/midagedev/battle/releases/download/v0.1.2/battle-0.1.2-arm64.dmg) and drag battle to Applications before you open it there. It is signed, and notarized
+Or [download the disk image](https://github.com/midagedev/battle/releases/download/v0.2.0/battle-0.2.0-arm64.dmg) and drag battle to Applications before you open it there. It is signed, and notarized
 by Apple. You can also [build it](CONTRIBUTING.md#build).
 
 Needs a Mac with Apple silicon and macOS 15 or newer. **It has only been used on macOS 27.** For Claude Code, install
@@ -142,10 +142,11 @@ brings it back. Then:
 
 1. Open battle and press <kbd>⌘N</kbd>. Type a name for the task and press Return. The two lines below say in which folder, with which
    program and with what permissions it starts; **Change…** or <kbd>↓</kbd> opens all of it.
-2. Do it again for another task. Under *Change…* the session can get a branch and a worktree of its own.
+2. Do it again for another task. In a git repository each session gets a branch and a worktree of its own, unless you turn that off under
+   *Change…*.
 3. Look at something else. When an agent asks, its row turns yellow, and the Dock shows how many wait.
 4. <kbd>⌘J</kbd> goes to the next one that waits. Answer it in its terminal. When none waits, it takes you back to where you were.
-5. <kbd>⌃&#96;</kbd> pulls down a shell in the same folder. The same key puts it away.
+5. <kbd>⌘T</kbd> pulls down a shell in the same folder. The same key puts it away. <kbd>⌃&#96;</kbd> does the same.
 6. <kbd>⌘K</kbd> finds a session by its name, its folder or what it asks. Hold <kbd>⌘</kbd> to see the other keys.
 7. Quit with <kbd>⌘Q</kbd> and open battle again. All of it is still there.
 
@@ -166,8 +167,8 @@ says what it changed. battle reads the themes of Ghostty.
 
 ## Agents that work together
 
-`battle` is also a command. A session can ask another one, hand it a task in a worktree of its own, and hear when that is done. A
-worktree is removed only if nothing in it would be lost.
+`battle` is also a command. A session can ask another one, hand it a task in a worktree of its own, and hear when that is done. When
+you close a session, its worktree goes too. What wasn't committed is kept, and is back when you open the session again.
 
 And battle doesn't guess. What a session is doing is what its program reports, not something read off its screen. `claude` reports it by
 itself. A program that says nothing isn't given a state that it might not have.
@@ -188,7 +189,8 @@ Nothing. There is no telemetry, no crash report, no account and no check for upd
 
 **One exception, which you turn on:** if you allow notifications on an iPhone, battle sends a push through Apple's server
 when a session waits. It has no content. The agents, `git` and `tailscale` are programs of their own, and talk to whom they
-always do.
+always do. That includes `agy usage`: if you have `agy`, battle runs that command to show what you have used, and `agy` asks Google. It
+happens when you look at the usage or the accounts, or when a session of `agy` ends a turn, and at most once in five minutes.
 
 For new versions, watch this repository's releases on GitHub (*Watch → Custom → Releases*), or let
 `brew upgrade --cask battle` find them.
@@ -196,10 +198,23 @@ For new versions, watch this repository's releases on GitHub (*Watch → Custom 
 ## What isn't there yet
 
 - It is young. One person has built it and used it, on one Mac with macOS 27.2.
-- No diff view, no file editor, no browser, and no hosts to add: it runs on the Mac where your agents run.
+- No diff view, no file editor, no browser, and no hosts to add: it runs on the Mac where your agents run. [Others do that well](#goes-well-with).
 - Agents other than Claude Code run, but battle knows less of what they are doing.
 - The app speaks English and Korean. Most of the documents are in Korean only.
 - Nobody has worked with it in VoiceOver yet. [What is known](docs/ACCESS.md).
+
+## Goes well with
+
+battle stays small and leaves these to others. They work from the shell, so an agent in any session can use them:
+
+- **Builds and tests on your other machines:** [pumasi](https://github.com/midagedev/pumasi) runs a command on whichever of them has
+  room, in the working tree as it is. By the maker of battle.
+- **Using the apps on your Mac:** [Cua Driver](https://github.com/trycua/cua) lets an agent see and press what is in a window.
+- **Using the web:** [ego lite](https://github.com/citrolabs/ego-lite) is a browser that an agent shares with you, with the sites you are
+  signed in to.
+
+The last two let an agent do what you can do on your screen or in your accounts, so look at what each asks for first. battle
+doesn't install any of them, and has no ties to Cua or ego lite.
 
 ## How it is made
 

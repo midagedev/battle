@@ -15,7 +15,7 @@
 brew install --cask midagedev/tap/battle
 ```
 
-**[Mac용 내려받기](https://github.com/midagedev/battle/releases/download/v0.1.2/battle-0.1.2-arm64.dmg)** · Apple silicon, macOS 15 이상 · [English](README.md)
+**[Mac용 내려받기](https://github.com/midagedev/battle/releases/download/v0.2.0/battle-0.2.0-arm64.dmg)** · Apple silicon, macOS 15 이상 · [English](README.md)
 
 ### Orca를 쓰고 있다면, Orca 세션에 이렇게 말하세요
 
@@ -42,7 +42,7 @@ battle이 없으면 먼저 설치해 줘. 그다음 Orca에 열려 있는 것을
 - **창을 닫아도, 앱을 꺼도, 새 판으로 바꿔도** 에이전트는 계속 돕니다.
 - **폰에서 답합니다.** 같은 터미널을, 내 Tailscale 안에서 엽니다.
 - **쓰던 에이전트 그대로.** Claude Code, Codex, 터미널에서 도는 무엇이든 제 화면으로 돕니다.
-- **작고 조용합니다.** 8.6MB. 웹뷰도, 텔레메트리도, 계정도 없습니다.
+- **작고 조용합니다.** 9.6MB. 웹뷰도, 텔레메트리도, 계정도 없습니다.
 
 ## 산만한 사람에게 맞춰
 
@@ -114,7 +114,7 @@ battle이 없으면 먼저 설치해 줘. 그다음 Orca에 열려 있는 것을
 잰 값이고, 앱마다 하는 일이 다릅니다. 잰 방법과 다른 앱들, battle에 불리한 점은 [docs/COMPARE.md](docs/COMPARE.md)에 있습니다. 거기의
 battle은 릴리스 조금 전의 판이고, 릴리스한 판은 담은 것이 더 많은 [자체 시험](docs/SIZE.md)에서 142MB입니다.
 
-앱은 디스크에서 8.6MB, 내려받을 때 3.4MB입니다. AppKit과 CoreText로 그리고, 웹뷰도 외부 패키지도 없습니다. 터미널 엔진은
+앱은 디스크에서 9.6MB, 내려받을 때 3.6MB입니다. AppKit과 CoreText로 그리고, 웹뷰도 외부 패키지도 없습니다. 터미널 엔진은
 [여울](https://github.com/midagedev/yeoul), 세션을 쥐는 것은 [타래](https://github.com/midagedev/tarae)입니다.
 
 ## 설치
@@ -123,7 +123,7 @@ battle은 릴리스 조금 전의 판이고, 릴리스한 판은 담은 것이 �
 brew install --cask midagedev/tap/battle
 ```
 
-[디스크 이미지를 받아](<https://github.com/midagedev/battle/releases/download/v0.1.2/battle-0.1.2-arm64.dmg>) battle을 응용 프로그램 폴더로 끌어 옮긴 뒤 거기서 열어도 됩니다. 서명하고 Apple의 공증을 거친 앱입니다.
+[디스크 이미지를 받아](<https://github.com/midagedev/battle/releases/download/v0.2.0/battle-0.2.0-arm64.dmg>) battle을 응용 프로그램 폴더로 끌어 옮긴 뒤 거기서 열어도 됩니다. 서명하고 Apple의 공증을 거친 앱입니다.
 [직접 빌드](CONTRIBUTING.md#build)할 수도 있습니다.
 
 Apple silicon Mac과 macOS 15 이상이 필요합니다. **지금까지 써 본 것은 macOS 27뿐입니다.** Claude Code는
@@ -138,7 +138,7 @@ Apple silicon Mac과 macOS 15 이상이 필요합니다. **지금까지 써 본 
 
 1. battle을 열고 <kbd>⌘N</kbd>. 일의 이름을 적고 Return. 어느 폴더에서 무엇으로 어떤 권한으로 시작하는지는 아래 두 줄에 있고,
    **바꾸기…** 나 <kbd>↓</kbd>를 누르면 모두 고칠 수 있습니다.
-2. 다른 일로 한 번 더 합니다. *바꾸기…* 에서 그 세션만의 브랜치와 worktree를 줄 수 있습니다.
+2. 다른 일로 한 번 더 합니다. git 저장소에서는 세션마다 브랜치와 worktree가 따로 생깁니다. *바꾸기…* 에서 끌 수 있습니다.
 3. 다른 일을 봅니다. 에이전트가 물으면 그 줄이 노래지고, Dock에 기다리는 수가 뜹니다.
 4. <kbd>⌘J</kbd>로 다음 기다리는 세션에 갑니다. 그 터미널에서 답합니다. 기다리는 것이 없으면 하던 자리로 돌아갑니다.
 5. <kbd>⌃&#96;</kbd>를 누르면 같은 폴더에서 셸이 내려옵니다. 같은 키로 치웁니다.
@@ -160,8 +160,8 @@ Ghostty의 테마도 읽습니다.
 
 ## 함께 일하는 에이전트
 
-`battle`은 명령이기도 합니다. 한 세션이 다른 세션에 묻고, 따로 만든 worktree에서 일을 맡기고, 끝나면 듣습니다. worktree는 잃을 것이 없을
-때만 지웁니다.
+`battle`은 명령이기도 합니다. 한 세션이 다른 세션에 묻고, 따로 만든 worktree에서 일을 맡기고, 끝나면 듣습니다. 세션을 닫으면
+worktree도 치웁니다. 커밋하지 않은 것은 보관했다가 세션을 다시 열면 되돌려 놓습니다.
 
 그리고 battle은 짐작하지 않습니다. 세션의 상태는 화면을 읽어 맞힌 것이 아니라 프로그램이 스스로 말한 것입니다. 아무 말도 하지 않는
 프로그램에는 아닐지도 모르는 상태를 붙이지 않습니다.

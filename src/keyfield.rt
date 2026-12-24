@@ -1,0 +1,271 @@
+//! The field that takes a shortcut by having it pressed: it shows `⇧⌘F`, waits once it is pressed itself, and gives the next key to the
+//! action that it is for. `docs/DESIGN.md`, "단축키".
+//!
+//! For the settings, on the main thread: [`create`] makes one for an action, and `told` hears what came of each key: whoever has the
+//! field says it below, as there is no room in here. [`renew`] after the settings have changed. What is allowed is in `chords.rt`.
+//!
+//! While one waits, a monitor gets each key before the menus do, so that ⌘T is a key here and opens nothing. Keys that macOS takes for
+//! itself never come to an app, and nothing says so: the list of those that it gives names some that do come.
+
+use crate::chords::{self, Answer, Do};
+use crate::mac::objc::*;
+use crate::theme::{self, Face, From, HAIR, Piece, ROUND, Role, TIGHT};
+use crate::words::tr;
+use crate::{aloud, glow, knob, menu, notify};
+use std::lang::rust::native::sync::Mutex;
+
+#[derive(Drop)]
+struct State {
+    /// The fields that are in a window, for which action each is, and who hears of its keys.
+    fields: Vec<(usize, Do, fn(Do, Answer))>,
+    /// The one that waits, and the monitor that is there meanwhile.
+    listening: usize,
+    monitor: usize,
+    block: usize,
+    helper: usize,
+}
+static STATE: Mutex<State> = Mutex::new(State { fields: Vec::new(), listening: 0, monitor: 0, block: 0, helper: 0 });
+
+/// `f` must not call AppKit.
+fn with<R>(f: impl FnOnce(&mut State) -> R + Drop) -> R { f(&mut STATE.lock()) }
+
+#[repr(C)]
+#[derive(Drop)]
+struct Super { object: Id, class: Id }
+
+unsafe extern "C" {
+    #[link_name = "objc_msgSendSuper"]
+    fn super_flag(to: *const Super, sel: Sel) -> bool;
+    #[link_name = "objc_msgSendSuper"]
+    fn super_one(to: *const Super, sel: Sel, a: Id);
+    /// `buttonWithTitle:target:action:`.
+    #[link_name = "objc_msgSend"]
+    fn new_button(to: Id, sel: Sel, title: Id, target: Id, action: Sel) -> Id;
+    /// `addObserver:selector:name:object:`.
+    #[link_name = "objc_msgSend"]
+    fn observe(to: Id, sel: Sel, who: Id, what: Sel, name: Id, object: Id);
+}
+
+/// How large each is.
+pub fn size() -> Size { theme::key_field() }
+
+/// A new one, which the view that it is put into keeps. One for an action that can't be changed shows its key and takes none.
+pub fn create(what: Do, told: fn(Do, Answer)) -> Id {
+    let helper = helper();
+    let Size { w, h } = size();
+    // SAFETY: a button of ours, on the main thread.
+    unsafe {
+        let it = new_button(class("BattleKeyField\0"), sel("buttonWithTitle:target:action:\0"), string(""), helper, sel("battleKeys:\0"));
+        send_flag(it, sel("setBordered:\0"), false);
+        // It draws its own.
+        send_int(it, sel("setFocusRingType:\0"), 1);
+        send_rect(it, sel("setFrame:\0"), rect(0.0, 0.0, w, h));
+        send_flag(it, sel("setEnabled:\0"), chords::action(what).setting().is_some());
+        glow::track(it, it);
+        with(|all| all.fields.push((it as usize, what, told)));
+        renew(it);
+        it
+    }
+}
+
+/// Shows the key as it is now, to the eye and to VoiceOver.
+pub fn renew(field: Id) {
+    let Some(what) = what_of(field) else { return };
+    let (words, help) = if is_waiting(field) {
+        (tr("Press keys", "누르세요").to_owned(), tr("Escape leaves it as it was, Delete takes the shortcut away", "Esc는 그대로 두기, Delete는 단축키 떼기"))
+    } else {
+        let now = if what == Do::Number { Some("cmd+1".to_owned()) } else { chords::now(what).keys };
+        (chords::spoken(now.as_deref().unwrap_or(chords::NONE)), if chords::action(what).setting().is_some() { tr("Press it to choose another shortcut", "누르면 다른 단축키를 정합니다") } else { "" })
+    };
+    // SAFETY: a field of ours.
+    unsafe {
+        send_id(field, sel("setAccessibilityLabel:\0"), string(chords::action(what).title()));
+        send_id(field, sel("setAccessibilityValue:\0"), string(&words));
+        send_id(field, sel("setAccessibilityHelp:\0"), string(help));
+        send_flag(field, sel("setNeedsDisplay:\0"), true);
+    }
+    glow::renew(field);
+}
+
+/// Whether one waits for a key.
+pub fn is_listening() -> bool { with(|it| it.listening != 0) }
+
+/// No field waits any more. Nothing is changed.
+pub fn stop() {
+    let (field, monitor) = with(|it| (std::mem::replace(&mut it.listening, 0), std::mem::replace(&mut it.monitor, 0)));
+    // SAFETY: what AppKit gave for the monitor, which was kept.
+    if monitor != 0 { unsafe { send_id(class("NSEvent\0"), sel("removeMonitor:\0"), monitor as Id); send(monitor as Id, sel("release\0")); } }
+    if field != 0 { renew(field as Id); }
+}
+
+fn what_of(field: Id) -> Option<Do> { with(|it| it.fields.iter().find(|it| it.0 == field as usize).map(|it| it.1)) }
+fn is_waiting(field: Id) -> bool { with(|it| it.listening == field as usize) }
+
+fn helper() -> Id {
+    let made = with(|it| it.helper);
+    if made != 0 { return made as Id; }
+    // SAFETY: each function has the shape that AppKit's headers give the method. The object and the block are never released.
+    unsafe {
+        let it = subclass("NSObject\0", "BattleKeys\0");
+        let mut ok = add_one(it, sel("battleKeys:\0"), pressed, types::ONE.as_ptr());
+        ok &= add_one(it, sel("battleAway:\0"), away, types::ONE.as_ptr());
+        objc_registerClassPair(it);
+        let field = subclass("NSButton\0", "BattleKeyField\0");
+        ok &= add_draw(field, sel("drawRect:\0"), draw, types::DRAW.as_ptr());
+        for name in ["canBecomeKeyView\0", "acceptsFirstResponder\0"] { ok &= add_flag(field, sel(name), reachable, types::FLAG.as_ptr()); }
+        ok &= add_flag(field, sel("becomeFirstResponder\0"), gets_keys, types::FLAG.as_ptr());
+        ok &= add_flag(field, sel("resignFirstResponder\0"), loses_keys, types::FLAG.as_ptr());
+        for (name, f) in [("keyDown:\0", key_down as extern "C" fn(Id, Sel, Id)), ("mouseEntered:\0", entered), ("mouseExited:\0", left), ("viewWillMoveToWindow:\0", moves)] {
+            ok &= add_one(field, sel(name), f, types::ONE.as_ptr());
+        }
+        objc_registerClassPair(field);
+        assert!(ok, "a method was not added");
+        let made = send(send(it, sel("alloc\0")), sel("init\0"));
+        let call: extern "C" fn(Id, Id) -> Id = caught;
+        let block = notify::block(call).map_or(0, |it| it as usize);
+        with(|it| (it.helper, it.block) = (made as usize, block));
+        let center = send(class("NSNotificationCenter\0"), sel("defaultCenter\0"));
+        for name in ["NSWindowDidResignKeyNotification", "NSApplicationDidResignActiveNotification"] {
+            observe(center, sel("addObserver:selector:name:object:\0"), made, sel("battleAway:\0"), string(name), NIL);
+        }
+        made
+    }
+}
+
+// ---- What happens to it
+
+/// A click, Space, Return, or VoiceOver.
+extern "C" fn pressed(_: Id, _: Sel, field: Id) {
+    if is_waiting(field) { return stop(); }
+    stop();
+    let block = with(|it| it.block);
+    // SAFETY: a field of ours in its window. The monitor is kept until `stop`.
+    unsafe {
+        let window = send(field, sel("window\0"));
+        if window.is_null() || block == 0 { return; }
+        send_id(window, sel("makeFirstResponder:\0"), field);
+        // Keys, and the buttons of the mouse.
+        let monitor = send(send_int_id(class("NSEvent\0"), sel("addLocalMonitorForEventsMatchingMask:handler:\0"), 1 << 10 | 1 << 1 | 1 << 3 | 1 << 25, block as Id), sel("retain\0"));
+        with(|it| (it.listening, it.monitor) = (field as usize, monitor as usize));
+        renew(field);
+        aloud::announce(window, tr("Press keys", "누르세요"));
+    }
+}
+
+/// Each key and each press of the mouse while a field waits. Nil is an event that nobody else gets.
+extern "C" fn caught(_: Id, event: Id) -> Id {
+    let field = with(|it| it.listening) as Id;
+    if field.is_null() { return event; }
+    // SAFETY: an event of the app, and a field that is in its window.
+    unsafe {
+        if get_int(event, sel("type\0")) != 10 {
+            let at = convert_point(field, sel("convertPoint:fromView:\0"), get_point(event, sel("locationInWindow\0")), NIL);
+            let Size { w, h } = get_rect(field, sel("bounds\0")).size;
+            let is_on = send(event, sel("window\0")) == send(field, sel("window\0")) && at.x >= 0.0 && at.x < w && at.y >= 0.0 && at.y < h;
+            // A press on it is its own to end this.
+            if !is_on { stop(); }
+            return event;
+        }
+        // The key that began it may still be held.
+        if get_flag(event, sel("isARepeat\0")) { return NIL; }
+    }
+    let Some((_, what, told)) = with(|it| it.fields.iter().find(|it| it.0 == field as usize).copied()) else { return event };
+    let (code, mods) = menu::chord_of(event);
+    let is_plain = !(mods.cmd || mods.ctrl || mods.alt || mods.shift);
+    stop();
+    let answer = match code {
+        53 if is_plain => return NIL,
+        // To the next one, or the one before.
+        48 if !mods.cmd => return event,
+        51 | 117 if is_plain => match chords::remove(what) { Ok(()) => Answer::Set, Err(why) => Answer::Refused([&why, "."].concat()) },
+        _ => match chords::pressed(what, code, mods) { Ok(keys) => chords::give(what, &keys), Err(why) => Answer::Refused([&why, "."].concat()) },
+    };
+    renew(field);
+    let words = match &answer { Answer::Set => chords::spoken(chords::now(what).keys.as_deref().unwrap_or(chords::NONE)), Answer::Refused(why) => why.clone(), Answer::InUse { words, .. } => words.clone() };
+    // SAFETY: as above.
+    aloud::announce(unsafe { send(field, sel("window\0")) }, &words);
+    // Last, as the field may be gone after it.
+    told(what, answer);
+    NIL
+}
+
+extern "C" fn away(_: Id, _: Sel, _: Id) { if is_listening() { stop(); } }
+
+extern "C" fn reachable(field: Id, _: Sel) -> bool {
+    // SAFETY: a field of ours.
+    unsafe { get_flag(field, sel("isEnabled\0")) && !get_flag(field, sel("isHiddenOrHasHiddenAncestor\0")) }
+}
+extern "C" fn gets_keys(field: Id, me: Sel) -> bool {
+    // SAFETY: a field of ours, whose class has AppKit's right above it.
+    unsafe {
+        let gets = super_flag(&Super { object: field, class: class("NSButton\0") }, me);
+        // The Tab key can come to one that is scrolled away.
+        if gets { let all = get_rect(field, sel("bounds\0")); send_rect(field, sel("scrollRectToVisible:\0"), all); send_flag(field, sel("setNeedsDisplay:\0"), true); knob::arrived(field); }
+        gets
+    }
+}
+extern "C" fn loses_keys(field: Id, me: Sel) -> bool {
+    if is_waiting(field) { stop(); }
+    // SAFETY: as above.
+    unsafe { send_flag(field, sel("setNeedsDisplay:\0"), true); super_flag(&Super { object: field, class: class("NSButton\0") }, me) }
+}
+/// Return and Space press it, Tab goes on.
+extern "C" fn key_down(field: Id, me: Sel, event: Id) {
+    // SAFETY: as above, with the event of a key.
+    unsafe {
+        if matches!(get_int(event, sel("keyCode\0")), 36 | 49 | 76) && get_int(event, sel("modifierFlags\0")) & (1 << 18 | 1 << 19 | 1 << 20) == 0 { send_id(field, sel("performClick:\0"), NIL); return; }
+        if get_int(event, sel("keyCode\0")) == 48 {
+            let is_back = get_int(event, sel("modifierFlags\0")) & (1 << 17) != 0;
+            send_id(send(field, sel("window\0")), sel(if is_back { "selectPreviousKeyView:\0" } else { "selectNextKeyView:\0" }), NIL);
+            return;
+        }
+        super_one(&Super { object: field, class: class("NSButton\0") }, me, event);
+    }
+}
+/// Out of its window it is no field any more.
+extern "C" fn moves(field: Id, me: Sel, window: Id) {
+    if window.is_null() {
+        if is_waiting(field) { stop(); }
+        glow::leave();
+        with(|it| it.fields.retain(|it| it.0 != field as usize));
+    }
+    // SAFETY: as above.
+    unsafe { super_one(&Super { object: field, class: class("NSButton\0") }, me, window); }
+}
+extern "C" fn entered(field: Id, _: Sel, _: Id) { if reachable(field, sel("canBecomeKeyView\0")) && !is_waiting(field) { glow::enter(field, 0, bounds(field), light); } }
+extern "C" fn left(_: Id, _: Sel, _: Id) { glow::leave(); }
+
+// ---- What it looks like
+
+fn bounds(field: Id) -> Rect {
+    // SAFETY: a field of ours.
+    unsafe { get_rect(field, sel("bounds\0")) }
+}
+
+extern "C" fn draw(field: Id, _: Sel, _: Rect) { paint(field, None); }
+fn light(field: Id, _: usize, is_pressed: bool) { paint(field, Some(is_pressed)); }
+
+fn paint(field: Id, lit: Option<bool>) {
+    let Some(what) = what_of(field) else { return };
+    theme::thin_now();
+    let (all, is_waiting) = (bounds(field), is_waiting(field));
+    let can_change = chords::action(what).setting().is_some();
+    let now = chords::now(what);
+    let (words, face, role) = if is_waiting { (tr("Press keys", "누르세요").to_owned(), Face::Name, Role::Quiet) }
+        else if !can_change { (chords::key(what), Face::Name, Role::Quiet) }
+        else if now.keys.is_none() { (tr("None", "없음").to_owned(), Face::Name, Role::Quiet) }
+        // As in all of the settings, what isn't as it was at first is bold.
+        else { (now.sign(), if now.is_usual { Face::Name } else { Face::Strong }, Role::Name) };
+    if is_waiting {
+        theme::fill(Role::Page, all, ROUND);
+        theme::outline(Role::Name, all, ROUND, 1.0);
+    } else if can_change {
+        theme::fill(Role::Control, all, ROUND);
+        if let Some(is_pressed) = lit { theme::lift(all, ROUND, Role::Control, is_pressed); }
+        // SAFETY: a field in a window, or nil. As in all of the settings, a click needs no line.
+        if knob::is_keyed(field) && unsafe { send(send(field, sel("window\0")), sel("firstResponder\0")) } == field { theme::outline(Role::Focus, all, ROUND, HAIR); }
+    }
+    let Size { w, h } = all.size;
+    let left = ((w - theme::width(&words, face)) / 2.0).max(TIGHT).round();
+    theme::write(&Piece::plain(&words), face, role, From::Left, left, theme::base(0.0, h, face), w - left - TIGHT);
+}

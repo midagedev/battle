@@ -1,0 +1,213 @@
+//! The one question before a session closes: a small card beside its row, as it is about that one. It is asked only of a session that
+//! works, waits for an answer or can't be opened again (`docs/DESIGN.md`, "닫기"), and never twice.
+//!
+//! It is a window of its own, so that the keys go to it while everything else stays as it is and goes on. A click anywhere else is
+//! a no. `UI` is never locked across a call to AppKit.
+#![dialect(Rust)]
+use crate::chords::{self, Do};
+use crate::hover;
+use crate::mac::objc::*;
+use crate::sidebar::{Choice, Question};
+use crate::theme::{self, APART, BUTTON, EDGE, FLOAT, Face, From, HAIR, NEAR, Piece, Role};
+use crate::words::tr;
+use crate::{aloud, menu, view};
+use std::lang::rust::native::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+/// Return that was on its way to something else is none for this.
+const SETTLES: Duration = Duration::from_millis(300);
+/// The second click of a double one ends when this has passed, and isn't one elsewhere.
+const CLICKS: Duration = Duration::from_millis(500);
+
+#[derive(Drop)]
+struct Ui {
+    window: usize, above: usize, buttons: [usize; 2],
+    question: Question, id: String, choice: Choice,
+    yes: fn(&str, Choice),
+    began: Instant,
+}
+
+static UI: Mutex<Option<Ui>> = Mutex::new(None);
+static HELPER: AtomicUsize = AtomicUsize::new(0);
+
+/// `f` must not call AppKit.
+fn with<R>(f: impl FnOnce(&mut Ui) -> R + Drop) -> Option<R> { UI.lock().as_mut().map(f) }
+
+unsafe extern "C" {
+    #[link_name = "objc_msgSend"]
+    fn new_button(to: Id, sel: Sel, title: Id, target: Id, action: Sel) -> Id;
+    /// `addObserver:selector:name:object:`.
+    #[link_name = "objc_msgSend"]
+    fn observe(to: Id, sel: Sel, who: Id, what: Sel, name: Id, of: Id);
+    #[link_name = "objc_msgSend"]
+    fn get_code(to: Id, sel: Sel) -> u16;
+}
+
+/// The card, while it is there.
+pub fn panel() -> Option<Id> { with(|ui| ui.window as Id) }
+/// What it asks. For tests.
+pub fn question() -> Option<Question> { with(|ui| ui.question.clone()) }
+
+fn rows(question: &Question, w: f64) -> Vec<(String, Face, Role)> {
+    let room = w - EDGE * 2.0;
+    let mut all: Vec<(String, Face, Role)> = hover::rows(&question.title, Face::Strong, room, 2).into_iter().map(|it| (it, Face::Strong, Role::Name)).collect();
+    for (at, line) in question.body.lines().enumerate() {
+        let (face, role) = if at == 0 { (Face::Name, Role::Name) } else { (Face::Small, Role::Quiet) };
+        all.extend(hover::rows(line, face, room, 3).into_iter().map(|it| (it, face, role)));
+    }
+    all
+}
+
+/// From one row to the next.
+fn high(face: Face) -> f64 { if face == Face::Strong { face.line() + NEAR } else { face.line() + HAIR * 2.0 } }
+
+/// Asks beside `row`, which is in the coordinates of the window of `list`, and calls `yes` if that is the answer.
+pub fn open(list: Id, row: Option<Rect>, question: Question, id: &str, choice: Choice, yes: fn(&str, Choice)) {
+    close();
+    // SAFETY: calls as AppKit's headers have them, on the main thread.
+    unsafe {
+        let window = send(list, sel("window\0"));
+        if window.is_null() { return; }
+        view::finish_composing(send(window, sel("firstResponder\0")));
+        let helper = helper();
+        let content = get_rect(send(window, sel("contentView\0")), sel("frame\0"));
+        let side = convert_rect(list, sel("convertRect:toView:\0"), get_rect(list, sel("bounds\0")), NIL);
+        let w = theme::card_wide().min(content.size.w - EDGE * 2.0).round();
+        let words: f64 = rows(&question, w).iter().map(|it| high(it.1)).sum();
+        let h = (EDGE + words + APART + BUTTON + EDGE).round();
+        // As the card that says more of a row: beside the list, from the top of the row on.
+        let top = row.map_or(content.size.h - theme::TITLE, |it| it.origin.y + it.size.h);
+        let x = (side.origin.x + side.size.w).min(content.size.w - w - NEAR).max(NEAR);
+        let y = (top - h).min(content.size.h - h - NEAR).max(NEAR);
+        let area = rect_of_rect(window, sel("convertRectToScreen:\0"), rect(x.round(), y.round(), w, h));
+        let panel = new_window(send(class("BattleAskPanel\0"), sel("alloc\0")), sel("initWithContentRect:styleMask:backing:defer:\0"), area, 0, 2, false);
+        for off in ["setReleasedWhenClosed:\0", "setHidesOnDeactivate:\0", "setOpaque:\0"] { send_flag(panel, sel(off), false); }
+        theme::clear(panel);
+        send_flag(panel, sel("setHasShadow:\0"), true);
+        send_int(panel, sel("setCollectionBehavior:\0"), 1 << 8);
+        send_id(panel, sel("setAppearance:\0"), send(window, sel("appearance\0")));
+        send_id(panel, sel("setTitle:\0"), string(&question.title));
+        let said = format!("{}\n{}", question.title, question.body);
+        let body = send(send_rect(send(class("BattleAskBody\0"), sel("alloc\0")), sel("initWithFrame:\0"), rect(0.0, 0.0, w, h)), sel("autorelease\0"));
+        send_flag(body, sel("setAccessibilityElement:\0"), true);
+        send_id(body, sel("setAccessibilityRole:\0"), string("AXGroup"));
+        send_id(body, sel("setAccessibilityLabel:\0"), string(&said));
+        send_id(panel, sel("setContentView:\0"), body);
+        let leave = format!("{}  Esc", tr("Leave It", "그대로 두기"));
+        let mut right = w - EDGE;
+        let buttons = [(format!("{}  ↩", question.button), question.button.clone(), "battleYes:\0"), (leave, tr("Leave It", "그대로 두기").to_owned(), "battleNo:\0")].map(|(title, name, action)| {
+            let it = new_button(class("NSButton\0"), sel("buttonWithTitle:target:action:\0"), string(&title), helper, sel(action));
+            send_id(it, sel("setAccessibilityLabel:\0"), string(&name));
+            send(it, sel("sizeToFit\0"));
+            let wide = get_rect(it, sel("frame\0")).size.w.ceil();
+            send_rect(it, sel("setFrame:\0"), rect(right - wide, h - EDGE - BUTTON, wide, BUTTON));
+            right -= wide + NEAR;
+            send_id(body, sel("addSubview:\0"), it);
+            it as usize
+        });
+        send_id(buttons[0] as Id, sel("setKeyEquivalent:\0"), string("\r"));
+        *UI.lock() = Some(Ui { window: panel as usize, above: window as usize, buttons, question, id: id.to_owned(), choice, yes, began: Instant::now() });
+        send_ids(window, sel("addChildWindow:ordered:\0"), panel, 1 as Id);
+        send_id(panel, sel("makeKeyAndOrderFront:\0"), NIL);
+        observe(send(class("NSNotificationCenter\0"), sel("defaultCenter\0")), sel("addObserver:selector:name:object:\0"), helper, sel("battleElsewhere:\0"),
+            string("NSWindowDidBecomeKeyNotification"), window);
+        aloud::announce(panel, &said);
+    }
+}
+
+/// Takes the card away if the session that it is about is gone.
+pub fn check(is_there: impl Fn(&str) -> bool + Drop) {
+    if let Some(id) = with(|ui| ui.id.clone()) && !is_there(&id) { close(); }
+}
+
+/// It is a no.
+pub fn close() {
+    let Some(ui) = UI.lock().take() else { return };
+    // SAFETY: the panel leaves its window before it is let go, with the pool of the event under way.
+    unsafe {
+        let (above, panel) = (ui.above as Id, ui.window as Id);
+        send_ids3(send(class("NSNotificationCenter\0"), sel("defaultCenter\0")), sel("removeObserver:name:object:\0"), helper(), NIL, NIL);
+        // Not if the person has gone to another window by themselves.
+        let has_keys = get_flag(panel, sel("isKeyWindow\0"));
+        send_id(above, sel("removeChildWindow:\0"), panel);
+        send_id(panel, sel("orderOut:\0"), NIL);
+        if has_keys { send(above, sel("makeKeyWindow\0")); }
+        send(panel, sel("autorelease\0"));
+    }
+}
+
+extern "C" fn pressed_yes(_: Id, _: Sel, _: Id) {
+    let Some((id, choice, yes)) = with(|ui| (ui.id.clone(), ui.choice, ui.yes)) else { return };
+    close();
+    yes(&id, choice);
+}
+extern "C" fn pressed_no(_: Id, _: Sel, _: Id) { close(); }
+extern "C" fn elsewhere(_: Id, _: Sel, _: Id) {
+    match with(|ui| (ui.window as Id, ui.began)) {
+        Some((panel, began)) if began.elapsed() < CLICKS => later(panel, "makeKeyWindow\0"),
+        _ => close(),
+    }
+}
+extern "C" fn yes(_: Id, _: Sel) -> bool { true }
+
+/// The menu is that of the window behind, whose keys would do something that can't be seen. H and Q are the app's, and the one that closes a session is a no.
+extern "C" fn key_equivalent(panel: Id, _: Sel, event: Id) -> bool {
+    // SAFETY: a key event, and a button of the card's.
+    unsafe {
+        if get_int(event, sel("modifierFlags\0")) & (1 << 20) != 0 {
+            let (code, mods) = menu::chord_of(event);
+            if chords::method(code, mods).is_some_and(|it| it.0 == chords::action(Do::Close).method) {
+                if !get_flag(event, sel("isARepeat\0")) { close(); }
+                return true;
+            }
+            return !matches!(code, 4 | 12);
+        }
+        let Some((buttons, began)) = with(|ui| (ui.buttons, ui.began)).filter(|_| panel == self::panel().unwrap_or(NIL)) else { return false };
+        let code = get_code(event, sel("keyCode\0"));
+        if code == 53 { close(); return true; }
+        let is_return = matches!(code, 36 | 76);
+        if is_return && (began.elapsed() < SETTLES || get_flag(event, sel("isARepeat\0"))) { return true; }
+        get_flag_id(buttons[0] as Id, sel("performKeyEquivalent:\0"), event)
+    }
+}
+
+extern "C" fn draw(view: Id, _: Sel, _: Rect) {
+    let Some(question) = question() else { return };
+    // SAFETY: our view, while AppKit draws it.
+    let (area, pixel) = unsafe { (get_rect(view, sel("bounds\0")), theme::pixel(send(view, sel("window\0")))) };
+    theme::fill(Role::Raised, area, FLOAT);
+    theme::outline(Role::Line, area, FLOAT, pixel);
+    let mut y = EDGE;
+    for (words, face, role) in rows(&question, area.size.w) {
+        theme::write(&Piece::plain(&words), face, role, From::Left, EDGE, theme::base(y, face.line(), face), area.size.w - EDGE * 2.0);
+        y += high(face);
+    }
+}
+
+fn helper() -> Id {
+    let before = HELPER.load(Ordering::Acquire);
+    if before != 0 { return before as Id; }
+    // SAFETY: each function has the shape that AppKit's headers give the method.
+    unsafe {
+        let it = subclass("NSObject\0", "BattleAsk\0");
+        let mut ok = true;
+        for (name, f) in [("battleYes:\0", pressed_yes as extern "C" fn(Id, Sel, Id)), ("battleNo:\0", pressed_no), ("battleElsewhere:\0", elsewhere)] {
+            ok &= add_one(it, sel(name), f, types::ONE.as_ptr());
+        }
+        objc_registerClassPair(it);
+        let panel = subclass("NSPanel\0", "BattleAskPanel\0");
+        ok &= add_flag(panel, sel("canBecomeKeyWindow\0"), yes, types::FLAG.as_ptr());
+        ok &= add_one(panel, sel("cancelOperation:\0"), pressed_no, types::ONE.as_ptr());
+        ok &= add_flag_one(panel, sel("performKeyEquivalent:\0"), key_equivalent, types::FLAG_ONE.as_ptr());
+        objc_registerClassPair(panel);
+        let body = subclass("NSView\0", "BattleAskBody\0");
+        ok &= add_flag(body, sel("isFlipped\0"), yes, types::FLAG.as_ptr());
+        ok &= add_draw(body, sel("drawRect:\0"), draw, types::DRAW.as_ptr());
+        objc_registerClassPair(body);
+        assert!(ok, "a method was not added");
+        let made = send(send(it, sel("alloc\0")), sel("init\0"));
+        HELPER.store(made as usize, Ordering::Release);
+        made
+    }
+}

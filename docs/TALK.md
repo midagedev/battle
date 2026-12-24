@@ -14,6 +14,8 @@ battle mail [12 [--wait]]       오간 편지와 전해졌는지. --wait는 물�
 battle start --account 회사 --label 일꾼 --cwd 폴더 --branch 이름 '첫 글' [-- 프로그램…]
 ```
 
+`--account`는 별칭, 이메일, 하나로 정해지는 앞부분을 받는다. 계정은 한 프로그램의 것이라 Codex의 계정은 `-- codex`와 함께 쓴다.
+
 번호나 답은 stdout, 설명은 stderr로 나온다. 글은 stdin으로도 받는다.
 
 ## 정한 것

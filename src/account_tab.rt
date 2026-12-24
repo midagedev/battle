@@ -1,0 +1,864 @@
+//! The tab of the accounts in the settings: the accounts of each program with how much of their limits is used, which one is the default, what they are
+//! called, their order, signing in, adding one and taking one off the list. What is done often is in the row, all else in the menu at its end, and a
+//! question is asked right below the row that it is about.
+//!
+//! AppKit calls back into this file while a call to it is under way, so `UI` is never locked across one.
+
+use crate::account::{self, Account, Card, Login};
+use crate::knob::{self, Kind};
+use crate::mac::objc::*;
+use crate::quota::{self, View};
+use crate::rows::{self, Press, Rows};
+use crate::start::Request;
+use crate::theme::{self, APART, BUTTON, EDGE, Face, HAIR, METER, NEAR, ROUND, Role, TIGHT};
+use crate::words::{is_korean, plural, tr};
+use crate::{app, daemon, say, settings_view, talk};
+use std::lang::rust::native::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// What it reaches out with, for a test to give its own.
+#[derive(Clone, Copy)]
+pub struct Ways {
+    pub start: fn(Request),
+    /// Whether an account has a login. Called on another thread.
+    pub login: fn(&str) -> Login,
+    /// Has the program say who is signed in. Called on another thread.
+    pub who: fn(&str) -> bool,
+    /// Has the programs that say how much is used only when asked say it. Called on another thread; gives whether there may be something new.
+    pub usage: fn() -> bool,
+}
+
+/// None stands for the real ones.
+static WAYS: Mutex<Option<Ways>> = Mutex::new(None);
+/// For tests; there is no other way to change them.
+pub fn pretend(ways: Ways) { *WAYS.lock() = Some(ways); }
+fn ways() -> Ways { (*WAYS.lock()).unwrap_or(Ways { start: app::started, login: account::state, who: account::look_up, usage: quota::asked::look_now }) }
+
+// ---- What it knows ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Status {
+    Asked,
+    Is(Login),
+    /// Its folder isn't there any more.
+    Gone,
+    /// The program has one login for all of the Mac, and battle doesn't look at it.
+    Only,
+}
+
+fn status_words(status: Status) -> &'static str {
+    match status {
+        Status::Asked => tr("Checking…", "확인하는 중…"),
+        Status::Is(Login::Stored) => tr("Signed in", "로그인 있음"),
+        Status::Is(Login::Missing) => tr("Not signed in", "로그인 없음"),
+        Status::Is(Login::Unknown) => tr("Sign-in unknown", "로그인 모름"),
+        Status::Gone => tr("Folder gone", "폴더 없음"),
+        Status::Only => "",
+    }
+}
+
+const ORCA: &str = "/orca/claude-profiles/";
+
+/// Whose folder it is. For the words of [`move_words`] and others; what is seen of it is [`owner_words`].
+fn owner(account: &Account) -> &'static str {
+    if account::is_usual(&account.id) { USUAL }
+        else if account.folder.contains(ORCA) { "Orca" }
+        else if account::is_borrowed(&account.id) { OTHER }
+        else { "battle" }
+}
+/// The owner of a folder that is neither Orca's nor battle's.
+const OTHER: &str = "";
+/// The owner of the folder that a program has by itself.
+const USUAL: &str = "~";
+fn owner_words(owner: &'static str) -> &'static str {
+    match owner {
+        OTHER => tr("In another app's folder", "다른 앱의 폴더"),
+        "Orca" => tr("In Orca's folder", "Orca의 폴더"),
+        USUAL => tr("Also used by a terminal outside of battle", "battle 밖의 터미널에서도 쓰는 로그인"),
+        _ => "",
+    }
+}
+
+/// Whether [`account::make`] would find the folder of this account again by its alias.
+fn comes_back(folder: &str, alias: Option<&str>) -> bool { alias.is_some_and(|it| folder.ends_with(&format!("/{}", it.to_ascii_lowercase()))) }
+
+fn move_words(owner: &str, busy: usize) -> String {
+    let is_orca = owner == "Orca";
+    let app = if is_orca { tr("Orca", "Orca를") } else { tr("that app", "그 앱을") };
+    let mut text = say!(("Do this before you delete {app}. The sign-in doesn't move along, so you sign in to this account again. Your conversations stay.",
+        "{app} 지우기 전에 해 두세요. 로그인은 옮겨지지 않으니 이 계정으로 다시 로그인해야 합니다. 대화는 그대로 남습니다."));
+    if busy > 0 {
+        let (sessions, end) = (plural(busy, "session of this account still uses", "sessions of this account still use"), plural(busy, "it ends", "they end"));
+        text.push_str(&say!(("\n{busy} {sessions} the folder of {app}. Delete {app} after {end}.",
+            "\n이 계정으로 도는 세션 {busy}개는 아직 예전 폴더를 씁니다. {app} 지우는 것은 세션이 끝난 뒤에 하세요.")));
+    }
+    text
+}
+
+fn remove_words(owner: &str, gone: bool, comes_back: bool, busy: usize) -> String {
+    if gone { return tr("It leaves the list. Its folder is gone already.", "목록에서 빠집니다. 이 계정의 폴더는 이미 없습니다.").to_owned(); }
+    let mut text = tr("It only leaves the list. Its folder and its sign-in stay on this Mac.", "목록에서만 빠집니다. 폴더와 로그인은 이 Mac에 남습니다.").to_owned();
+    text.push_str(match owner {
+        "Orca" => tr(" You can import it from Orca again.", " Orca에서 다시 가져올 수 있습니다."),
+        _ if comes_back => tr(" A new account of the same name uses that sign-in again.", " 같은 이름으로 새로 만들면 그 로그인을 다시 씁니다."),
+        _ => tr(" If you add it again, you sign in again.", " 다시 더하면 새로 로그인해야 합니다."),
+    });
+    if busy > 0 {
+        let sessions = plural(busy, "session of this account goes on until it ends", "sessions of this account go on until they end");
+        text.push_str(&say!(("\n{busy} {sessions}.", "\n이 계정으로 도는 세션 {busy}개는 끝날 때까지 그대로 돕니다.")));
+    }
+    text
+}
+
+/// What can be done for the account at `at`.
+/// `at` and `count` are among those of its program.
+fn allowed(at: usize, count: usize, status: Status, borrowed: bool, is_default: bool) -> [bool; 7] {
+    let own = at > 0 && at < count;
+    let there = at < count && status != Status::Gone;
+    [there && status != Status::Only, there && !is_default, at < count, own && at > 1, own && at + 1 < count, own && borrowed, own && !is_default]
+}
+
+const LOGIN: usize = 0;
+const DEFAULT: usize = 1;
+const RENAME: usize = 2;
+const UP: usize = 3;
+const DOWN: usize = 4;
+const MOVE: usize = 5;
+const REMOVE: usize = 6;
+
+/// What a button or the menu of a row does. `More` is that menu.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+enum Act { Do(usize, String), More(String), New(&'static str), Import, Take(usize), Never, Yes }
+
+/// The question that is open.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+enum Ask { New(&'static str), Rename(String), Import, Move(String), Remove(String) }
+
+#[derive(Clone, PartialEq, Drop)]
+struct Row {
+    account: Account,
+    card: Card,
+    status: Status,
+    views: [View; 2],
+    /// Why nothing is known of its limits.
+    why: Option<&'static str>,
+    is_default: bool,
+    can: [bool; 7],
+    /// The sessions of it that run.
+    busy: usize,
+}
+
+/// All that is shown. It is made anew when this changes.
+#[derive(Clone, PartialEq, Drop)]
+struct Page { is_korean: bool, rows: Vec<Row>, offers: Vec<(Account, bool)>, asked: Option<Ask>, wrong: String, said: String }
+
+/// Where the keyboard goes after what was pressed.
+#[derive(Clone, Drop)]
+enum Next { Field, To(Act) }
+
+#[derive(Drop)]
+struct Ui {
+    root: usize,
+    settled: fn(),
+    /// The left edge and the width that it has, and the height that came of it.
+    place: (f64, f64),
+    high: f64,
+    page: Option<Page>,
+    acts: Vec<Act>,
+    buttons: Vec<usize>,
+    /// Those of the rows before these. One may be held down while the rows are made anew.
+    before: Vec<(usize, Act)>,
+    /// What the menus have, by their tags.
+    picks: Vec<Act>,
+    /// Where an alias is written, or 0, and what is in it.
+    field: usize,
+    written: String,
+    /// By folder, which stays when a name changes.
+    found: Vec<(String, Status)>,
+    /// The account of each session that runs.
+    busy: Vec<String>,
+    /// What Orca has, and whether to take it.
+    offers: Vec<(Account, bool)>,
+    asked: Option<Ask>,
+    wrong: String,
+    said: String,
+    next: Option<Next>,
+    /// Counts the questions to other threads. An answer to an older one is dropped.
+    turn: usize,
+}
+
+#[derive(Drop)]
+enum News {
+    Login(String, Status),
+    Busy(Vec<String>),
+    /// An account was just made or moved, and this is the login that it has.
+    Made(String, Login),
+    /// Somebody's email may be known now.
+    Who,
+}
+
+static UI: Mutex<Option<Ui>> = Mutex::new(None);
+/// The object that all the controls and other threads call.
+static HELPER: AtomicUsize = AtomicUsize::new(0);
+static NEWS: Mutex<Vec<(usize, News)>> = Mutex::new(Vec::new());
+static TURN: AtomicUsize = AtomicUsize::new(0);
+/// While the rows are made anew: a field that goes then has not been left by the person.
+static BUILDING: AtomicBool = AtomicBool::new(false);
+
+/// `f` must not call AppKit.
+fn with<R>(f: impl FnOnce(&mut Ui) -> R + Drop) -> Option<R> { UI.lock().as_mut().map(f) }
+
+/// What [`open`] gave, while it is open.
+pub fn view() -> Option<Id> { with(|ui| ui.root as Id) }
+
+fn page() -> Option<Page> {
+    let cards = account::cards();
+    let folders: Vec<String> = cards.iter().map(|it| it.0.folder.clone()).collect();
+    let views = quota::views(&folders);
+    let (found, busy) = with(|ui| (ui.found.clone(), ui.busy.clone()))?;
+    let mut rows: Vec<Row> = Vec::new();
+    for ((account, card), views) in cards.iter().zip(views) {
+        let mut card = card.clone();
+        // Its one login has no name but that of the models.
+        if account::is_only(account.program) && let Some(name) = quota::asked::name(&account.id) { card.name = name.to_owned(); }
+        let at = rows.iter().filter(|it| it.account.program == account.program).count();
+        let count = cards.iter().filter(|it| it.0.program == account.program).count();
+        let status = if account::is_only(account.program) { Status::Only } else { found.iter().find(|it| it.0 == account.folder).map_or(Status::Asked, |it| it.1) };
+        let is_default = account::is_default(account);
+        let why = if views == [View::Unknown; 2] || quota::asked::of(&account.folder).is_some() { quota::why_unknown(&account.folder) } else { None };
+        rows.push(Row {
+            can: allowed(at, count, status, !matches!(owner(account), "battle" | USUAL), is_default),
+            busy: busy.iter().filter(|it| **it == account.id).count(), account: account.clone(), card, status, views, why, is_default,
+        });
+    }
+    with(|ui| Page { is_korean: is_korean(), rows, offers: ui.offers.clone(), asked: ui.asked.clone(), wrong: ui.wrong.clone(), said: ui.said.clone() })
+}
+
+// ---- What other threads find out ----
+
+fn tell(turn: usize, news: News) {
+    NEWS.lock().push((turn, news));
+    let to = HELPER.load(Ordering::Acquire);
+    if to != 0 { later(to as Id, "battleAccountNews:\0"); }
+}
+
+/// Asks for the logins and the sessions again, and for who is signed in if `who`. What was known stays until there is an answer.
+fn look(who: bool) {
+    let turn = TURN.fetch_add(1, Ordering::AcqRel) + 1;
+    if with(|ui| ui.turn = turn).is_none() { return; }
+    let ways = ways();
+    // Beside the others, as it may take some seconds.
+    if who { crate::thread::aside(move || { if (ways.usage)() { tell(turn, News::Who); } }); }
+    crate::thread::aside(move || {
+        let mut signed = Vec::new();
+        for account in account::all() {
+            if account::is_only(account.program) { continue; }
+            let gone = !account::is_usual(&account.id) && !std::fs::metadata(account.folder.as_str()).is_ok_and(|it| it.is_dir());
+            let status = if gone { Status::Gone } else { Status::Is((ways.login)(&account.id)) };
+            if who && account::says_who(account.program) && !matches!(status, Status::Gone | Status::Is(Login::Missing)) { signed.push(account.id.clone()); }
+            tell(turn, News::Login(account.folder.clone(), status));
+        }
+        // Last, as a daemon may have to start for it.
+        if let Ok(all) = daemon::list() {
+            tell(turn, News::Busy(all.into_iter().filter(|s| !s.exited).filter_map(|s| s.account).collect()));
+        }
+        // Each starts the program, which takes a second.
+        for id in signed { if (ways.who)(&id) { tell(turn, News::Who); } }
+    });
+}
+
+extern "C" fn news(_: Id, _: Sel, _: Id) {
+    let all = std::mem::take(&mut *NEWS.lock());
+    for (turn, one) in all {
+        if with(|ui| ui.turn) != Some(turn) { continue; }
+        match one {
+            News::Login(folder, status) => { with(|ui| { ui.found.retain(|(own, _)| *own != folder); ui.found.push((folder, status)); }); }
+            News::Busy(names) => { with(|ui| ui.busy = names); }
+            // What it is called is read when it is shown.
+            News::Who => {}
+            News::Made(id, Login::Stored) => {
+                look(true);
+                let name = account::shown(&id);
+                with(|ui| ui.said = say!(("“{name}” still has its earlier sign-in, and uses that.", "‘{name}’에 예전 로그인이 남아 있어 그대로 씁니다.")));
+            }
+            News::Made(id, _) => { sign_in(&id); return; }
+        }
+    }
+    refresh();
+}
+
+/// Logs in, unless there turns out to be a login already.
+fn login_if_none(id: String) {
+    let turn = TURN.fetch_add(1, Ordering::AcqRel) + 1;
+    if with(|ui| ui.turn = turn).is_none() { return; }
+    let login = ways().login;
+    crate::thread::aside(move || { let is = login(&id); tell(turn, News::Made(id, is)); });
+}
+
+// ---- What the person does ----
+
+/// Starts a session of the account that signs in. The app then shows that session.
+fn sign_in(id: &str) {
+    let Some(account) = account::find(id) else { return };
+    // The next login may be somebody else's.
+    quota::forget(&account.folder);
+    account::forget_who(&account.folder);
+    settings_view::close();
+    (ways().start)(Request {
+        argv: account::login_command(id), cwd: std::env::var("HOME").unwrap_or_default(), account: Some(id.to_owned()),
+        label: Some(format!("{}: {}", tr("Sign in", "로그인"), account::told(id))), tree: None, full_access: None,
+    });
+}
+
+/// Opens a question, or ends the one that is open.
+fn ask(what: Option<Ask>, next: Next) {
+    let written = if let Some(Ask::Rename(id)) = &what { account::cards().into_iter().find(|it| it.0.id == *id).and_then(|it| it.1.alias.clone()).unwrap_or_default() } else { String::new() };
+    // For the number of sessions.
+    let counts = matches!(what, Some(Ask::Move(_) | Ask::Remove(_)));
+    with(|ui| { ui.asked = what; ui.written = written; ui.wrong = String::new(); ui.said = String::new(); ui.next = Some(next); });
+    if counts { look(false); }
+}
+
+/// Back to what asked.
+fn never() {
+    let Some(was) = with(|ui| ui.asked.clone()).flatten() else { return };
+    ask(None, Next::To(match was {
+        Ask::New(program) => Act::New(program), Ask::Import => Act::Import, Ask::Rename(id) => Act::Do(RENAME, id), Ask::Move(id) | Ask::Remove(id) => Act::More(id),
+    }));
+}
+
+fn act(what: Act) {
+    match what {
+        Act::New(program) => ask(Some(Ask::New(program)), Next::Field),
+        Act::Import => ask(Some(Ask::Import), Next::To(Act::Take(0))),
+        Act::Take(at) => { with(|ui| { if let Some((_, on)) = ui.offers.get_mut(at) { *on = !*on; } ui.wrong = String::new(); }); }
+        Act::Never => never(),
+        Act::Yes => submit(),
+        Act::More(_) => {}
+        Act::Do(what, id) => {
+            let Some(row) = page().and_then(|it| it.rows.iter().find(|it| it.account.id == id).cloned()) else { return refresh() };
+            if row.can.get(what) != Some(&true) { return; }
+            match what {
+                LOGIN => return sign_in(&id),
+                RENAME => ask(Some(Ask::Rename(id)), Next::Field),
+                MOVE => ask(Some(Ask::Move(id)), Next::To(Act::Never)),
+                REMOVE => ask(Some(Ask::Remove(id)), Next::To(Act::Never)),
+                DEFAULT => { ask(None, Next::To(Act::Do(RENAME, id))); account::make_default(&row.account); }
+                _ => {
+                    let at = page().map_or(0, |it| it.rows.iter().filter(|it| it.account.program == row.account.program).position(|it| it.account.id == id).unwrap_or(0));
+                    ask(None, Next::To(Act::More(id.clone())));
+                    // The list of `reorder` begins after the usual login.
+                    let to = if what == UP { at.saturating_sub(2) } else { at };
+                    if let Err(why) = account::reorder(&id, to) { with(|ui| ui.wrong = why); }
+                }
+            }
+        }
+    }
+    refresh();
+}
+
+/// Does what the open question asks for.
+fn submit() {
+    let Some((asked, name)) = with(|ui| (ui.asked.clone(), ui.written.trim().to_owned())) else { return };
+    let after = |done: Result<Account, String>| -> Result<Next, String> {
+        let new = done?;
+        look(false);
+        login_if_none(new.id.clone());
+        Ok(Next::To(Act::More(new.id.clone())))
+    };
+    let done = match asked {
+        None => return,
+        // `make` would give the one that is there.
+        Some(Ask::New(program)) if account::is_taken(program, &name) => Err(say!(("There is an account “{name}” already", "‘{name}’ 계정이 이미 있습니다"))),
+        Some(Ask::New(program)) => after(account::make_of(program, &name)),
+        Some(Ask::Move(id)) => after(account::move_out(&id)),
+        Some(Ask::Rename(id)) => account::rename(&id, &name).map(|_| Next::To(Act::Do(RENAME, id))),
+        Some(Ask::Remove(id)) => {
+            let program = account::program_of(&id);
+            account::remove(&id).map(|_| { look(false); Next::To(Act::New(program)) })
+        }
+        Some(Ask::Import) => import(),
+    };
+    match done {
+        Ok(next) => { ask(None, next); with(|ui| ui.offers = offers()); }
+        Err(why) => { with(|ui| { ui.wrong = why; if ui.field != 0 { ui.next = Some(Next::Field); } }); }
+    }
+}
+
+fn import() -> Result<Next, String> {
+    let wanted: Vec<Account> = with(|ui| ui.offers.iter().filter(|it| it.1).map(|it| it.0.clone()).collect()).unwrap_or_default();
+    if wanted.is_empty() { return Err(tr("Choose the accounts to import", "가져올 계정을 고르세요").to_owned()); }
+    let mut done = Ok(Next::To(Act::New("claude")));
+    for account in &wanted {
+        match account::adopt(account) { Ok(it) => done = Ok(Next::To(Act::Do(RENAME, it.id.clone()))), Err(why) => { done = Err(why); break; } }
+    }
+    // Those that came are no longer offered.
+    if done.is_err() { with(|ui| ui.offers = offers()); }
+    look(true);
+    done
+}
+
+fn offers() -> Vec<(Account, bool)> { account::import_candidates().into_iter().map(|it| (it, true)).collect() }
+
+// ---- What AppKit calls ----
+
+unsafe extern "C" {
+    #[link_name = "class_addMethod"]
+    fn add_ask(class: Id, sel: Sel, f: extern "C" fn(Id, Sel, Id, Id, Sel) -> bool, types: *const u8) -> bool;
+}
+
+fn helper() -> Id {
+    let before = HELPER.load(Ordering::Acquire);
+    if before != 0 { return before as Id; }
+    // SAFETY: each function has the shape that AppKit's headers give the method. The object is never released.
+    unsafe {
+        let it = subclass("NSObject\0", "BattleAccounts\0");
+        let mut ok = true;
+        let actions: [(&str, extern "C" fn(Id, Sel, Id)); 5] = [("battleAccountNews:\0", news), ("battleAccountPress:\0", pressed), ("battleAccountPick:\0", picked),
+            ("controlTextDidChange:\0", text_changed), ("controlTextDidEndEditing:\0", ended)];
+        for (name, f) in actions { ok &= add_one(it, sel(name), f, types::ONE.as_ptr()); }
+        ok &= add_ask(it, sel("control:textView:doCommandBySelector:\0"), command, "B@:@@:\0".as_ptr());
+        assert!(ok, "a method was not added");
+        objc_registerClassPair(it);
+        let made = send(send(it, sel("alloc\0")), sel("init\0"));
+        HELPER.store(made as usize, Ordering::Release);
+        made
+    }
+}
+
+extern "C" fn pressed(_: Id, _: Sel, button: Id) {
+    let what = with(|ui| ui.buttons.iter().copied().zip(ui.acts.iter().cloned()).chain(ui.before.iter().cloned()).find(|it| it.0 == button as usize).map(|it| it.1)).flatten();
+    if let Some(what) = what { act(what); }
+}
+
+extern "C" fn picked(_: Id, _: Sel, item: Id) {
+    // SAFETY: an item of a menu of ours.
+    let at = unsafe { get_int(item, sel("tag\0")) } as usize;
+    if let Some(what) = with(|ui| ui.picks.get(at).cloned()).flatten() { act(what); }
+}
+
+extern "C" fn text_changed(_: Id, _: Sel, _: Id) {
+    let Some(field) = with(|ui| ui.field).filter(|it| *it != 0) else { return };
+    // SAFETY: our field.
+    let text = text_of(unsafe { send(field as Id, sel("stringValue\0")) });
+    with(|ui| ui.written = text);
+}
+
+/// Whoever goes on elsewhere has written the alias. A new account waits for its button.
+extern "C" fn ended(_: Id, _: Sel, _: Id) {
+    if BUILDING.load(Ordering::Acquire) || !matches!(with(|ui| ui.asked.clone()).flatten(), Some(Ask::Rename(_))) { return; }
+    text_changed(NIL, sel("x\0"), NIL);
+    submit();
+    // The keyboard is on its way to something else, and what was clicked must still be there.
+    with(|ui| ui.next = None);
+    later(helper(), "battleAccountNews:\0");
+}
+
+extern "C" fn command(_: Id, _: Sel, _: Id, editor: Id, what: Sel) -> bool {
+    let what = name_of(what);
+    if what != "insertNewline:" && what != "cancelOperation:" { return false; }
+    // SAFETY: the editor of our field. A syllable that is being put together is ended first, and nothing else.
+    unsafe { if get_flag(editor, sel("hasMarkedText\0")) { send(editor, sel("unmarkText\0")); return true; } }
+    text_changed(NIL, sel("x\0"), NIL);
+    if what == "insertNewline:" { submit(); } else { never(); }
+    refresh();
+    true
+}
+
+/// The view with all of it, for a page to put in its place. `settled` is called whenever it has another height or other buttons, but not
+/// from [`lay`]. The same view for as long as it is open.
+pub fn open(settled: fn()) -> Id {
+    // It goes to another page as it is, and what is being written with it, until `lay`.
+    if let Some(root) = view() { BUILDING.store(true, Ordering::Release); return root; }
+    helper();
+    // SAFETY: a new view, which is ours until `close`.
+    let root = unsafe { send(rows::made(rows::body(), Rect::default()), sel("retain\0")) };
+    *UI.lock() = Some(Ui {
+        root: root as usize, settled, place: (0.0, 0.0), high: 0.0, page: None, acts: Vec::new(), buttons: Vec::new(), before: Vec::new(), picks: Vec::new(),
+        field: 0, written: String::new(), found: Vec::new(), busy: Vec::new(), offers: offers(), asked: None, wrong: String::new(), said: String::new(), next: None, turn: 0,
+    });
+    look(true);
+    root
+}
+
+/// It is no longer seen.
+pub fn close() {
+    let Some(ui) = UI.lock().take() else { return };
+    // SAFETY: the view goes with the pool of the event under way, as one of its buttons may have been pressed for this.
+    unsafe {
+        send(ui.root as Id, sel("removeFromSuperview\0"));
+        send(ui.root as Id, sel("autorelease\0"));
+    }
+}
+
+/// Lays it out in a column of this width that begins at `x`, and gives its height.
+pub fn lay(x: f64, wide: f64) -> f64 {
+    let Some((was, page)) = with(|ui| (std::mem::replace(&mut ui.place, (x, wide)), ui.page.clone())) else { return 0.0 };
+    let page = page.filter(|it| it.is_korean == is_korean());
+    if (was != (x, wide) || page.is_none()) && let Some(page) = page.or_else(self::page) { build(&page); }
+    BUILDING.store(false, Ordering::Release);
+    with(|ui| ui.high).unwrap_or(0.0)
+}
+
+/// What the Tab key gets to, in order.
+pub fn keys() -> Vec<usize> { with(|ui| ui.buttons.clone()).unwrap_or_default() }
+
+/// Escape: a question is taken back first. Whether there was one.
+pub fn escape() -> bool {
+    if with(|ui| ui.asked.is_some()) != Some(true) { return false; }
+    never();
+    refresh();
+    true
+}
+
+/// Makes it anew if what it shows has changed.
+fn refresh() {
+    let Some(page) = page() else { return };
+    let Some((old, settled, is_writing, has_place)) = with(|ui| (ui.page.clone(), ui.settled, ui.field != 0, ui.place.1 > 0.0)) else { return };
+    // Nothing that is found out meanwhile takes the field from under who writes.
+    let is_same = old.as_ref().is_some_and(|it| *it == page || is_writing && it.asked == page.asked && it.wrong == page.wrong);
+    if has_place && !is_same { build(&page); settled(); }
+}
+
+// ---- The rows ----
+
+/// The window of which most is used: how much, as a part of all, and what there is to say below. The other one is said too. Where there is no room for
+/// a meter, how much is said below with it.
+fn limits(views: [View; 2], is_narrow: bool, now: u64) -> (Option<(String, f64)>, String) {
+    let most = (0..views.len()).filter_map(|at| views[at].part().map(|part| (at, part))).fold(None, |most: Option<(usize, f64)>, it| if most.is_some_and(|own| own.1 >= it.1) { most } else { Some(it) });
+    let percent = |view: View| match view { View::Now { used, .. } | View::Least { used, .. } => format!("{}%", used / 100), _ => String::new() };
+    let mut all = Vec::new();
+    for at in most.map(|it| it.0).into_iter().chain((0..views.len()).filter(|at| most.is_none_or(|it| it.0 != *at))) {
+        let is_most = most.is_some_and(|it| it.0 == at);
+        let title = if is_most && is_narrow { format!("{} {}", quota::title(at), percent(views[at])) } else { quota::title(at).to_owned() };
+        let resets = match views[at] { View::Now { resets, .. } | View::Least { resets, .. } => resets, _ => 0 };
+        all.push(match views[at] {
+            View::Unknown => continue,
+            View::Back { .. } => say!(("{title} unknown since reset", "{title} 초기화 뒤 모름")),
+            it if !is_most => format!("{title} {}", percent(it)),
+            _ if resets == 0 => title,
+            _ => say!(("{title}, new at {}", "{title} · {}에 새로"), quota::clock(resets, now)),
+        });
+    }
+    // How old it is, once, as below the list.
+    let seen = most.map(|it| it.0).into_iter().chain(0..views.len()).find_map(|at| if let View::Least { seen, .. } = views[at] { Some(seen) } else { None });
+    if let Some(seen) = seen { all.push(say!(("seen {}", "{} 봄"), quota::ago(seen, now))); }
+    (most.map(|(at, part)| (say!(("{} used", "{} 씀"), percent(views[at])), part)), all.join(" · "))
+}
+
+/// The small line of a row.
+fn facts(row: &Row, limit: &str, plan: &str) -> String {
+    let (account, card) = (&row.account, &row.card);
+    let title = account::title(account.program);
+    let mut all = vec![plan.to_owned(), if row.status == Status::Is(Login::Stored) || row.status == Status::Asked { String::new() } else { status_words(row.status).to_owned() }];
+    all.extend(card.email.clone().filter(|it| *it != card.name));
+    all.push(limit.to_owned());
+    if row.status != Status::Only { all.push(owner_words(owner(account)).to_owned()); }
+    let mut text = all.into_iter().filter(|it| !it.is_empty()).collect::<Vec<_>>().join(" · ");
+    let mut more = |words: &str| { if !text.is_empty() { text.push('\n'); } text.push_str(words); };
+    if row.status == Status::Only {
+        for (name, views) in quota::asked::others(account.program) { more(&format!("{name}: {}", quota::line(views))); }
+        if card.alias.is_none() { more(&say!(("{title} has one login on this Mac, and doesn't tell battle whose it is", "{title}의 로그인은 이 Mac에 하나뿐이고, 누구인지는 battle에 알려 주지 않습니다"))); }
+    } else if !account::says_who(account.program) {
+        more(&if card.alias.is_some() { say!(("The limits of {title} aren't shown here", "{title}의 한도는 여기 나오지 않습니다")) }
+            else { say!(("{title} doesn't tell who this is. Press the name to write an email or an alias", "누구인지는 {title}가 알려 주지 않습니다. 이름을 눌러 이메일이나 별칭을 적어 두세요")) });
+    }
+    if let Some(why) = row.why { more(why); }
+    text
+}
+
+fn action_words(what: usize, status: Status) -> &'static str {
+    match what {
+        LOGIN if status == Status::Is(Login::Stored) => tr("Sign in again", "다시 로그인"),
+        LOGIN => tr("Sign in", "로그인"),
+        DEFAULT => tr("Make default", "기본으로"),
+        RENAME => tr("Alias…", "별칭…"),
+        UP => tr("Move up", "위로"),
+        DOWN => tr("Move down", "아래로"),
+        MOVE => tr("Move to battle…", "battle 폴더로 옮기기…"),
+        _ => tr("Remove…", "빼기…"),
+    }
+}
+
+/// What is at the right end of a row before its menu: what it needs first of all, or the default, or nothing.
+fn offered(row: &Row) -> Option<(usize, Kind)> {
+    if row.status == Status::Is(Login::Missing) { Some((LOGIN, Kind::Button)) } else if row.is_default { None } else { Some((DEFAULT, Kind::Quiet)) }.filter(|it| row.can[it.0])
+}
+fn is_marked(row: &Row) -> bool { row.is_default && row.status != Status::Only && offered(row).is_none() }
+fn mark_wide() -> f64 { theme::width(tr("Default", "기본"), Face::SmallStrong).ceil() + NEAR * 2.0 }
+
+/// Puts the field for an alias there, and gives its height.
+fn write_in(b: &mut Rows<Act>, hint: &str, y: f64, wide: f64) -> f64 {
+    let written = with(|ui| ui.written.clone()).unwrap_or_default();
+    let ground = theme::area(b.on, Role::Control, rect(b.x, y, wide, BUTTON), ROUND);
+    // SAFETY: a field of the settings, on the area just made.
+    unsafe {
+        send_id(ground, sel("setBorderColor:\0"), theme::color(Role::Focus));
+        send_real(ground, sel("setBorderWidth:\0"), 1.0);
+        let field = settings_view::field(tr("Alias", "별칭"), helper());
+        theme::hint_in(field, hint, Face::Name, Role::Faint);
+        send_id(field, sel("setStringValue:\0"), string(&written));
+        theme::put(field, b.x + NEAR, theme::base(y, BUTTON, Face::Name), wide - NEAR * 2.0, None);
+        send_id(b.on, sel("addSubview:\0"), field);
+        b.acts.push(Act::Yes);
+        b.buttons.push(field as usize);
+        with(|ui| ui.field = field as usize);
+    }
+    BUTTON
+}
+
+/// The menu with all that is done seldom.
+fn menu_of(b: &mut Rows<Act>, row: &Row, at: Rect, picks: &mut Vec<Act>) {
+    let id = &row.account.id;
+    let in_row = offered(row).map(|it| it.0);
+    let name = say!(("More for {}", "{} 더 보기"), row.card.name);
+    let it = knob::more(&name);
+    let mut last = 0;
+    for what in [LOGIN, DEFAULT, RENAME, UP, DOWN, MOVE, REMOVE] {
+        if !row.can[what] || in_row == Some(what) { continue; }
+        // Its login and name, its place, and its end.
+        let group = match what { LOGIN | DEFAULT | RENAME => 1, UP | DOWN => 2, _ => 3 };
+        knob::add_to(it, action_words(what, row.status), last != 0 && last != group, helper(), "battleAccountPick:\0", picks.len() as isize);
+        last = group;
+        picks.push(Act::Do(what, id.clone()));
+    }
+    b.add(it, Act::More(id.clone()), at);
+}
+
+fn row(b: &mut Rows<Act>, row: &Row, page: &Page, side: f64, picks: &mut Vec<Act>) {
+    let id = &row.account.id;
+    let end = b.x + b.wide;
+    let (limit, said) = limits(row.views, b.wide < theme::page_beside(), talk::now());
+    let is_narrow = b.wide < theme::page_beside();
+    let meter = limit.as_ref().filter(|_| !is_narrow);
+    let has_menu = row.status != Status::Only;
+    // From the right end: the menu, what makes it the default, and how much is used.
+    let mut right = end - if has_menu { BUTTON } else { 0.0 };
+    let beside = right - NEAR - side;
+    if has_menu { right = beside; }
+    let used = theme::width(&say!(("{} used", "{} 씀"), "100%"), Face::Name).ceil();
+    let meter_at = if has_menu { right - EDGE } else { end - BUTTON - NEAR - side - EDGE } - theme::meter_wide();
+    if meter.is_some() { right = meter_at - NEAR - used; }
+    let room = right - EDGE - b.x;
+
+    let is_named = page.asked == Some(Ask::Rename(id.clone()));
+    let line = if is_named { BUTTON } else { Face::Name.line() };
+    let name = knob::button(Kind::Word, &row.card.name, helper(), "battleAccountPress:\0");
+    let (size, plan) = (knob::size(name), theme::width(&row.card.plan, Face::Name).ceil());
+    let has_plan = !row.card.plan.is_empty() && !is_named && size.w - TIGHT * 2.0 + NEAR + plan <= room;
+    let words = facts(row, &said, if has_plan || is_named { "" } else { &row.card.plan });
+    // What needs something done stands out from what doesn't.
+    let role = if matches!(row.status, Status::Is(Login::Missing) | Status::Gone) { Role::Name } else { Role::Quiet };
+    let below = if words.is_empty() { 0.0 } else { theme::height(theme::paragraph(&words, Face::Small, role), room + HAIR * 2.0) };
+    let gap = if is_named { TIGHT } else { 0.0 };
+    let high = line + gap + below + theme::page_air() * 2.0;
+    let top = b.y + theme::page_air();
+    if is_named {
+        let hint = if row.card.email.is_some() { tr("Alias (or none, for the email)", "별칭 (비우면 이메일)") } else { tr("Email or alias", "이메일이나 별칭") };
+        write_in(b, hint, top, theme::field_wide().min(room));
+    } else {
+        // SAFETY: the button just made.
+        unsafe { send_id(name, sel("setToolTip:\0"), string(&[row.card.name.as_str(), tr("Press to give it an alias", "눌러서 별칭 짓기")].join("\n"))); }
+        let wide = size.w.min(room + TIGHT * 2.0);
+        b.add(name, Act::Do(RENAME, id.clone()), rect(b.x - TIGHT, top + ((line - size.h) / 2.0).round(), wide, size.h));
+        if has_plan { b.line(&row.card.plan, (b.x + wide - TIGHT * 2.0 + NEAR, theme::base(top, line, Face::Name), plan), Face::Name, Role::Quiet); }
+    }
+    if below > 0.0 {
+        let (it, _) = b.text(&words, (b.x, top + line + gap, room), Face::Small, role);
+        // SAFETY: the label just made.
+        if row.status != Status::Only { unsafe { send_id(it, sel("setToolTip:\0"), string(&row.account.folder)); } }
+    }
+    if let Some((much, part)) = meter {
+        let wide = theme::width(much, Face::Name).ceil();
+        let it = b.line(much, (meter_at - NEAR - wide, theme::base(b.y, high, Face::Name), wide), Face::Name, Role::Quiet);
+        let now = talk::now();
+        let all = (0..2).filter(|at| row.views[*at] != View::Unknown).map(|at| format!("{}: {}", quota::title(at), row.views[at].words(now))).collect::<Vec<_>>().join("\n");
+        // SAFETY: as above.
+        unsafe { send_id(it, sel("setToolTip:\0"), string(&all)); }
+        let at = rect(meter_at, b.y + ((high - METER) / 2.0).round(), theme::meter_wide(), METER);
+        theme::area(b.on, Role::Track, at, METER / 2.0);
+        let wide = (at.size.w * part.clamp(0.0, 1.0)).round();
+        // Less than its own ends would be no shape.
+        if wide > 0.0 { theme::area(b.on, if row.views.iter().any(|it| it.is_short()) { Role::Name } else { Role::Quiet }, rect(at.origin.x, at.origin.y, wide.max(METER), METER), METER / 2.0); }
+    }
+    if is_marked(row) {
+        let (words, tall) = (tr("Default", "기본"), Face::Small.line() + TIGHT);
+        let y = b.y + ((high - tall) / 2.0).round();
+        theme::area(b.on, Role::Marked, rect(beside, y, side, tall), ROUND);
+        let wide = theme::width(words, Face::SmallStrong).ceil();
+        b.line(words, (beside + ((side - wide) / 2.0).round(), theme::base(y, tall, Face::SmallStrong), wide), Face::SmallStrong, Role::Name);
+    } else if let Some((what, kind)) = offered(row) {
+        let words = action_words(what, row.status);
+        let it = knob::button(kind, words, helper(), "battleAccountPress:\0");
+        // SAFETY: the button just made. By its words alone it could be any row's.
+        unsafe { send_id(it, sel("setAccessibilityLabel:\0"), string(&format!("{words}: {}", row.card.name))); }
+        b.add(it, Act::Do(what, id.clone()), rect(beside, b.y + ((high - BUTTON) / 2.0).round(), side, BUTTON));
+    }
+    if has_menu { menu_of(b, row, rect(end - BUTTON, b.y + ((high - BUTTON) / 2.0).round(), BUTTON, BUTTON), picks); }
+    b.y += high;
+
+    if is_named { wrong(b, page); }
+    let never: Press<Act> = (tr("Cancel", "취소"), Act::Never, Kind::Quiet, String::new());
+    let name = &row.card.name;
+    let own = owner(&row.account);
+    if page.asked == Some(Ask::Move(id.clone())) {
+        b.asks(&say!(("Move “{name}” to a folder of battle?", "‘{name}’ 계정을 battle 폴더로 옮길까요?")), &move_words(own, row.busy), Role::Control, Role::Name,
+            &[never, (tr("Move and sign in", "옮기고 로그인"), Act::Yes, Kind::First, String::new())]);
+        wrong(b, page);
+    } else if page.asked == Some(Ask::Remove(id.clone())) {
+        b.asks(&say!(("Remove “{name}” from the list?", "‘{name}’ 계정을 목록에서 뺄까요?")), &remove_words(own, row.status == Status::Gone, comes_back(&row.account.folder, row.card.alias.as_deref()), row.busy), Role::Control, Role::Name,
+            &[never, (tr("Remove", "빼기"), Act::Yes, Kind::First, String::new())]);
+        wrong(b, page);
+    }
+}
+
+/// What went wrong, where it was asked for.
+fn wrong(b: &mut Rows<Act>, page: &Page) {
+    if !page.wrong.is_empty() { b.y += b.text(&page.wrong, (b.x, b.y, b.wide), Face::Name, Role::Fail).1 + NEAR; }
+}
+
+/// Buttons at the left edge, one after the other, and below each other where there is no room.
+fn begins(b: &mut Rows<Act>, all: &[Press<Act>]) {
+    b.y += TIGHT;
+    let one_line = b.wide_of(all) <= b.wide;
+    let groups: Vec<Vec<Press<Act>>> = if one_line { vec![all.to_vec()] } else { all.iter().map(|it| vec![it.clone()]).collect() };
+    for it in groups {
+        let (wide, y) = (b.wide_of(&it), b.y);
+        b.press(&it, b.x + wide, y, BUTTON);
+        b.y += BUTTON + NEAR;
+    }
+}
+
+/// The end of a group: how another account comes into it.
+fn more(b: &mut Rows<Act>, program: &'static str, page: &Page) {
+    let title = account::title(program);
+    let never: Press<Act> = (tr("Cancel", "취소"), Act::Never, Kind::Quiet, String::new());
+    let is_first = program == "claude";
+    if page.asked == Some(Ask::New(program)) {
+        let words = if account::says_who(program) { tr("You then sign in, in the browser. Without an alias it is called by its email.", "만들고 나면 브라우저에서 로그인합니다. 별칭을 비워 두면 이메일로 부릅니다.") }
+            else { tr("You then sign in, in the browser. Codex doesn't tell who that is, so write an email or an alias. Its settings are those of ~/.codex; its conversations are its own.",
+                "만들고 나면 브라우저에서 로그인합니다. 누구인지는 Codex가 알려 주지 않으니 이메일이나 별칭을 적어 두세요. 설정은 ~/.codex의 것을 함께 쓰고 대화는 따로 둡니다.") };
+        let buttons = [never, (tr("Create and sign in", "만들고 로그인"), Act::Yes, Kind::First, String::new())];
+        b.y += theme::page_air();
+        let need = b.wide_of(&buttons);
+        let is_beside = b.wide - need - EDGE >= theme::page_least();
+        let y = b.y;
+        write_in(b, if account::says_who(program) { tr("Alias, such as Work", "별칭, 예: 회사") } else { tr("Email or alias", "이메일이나 별칭") }, y, theme::field_wide().min(if is_beside { b.wide - need - EDGE } else { b.wide }));
+        if !is_beside { b.y += BUTTON + NEAR; }
+        let (y, end) = (b.y, b.x + b.wide);
+        b.press(&buttons, end, y, BUTTON);
+        b.y += BUTTON + TIGHT;
+        b.y += b.text(words, (b.x, b.y, b.wide), Face::Small, Role::Quiet).1 + theme::page_air();
+        return wrong(b, page);
+    }
+    if is_first && page.asked == Some(Ask::Import) {
+        b.y += theme::page_air();
+        b.asks(tr("Accounts to import from Orca", "Orca에서 가져올 계정"), tr("battle uses the folders of Orca, so you don't sign in again. Before you delete Orca, move them to battle.",
+            "Orca의 폴더를 함께 쓰므로 다시 로그인하지 않아도 됩니다. Orca를 지우려면 그 전에 battle 폴더로 옮기세요."), Role::Control, Role::Name, &[]);
+        for (at, (account, on)) in page.offers.iter().enumerate() {
+            b.row(&account.id, "", &[("", Act::Take(at), Kind::Switch, account.id.clone())]);
+            if let Some(it) = b.buttons.last() { knob::turn(*it as Id, *on); }
+        }
+        b.y += TIGHT;
+        let (y, end) = (b.y, b.x + b.wide);
+        b.press(&[never, (tr("Import", "가져오기"), Act::Yes, Kind::First, String::new())], end, y, BUTTON);
+        b.y += BUTTON + NEAR;
+        return wrong(b, page);
+    }
+    let mut all: Vec<Press<Act>> = vec![(tr("Add an account…", "계정 더하기…"), Act::New(program), Kind::Button, say!(("Add {title} account…", "{title} 계정 더하기…")))];
+    if is_first && !page.offers.is_empty() { all.push((tr("Import from Orca…", "Orca에서 가져오기…"), Act::Import, Kind::Button, String::new())); }
+    begins(b, &all);
+}
+
+fn build(page: &Page) {
+    let Some((root, (x, wide), before, acts, next)) = with(|ui| {
+        ui.field = 0;
+        (ui.root as Id, ui.place, ui.buttons.clone(), ui.acts.clone(), ui.next.take())
+    }) else { return };
+    BUILDING.store(true, Ordering::Release);
+    let keys = rows::keys(root, &before, &acts);
+    let mut b: Rows<Act> = Rows::new(x, wide, false, helper(), "battleAccountPress:\0");
+    let mut picks = Vec::new();
+    // As wide in each row, so that the meters are below each other.
+    let side = page.rows.iter().filter_map(offered).map(|(what, kind)| knob::size(knob::button(kind, action_words(what, Status::Asked), NIL, "battleAccountPress:\0")).w)
+        .fold(mark_wide(), |most, it| most.max(it));
+    for program in account::programs() {
+        let own: Vec<&Row> = page.rows.iter().filter(|it| it.account.program == program).collect();
+        if own.is_empty() { continue; }
+        b.head(account::title(program));
+        for it in own { row(&mut b, it, page, side, &mut picks); }
+        if account::has_several(program) { more(&mut b, program, page); }
+    }
+    b.y += theme::page_group() - NEAR;
+    // Of a row whose question has closed.
+    if page.asked.is_none() { wrong(&mut b, page); }
+    if !page.said.is_empty() { b.y += b.text(&page.said, (x, b.y, wide), Face::Name, Role::Name).1 + NEAR; }
+    b.y += b.text(tr("Each program keeps its login itself, and battle doesn't read it. A new session starts with the account that you last chose in its project, and at first with the default. The account of a session that runs stays as it is, and none is changed when a limit is reached.",
+        "로그인은 각 프로그램이 직접 보관하고, battle은 읽지 않습니다. 새 세션은 그 프로젝트에서 마지막에 고른 계정으로, 처음이면 기본 계정으로 시작합니다. 이미 연 세션의 계정은 바뀌지 않고, 한도가 차도 저절로 옮기지 않습니다."),
+        (x, b.y, wide), Face::Small, Role::Quiet).1;
+    let field = with(|ui| ui.field).unwrap_or(0);
+    let is_field = matches!(next, Some(Next::Field)) || field != 0 && matches!(keys.at, Some(Act::Yes));
+    let to = match next { Some(Next::To(it)) => Some(it), _ => keys.at.clone() };
+    let to = if is_field && field != 0 { Some(field) } else { to.and_then(|act| b.acts.iter().position(|it| *it == act)).map(|at| b.buttons[at]) };
+    // SAFETY: views of the page, on the main thread.
+    unsafe {
+        send_rect(b.on, sel("setFrame:\0"), rect(0.0, 0.0, x + wide, b.y));
+        send_id(root, sel("addSubview:\0"), b.on);
+    }
+    with(|ui| {
+        ui.page = Some(page.clone());
+        ui.before = before.iter().copied().zip(acts.iter().cloned()).collect();
+        ui.acts = b.acts.clone();
+        ui.buttons = b.buttons.clone();
+        ui.picks = picks;
+        ui.high = b.y;
+    });
+    keys.give(root, to);
+    if to == Some(field) && field != 0 {
+        // SAFETY: the editor of the field that has the keyboard now. What is written goes on at its end.
+        unsafe { let editor = send(field as Id, sel("currentEditor\0")); if !editor.is_null() { send_id(editor, sel("moveToEndOfDocument:\0"), NIL); } }
+    }
+    BUILDING.store(false, Ordering::Release);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accounts_say_the_window_that_is_nearest_its_end() {
+        crate::words::set_korean(false);
+        let (five, week) = (View::Now { used: 800, resets: 0 }, View::Least { used: 9300, resets: 0, seen: 0 });
+        let of = |views, is_narrow| { let (much, below) = limits(views, is_narrow, 0); (much.map(|it| it.0), below) };
+        assert_eq!(of([five, week], false), (Some("93% used".to_owned()), format!("{} · 5 hours 8% · seen 0 min ago", quota::title(1))));
+        assert_eq!(of([five, View::Unknown], true), (Some("8% used".to_owned()), "5 hours 8%".to_owned()));
+        assert_eq!(of([View::Back { resets: 1 }, View::Unknown], false), (None, "5 hours unknown since reset".to_owned()));
+        assert_eq!(of([View::Unknown; 2], false), (None, String::new()));
+    }
+
+    #[test]
+    fn accounts_buttons_fit_the_account() {
+        let is = Status::Is(Login::Stored);
+        // The usual login stays where it is, and in the list.
+        assert_eq!(allowed(0, 3, is, false, true), [true, false, true, false, false, false, false]);
+        assert_eq!(allowed(1, 3, is, true, false), [true, true, true, false, true, true, true]);
+        assert_eq!(allowed(2, 3, Status::Is(Login::Missing), false, true), [true, false, true, true, false, false, false]);
+        // Without its folder nothing starts, but it can still move to a new one.
+        assert_eq!(allowed(0, 1, Status::Only, false, true), [false, false, true, false, false, false, false]);
+        assert_eq!(allowed(2, 3, Status::Gone, true, false), [false, false, true, true, false, true, true]);
+    }
+
+    #[test]
+    fn accounts_say_what_becomes_of_a_removed_one() {
+        let of = |name: &str, folder: &str| comes_back(folder, Some(name));
+        assert!(of("Work", "/b/accounts/work") && !comes_back("/b/accounts/claude-2", None));
+        assert!(!of("회사", "/b/accounts/account"));
+        assert!(!of("Work", "/b/accounts/other"));
+        assert!(remove_words("Orca", false, false, 0).contains("from Orca again"));
+        assert!(!remove_words("battle", false, true, 0).contains("session"));
+        assert!(remove_words("battle", false, true, 1).contains("1 session of this account goes on"));
+        assert!(remove_words("battle", false, true, 2).contains("2 sessions of this account go on"));
+        assert!(!remove_words("Orca", true, false, 0).contains("stay"));
+        assert!(move_words("Orca", 1).contains("1 session of this account still uses") && move_words(OTHER, 0).contains("delete that app"));
+    }
+}

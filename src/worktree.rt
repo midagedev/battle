@@ -1,10 +1,12 @@
 //! Worktrees that sessions work in: made with a branch, and removed only when nothing would be lost. Nothing here knows
 //! about the window; all of it may take long and is called from other threads than the main one.
 //!
-//! Everything goes through `git`, without the network and without the repository's hooks. Folders are only ever removed
-//! by `git worktree remove`. That refuses changes and untracked files by itself, but **deletes ignored ones, such as
-//! `.env`, without a word**, and knows nothing of commits that are nowhere else. So `check` looks for all of it first,
-//! and whatever it can't find out counts as something to lose.
+//! Everything goes through `git`, without the network and without the repository's hooks. `git worktree remove` refuses changes and
+//! untracked files by itself, but **deletes ignored ones, such as `.env`, without a word**, and knows nothing of commits that are
+//! nowhere else. So `check` looks for all of it first, and whatever it can't find out counts as something to lose.
+//!
+//! There are two ways to be rid of one. [`remove`] takes only one with nothing to lose. [`put_away`], for a session that the person
+//! closes, first sets aside what isn't committed, and [`bring_back`] makes the same folder again: `worktree/left.rt`.
 
 use crate::env;
 use crate::options::{REPOSITORIES, WORKTREE_DISPOSABLE, WORKTREE_FOLDER};
@@ -18,6 +20,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::lang::rust::native::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+mod left;
+pub use left::{Away, Fate, bring_back, fate, go_on, put_away};
 
 #[derive(Clone, Debug, PartialEq, Eq, Drop)]
 pub enum Verdict {
@@ -70,59 +75,93 @@ static REMOVING: Mutex<()> = Mutex::new(());
 
 // ---- making
 
+/// What the worktree of a new session is called.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub enum Tree {
+    /// With this branch, new or not, and no other.
+    Named(String),
+    /// With a new branch that is called so, or if there is one already, so with a number. If empty, battle finds a name.
+    Near(String),
+}
+
+impl Tree {
+    pub fn make(&self, folder: &str) -> Result<String, String> {
+        match self {
+            Tree::Named(branch) => make(folder, branch),
+            Tree::Near(name) => make_near(folder, name),
+        }
+    }
+}
+
 /// Makes a worktree with a new branch, or with one that exists, beside the repository that `folder` is in. Gives its path.
-pub fn make(folder: &str, branch: &str) -> Result<String, String> {
-    let branch = branch.trim();
+pub fn make(folder: &str, branch: &str) -> Result<String, String> { make_as(folder, branch.trim(), false) }
+
+/// The same with a new branch that is called like `name`: with a number behind it if there is one of that name, on this Mac or as far
+/// as is known on a remote, or a folder in its place.
+pub fn make_near(folder: &str, name: &str) -> Result<String, String> { make_as(folder, name.trim(), true) }
+
+/// What battle calls a branch that nobody has given a name.
+const PLAIN: &str = "work";
+
+fn make_as(folder: &str, wanted: &str, is_near: bool) -> Result<String, String> {
+    /// So that two at once don't find the same name.
+    static CHOOSING: Mutex<()> = Mutex::new(());
     if !Path::new(folder).is_dir() { return Err(say!(("There is no such folder: {folder}", "폴더가 없습니다: {folder}"))); }
-    let repository = Repository::of(folder)?;
-    let main = repository.main(folder)?;
-    good_name(folder, branch)?;
-    let trees = trees(folder)?;
-    if let Some(it) = trees.iter().find(|it| it.branch.as_deref() == Some(branch)) {
-        return Err(say!(("Branch {branch} is in use by another worktree ({})", "‘{branch}’ 브랜치는 다른 worktree가 쓰고 있습니다 ({})"), it.path));
+    let choosing = CHOOSING.lock();
+    // Side by side, as each of them takes git some milliseconds just to start.
+    let named = if wanted.is_empty() && is_near { PLAIN.to_owned() } else { wanted.to_owned() };
+    let about = beside(folder, |folder| About::of(&folder));
+    let known = beside(folder, |folder| refs(&folder));
+    let there = beside(folder, |folder| trees(&folder));
+    let name = named.clone();
+    let good = beside(folder, move |folder| good_name(&folder, &name));
+    let (about, known, there, good) = (joined(about)?, joined(known), joined(there), joined(good));
+    let (known, there) = (known?, there?);
+    let main = about.repository.main(about.top.as_deref(), &there)?;
+    good?;
+    let all: Vec<Branch> = known.iter().filter_map(|it| it.branch()).collect();
+    let setting = WORKTREE_FOLDER.written();
+    let mut branch = named.clone();
+    let path;
+    if is_near {
+        let left = left::paths();
+        let mut found = None;
+        for n in 1..1000 {
+            let name = if n == 1 && !wanted.is_empty() { named.clone() } else { numbered(&named, n, &all) };
+            let at = place(&main, &name, setting.clone())?;
+            let is_taken = clash(&name, &all).is_some() || known.iter().any(|it| it.is_remotes(&name)) || there.iter().any(|it| it.path == at || it.branch.as_deref() == Some(&name))
+                // A session that was closed comes back to its place.
+                || left.contains(&at) || fs::symlink_metadata(&at).is_ok();
+            if !is_taken { found = Some((name, at)); break; }
+        }
+        let (name, at) = found.ok_or_else(|| tr("No free name was found for the branch", "브랜치에 붙일 빈 이름을 찾지 못했습니다").to_owned())?;
+        (branch, path) = (name, at);
+    } else {
+        if let Some(it) = there.iter().find(|it| it.branch.as_deref() == Some(&branch)) {
+            return Err(say!(("Branch {branch} is in use by another worktree ({})", "‘{branch}’ 브랜치는 다른 worktree가 쓰고 있습니다 ({})"), it.path));
+        }
+        path = place(&main, &branch, setting)?;
     }
-    let branches = branches(folder)?;
-    let is_new = !branches.iter().any(|it| it.name == branch);
+    let is_new = !all.iter().any(|it| it.name == branch);
     if is_new {
-        if let Some(why) = clash(branch, &branches) { return Err(why); }
+        if let Some(why) = clash(&branch, &all) { return Err(why); }
     }
-    let path = place(&main, branch, WORKTREE_FOLDER.written())?;
     if fs::symlink_metadata(&path).is_ok() { return Err(say!(("This folder exists already: {path}", "이미 있는 폴더입니다: {path}"))); }
-    if trees.iter().any(|it| it.path == path) {
+    if there.iter().any(|it| it.path == path) {
         return Err(say!(("The folder is gone, but git still lists it as a worktree: {path}\nRun `git worktree prune` in the repository to clear it.",
             "폴더는 없는데 git에는 worktree로 남아 있습니다: {path}\n저장소에서 `git worktree prune`을 하면 풀립니다.")));
     }
-    let base = if is_new { Some(base(folder, branch)?) } else { None };
-    let inside = ask(folder, &["rev-parse", "--show-prefix"]).unwrap_or_default();
+    let base = if is_new { Some(base(folder, &branch, &known)?) } else { None };
 
     // From here on there is something to take back. Both the branch and the folder are made by a step that fails if
     // someone else was first, so what is taken back is always our own.
-    if let Some(parent) = Path::new(path.as_str()).parent() {
-        fs::create_dir_all(parent).map_err(|e| say!(("Couldn't make the folder: {e}", "폴더를 만들지 못했습니다: {e}")))?;
-    }
+    above(&path)?;
     if let Some(base) = &base {
-        ask(folder, &["branch", "--no-track", "--", branch, base]).map_err(|e| say!(("Couldn't make the branch: {e}", "브랜치를 만들지 못했습니다: {e}")))?;
+        ask(folder, &["branch", "--no-track", "--", &branch, base]).map_err(|e| say!(("Couldn't make the branch: {e}", "브랜치를 만들지 못했습니다: {e}")))?;
     }
-    let program = the_git()?;
-    let claimed = fs::create_dir(&path);
-    let has_folder = claimed.is_ok();
-    let mut made = claimed.map_err(|e| e.to_string());
-    if has_folder {
-        made = run(&program, folder, &["-c", "core.hooksPath=/dev/null", "-c", "checkout.workers=6", "worktree", "add",
-            "--", &path, branch], &variables(true), LONG, 1 << 20)
-            .and_then(|said| said.good())
-            .and_then(|_| mark(&path, branch, base.as_deref()));
-    }
+    let made = check_out(folder, &about.repository.common, &path, &["--", &path, &branch], Some(choosing), &marked(&branch, base.as_deref()));
     if let Err(why) = made {
-        let mut why = say!(("Couldn't make the worktree: {why}", "worktree를 만들지 못했습니다: {why}"));
-        if has_folder {
-            // Made a moment ago and told to no one: there is nothing in it but what git wrote.
-            let _ = git(&repository.common, &["worktree", "remove", "--force", "--", &path], LONG);
-            // Only if it is empty.
-            let _ = fs::remove_dir(&path);
-            if fs::symlink_metadata(&path).is_ok() { why.push_str(&say!(("\nA half-made folder is left: {path}", "\n만들다 만 폴더가 남았습니다: {path}"))); }
-        }
-        if let Some(base) = &base { drop_branch(&repository.common, branch, base); }
+        if let Some(base) = &base { drop_branch(&about.repository.common, &branch, base); }
         return Err(why);
     }
     let mut known = REPOSITORIES.list();
@@ -131,25 +170,117 @@ pub fn make(folder: &str, branch: &str) -> Result<String, String> {
         REPOSITORIES.set(&known.join("\n"));
     }
     for problem in bring(&main, &path) { eprintln!("battle: worktree {path}: {problem}"); }
-    let within = format!("{path}/{}", inside.trim_end_matches('/'));
-    Ok(if !inside.is_empty() && Path::new(within.as_str()).is_dir() { within } else { path })
+    let within = format!("{path}/{}", about.inside.trim_end_matches('/'));
+    Ok(if !about.inside.is_empty() && Path::new(within.as_str()).is_dir() { within } else { path })
+}
+
+/// Makes the folders above it.
+fn above(path: &str) -> Result<(), String> {
+    let Some(parent) = Path::new(path).parent() else { return Ok(()) };
+    fs::create_dir_all(parent).map_err(|e| say!(("Couldn't make the folder: {e}", "폴더를 만들지 못했습니다: {e}")))
+}
+
+/// Has git make the worktree at `path`, where nothing is yet, and marks it as battle's. What was half made is taken away again.
+/// `choosing` is let go of once the folder is there, and nobody else can take it.
+fn check_out<T: Drop>(folder: &str, common: &str, path: &str, words: &[&str], choosing: Option<T>, mark_it: &str) -> Result<(), String> {
+    let program = the_git()?;
+    let claimed = fs::create_dir(path);
+    drop(choosing);
+    let has_folder = claimed.is_ok();
+    let mut made = claimed.map_err(|e| e.to_string());
+    if has_folder {
+        let mut all = vec!["-c", "core.hooksPath=/dev/null", "-c", "checkout.workers=6", "worktree", "add"];
+        all.extend_from_slice(words);
+        made = run(&program, folder, &all, &variables(true), LONG, 1 << 20).and_then(|said| said.good()).and_then(|_| mark(path, mark_it));
+    }
+    let Err(why) = made else { return Ok(()) };
+    let mut why = say!(("Couldn't make the worktree: {why}", "worktree를 만들지 못했습니다: {why}"));
+    if has_folder {
+        // Made a moment ago and told to no one: there is nothing in it but what git wrote.
+        let _ = git(common, &["worktree", "remove", "--force", "--", path], LONG);
+        // Only if it is empty.
+        let _ = fs::remove_dir(path);
+        if fs::symlink_metadata(path).is_ok() { why.push_str(&say!(("\nA half-made folder is left: {path}", "\n만들다 만 폴더가 남았습니다: {path}"))); }
+    }
+    Err(why)
+}
+
+/// Asks something about a folder on a thread of its own.
+fn beside<R: Send + Drop + 'static>(folder: &str, ask: impl FnOnce(String) -> R + Send + Drop + 'static) -> std::thread::JoinHandle<R> {
+    let folder = folder.to_owned();
+    std::thread::spawn(move || ask(folder))
+}
+fn joined<R: Drop>(asked: std::thread::JoinHandle<R>) -> R { asked.join().unwrap() }
+
+/// The name with this number behind it, or its plain form if git allows none like that beside the branches there are.
+fn numbered(name: &str, n: usize, all: &[Branch]) -> String {
+    let own = format!("{name}-{n}");
+    let is_under = |it: &Branch| clash(&own, std::slice::from_ref(it)).is_some() && it.name.to_lowercase() != own.to_lowercase();
+    if all.iter().any(|it| is_under(it)) { format!("{}-{n}", folder_name(name)) } else { own }
+}
+
+/// A branch of this repository or of a remote, as git's own files or a question to it say.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+struct Ref { name: String, commit: String, to: String }
+
+impl Ref {
+    fn branch(&self) -> Option<Branch> { Some(Branch { name: self.name.strip_prefix("refs/heads/")?.to_owned(), is_alias: !self.to.is_empty() }) }
+    /// Whether it is a remote's branch of that name, by the last word from there. A name of a remote may have a `/` in it.
+    fn is_remotes(&self, name: &str) -> bool {
+        self.name.to_lowercase().strip_prefix("refs/remotes/").and_then(|it| it.strip_suffix(&name.to_lowercase())).is_some_and(|it| it.ends_with('/'))
+    }
+}
+
+/// All of them.
+fn refs(folder: &str) -> Result<Vec<Ref>, String> {
+    let text = ask(folder, &["for-each-ref", "--format=%(refname) %(objectname) %(symref)", "refs/heads", "refs/remotes"])?;
+    Ok(text.lines().filter_map(|line| {
+        let mut words = line.split(' ');
+        Some(Ref { name: words.next()?.to_owned(), commit: words.next()?.to_owned(), to: words.next().unwrap_or("").to_owned() })
+    }).collect())
 }
 
 /// Which commit a new branch starts at: the remote's branch of that name if there is one, or the remote's default
-/// branch, or what `folder` has now. Only what is here already; nothing is fetched.
-fn base(folder: &str, branch: &str) -> Result<String, String> {
-    let remotes = ask(folder, &["remote"])?;
-    let remote = remotes.lines().find(|it| *it == "origin").or_else(|| remotes.lines().next());
-    let mut starts = Vec::new();
-    if let Some(remote) = remote {
-        for name in [branch, "HEAD", "main", "master"] { starts.push(format!("refs/remotes/{remote}/{name}^{{commit}}")); }
+/// branch, or what `folder` has now. Only what is here already; nothing is fetched. This Mac's own branch of the default's name comes
+/// before the remote's if it has all of that and more: what wasn't pushed would be missing otherwise.
+fn base(folder: &str, branch: &str, known: &[Ref]) -> Result<String, String> {
+    let of = |name: &str| known.iter().find(|it| it.name == name);
+    if known.iter().any(|it| it.name.starts_with("refs/remotes/")) {
+        let remotes = ask(folder, &["remote"])?;
+        if let Some(remote) = remotes.lines().find(|it| *it == "origin").or_else(|| remotes.lines().next()) {
+            let front = format!("refs/remotes/{remote}/");
+            if let Some(own) = of(&format!("{front}{branch}")) { return Ok(own.commit.clone()); }
+            let head = of(&format!("{front}HEAD")).filter(|it| !it.to.is_empty()).map(|it| it.to.clone());
+            let default = head.iter().map(|it| it.as_str()).chain([format!("{front}main").as_str(), format!("{front}master").as_str()]).find_map(|it| of(it).cloned());
+            if let Some(theirs) = default {
+                let ours = theirs.name.strip_prefix(front.as_str()).and_then(|it| of(&format!("refs/heads/{it}")));
+                if let Some(ours) = ours.filter(|it| it.commit != theirs.commit) {
+                    if git(folder, &["merge-base", "--is-ancestor", &theirs.commit, &ours.commit], SOON)?.code == Some(0) { return Ok(ours.commit.clone()); }
+                }
+                return Ok(theirs.commit.clone());
+            }
+        }
     }
-    starts.push("HEAD^{commit}".to_owned());
-    for start in &starts {
-        let said = git(folder, &["rev-parse", "--verify", "--quiet", "--end-of-options", start], SOON)?;
-        if said.code == Some(0) { return Ok(said.text()?); }
-    }
+    let said = git(folder, &["rev-parse", "--verify", "--quiet", "--end-of-options", "HEAD^{commit}"], SOON)?;
+    if said.code == Some(0) { return said.text(); }
     Err(tr("This repository has no commits yet. Make the first one, then try again.", "아직 커밋이 없는 저장소입니다. 첫 커밋을 한 뒤에 다시 하세요.").to_owned())
+}
+
+/// Whether battle made the worktree that this folder is in, by its mark alone: quick enough for a menu.
+pub fn is_ours(folder: &str) -> bool {
+    let top = Path::new(folder).ancestors().find(|it| it.join(".git").exists()).and_then(|it| it.to_str());
+    let link = top.and_then(|top| fs::read_to_string(format!("{top}/.git")).ok().and_then(|it| it.trim_end().strip_prefix("gitdir: ").map(|it| from(top, it))));
+    link.is_some_and(|admin| Path::new(format!("{admin}/{MARK}").as_str()).exists())
+}
+
+/// Whether there is a commit that a worktree of the repository around `folder` could have. From git's files where they say it, as
+/// this is asked of many folders at once.
+pub fn has_commit(folder: &str) -> bool {
+    let place = crate::list::place(folder);
+    let Some(common) = [format!("{}/.git", place.root), place.root.clone()].into_iter().find(|it| Path::new(format!("{it}/HEAD").as_str()).is_file()) else { return false };
+    let head = fs::read_to_string(format!("{common}/HEAD")).unwrap_or_default();
+    let is_there = match head.trim().strip_prefix("ref: ") { Some(name) => commit_of(&common, name).is_some(), None => head.trim().len() >= 40 };
+    is_there || git(folder, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], SOON).is_ok_and(|said| said.code == Some(0))
 }
 
 fn good_name(folder: &str, branch: &str) -> Result<(), String> {
@@ -213,10 +344,14 @@ fn folder_name(branch: &str) -> String {
     if name.is_empty() { "worktree".to_owned() } else { name.to_owned() }
 }
 
-fn mark(path: &str, branch: &str, base: Option<&str>) -> Result<(), String> {
-    let admin = ask(path, &["rev-parse", "--absolute-git-dir"])?;
-    let text = format!("made by battle\nbranch {branch}\nbase {}\n", base.unwrap_or("-"));
-    fs::write(format!("{admin}/{MARK}"), text).map_err(|e| say!(("Couldn't mark it as battle's: {e}", "battle이 만들었다는 표시를 남기지 못했습니다: {e}")))
+fn marked(branch: &str, base: Option<&str>) -> String { format!("made by battle\nbranch {branch}\nbase {}\n", base.unwrap_or("-")) }
+
+/// Says in its own git folder that battle made it.
+fn mark(path: &str, text: &str) -> Result<(), String> {
+    let link = fs::read_to_string(format!("{path}/.git")).map_err(|e| e.to_string());
+    let done = link.and_then(|it| it.trim_end().strip_prefix("gitdir: ").map(|it| from(path, it)).ok_or(".git".to_owned()))
+        .and_then(|admin| fs::write(format!("{admin}/{MARK}"), text).map_err(|e| e.to_string()));
+    done.map_err(|e| say!(("Couldn't mark it as battle's: {e}", "battle이 만들었다는 표시를 남기지 못했습니다: {e}")))
 }
 
 unsafe extern "C" {
@@ -255,8 +390,13 @@ fn bring(main: &str, path: &str) -> Vec<String> {
 }
 
 fn copy(main: &str, path: &str, file: &str) -> Result<(), String> {
-    let (from, to) = (format!("{main}/{file}"), format!("{path}/{file}"));
+    let from = format!("{main}/{file}");
     if !fs::symlink_metadata(&from).map_err(|e| e.to_string())?.is_file() { return Err(tr("not a plain file", "보통 파일이 아닙니다").to_owned()); }
+    clone_file(&from, &way(path, file)?).map_err(|e| e.to_string())
+}
+
+/// The place of `file` below `path`, with the folders above it, if nothing is there yet.
+fn way(path: &str, file: &str) -> Result<String, String> {
     // A link among the folders above could lead out of the worktree.
     let mut above = path.to_owned();
     let mut parts: Vec<&str> = file.split('/').collect();
@@ -269,17 +409,42 @@ fn copy(main: &str, path: &str, file: &str) -> Result<(), String> {
             Err(_) => fs::create_dir(&above).map_err(|e| e.to_string())?,
         }
     }
+    let to = format!("{path}/{file}");
     if fs::symlink_metadata(&to).is_ok() { return Err(tr("it is there already", "이미 있습니다").to_owned()); }
+    Ok(to)
+}
+
+/// Without room for a second copy where the disk can do that.
+fn clone_file(from: &str, to: &str) -> std::io::Result<()> {
     // SAFETY: both end with a zero. 1 is CLONE_NOFOLLOW.
     if unsafe { clonefile(format!("{from}\0").as_ptr(), format!("{to}\0").as_ptr(), 1) } == 0 { return Ok(()); }
-    fs::copy(&from, &to).map(|_| ()).map_err(|e| e.to_string())
+    fs::copy(from, to).map(|_| ())
 }
 
 // ---- checking and removing
 
-/// What `remove` needs to know of a worktree that is `Safe`.
+/// What there is in a worktree that battle made.
 #[derive(Drop)]
-struct Found { top: String, common: String, head: String, branch: Option<String>, mark: String }
+struct Found {
+    top: String, admin: String, common: String, head: String, branch: Option<String>, mark: String,
+    /// Why it has to stay in any case.
+    stays: Vec<String>,
+    /// What isn't in a commit but could be set aside, and commits that are nowhere else, which its branch keeps if it stays.
+    loose: Vec<String>,
+    commits: Option<String>,
+    files: Files,
+}
+
+impl Found {
+    fn verdict(&self) -> Verdict {
+        let why: Vec<String> = self.stays.iter().chain(&self.loose).chain(&self.commits).cloned().collect();
+        if why.is_empty() { Verdict::Safe } else { Verdict::Keep(why) }
+    }
+}
+
+/// What git says of the files, by its letters for the index and the folder, and those that it ignores and that aren't made again.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+struct Files { open: Vec<(String, String)>, ignored: Vec<String> }
 
 /// Whether the worktree that `path` is in can go. An error only if there is no such folder.
 pub fn check(path: &str) -> Result<Verdict, String> { examine(path).map(|(verdict, _)| verdict) }
@@ -304,15 +469,16 @@ fn take_away(path: &str, with_branch: bool) -> Result<(), String> {
         let left = if Path::new(found.top.as_str()).exists() { tr("the folder is still there", "폴더가 남아 있습니다") } else { tr("the folder is gone", "폴더는 지워졌습니다") };
         return Err(say!(("git couldn't remove all of the worktree ({left}): {why}", "git이 worktree를 다 지우지 못했습니다 ({left}): {why}")));
     }
-    if let Some(branch) = found.branch.as_ref().filter(|_| with_branch) {
-        let is_ours = found.mark.lines().any(|it| it.strip_prefix("branch ") == Some(branch.as_str()))
-            && !found.mark.lines().any(|it| it == "base -");
-        let is_free = || trees(&found.common).is_ok_and(|all| !all.iter().any(|it| it.branch.as_ref() == Some(branch)));
-        if is_ours && is_free() && only_here(&found.common, &found.head, Some(branch)).is_ok_and(|n| n == 0) {
-            drop_branch(&found.common, branch, &found.head);
-        }
-    }
+    if with_branch { drop_own(&found.common, found.branch.as_deref(), &found.head, &found.mark); }
     Ok(())
+}
+
+/// Deletes the branch of a worktree that is gone, if battle made it and all its commits are elsewhere.
+fn drop_own(common: &str, branch: Option<&str>, head: &str, mark: &str) {
+    let Some(branch) = branch else { return };
+    let is_ours = mark.lines().any(|it| it.strip_prefix("branch ") == Some(branch)) && !mark.lines().any(|it| it == "base -");
+    let is_free = || trees(common).is_ok_and(|all| !all.iter().any(|it| it.branch.as_deref() == Some(branch)));
+    if is_ours && is_free() && only_here(common, head, Some(branch)).is_ok_and(|n| n == 0) { drop_branch(common, branch, head); }
 }
 
 /// Deletes the branch if it is still at `commit`. (`git branch -d` would ask whether it is merged into whatever the main
@@ -328,31 +494,33 @@ fn drop_branch(folder: &str, branch: &str, commit: &str) {
 fn examine(path: &str) -> Result<(Verdict, Option<Found>), String> {
     let folder = fs::canonicalize(path).ok().filter(|it| it.is_dir()).ok_or_else(|| say!(("There is no such folder: {path}", "폴더가 없습니다: {path}")))?;
     Ok(match look(&folder) {
-        Ok(it) => it,
+        Ok(None) => (Verdict::NotOurs, None),
+        Ok(Some(found)) => (found.verdict(), Some(found)),
         Err(why) => (Verdict::Keep(vec![say!(("Couldn't check it: {why}", "확인하지 못했습니다: {why}"))]), None),
     })
 }
 
-fn look(folder: &PathBuf) -> Result<(Verdict, Option<Found>), String> {
+/// `None` for one that battle didn't make.
+fn look(folder: &PathBuf) -> Result<Option<Found>, String> {
     let folder = folder.to_str().ok_or_else(|| tr("The folder's name can't be read", "폴더 이름을 읽을 수 없습니다").to_owned())?;
     // Without git first: it can't say anything about a worktree whose repository has moved.
     let mut top = folder;
     while fs::symlink_metadata(format!("{top}/.git")).is_err() {
         match top.rsplit_once('/') {
             Some((above, _)) if !above.is_empty() => top = above,
-            _ => return Ok((Verdict::NotOurs, None)),
+            _ => return Ok(None),
         }
     }
     let link = format!("{top}/.git");
     // A main checkout has a folder there.
-    if !fs::symlink_metadata(&link).map_err(|e| e.to_string())?.is_file() { return Ok((Verdict::NotOurs, None)); }
+    if !fs::symlink_metadata(&link).map_err(|e| e.to_string())?.is_file() { return Ok(None); }
     let text = fs::read_to_string(&link).map_err(|e| format!(".git: {e}"))?;
     let admin = text.trim_end().strip_prefix("gitdir: ").ok_or_else(|| tr("The file .git can't be read", ".git 파일을 읽을 수 없습니다").to_owned())?;
     let admin = from(top, admin);
     if !Path::new(admin.as_str()).is_dir() { return Err(say!(("The repository has moved or is gone ({admin})", "저장소가 옮겨졌거나 없습니다 ({admin})"))); }
     let mark = format!("{admin}/{MARK}");
     if let Err(e) = fs::symlink_metadata(&mark) {
-        if e.kind() == std::io::ErrorKind::NotFound { return Ok((Verdict::NotOurs, None)); }
+        if e.kind() == std::io::ErrorKind::NotFound { return Ok(None); }
         return Err(say!(("Can't read battle's mark: {e}", "battle이 만들었다는 표시를 읽을 수 없습니다: {e}")));
     }
     let mark = fs::read_to_string(&mark).map_err(|e| say!(("Can't read battle's mark: {e}", "battle이 만들었다는 표시를 읽을 수 없습니다: {e}")))?;
@@ -379,7 +547,8 @@ fn look(folder: &PathBuf) -> Result<(Verdict, Option<Found>), String> {
     }
     if !unfinished.is_empty() { why.push(say!(("Not finished: {}", "git에서 하다 만 것이 있습니다: {}"), unfinished.join(", "))); }
 
-    files(top, &admin, &mut why)?;
+    let mut loose = Vec::new();
+    let files = files(top, &admin, &mut why, &mut loose)?;
 
     let said = git(top, &["symbolic-ref", "--quiet", "HEAD"], SOON)?;
     let branch = match said.code {
@@ -389,6 +558,7 @@ fn look(folder: &PathBuf) -> Result<(Verdict, Option<Found>), String> {
     };
     let said = git(top, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], SOON)?;
     let head = if said.code == Some(0) { said.text()? } else { String::new() };
+    let mut own = None;
     if head.is_empty() {
         why.push(tr("HEAD has no commit", "HEAD에 커밋이 없습니다").to_owned());
     } else {
@@ -396,7 +566,7 @@ fn look(folder: &PathBuf) -> Result<(Verdict, Option<Found>), String> {
         if count > 0 {
             let last = short(&ask(top, &["log", "-1", "--no-show-signature", "--format=%s", &head])?, 60);
             let commits = plural(count, "commit", "commits");
-            why.push(say!(("{count} {commits} found nowhere else (last: {last})", "다른 곳에 없는 커밋 {count}개 (마지막: {last})")));
+            own = Some(say!(("{count} {commits} found nowhere else (last: {last})", "다른 곳에 없는 커밋 {count}개 (마지막: {last})")));
         }
     }
     let stashes = stashes(top, &admin, branch.as_deref(), &mark)?;
@@ -405,12 +575,11 @@ fn look(folder: &PathBuf) -> Result<(Verdict, Option<Found>), String> {
         why.push(say!(("{count} {them} made here ({names})", "여기서 만든 stash {count}개 ({names})")));
     }
 
-    if !why.is_empty() { return Ok((Verdict::Keep(why), None)); }
-    Ok((Verdict::Safe, Some(Found { top: top.to_owned(), common: repository.common.clone(), head, branch, mark })))
+    Ok(Some(Found { top: top.to_owned(), admin, common: repository.common.clone(), head, branch, mark, stays: why, loose, commits: own, files }))
 }
 
-/// Everything in the folder that isn't in a commit.
-fn files(top: &str, admin: &str, why: &mut Vec<String>) -> Result<(), String> {
+/// Everything in the folder that isn't in a commit: `loose` hears of what could be set aside, and `why` of what couldn't.
+fn files(top: &str, admin: &str, why: &mut Vec<String>, loose: &mut Vec<String>) -> Result<Files, String> {
     // Said in full, so that no setting of the person hides a file. `matching` gives an ignored folder as one entry.
     let said = git(top, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching",
         "--ignore-submodules=none", "--no-renames"], 60)?.good()?;
@@ -418,12 +587,19 @@ fn files(top: &str, admin: &str, why: &mut Vec<String>) -> Result<(), String> {
     if !said.err.trim().is_empty() { return Err(short(said.err.trim(), 200)); }
     let more = WORKTREE_DISPOSABLE.get();
     let (mut changed, mut untracked, mut ignored) = (Vec::new(), Vec::new(), Vec::new());
+    // Repositories inside, files that were only announced to git, and names that aren't text: git would keep no copy of them, or
+    // not as they are.
+    let (mut inner, mut announced, mut strange, mut open) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for entry in String::from_utf8_lossy(&said.out).split('\0').filter(|it| !it.is_empty()) {
         let (kind, name) = match (entry.get(..2), entry.get(3..)) {
             (Some(kind), Some(name)) => (kind, name),
             _ => return Err(tr("Can't read what git status said", "git status의 답을 읽을 수 없습니다").to_owned()),
         };
+        if name.contains('\u{fffd}') { strange.push(name.to_owned()); }
+        if kind != "!!" { open.push((kind.to_owned(), name.to_owned())); }
         match kind {
+            "??" if name.ends_with('/') => inner.push(name.to_owned()),
+            " A" => announced.push(name.to_owned()),
             "??" => untracked.push(name.to_owned()),
             "!!" => {
                 let is_link = || fs::symlink_metadata(format!("{top}/{name}")).is_ok_and(|it| it.is_symlink());
@@ -449,18 +625,21 @@ fn files(top: &str, admin: &str, why: &mut Vec<String>) -> Result<(), String> {
         let is_hidden = what.starts_with(|c: char| c.is_ascii_lowercase() || c == 'S');
         if is_hidden && fs::symlink_metadata(format!("{top}/{name}")).is_ok() { hidden.push(name.to_owned()); }
     }
-    for ((one, many, korean), names) in [(("uncommitted change", "uncommitted changes", "커밋하지 않은 변경"), &changed),
-        (("file that isn't in git", "files that aren't in git", "git에 넣지 않은 파일"), &untracked),
-        (("file that git ignores", "files that git ignores", "git이 무시하는 파일"), &ignored),
-        (("file whose changes git was told to hide", "files whose changes git was told to hide", "변경을 숨기도록 표시한 파일"), &hidden)] {
+    for (can_go, (one, many, korean), names) in [(true, ("uncommitted change", "uncommitted changes", "커밋하지 않은 변경"), &changed),
+        (true, ("file that isn't in git", "files that aren't in git", "git에 넣지 않은 파일"), &untracked),
+        (true, ("file that git ignores", "files that git ignores", "git이 무시하는 파일"), &ignored),
+        (false, ("repository inside", "repositories inside", "안에 있는 다른 저장소"), &inner),
+        (false, ("file announced with `git add -N`", "files announced with `git add -N`", "`git add -N`으로 알리기만 한 파일"), &announced),
+        (false, ("name that isn't text", "names that aren't text", "읽을 수 없는 이름"), &strange),
+        (false, ("file whose changes git was told to hide", "files whose changes git was told to hide", "변경을 숨기도록 표시한 파일"), &hidden)] {
         if names.is_empty() { continue; }
         let (count, english, names) = (names.len(), plural(names.len(), one, many), some(names));
-        why.push(say!(("{count} {english} ({names})", "{korean} {count}개 ({names})")));
+        if can_go { &mut *loose } else { &mut *why }.push(say!(("{count} {english} ({names})", "{korean} {count}개 ({names})")));
     }
     if !modules.is_empty() || fs::symlink_metadata(format!("{admin}/modules")).is_ok() {
         why.push(say!(("git doesn't remove a worktree with submodules in it ({})", "받아 둔 서브모듈이 있어 git이 지워 주지 않습니다 ({})"), some(&modules)));
     }
-    Ok(())
+    Ok(Files { open, ignored })
 }
 
 /// Whether an ignored file or folder (with a `/` at the end) is one that is made again without a person.
@@ -686,33 +865,53 @@ impl Repository {
         }
     }
 
-    /// The main checkout, or the git folder of a repository that has none.
-    fn main(&self, folder: &str) -> Result<String, String> {
+    /// The main checkout, or the git folder of a repository that has none. `top` is of the worktree that was asked about, and `trees`
+    /// are all of them.
+    fn main(&self, top: Option<&str>, trees: &[Listed]) -> Result<String, String> {
         if self.common.contains("/.git/modules/") {
             return Err(tr("This is a submodule. Make the worktree from the repository around it.", "서브모듈입니다. 바깥 저장소의 폴더에서 만드세요.").to_owned());
         }
-        if is_same(&self.admin, &self.common) {
-            return if self.is_bare { Ok(self.common.clone()) } else { ask(folder, &["rev-parse", "--show-toplevel"]) };
-        }
-        match trees(folder)?.into_iter().next() {
+        if is_same(&self.admin, &self.common) && self.is_bare { return Ok(self.common.clone()); }
+        if let Some(top) = top.filter(|_| is_same(&self.admin, &self.common)) { return Ok(top.to_owned()); }
+        match trees.first() {
             Some(it) if it.is_bare || fs::symlink_metadata(format!("{}/.git", it.path)).is_ok() => Ok(it.path.clone()),
             _ => Err(tr("Couldn't find the main checkout of the repository", "저장소의 원래 폴더를 찾지 못했습니다").to_owned()),
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Drop)]
-struct Tree { path: String, branch: Option<String>, is_bare: bool }
+/// The repository around a folder, the top of its checkout if it is in one, and the way from there to the folder, with a `/` at the end.
+#[derive(Drop)]
+struct About { repository: Repository, top: Option<String>, inside: String }
 
-fn trees(folder: &str) -> Result<Vec<Tree>, String> {
+impl About {
+    fn of(folder: &str) -> Result<About, String> {
+        // All in one question. It has no answer outside of a checkout, as in a bare repository.
+        let said = git(folder, &["rev-parse", "--path-format=absolute", "--absolute-git-dir", "--git-common-dir", "--is-bare-repository",
+            "--show-toplevel", "--show-prefix"], SOON)?;
+        if said.code == Some(0) {
+            let text = String::from_utf8(said.out.clone()).unwrap_or_default();
+            if let [admin, common, bare, top, inside] = text.lines().collect::<Vec<&str>>().as_slice() {
+                let repository = Repository { admin: (*admin).to_owned(), common: (*common).to_owned(), is_bare: *bare == "true" };
+                return Ok(About { repository, top: Some((*top).to_owned()), inside: (*inside).to_owned() });
+            }
+        }
+        Ok(About { repository: Repository::of(folder)?, top: ask(folder, &["rev-parse", "--show-toplevel"]).ok(), inside: String::new() })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+struct Listed { path: String, branch: Option<String>, is_bare: bool }
+
+fn trees(folder: &str) -> Result<Vec<Listed>, String> {
     Ok(read_trees(&ask(folder, &["worktree", "list", "--porcelain", "-z"])?))
 }
 
-fn read_trees(text: &str) -> Vec<Tree> {
-    let mut all: Vec<Tree> = Vec::new();
+fn read_trees(text: &str) -> Vec<Listed> {
+    let mut all: Vec<Listed> = Vec::new();
     for line in text.split('\0') {
         if let Some(path) = line.strip_prefix("worktree ") {
-            all.push(Tree { path: path.to_owned(), branch: None, is_bare: false });
+            all.push(Listed { path: path.to_owned(), branch: None, is_bare: false });
         } else if let Some(last) = all.last_mut() {
             if line == "bare" { last.is_bare = true; }
             if let Some(name) = line.strip_prefix("branch refs/heads/") { last.branch = Some(name.to_owned()); }
@@ -785,11 +984,16 @@ fn the_git() -> Result<String, String> {
     env::git().ok_or_else(|| tr("git isn't installed. `xcode-select --install` in a terminal brings it", "git이 없습니다. 터미널에서 `xcode-select --install`을 하면 깔립니다").to_owned())
 }
 
-fn git(folder: &str, words: &[&str], seconds: u64) -> Result<Said, String> {
+fn git(folder: &str, words: &[&str], seconds: u64) -> Result<Said, String> { git_with(folder, words, seconds, &[]) }
+
+/// The same with more in its environment.
+fn git_with(folder: &str, words: &[&str], seconds: u64, more: &[(&str, &str)]) -> Result<Said, String> {
     // The monitor and the cache of untracked files are shortcuts that can be out of date, and hooks are programs.
     let mut all = vec!["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"];
     all.extend_from_slice(words);
-    run(&the_git()?, folder, &all, &variables(false), seconds, 64 << 20)
+    let mut variables = variables(false);
+    variables.extend(more.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())));
+    run(&the_git()?, folder, &all, &variables, seconds, 64 << 20)
 }
 
 /// A session's environment, so that git finds the person's filters, without what would point git elsewhere.
@@ -863,7 +1067,8 @@ fn run(program: &str, folder: &str, words: &[&str], variables: &[(String, String
             return Err(say!(("git didn't finish within {seconds} s", "git이 {seconds}초 안에 끝나지 않았습니다")));
         }
         std::thread::sleep(Duration::from_micros(pause));
-        pause = (pause * 2).min(10_000);
+        // Most of what is asked takes some milliseconds, and a session waits for the sum of them.
+        pause = if started.elapsed().as_millis() < 60 { (pause * 2).min(1_000) } else { (pause * 2).min(10_000) };
     }
 }
 

@@ -1,5 +1,5 @@
 //! The question before a new session: its name. Everything else is as it was the last time in that folder, said in two lines,
-//! and can be opened to be changed: which folder, which program, and whether in a worktree of its own. A sheet on the window
+//! and can be opened to be changed: which folder, which program, and whether in a worktree of its own, as an agent is where it can. A sheet on the window
 //! that the keyboard alone gets through: Enter starts, and the arrow down opens the rest.
 //!
 //! AppKit calls back into this file while a call to it is under way, so `SHEET` is never locked across one.
@@ -8,6 +8,7 @@ use crate::mac::objc::*;
 use crate::theme::{self, APART, BUTTON, CHECK, EDGE, FIELD, Face, HAIR, NEAR, ROW, Role, TIGHT};
 use crate::words::tr;
 use crate::{account, agent, quota, say};
+use crate::worktree::{self, Tree};
 use crate::options::{RECENT_FOLDERS, RECENT_PROGRAMS, SESSION_FULL_ACCESS};
 use std::path::Path;
 use std::lang::rust::native::sync::Mutex;
@@ -19,10 +20,10 @@ pub struct Request {
     pub argv: Vec<String>,
     pub cwd: String,
     pub label: Option<String>,
-    /// The name of an account in [`crate::account`].
+    /// The id of an account in [`crate::account`]. None is the default one of the program.
     pub account: Option<String>,
-    /// Work in a worktree of its own, with this branch.
-    pub branch: Option<String>,
+    /// Work in a worktree of its own.
+    pub tree: Option<Tree>,
     /// For this one alone. `None` is as the setting has it.
     pub full_access: Option<bool>,
 }
@@ -30,13 +31,14 @@ pub struct Request {
 /// Asks, and calls `done` on the main thread unless the person changes their mind.
 pub fn ask(window: Id, done: fn(Request)) { ask_in(window, done, None); }
 
-/// Starts a `claude` in the folder that a person wrote down, without the sheet and with the account that the sheet has first.
+/// Starts a `claude` in the folder that a person wrote down, without the sheet and with the account that the sheet would offer.
 /// `wrong` hears why it can't. Both are called on the main thread.
 pub fn claude_in(written: &str, done: fn(Request), wrong: fn(&str)) {
     let Some(cwd) = path_in(written, &home()) else { return wrong(no_folder(written)) };
-    let account = Known::load().accounts.first().cloned();
-    let choice = Choice { folder: cwd.clone(), program: "claude".to_owned(), account: account.clone().unwrap_or_default() };
-    let request = Request { argv: vec!["claude".to_owned()], cwd: cwd.clone(), label: None, account, branch: None, full_access: None };
+    // None is the default one.
+    let account = Known::load().account(&cwd, "claude");
+    let choice = Choice { folder: cwd.clone(), program: "claude".to_owned(), account: String::new(), here: false };
+    let request = Request { argv: vec!["claude".to_owned()], cwd: cwd.clone(), label: None, account, tree: None, full_access: None };
     *PLAIN.lock() = Some(Plain { request, choice, done, wrong });
     look_later(cwd);
 }
@@ -92,8 +94,11 @@ pub struct Choice {
     pub folder: String,
     /// `claude`, `codex`, `shell`, or `=` and a command as it was written.
     pub program: String,
-    /// Empty for none.
+    /// The accounts that the person chose there, one for each program at the most, with [`BETWEEN`] between them. One that battle offered and
+    /// they left so isn't here: the next session has what is the default then.
     pub account: String,
+    /// The person wants to work in the folder itself, though there could be a worktree.
+    pub here: bool,
 }
 
 /// What the sheet offers.
@@ -102,15 +107,18 @@ pub struct Known {
     pub folders: Vec<String>,
     /// Newest first.
     pub choices: Vec<Choice>,
+    /// Those of all programs, by their ids.
     pub accounts: Vec<String>,
 }
+
+const BETWEEN: char = '\u{1f}';
 
 impl Known {
     fn load() -> Known {
         Known {
             folders: RECENT_FOLDERS.list().into_iter().filter(|f| !f.is_empty()).take(MOST).collect(),
             choices: RECENT_PROGRAMS.list().iter().filter_map(|line| Choice::read(line)).map(|it| it.allowed(SESSION_FULL_ACCESS.is_on())).collect(),
-            accounts: account::all().iter().map(|a| a.name.clone()).collect(),
+            accounts: account::all().iter().filter(|a| account::has_several(a.program)).map(|a| a.id.clone()).collect(),
         }
     }
 
@@ -127,6 +135,13 @@ impl Known {
         self.folders.retain(|f| *f != choice.folder);
         self.folders.insert(0, choice.folder.clone());
         self.folders.truncate(MOST);
+        // What was chosen for another program stays, and so does what wasn't chosen again.
+        let before = self.choices.iter().find(|c| c.folder == choice.folder).map(|c| c.account.clone()).unwrap_or_default();
+        let mut accounts: Vec<&str> = choice.account.split(BETWEEN).filter(|it| !it.is_empty()).collect();
+        for it in before.split(BETWEEN).filter(|it| !it.is_empty()) {
+            if !accounts.iter().any(|own| account::program_of(own) == account::program_of(it)) { accounts.push(it); }
+        }
+        let choice = Choice { account: accounts.join("\u{1f}"), ..choice.clone() };
         self.choices.retain(|c| c.folder != choice.folder);
         self.choices.insert(0, choice);
         self.choices.truncate(MOST);
@@ -138,18 +153,25 @@ impl Known {
         here.map(|c| c.program.clone()).unwrap_or_else(|| "claude".to_owned())
     }
 
-    /// The place in `accounts` of the one to offer in a folder.
-    fn account(&self, folder: &str) -> usize {
-        let name = self.choices.iter().find(|c| c.folder == folder).map(|c| c.account.clone()).unwrap_or_default();
-        self.accounts.iter().position(|a| *a == name).unwrap_or(0)
+    /// The account that the person chose for a program in a folder, if it is still there.
+    fn account(&self, folder: &str, program: &str) -> Option<String> {
+        let chosen = &self.choices.iter().find(|c| c.folder == folder)?.account;
+        chosen.split(BETWEEN).find(|it| account::program_of(it) == program && self.accounts.iter().any(|own| own == it)).map(|it| it.to_owned())
     }
+
+    /// Those of a program. None if it can't have several.
+    fn of(&self, program: &str) -> Vec<String> { self.accounts.iter().filter(|it| account::program_of(it) == program).cloned().collect() }
+
+    fn here(&self, folder: &str) -> bool { self.choices.iter().any(|c| c.folder == folder && c.here) }
 }
 
 impl Choice {
     fn read(line: &str) -> Option<Choice> {
         let parts: Vec<&str> = line.split('\t').collect();
-        if parts.len() != 3 || parts[0].is_empty() || parts[1].is_empty() { return None; }
-        Some(Choice { folder: parts[0].to_owned(), program: parts[1].to_owned(), account: parts[2].to_owned() })
+        // Three of them until there was a worktree by itself.
+        let here = match parts.len() { 3 => false, 4 => parts[3] == HERE, _ => return None };
+        if parts[0].is_empty() || parts[1].is_empty() { return None; }
+        Some(Choice { folder: parts[0].to_owned(), program: parts[1].to_owned(), account: parts[2].to_owned(), here })
     }
 
     /// A command that doesn't ask is offered again only while that is usual; otherwise it is its program alone.
@@ -161,8 +183,9 @@ impl Choice {
         self
     }
 
-    fn write(&self) -> String { format!("{}\t{}\t{}", self.folder, self.program, self.account) }
+    fn write(&self) -> String { format!("{}\t{}\t{}{}", self.folder, self.program, self.account, if self.here { format!("\t{HERE}") } else { String::new() }) }
 }
+const HERE: &str = "here";
 
 // ---- Folders ----
 
@@ -221,7 +244,7 @@ fn composed(text: &str) -> String {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Found { exists: bool, git: bool }
+struct Found { exists: bool, git: bool, /** So that it can have a worktree. */ commit: bool }
 
 /// This may wait for a disk that is far away, so not on the main thread.
 fn look(folder: &str) -> Found {
@@ -232,7 +255,20 @@ fn look(folder: &str) -> Found {
         git = here.join(".git").exists();
         at = here.parent();
     }
-    Found { exists, git }
+    Found { exists, git, commit: git && worktree::has_commit(folder) }
+}
+
+/// Whether a session gets a worktree unless the person says otherwise. An agent changes files; a shell is for the folder itself, and
+/// what an earlier conversation speaks of is where that was.
+fn has_own_tree(found: Found, argv: &[String]) -> bool {
+    let Some((program, rest)) = argv.split_first() else { return false };
+    let is_shell = matches!(name_in(program), "sh" | "bash" | "zsh" | "fish" | "dash" | "ksh" | "tcsh" | "csh" | "nu" | "login");
+    let goes_on = match name_in(program) {
+        "claude" => rest.iter().any(|it| matches!(it.split('=').next(), Some("--resume" | "-r" | "--continue" | "-c" | "--worktree" | "-w"))),
+        "codex" => rest.first().is_some_and(|it| it == "resume"),
+        _ => false,
+    };
+    found.commit && !is_shell && !goes_on
 }
 
 // ---- Commands ----
@@ -354,7 +390,11 @@ struct Sheet {
     found: Vec<(String, Found)>,
     /// What the person chose here stays when the folder changes.
     chose_program: bool,
-    chose_account: bool,
+    /// The accounts that the person chose here, one for each program at the most.
+    chosen: Vec<String>,
+    /// Those in the menu now.
+    offered: Vec<String>,
+    chose_tree: bool,
     wrote_branch: bool,
     note: Option<(Spot, String)>,
     /// What to start once its folder has been looked at, and how to remember it.
@@ -527,13 +567,12 @@ pub fn ask_with(window: Id, done: fn(Request), known: Known) {
 
         let popup = send_rect_flag(send(class("BattleStartPopUp\0"), sel("alloc\0")), sel("initWithFrame:pullsDown:\0"), Rect::default(), false);
         send(popup, sel("autorelease\0"));
-        for name in &known.accounts { send_id(popup, sel("addItemWithTitle:\0"), string(account::shown(name))); }
         send_id(popup, sel("setTarget:\0"), help);
         send_sel(popup, sel("setAction:\0"), sel("battleAccount:\0"));
 
         let name = field(tr("May stay empty", "비워 두어도 됩니다"));
         let tree = button("checkboxWithTitle:target:action:\0", in_tree(), "battleTree:\0");
-        let branch = field(tr("Name of the branch", "브랜치 이름"));
+        let branch = field(tr("If empty, battle finds a name", "비워 두면 battle이 정합니다"));
         let note = theme::label("", Face::Small, Role::Fail);
         let other = button("buttonWithTitle:target:action:\0", tr("Other folder…", "다른 폴더…"), "battleOther:\0");
         send_id(other, sel("setKeyEquivalent:\0"), string("o"));
@@ -589,8 +628,8 @@ pub fn ask_with(window: Id, done: fn(Request), known: Known) {
     let is_open = folders.is_empty();
     LOOKED.lock().clear();
     *SHEET.lock() = Some(Sheet {
-        parts, done, known, shown: Vec::new(), picked: None, found: Vec::new(), chose_program: false, chose_account: false,
-        wrote_branch: false, note: None, waiting: None, is_open,
+        parts, done, known, shown: Vec::new(), picked: None, found: Vec::new(), chose_program: false, chosen: Vec::new(), offered: Vec::new(),
+        chose_tree: false, wrote_branch: false, note: None, waiting: None, is_open,
     });
     for folder in folders { look_later(folder); }
     filter();
@@ -657,10 +696,11 @@ fn folder(p: &Parts) -> Option<String> {
 /// Shows the rows that are needed and puts each in its place.
 fn arrange() {
     let Some(p) = parts() else { return };
-    let Some((note, some, accounts, is_open)) = with(|s| (s.note.clone(), !s.known.folders.is_empty(), s.known.accounts.len(), s.is_open)) else { return };
+    offer_tree(&p);
+    let Some((note, some, is_open)) = with(|s| (s.note.clone(), !s.known.folders.is_empty(), s.is_open)) else { return };
     let which = segment(&p);
     let argv = command_line(&p).unwrap_or_default();
-    let claude = is_claude(&argv);
+    let account = offer_accounts(&p, &argv);
     // Of a command that says it itself, and of what is no agent, there is nothing to ask.
     let can = agent::can_have_full_access(&argv);
     let is_strange = !can && which == OWN && SESSION_FULL_ACCESS.is_on() && !argv.is_empty() && !agent::skips(&argv);
@@ -689,7 +729,7 @@ fn arrange() {
             set_text(p.place, &folder);
             theme::put(p.place as Id, LEFT, theme::base(y - TIGHT, ROW, Face::Name), WIDE, None);
             y += ROW - TIGHT;
-            set_text(p.rest, &in_short(&p, &argv, accounts, can, is_strange));
+            set_text(p.rest, &in_short(&p, account.as_deref(), can, is_strange));
             theme::put(p.rest as Id, LEFT, theme::base(y - TIGHT, Face::Small.line(), Face::Small), WIDE, None);
             y += Face::Small.line() + NEAR;
             return finish(&p, y);
@@ -718,17 +758,20 @@ fn arrange() {
             y += Face::Small.line() + TIGHT;
         }
 
-        let choose = accounts > 1 && claude;
+        let choose = account.is_some();
         hide(p.account, !choose);
         hide(p.labels[2], !choose);
-        hide(p.limits, !choose);
+        // Of others nothing is known, so nothing is said.
+        let limits = account.as_deref().filter(|it| account::says_who(account::program_of(it))).map(|it| limits_of(it));
+        hide(p.limits, limits.is_none());
         if choose {
             mark(2, y);
             place(p.account, LEFT - HAIR, y, ACCOUNT, FIELD);
-            y += FIELD + HAIR;
-            // To know before beginning, and no more: which account it is stays as the person or the folder has it.
-            let at = get_int(p.account as Id, sel("indexOfSelectedItem\0")).max(0) as usize;
-            set_text(p.limits, &limits_of(at));
+            y += FIELD + if limits.is_some() { HAIR } else { NEAR };
+        }
+        // To know before beginning, and no more: which account it is stays as the person or the folder has it.
+        if let Some(limits) = limits {
+            set_text(p.limits, &limits);
             theme::put(p.limits as Id, LEFT, theme::base(y, Face::Small.line(), Face::Small), WIDE, None);
             y += Face::Small.line() + NEAR;
         }
@@ -768,20 +811,17 @@ fn finish(p: &Parts, top: f64) {
 }
 
 /// What will be started, in a line: the program, the account, and what is unlike the usual.
-fn in_short(p: &Parts, argv: &[String], accounts: usize, can: bool, is_strange: bool) -> String {
+fn in_short(p: &Parts, account: Option<&str>, can: bool, is_strange: bool) -> String {
     let mut all = vec![match segment(p) {
         CLAUDE => "Claude".to_owned(),
         CODEX => "Codex".to_owned(),
         SHELL => tr("Shell", "셸").to_owned(),
         _ => text(p.own),
     }];
-    if accounts > 1 && is_claude(argv) {
-        // SAFETY: the pop-up of the open sheet.
-        let at = unsafe { get_int(p.account as Id, sel("indexOfSelectedItem\0")) }.max(0) as usize;
-        all.extend(with(|s| s.known.accounts.get(at).cloned()).flatten().map(|it| account::shown(&it).to_owned()));
-    }
+    all.extend(account.map(|it| account::shown(it).to_owned()));
     if can { all.push(if is_on(p.full) { tr("full access", "풀 액세스") } else { tr("asks before it acts", "하기 전에 물음") }.to_owned()); }
     if is_strange { all.push(tr("without full access", "풀 액세스 없이").to_owned()); }
+    if is_on(p.tree) { all.push(tr("in a new worktree", "새 worktree에서").to_owned()); }
     all.join(", ")
 }
 
@@ -796,11 +836,43 @@ fn open_up() {
 
 extern "C" fn change_pressed(_: Id, _: Sel, _: Id) { open_up(); }
 
-/// What the account at this place of the menu has used of its limits, as far as that is known.
-fn limits_of(at: usize) -> String {
-    let name = with(|s| s.known.accounts.get(at).cloned()).flatten().unwrap_or_default();
-    let folder = account::all().into_iter().find(|a| a.name == name).map(|a| a.folder).unwrap_or_default();
+/// What an account has used of its limits, as far as that is known.
+fn limits_of(id: &str) -> String {
+    let folder = account::find(id).map(|a| a.folder.clone()).unwrap_or_default();
     quota::line(quota::views(&[folder]).first().copied().unwrap_or([quota::View::Unknown; 2]))
+}
+
+/// The account that a session of this program would get in the folder that is chosen now: what the person chose here, or the last time
+/// in that folder, or the default. None if the program can't have several.
+fn account_for(p: &Parts, argv: &[String]) -> Option<String> {
+    let program = argv.first().map_or("", |it| name_in(it));
+    let folder = folder(p).unwrap_or_default();
+    let chosen = with(|s| {
+        if s.known.of(program).is_empty() { return None; }
+        Some(s.chosen.iter().find(|it| account::program_of(it) == program).cloned().or_else(|| s.known.account(&folder, program)))
+    }).flatten()?;
+    Some(chosen.or_else(|| account::default_of(program)).unwrap_or_else(|| account::usual(program)))
+}
+
+/// Puts the accounts of the program into the menu, and gives the one that is chosen. None if there is nothing to choose.
+fn offer_accounts(p: &Parts, argv: &[String]) -> Option<String> {
+    let account = account_for(p, argv)?;
+    let program = argv.first().map_or("", |it| name_in(it));
+    let mut all = with(|s| s.known.of(program)).unwrap_or_default();
+    // A default that is gone is shown, and starting says what is wrong with it.
+    if !all.contains(&account) { all.push(account.clone()); }
+    if all.len() < 2 { return None; }
+    let is_new = with(|s| std::mem::replace(&mut s.offered, all.clone()) != all).unwrap_or(false);
+    // SAFETY: the pop-up of the open sheet. Two that are called the same would be one with `addItemWithTitle:`, but no two are.
+    unsafe {
+        let popup = p.account as Id;
+        if is_new {
+            send(popup, sel("removeAllItems\0"));
+            for id in &all { send_id(popup, sel("addItemWithTitle:\0"), string(account::shown(id))); }
+        }
+        send_int(popup, sel("selectItemAtIndex:\0"), all.iter().position(|it| *it == account).unwrap_or(0) as isize);
+    }
+    Some(account)
 }
 
 /// Something was changed, so what was said about it is over, and nothing starts by itself any more.
@@ -850,10 +922,7 @@ fn pick(p: &Parts, at: Option<usize>) {
 fn folder_changed() {
     let Some(p) = parts() else { return };
     let folder = folder(&p).unwrap_or_default();
-    let Some((program, account)) = with(|s| (
-        if s.chose_program { None } else { Some(s.known.program(&folder)) },
-        if s.chose_account { None } else { Some(s.known.account(&folder)) },
-    )) else { return };
+    let Some(program) = with(|s| if s.chose_program { None } else { Some(s.known.program(&folder)) }) else { return };
     // SAFETY: controls of the open sheet.
     unsafe {
         if let Some(program) = program {
@@ -861,27 +930,27 @@ fn folder_changed() {
             send_int(p.program as Id, sel("setSelectedSegment:\0"), at);
             if let Some(own) = program.strip_prefix('=') { set_text(p.own, own); }
         }
-        if let Some(at) = account { send_int(p.account as Id, sel("selectItemAtIndex:\0"), at as isize); }
     }
     if !folder.is_empty() && with(|s| s.found.iter().any(|(f, _)| *f == folder)) == Some(false) { look_later(folder); }
-    allow_tree();
     arrange();
 }
 
-/// A worktree needs a repository.
-fn allow_tree() {
-    let Some(p) = parts() else { return };
-    let folder = folder(&p).unwrap_or_default();
-    let found = with(|s| s.found.iter().find(|(f, _)| *f == folder).map(|(_, found)| *found)).flatten();
+/// A worktree needs a repository with a commit. Where it can be, it is on, unless the person has it otherwise.
+fn offer_tree(p: &Parts) {
+    let folder = folder(p).unwrap_or_default();
+    let Some((found, chose, here)) = with(|s| (s.found.iter().find(|(f, _)| *f == folder).map(|(_, found)| *found), s.chose_tree, s.known.here(&folder))) else { return };
     let title = match found {
-        Some(Found { exists: true, git: false }) => format!("{} {}", in_tree(), tr("(not a git repository)", "(git 저장소가 아닙니다)")),
+        Some(Found { exists: true, git: false, .. }) => format!("{} {}", in_tree(), tr("(not a git repository)", "(git 저장소가 아닙니다)")),
+        Some(Found { exists: true, commit: false, .. }) => format!("{} {}", in_tree(), tr("(no commits yet)", "(아직 커밋이 없습니다)")),
         _ => in_tree().to_owned(),
     };
+    let can = found.is_some_and(|it| it.commit);
+    let is_usual = found.is_some_and(|it| has_own_tree(it, &command_line(p).unwrap_or_default())) && !here;
     // SAFETY: the checkbox of the open sheet.
     unsafe {
-        send_flag(p.tree as Id, sel("setEnabled:\0"), found.is_some_and(|f| f.git));
-        // Not while it is only unknown yet.
-        if found.is_some_and(|f| !f.git) { send_int(p.tree as Id, sel("setState:\0"), 0); }
+        send_flag(p.tree as Id, sel("setEnabled:\0"), can);
+        // What the person chose stays while the folder is only unknown yet.
+        if !chose || found.is_some_and(|it| !it.commit) { send_int(p.tree as Id, sel("setState:\0"), isize::from(is_usual)); }
         send_id(p.tree as Id, sel("setTitle:\0"), string(&title));
     }
 }
@@ -911,15 +980,21 @@ extern "C" fn looked(_: Id, _: Sel, _: Id) {
     // SAFETY: the table of the open sheet.
     unsafe { send(p.table as Id, sel("reloadData\0")); }
     pick(&p, with(|s| s.picked).flatten());
-    allow_tree();
     arrange();
-    let Some((request, choice, found)) = ready else { return };
+    let Some((mut request, mut choice, found)) = ready else { return };
     if !found.exists { return complain(Spot::Folder, no_such_folder()); }
-    if request.branch.is_some() && !found.git { return complain(Spot::Folder, tr("It isn't a git repository, so it can't have a worktree", "git 저장소가 아니라 worktree를 만들 수 없습니다")); }
+    let Some((chose, here)) = with(|s| (s.chose_tree, s.known.here(&choice.folder))) else { return };
+    let is_usual = has_own_tree(found, &request.argv);
+    if !chose && (!is_usual || here) { request.tree = None; }
+    if request.tree.is_some() && !found.git { return complain(Spot::Folder, tr("It isn't a git repository, so it can't have a worktree", "git 저장소가 아니라 worktree를 만들 수 없습니다")); }
+    if request.tree.is_some() && !found.commit { return complain(Spot::Folder, tr("It has no commits yet, so it can't have a worktree", "아직 커밋이 없어 worktree를 만들 수 없습니다")); }
+    // A shell in the folder says nothing about what an agent gets there.
+    choice.here = if is_usual { request.tree.is_none() } else { here };
     let Some(done) = with(|s| { s.known.remember(choice); s.done }) else { return };
     if let Some(known) = with(|s| s.known.clone()) { known.save(); }
-    close();
+    // First, as AppKit takes a fifth of a second to put the sheet away.
     done(request);
+    close();
 }
 
 /// Whether the key under way belongs to a syllable. It ends the syllable, and nothing else.
@@ -942,23 +1017,25 @@ fn submit() {
         return complain(Spot::Folder, no_folder(&text(p.folder)));
     };
     let argv = match command_line(&p) { Ok(argv) => argv, Err(why) => return complain(Spot::Program, why) };
-    let branch = if is_on(p.tree) { Some(text(p.branch).trim().to_owned()) } else { None };
-    if let Some(why) = branch.as_deref().and_then(wrong_branch) { return complain(Spot::Branch, why); }
+    let Some((chose, wrote)) = with(|s| (s.chose_tree, s.wrote_branch)) else { return };
+    // Whether there can be one is known for sure only once the folder has been looked at.
+    let tree = if chose && !is_on(p.tree) { None } else {
+        let branch = text(p.branch).trim().to_owned();
+        if wrote && is_on(p.tree) && let Some(why) = wrong_branch(&branch) { return complain(Spot::Branch, why); }
+        Some(if wrote { Tree::Named(branch) } else { Tree::Near(branch) })
+    };
     let label = Some(text(p.name).trim().to_owned()).filter(|name| !name.is_empty());
-    // SAFETY: the pop-up of the open sheet.
-    let at = unsafe { get_int(p.account as Id, sel("indexOfSelectedItem\0")) };
-    let account = with(|s| s.known.accounts.get(at.max(0) as usize).cloned()).flatten();
+    let account = account_for(&p, &argv);
+    let chosen = with(|s| s.chosen.join("\u{1f}")).unwrap_or_default();
     let program = match segment(&p) {
         CLAUDE => "claude".to_owned(),
         CODEX => "codex".to_owned(),
         SHELL => "shell".to_owned(),
         _ => format!("={}", text(p.own).trim()),
     };
-    // Where there was no account to choose, the one from before stays remembered.
-    let choice = Choice { folder: cwd.clone(), program, account: account.clone().unwrap_or_default() }.allowed(SESSION_FULL_ACCESS.is_on());
+    let choice = Choice { folder: cwd.clone(), program, account: chosen, here: false }.allowed(SESSION_FULL_ACCESS.is_on());
     let full_access = Some(is_on(p.full)).filter(|it| *it != SESSION_FULL_ACCESS.is_on() && agent::can_have_full_access(&argv));
-    let account = account.filter(|_| is_claude(&argv));
-    with(|s| s.waiting = Some((Request { argv, cwd: cwd.clone(), label, account, branch, full_access }, choice)));
+    with(|s| s.waiting = Some((Request { argv, cwd: cwd.clone(), label, account, tree, full_access }, choice)));
     look_later(cwd);
     arrange();
 }
@@ -1016,7 +1093,7 @@ fn control_key(panel: Id, at: usize, code: u16, flags: usize) -> bool {
                 program_chosen(NIL, sel("battleProgram:\0"), NIL);
             }
             _ if at == p.account => {
-                let count = with(|s| s.known.accounts.len()).unwrap_or(0) as isize;
+                let count = with(|s| s.offered.len()).unwrap_or(0) as isize;
                 let Some(to) = to(get_int(at as Id, sel("indexOfSelectedItem\0")), count) else { return false };
                 send_int(at as Id, sel("selectItemAtIndex:\0"), to);
                 account_chosen(NIL, sel("battleAccount:\0"), NIL);
@@ -1054,7 +1131,7 @@ extern "C" fn text_changed(_: Id, _: Sel, note: Id) {
     if from == p.folder { return filter(); }
     if from == p.own { with(|s| s.chose_program = true); }
     if from == p.branch {
-        let own = !text(p.branch).is_empty();
+        let own = !text(p.branch).trim().is_empty();
         with(|s| s.wrote_branch = own);
     }
     if from == p.name && with(|s| s.wrote_branch) == Some(false) { set_text(p.branch, &branch_for(&text(p.name))); }
@@ -1074,7 +1151,7 @@ extern "C" fn row_changed(_: Id, _: Sel, _: Id) {
 extern "C" fn row_opened(_: Id, _: Sel, _: Id) { submit(); }
 extern "C" fn start_pressed(_: Id, _: Sel, _: Id) { submit(); }
 extern "C" fn cancelled(_: Id, _: Sel, _: Id) { if let Some(p) = parts() && !composing(&p) { close(); } }
-extern "C" fn resume_switched(_: Id, _: Sel, _: Id) { forget_note(); }
+extern "C" fn resume_switched(_: Id, _: Sel, _: Id) { forget_note(); arrange(); }
 
 extern "C" fn program_chosen(_: Id, _: Sel, _: Id) {
     forget_note();
@@ -1084,17 +1161,21 @@ extern "C" fn program_chosen(_: Id, _: Sel, _: Id) {
 
 extern "C" fn account_chosen(_: Id, _: Sel, _: Id) {
     forget_note();
-    with(|s| s.chose_account = true);
+    let Some(p) = parts() else { return };
+    // SAFETY: the pop-up of the open sheet.
+    let at = unsafe { get_int(p.account as Id, sel("indexOfSelectedItem\0")) }.max(0) as usize;
+    with(|s| if let Some(id) = s.offered.get(at).cloned() {
+        s.chosen.retain(|it| account::program_of(it) != account::program_of(&id));
+        s.chosen.push(id);
+    });
     // What is known of its limits.
     arrange();
 }
 
 extern "C" fn tree_switched(_: Id, _: Sel, _: Id) {
     forget_note();
+    with(|s| s.chose_tree = true);
     arrange();
-    let Some(p) = parts() else { return };
-    // SAFETY: a field of the open sheet. The branch is what is asked for next, if it isn't there from the name.
-    if is_on(p.tree) && text(p.branch).is_empty() { unsafe { send_id(p.sheet as Id, sel("makeFirstResponder:\0"), p.branch as Id); } }
 }
 
 /// Asks for a folder with the Mac's own panel, and gives it as a person writes it.
@@ -1191,10 +1272,12 @@ mod tests {
         }
     }
 
+    fn plain_to(all: &[&str]) -> Vec<String> { all.iter().map(|it| (*it).to_owned()).collect() }
+
     fn known() -> Known {
-        let mut known = Known { accounts: vec!["one".to_owned(), "two".to_owned()], ..Known::default() };
-        for (folder, program, account) in [("/a", "codex", "two"), ("/b", "=make 'x y'", ""), ("/a", "claude", "two")] {
-            known.remember(Choice { folder: folder.to_owned(), program: program.to_owned(), account: account.to_owned() });
+        let mut known = Known { accounts: plain_to(&["one", "two", "codex:one"]), ..Known::default() };
+        for (folder, program, account) in [("/a", "codex", "codex:one"), ("/b", "=make 'x y'", ""), ("/a", "claude", "two")] {
+            known.remember(Choice { folder: folder.to_owned(), program: program.to_owned(), account: account.to_owned(), here: false });
         }
         known
     }
@@ -1203,13 +1286,18 @@ mod tests {
     fn start_remembers_the_newest_first() {
         let mut known = known();
         assert_eq!(plain(&known.folders), ["/a", "/b"]);
-        assert_eq!((known.program("/b"), known.account("/b")), ("=make 'x y'".to_owned(), 0));
-        assert_eq!((known.program("/a"), known.account("/a")), ("claude".to_owned(), 1));
+        assert_eq!((known.program("/b"), known.account("/b", "claude")), ("=make 'x y'".to_owned(), None));
+        assert_eq!((known.program("/a"), known.account("/a", "claude").as_deref()), ("claude".to_owned(), Some("two")));
+        // Each program has its own, and one that wasn't chosen again stays.
+        assert_eq!(known.account("/a", "codex").as_deref(), Some("codex:one"));
+        known.remember(Choice { folder: "/a".to_owned(), program: "claude".to_owned(), account: String::new(), here: false });
+        assert_eq!(known.account("/a", "claude").as_deref(), Some("two"));
+        assert!(known.of("claude").len() == 2 && known.of("codex").len() == 1 && known.of("zsh").is_empty());
         // Another folder gets the last program, but no one's account.
-        assert_eq!((known.program("/c"), known.account("/c")), ("claude".to_owned(), 0));
-        for n in 0..40 { known.remember(Choice { folder: format!("/{n}"), program: "shell".to_owned(), account: String::new() }); }
+        assert_eq!((known.program("/c"), known.account("/c", "claude")), ("claude".to_owned(), None));
+        for n in 0..40 { known.remember(Choice { folder: format!("/{n}"), program: "shell".to_owned(), account: String::new(), here: false }); }
         assert_eq!((known.folders.len(), known.choices.len(), known.folders[0].as_str()), (30, 30, "/39"));
-        known.remember(Choice { folder: "/x\ny".to_owned(), program: "shell".to_owned(), account: String::new() });
+        known.remember(Choice { folder: "/x\ny".to_owned(), program: "shell".to_owned(), account: String::new(), here: false });
         assert_eq!(known.folders[0], "/39");
         assert_eq!(Known::default().program("/a"), "claude");
     }
@@ -1217,7 +1305,11 @@ mod tests {
     #[test]
     fn start_reads_what_it_wrote() {
         for choice in &known().choices { assert_eq!(Choice::read(&choice.write()).as_ref(), Some(choice)); }
-        for bad in ["", "/a", "/a\tclaude", "\tclaude\t", "/a\t\t"] { assert_eq!(Choice::read(bad), None); }
+        let here = Choice::read("/a\tclaude\t\there").unwrap();
+        assert!(here.here && Choice::read(&here.write()) == Some(here.clone()));
+        // As it was written before there was a word on that.
+        assert!(!Choice::read("/a\tclaude\tone").unwrap().here);
+        for bad in ["", "/a", "/a\tclaude", "\tclaude\t", "/a\t\t", "/a\tclaude\t\there\tx"] { assert_eq!(Choice::read(bad), None); }
     }
 
     #[test]
@@ -1244,7 +1336,7 @@ mod tests {
 
     #[test]
     fn start_offers_what_skips_questions_only_while_that_is_usual() {
-        let offered = |command: &str, is_usual: bool| Choice { folder: "/a".to_owned(), program: format!("={command}"), account: String::new() }.allowed(is_usual).program;
+        let offered = |command: &str, is_usual: bool| Choice { folder: "/a".to_owned(), program: format!("={command}"), account: String::new(), here: false }.allowed(is_usual).program;
         for (command, plain) in [("claude --dangerously-skip-permissions --model opus", "claude"), ("codex -a never", "codex"), ("/x/grok --always-approve", "=/x/grok"),
             ("gemini -y", "=gemini")] {
             assert_eq!((offered(command, false), offered(command, true)), (plain.to_owned(), format!("={command}")));
@@ -1254,14 +1346,22 @@ mod tests {
     }
 
     #[test]
+    fn start_gives_agents_a_worktree() {
+        let is = |command: &str| has_own_tree(Found { exists: true, git: true, commit: true }, &words(command));
+        for command in ["claude", "codex", "claude --model opus", "/x/grok", "codex -c x=y"] { assert!(is(command), "{command}"); }
+        for command in ["/bin/zsh -l", "bash", "claude --resume", "claude --resume=1", "claude -c", "codex resume 1", "claude -w"] { assert!(!is(command), "{command}"); }
+        assert!(!has_own_tree(Found { exists: true, git: true, commit: false }, &words("claude")));
+    }
+
+    #[test]
     fn start_looks_at_folders() {
         let at = std::env::temp_dir().join(format!("battle-start-{}", std::process::id()));
         std::fs::create_dir_all(at.join("repo/.git")).unwrap();
         std::fs::create_dir_all(at.join("repo/in/side")).unwrap();
         let of = |name: &str| look(&at.join(name).to_string_lossy());
-        assert_eq!(of("repo/in/side"), Found { exists: true, git: true });
-        assert_eq!(of(""), Found { exists: true, git: false });
-        assert_eq!(of("none"), Found { exists: false, git: false });
+        assert_eq!(of("repo/in/side"), Found { exists: true, git: true, commit: false });
+        assert_eq!(of(""), Found { exists: true, git: false, commit: false });
+        assert_eq!(of("none"), Found { exists: false, git: false, commit: false });
         std::fs::remove_dir_all(&at).unwrap();
     }
 }

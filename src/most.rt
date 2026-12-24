@@ -1,0 +1,159 @@
+//! How many sessions are open at once (`session.most`). More of them ask for more attention than of anything else, so one more than
+//! that isn't just opened: the person is asked, and sees those that rest; an agent is refused. `docs/DESIGN.md`, "세션 최대 수".
+//!
+//! The lead doesn't count, nor what has ended. What battle brings back after a restart is never held up.
+#![dialect(Rust)]
+use crate::list::{self, Session};
+use crate::mac::objc::*;
+use crate::options::SESSION_MOST;
+use crate::words::tr;
+use crate::{daemon, finish, meta, say, settings};
+use std::fs::{File, OpenOptions};
+use std::lang::rust::native::sync::Mutex;
+use std::os::unix::fs::OpenOptionsExt;
+
+/// There is no room for one more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Full { pub open: usize, pub most: usize }
+
+/// 0 is no limit.
+pub fn full(open: usize, most: i64) -> Option<Full> {
+    let most = usize::try_from(most).ok().filter(|most| *most > 0)?;
+    (open >= most).then_some(Full { open, most })
+}
+/// With what is set now.
+pub fn is_full(open: usize) -> Option<Full> { full(open, SESSION_MOST.get()) }
+
+fn count(all: &[Session], lead: Option<&str>) -> usize { all.iter().filter(|it| !list::over(it) && lead != Some(it.id.as_str())).count() }
+
+/// Until this is dropped, no other session or phone starts one: several that begin at once are counted one after the other.
+#[derive(Debug, Drop)]
+pub struct Turn { _lock: Option<File> }
+
+/// For a session or a phone that wants to start one.
+pub fn turn() -> Result<Result<Turn, (Full, Vec<Session>)>, String> {
+    if SESSION_MOST.get() <= 0 { return Ok(Ok(Turn { _lock: None })); }
+    let folder = settings::folder().ok_or("no home folder")?;
+    let path = folder.join("most.lock");
+    let text = |e: std::io::Error| format!("{}: {e}", path.display());
+    std::fs::create_dir_all(&folder).map_err(text)?;
+    let lock = OpenOptions::new().write(true).create(true).mode(0o600).open(&path).map_err(text)?;
+    lock.lock().map_err(text)?;
+    let (all, lead) = (finish::without(daemon::list()?), meta::id());
+    Ok(match is_full(count(&all, lead.as_deref())) {
+        None => Ok(Turn { _lock: Some(lock) }),
+        Some(full) => Err((full, all.into_iter().filter(|it| !list::over(it) && lead.as_ref() != Some(&it.id)).collect())),
+    })
+}
+
+/// What an agent reads that wanted one more.
+pub fn refusal(full: Full, all: &[Session]) -> String {
+    let Full { open, most } = full;
+    let rest: Vec<String> = all.iter().filter(|it| matches!(it.state.as_str(), "idle" | "done") && it.tasks == 0).take(5)
+        .map(|it| format!("{} “{}”", it.id, it.label.as_deref().unwrap_or(&it.program))).collect();
+    let rest = if rest.is_empty() { "None of them is at rest.".to_owned() } else { format!("At rest: {}.", rest.join(", ")) };
+    format!("not started: {open} sessions are open, and the user wants at most {most} (session.most). {rest} Use one of them with `battle tell`, \
+        close one that you started and that is done with `battle close`, or tell the user. Only the user may change the number or open one more")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// To those at rest, to close some.
+    See,
+    /// To the one that waits for them.
+    Go,
+    OneMore,
+    Stop,
+}
+
+/// What the person is asked, with what is best done first, if there is something.
+#[derive(Clone, Debug, Drop)]
+pub struct Question { pub title: String, pub body: String, pub first: Option<Answer> }
+
+/// `rests` is the one that has rested longest, and `waits` the one that ⌘J goes to.
+pub fn question(full: Full, rests: Option<&str>, waits: Option<&str>) -> Question {
+    let Full { open, most } = full;
+    let title = say!(("{open} sessions are open (at most {most})", "세션이 {open}개 열려 있습니다 (최대 {most}개)"));
+    let set = tr("The number is in the settings, under Sessions.", "최대 수는 설정의 ‘세션’에서 바꿉니다.");
+    let body = match (rests, waits) {
+        (Some(name), _) => say!(("“{name}” has rested longest. Close what you are done with, and the new session follows as soon as there is room.\n\n{set}",
+            "‘{name}’ 세션이 가장 오래 쉬고 있습니다. 다 쓴 것을 닫아 자리가 나면 새 세션을 이어서 엽니다.\n\n{set}")),
+        (None, Some(name)) => say!(("None of them is at rest, and “{name}” waits for you. Go there first: with your answer it can go on.\n\n{set}",
+            "쉬는 세션은 없고, ‘{name}’ 세션이 기다립니다. 먼저 가서 답하면 멈춰 있던 일이 이어집니다.\n\n{set}")),
+        (None, None) => say!(("All of them are at work. You can wait until one is done, or open one more if it can't wait.\n\n{set}",
+            "모두 일하고 있습니다. 하나가 끝나기를 기다려도 되고, 급하면 하나 더 열 수 있습니다.\n\n{set}")),
+    };
+    Question { title, body, first: if rests.is_some() { Some(Answer::See) } else { waits.map(|_| Answer::Go) } }
+}
+
+static ASK: Mutex<fn(&Question) -> Answer> = Mutex::new(ask_person);
+/// Has `f` answer instead of an alert. For tests.
+pub fn ask_with(f: fn(&Question) -> Answer) { *ASK.lock() = f; }
+/// On the main thread.
+pub fn ask(question: &Question) -> Answer { let ask = *ASK.lock(); ask(question) }
+
+/// The alert, with what each of its buttons means.
+pub fn alert(question: &Question) -> (Id, Vec<Answer>) {
+    let mut all = vec![(Answer::OneMore, tr("Open One More", "이번만 더 열기"), ""), (Answer::Stop, tr("Cancel", "취소"), "\u{1b}")];
+    // Return never opens one more.
+    match question.first {
+        Some(Answer::See) => all.insert(0, (Answer::See, tr("See Those at Rest", "쉬는 세션 보기"), "\r")),
+        Some(Answer::Go) => all.insert(0, (Answer::Go, tr("Go to the One That Waits", "기다리는 세션으로 가기"), "\r")),
+        _ => {}
+    }
+    // SAFETY: a new alert, on the main thread.
+    unsafe {
+        let it = send(send(send(class("NSAlert\0"), sel("alloc\0")), sel("init\0")), sel("autorelease\0"));
+        send_id(it, sel("setMessageText:\0"), string(&question.title));
+        send_id(it, sel("setInformativeText:\0"), string(&question.body));
+        for (_, title, key) in &all {
+            let button = send_id(it, sel("addButtonWithTitle:\0"), string(title));
+            send_id(button, sel("setKeyEquivalent:\0"), string(key));
+        }
+        (it, all.into_iter().map(|it| it.0).collect())
+    }
+}
+
+fn ask_person(question: &Question) -> Answer {
+    let (alert, answers) = alert(question);
+    // SAFETY: an alert, on the main thread. The first button is 1000.
+    let pressed = unsafe { get_int(alert, sel("runModal\0")) } - 1000;
+    usize::try_from(pressed).ok().and_then(|at| answers.get(at).copied()).unwrap_or(Answer::Stop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(id: &str, state: &str) -> Session {
+        Session { id: id.to_owned(), label: Some(format!("no {id}")), program: "claude".to_owned(), cwd: "/".to_owned(), state: state.to_owned(), source: String::new(),
+            blocked_kind: None, message: None, tasks: 0, exited: state == "exited", account: None, limit: None, mark: None }
+    }
+
+    #[test]
+    fn neither_the_lead_nor_what_has_ended_counts() {
+        let all = [session("1", "working"), session("2", "idle"), session("3", "exited"), session("4", "blocked"), session("5", "lost")];
+        assert_eq!(count(&all, None), 3);
+        assert_eq!(count(&all, Some("2")), 2);
+    }
+
+    #[test]
+    fn the_number_itself_is_still_allowed_and_0_is_no_limit() {
+        assert!(full(7, 8).is_none() && full(8, 8) == Some(Full { open: 8, most: 8 }) && full(10, 8).is_some());
+        assert!(full(500, 0).is_none() && full(500, -1).is_none());
+    }
+
+    #[test]
+    fn those_at_rest_come_before_one_that_waits() {
+        let first = |rests, waits| question(Full { open: 8, most: 8 }, rests, waits).first;
+        assert!(first(Some("a"), Some("b")) == Some(Answer::See) && first(None, Some("b")) == Some(Answer::Go) && first(None, None).is_none());
+    }
+
+    #[test]
+    fn an_agent_reads_which_rest_and_what_it_may_do() {
+        let busy = Session { tasks: 1, ..session("4", "idle") };
+        let said = refusal(Full { open: 3, most: 3 }, &[session("1", "working"), session("2", "idle"), session("3", "done"), busy]);
+        assert!(said.contains("At rest: 2 “no 2”, 3 “no 3”.") && said.contains("at most 3") && said.contains("Only the user"));
+        assert!(refusal(Full { open: 1, most: 1 }, &[session("1", "blocked")]).contains("None of them is at rest"));
+    }
+}

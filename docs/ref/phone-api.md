@@ -286,6 +286,7 @@
 - `shell`에 비지 않은 `text`를 주면 400이다. 명령으로 돌아 버리기 때문이다. `account`는 보지 않는다.
 - 200 `{"id": "12"}`. 프로그램이 뜨는 대로 답한다. 첫 글은 그 뒤에 간다.
 - 409 `choices_changed`: 그 사이 Mac의 목록이 바뀌었다. `{"error", "message", "choices": {…}}`로 다시 고르게 한다.
+- 409 `too_many`: Mac에서 정한 세션 최대 수(`session.most`)만큼 열려 있다. `{"error", "message", "sessions": {"open": 8, "most": 8}}`. 사람이 그래도 열겠다고 하면 `"over": true`를 더해 다시 보낸다. 처음부터 붙여 보내지 않는다.
 - 502 `not_started`: 시작하지 못했다. 까닭이 `message`에 있다.
 
 첫 글이 어떻게 됐는지는 `/api/read`의 `first`가 말한다.

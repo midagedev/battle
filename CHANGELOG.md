@@ -1,5 +1,66 @@
 # Changes
 
+## 0.2.0 · 2026-12-24
+
+- **A new session gets a worktree of its own** in a git repository, with a branch named after the session. No need to think of a name. Turn it
+  off under *Change…*, and battle remembers that for the folder. A new branch starts from your own main if that is ahead of the remote's.
+- **Closing a session is instant**: <kbd>⌘W</kbd>, or the × of its row. The row is gone at once, and the rest happens behind it, also after battle was
+  quit meanwhile. A small card beside the row asks once, and only if the session is at work, waits for your answer, or couldn't be opened again,
+  as a shell. What you closed last is the first of the past sessions (⇧⌘T), and Return brings it back.
+- **What a worktree had is kept when it goes.** What wasn't committed is kept apart from your branch, and an edited `.env` stays out of git. Open
+  the session again from the past ones, and the folder is as you left it. If something can't be kept safely, such as a stash or a rebase that
+  isn't done, the folder stays, and battle says why.
+- **⌘W** closes the session on screen, as its item in the menu does. With the settings, the introduction or the terminal for a
+  moment over it, ⌘W closes that.
+- **Most sessions at once** (in the settings, under Sessions; 8 unless you change it, 0 for no limit). With so many open, battle asks before it
+  opens one more: see those that rest and close what you are done with, and the new session follows as soon as there is room. If none
+  rests, go to one that waits for you. Or open one more, this once. Agents can't open more, and can't change the number. The lead doesn't count. A phone asks too.
+- **The last words of each session** stand below its name in the list, where the branch was: how the agent's answer begins, or while it
+  works, what you asked for. The branch and the account are on the card beside a row that the pointer rests on.
+- **Sessions are easier to tell apart** in the list, and from the projects they belong to. Names of sessions are bold and have more room between
+  them; the name of a project is small, at the right, beside the plus that starts a session there.
+- **The settings are arranged anew**, in six tabs: Look, Shortcuts, Notices, Sessions, Accounts and Phone. Nothing is folded away, what a setting is
+  now stands at the right of its name, and typing anywhere finds one in all the tabs. The colour for what waits for you is picked from
+  the Mac's colours, the folder for worktrees from its folders, and the lead's account from yours. The name of a setting in the file shows
+  while the pointer is on it.
+- **Press a shortcut in the search of the settings** to see what has it. Under Shortcuts each is set by pressing it, and a key that is in use
+  can be moved in one step.
+- **Every shortcut can be changed**, or taken away with `none`: `battle config key.next cmd+shift+j`. The menus, the keys that show while ⌘ is held
+  and the words on the screen follow. A key that something else has is refused, and you hear what has it; so are those that every Mac app has, such
+  as ⌘C and ⌘Q. Shortcuts that you had written into `settings.txt` for names that did nothing before count from now on.
+- **Phones** have their place there too, and no window of their own any more: ⇧⌘P opens it. The code to add a phone counts only while you see it.
+- **Accounts** are in the settings as well, and have no window any more: who each one is, how much of its limits is used, and which is the default. Press a
+  name to give it an alias; signing in again, the order, moving and removing are in the menu at the end of its row.
+- **Accounts are called by their email.** Claude itself says which that is, and your plan; an alias is yours to give, or not. Names that you gave
+  before are aliases now, and everything goes on as it was. Sessions and agents never hear an email from battle.
+- **A default account** for Claude and one for Codex, in the settings: a new session takes the account you chose last in that
+  project, or else the default. The lead takes the default too, unless you choose one for it. `~/.claude` is called your usual login now.
+- **Several accounts of Codex**, each with a sign-in and conversations of its own and with the settings of your `~/.codex`. Codex doesn't tell battle who
+  is signed in, so write that down as the alias. `battle start --account NAME -- codex` takes them, and `--account` an email or the beginning of a name.
+- **What `agy` has used of its limits** stands beside Claude's: in the list, on its card, in the window about usage and in the settings. battle asks by
+  `agy usage`, a command of agy's own that uses no tokens, only when you look or a session of it ends a turn, and at most once in five minutes. It
+  needs agy 1.5.22 or newer. battle never touches its login.
+- **The meters below the list say what they are.** The account of the session on screen has its name and a line for each of its limits: how much is used
+  and when it starts over. Your other accounts are small rings: the ring is the week, the pie in it the five hours. Point at one for its name, its
+  numbers and its sessions, or press it for more. The Mac is one line. All of it is at the end of the list on a phone too.
+- **Dozens of accounts** fit: up to three rows of rings, and `+16` for the rest. The usage window has them by program, and keeps the sessions of
+  the account that you choose right below it.
+- **Codex goes on with its conversation after a restart** also with full access or another account, where it doesn't tell which one it was. If battle
+  can't know it, it opens a shell in the folder and says so. A phone lets you choose among the accounts of Codex, too.
+- **The lead hands work out sooner.** Asked for something, it starts a session for it instead of looking into the project itself first. When as many
+  sessions are open as you want, it says which ones at rest could be closed, and asks. It still knows what it is there for after `/clear`.
+- **⌘T** opens the terminal for a moment, and puts it away. ⌃` still does too.
+- When macOS keeps battle's notices from you, the settings say so, with a button to the place where that is changed. Once it is, they come without
+  starting battle again.
+- Four settings are gone that never did anything: `session.program`, `session.model`, `session.folder` and `session.rest`. A file that has
+  them is still fine.
+- Fixed: `battle start --account NAME -- codex` ran codex with its usual login and said nothing.
+- Fixed: the lead's folder was called "meta", and so was the lead wherever the name of its folder is shown.
+- Fixed: the shortcut that moves a session in the list went on working after it was changed, beside the new one.
+- Fixed: a changed shortcut could do one thing with Latin letters and another with Korean ones.
+- Fixed: brought back after a restart of the Mac, the lead was a session like any other, in a project named "meta", and no longer knew what
+  the lead is to do.
+
 ## 0.1.2 · 2026-12-24
 
 - **An introduction, to be tried and not read.** The first time battle opens, a practice session has a question for you, the lead takes a

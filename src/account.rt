@@ -1,45 +1,84 @@
-//! The accounts of Claude that a session can run as. Each has a folder of its own for `CLAUDE_CONFIG_DIR`, where its login
-//! is; conversations, skills and hooks are the same for all of them.
+//! The accounts that a session can run as. An account belongs to one program, of those that have `accounts` in the table of
+//! `agent.rt`, and has a folder of its own for that program's login. What else is in the folder is linked to the usual one as far as
+//! the table says so: for Claude nearly everything, for Codex the settings and not the conversations.
 //!
-//! On a Mac the login is in the Keychain, under a name made from the folder's path **as it was written**. So a path is
+//! On a Mac a login can be in the Keychain, under a name made from the folder's path **as it was written**. So a path is
 //! decided once, kept in the list, and never made again from its parts; a new name for an account doesn't move its folder.
-//! Nothing here reads a login, or what `.claude.json` says about whose it is.
+//!
+//! An account has three names. `id` never changes and is what files have: the name that it was first given. An alias is the
+//! person's, and they may have none. The email is what the program itself says when asked who is signed in ([`look_up`]), and stays
+//! in battle's folder. Nothing here reads a login, or a file that says whose it is.
 
-use crate::say;
+use crate::agent::{self, Accounts, Agent, Keychain};
+use crate::{daemon, env, options, say, settings};
 use crate::words::tr;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::os::darwin::process::{Command, Stdio};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, symlink};
 use std::lang::rust::native::sync::Mutex;
+use std::time::{Duration, Instant};
+use tarae::json::{self, Value};
 
 #[derive(Clone, Debug, PartialEq, Eq, Drop)]
 pub struct Account {
-    /// What the person calls it.
-    pub name: String,
+    /// What files have for it. It never changes, and no other account of any program has it.
+    pub id: String,
     pub folder: String,
+    /// The program that it is an account of, as in `agent.rt`.
+    pub program: &'static str,
 }
 
-/// The account of `~/.claude`, as `claude` in any terminal has it. Always there, and first.
-pub const DEFAULT: &str = "기본";
-/// What a person reads for a name, and what the command line and agents have for it.
-pub fn shown(name: &str) -> &str { if name == DEFAULT { tr("default", "기본") } else { name } }
+/// The login of `~/.claude`, as `claude` in any terminal has it. Always there, and first. Files from before 0.1.3 have this word.
+pub const USUAL: &str = "기본";
 
-/// What all accounts have in common, as links into `~/.claude`. What isn't here belongs to one account: its login, caches,
-/// and what a running `claude` keeps about itself (`.claude.json`, `sessions`, `daemon`, `jobs`, `teams`, ...). Something that
-/// a later `claude` adds is therefore not shared until it is named here, which is the harmless way to be wrong.
-/// `settings.json` can be a link because `claude` replaces the file that the link leads to, not the link.
-const SHARED: [&str; 26] = [
-    "projects", "projects-archive", "transcripts", "history.jsonl", "todos", "tasks", "plans", "file-history", "session-env",
-    "shell-snapshots", "paste-cache", "commands", "agents", "skills", "hooks", "plugins", "rules", "output-styles", "themes",
-    "scripts", "memory", "shared-memory", "keybindings.json", "settings.json", "statusline.sh", "workflows",
-];
+/// The id of the login that a program, by its name or its file, has in any terminal.
+pub fn usual(program: &str) -> String { id_for(agent::base(program), USUAL) }
+pub fn is_usual(id: &str) -> bool { bare(id) == USUAL }
 
-/// These would be used instead of the login of the account that the person chose.
-const INSTEAD_OF_LOGIN: [&str; 12] = [
-    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_PROFILE",
-    "ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_ORGANIZATION_ID", "ANTHROPIC_IDENTITY_TOKEN_FILE", "CLAUDE_CODE_USE_BEDROCK",
-    "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "ANTHROPIC_FOUNDRY_API_KEY",
-];
+/// Those of Claude had none of this before there were others.
+fn id_for(program: &str, name: &str) -> String { if program == CLAUDE { name.to_owned() } else { format!("{program}:{name}") } }
+const CLAUDE: &str = "claude";
+/// Without the program in front.
+fn bare(id: &str) -> &str { agents().find_map(|(it, _)| id.strip_prefix(it.program)?.strip_prefix(':')).unwrap_or(id) }
+
+/// Whether a program, by its file, can have several accounts.
+pub fn has_several(program: &str) -> bool { agent_of(program).is_some_and(|it| !it.1.is_only) }
+
+/// Whether a program has one login for all of this Mac. Nothing can be added to that or taken away, and battle can't sign in there.
+pub fn is_only(program: &str) -> bool { agent_of(program).is_some_and(|it| it.1.is_only) }
+
+/// Where a program is, and the environment for it. A test that drives battle has only what is in its own folder, as it must never ask the real one.
+pub fn program_at(program: &str) -> Option<(String, Vec<String>)> {
+    let env = env::for_sessions();
+    let at = env::find_in(&env, program)?;
+    let is_test = std::env::var_os("BATTLE_DRIVEN").is_some();
+    (!is_test || std::env::var("TARAE_HOME").is_ok_and(|it| !it.is_empty() && at.starts_with(&it))).then_some((at, env))
+}
+
+/// Those of [`is_only`] that are on this Mac, as far as somebody has looked.
+static THERE: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+/// Looks which programs with only one login are there. It may wait for the login shell: not on the main thread.
+pub fn look_for_programs() {
+    for (agent, _) in agents().filter(|it| it.1.is_only) {
+        let is_there = program_at(agent.program).is_some();
+        let mut all = THERE.lock();
+        all.retain(|it| *it != agent.program);
+        if is_there { all.push(agent.program); }
+    }
+    *NAMES.lock() = None;
+}
+
+/// The program of an account, of which nothing but the id is known.
+pub fn program_of(id: &str) -> &'static str { agents().map(|it| it.0.program).find(|it| id.strip_prefix(*it).is_some_and(|rest| rest.starts_with(':'))).unwrap_or(CLAUDE) }
+
+/// The programs whose accounts battle knows something of.
+fn agents() -> impl Iterator<Item = (&'static Agent, &'static Accounts)> { agent::all().iter().filter_map(|it| Some((it, it.accounts.as_ref()?))) }
+fn agent_of(program: &str) -> Option<(&'static Agent, &'static Accounts)> { agents().find(|it| it.0.program == agent::base(program)) }
+pub fn programs() -> Vec<&'static str> { agents().map(|it| it.0.program).collect() }
+/// As a person reads it: `Claude`.
+pub fn title(program: &str) -> &'static str { agent_of(program).map_or("", |it| it.0.title) }
 
 /// Held while the files here are read and written again.
 static FILES: Mutex<()> = Mutex::new(());
@@ -54,7 +93,13 @@ fn place() -> String {
     }
 }
 
-fn accounts_folder() -> String { format!("{}/accounts", place()) }
+fn accounts_folder(program: &str) -> String { if program == CLAUDE { format!("{}/accounts", place()) } else { format!("{}/accounts-{program}", place()) } }
+
+/// Of a program with one login there is no folder to know of: its name stands for it.
+fn usual_folder(agent: &Agent) -> String {
+    if agent.home.is_none() { return agent.program.to_owned(); }
+    format!("{}/{}", home(), agent.home.map_or("", |it| it.1))
+}
 
 fn there(path: &str) -> bool { fs::symlink_metadata(path).is_ok() }
 
@@ -74,93 +119,438 @@ fn write(file: &str, lines: &[Vec<String>]) -> Result<(), String> {
     let new = format!("{path}.new");
     let mut text = String::new();
     for line in lines { text.push_str(&line.join("\t")); text.push('\n'); }
-    fs::write(new.as_str(), text.as_str()).map_err(|e| format!("{new}: {e}"))?;
-    fs::rename(new.as_str(), path.as_str()).map_err(|e| format!("{path}: {e}"))
+    // An email is in one of them.
+    OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(new.as_str()).and_then(|mut it| it.write_all(text.as_bytes())).map_err(|e| format!("{new}: {e}"))?;
+    fs::rename(new.as_str(), path.as_str()).map_err(|e| format!("{path}: {e}"))?;
+    // After it, or another thread could keep the old ones again.
+    *NAMES.lock() = None;
+    Ok(())
 }
 
+/// The ids and folders of Claude's. Each other program has a file of its own: a battle from before there were any would drop their lines.
 const LIST: &str = "accounts.txt";
+fn list_of(program: &str) -> String { if program == CLAUDE { LIST.to_owned() } else { format!("accounts-{program}.txt") } }
 const SESSIONS: &str = "session-accounts.txt";
+/// An id and what the person calls it, or nothing if they don't call it anything.
+const ALIASES: &str = "account-names.txt";
+/// A folder, the email, the plan and the organization, as the program said them last.
+const PEOPLE: &str = "account-emails.txt";
 
-/// All but the default one.
-fn listed() -> Vec<Account> {
-    read(LIST).into_iter().filter_map(|line| match line.as_slice() {
-        [name, folder] => Some(Account { name: name.clone(), folder: folder.clone() }),
+/// All of a program but the usual login.
+fn listed(program: &'static str) -> Vec<Account> {
+    read(&list_of(program)).into_iter().filter_map(|line| match line.as_slice() {
+        [id, folder] => Some(Account { id: id.clone(), folder: folder.clone(), program }),
         _ => None,
     }).collect()
 }
 
-fn keep(all: &[Account]) -> Result<(), String> {
-    let lines: Vec<Vec<String>> = all.iter().map(|a| vec![a.name.clone(), a.folder.clone()]).collect();
-    write(LIST, &lines)
+fn keep(program: &str, all: &[Account]) -> Result<(), String> {
+    let lines: Vec<Vec<String>> = all.iter().map(|a| vec![a.id.clone(), a.folder.clone()]).collect();
+    write(&list_of(program), &lines)
 }
 
-/// In the person's order; the first is the one to offer.
-pub fn all() -> Vec<Account> {
-    let mut all = vec![Account { name: DEFAULT.to_owned(), folder: format!("{}/.claude", home()) }];
-    all.extend(listed());
+/// Those of one program in the person's order, the usual login first. None for a program that battle knows no accounts of, or that isn't there.
+pub fn of_program(program: &str) -> Vec<Account> {
+    let Some((agent, own)) = agent_of(program) else { return Vec::new() };
+    if own.is_only && !THERE.lock().contains(&agent.program) { return Vec::new(); }
+    let mut all = vec![Account { id: usual(agent.program), folder: usual_folder(agent), program: agent.program }];
+    all.extend(listed(agent.program));
     all
 }
 
-/// The default one also by what it is called in English, unless another is.
-fn find(name: &str) -> Option<Account> {
+/// Those of every program, one program after the other.
+pub fn all() -> Vec<Account> { agents().flat_map(|(it, _)| of_program(it.program)).collect() }
+
+/// By its id. The usual login of Claude also by what the command line has called it.
+pub fn find(id: &str) -> Option<Account> {
     let all = all();
-    let at = all.iter().position(|a| a.name == name).or(if name == "default" { Some(0) } else { None })?;
+    let at = all.iter().position(|a| a.id == id).or(if id == "default" { Some(0) } else { None })?;
     all.get(at).cloned()
 }
 
 /// What a session of this account needs in its environment, as `NAME=value`. Rather use [`apply`], which also takes away what
 /// would be used instead of the login, and says when an account is gone.
-pub fn env(name: &str) -> Vec<String> {
-    find(name).filter(|a| a.name != DEFAULT).map(|a| vec![format!("CLAUDE_CONFIG_DIR={}", a.folder)]).unwrap_or_default()
+pub fn env(id: &str) -> Vec<String> {
+    find(id).filter(|a| !is_usual(&a.id)).and_then(|a| Some(vec![format!("{}={}", agent_of(a.program)?.0.home?.0, a.folder)])).unwrap_or_default()
 }
 
 fn without(env: Vec<String>, names: &[&str]) -> Vec<String> {
     env.into_iter().filter(|it| !names.contains(&it.split('=').next().unwrap_or(""))).collect()
 }
 
+fn gone(id: &str) -> String { let name = shown(id); say!(("The account “{name}” isn't in the list", "‘{name}’ 계정이 목록에 없습니다")) }
+
 /// The environment of a session of this account, from that of any session. An account that is gone is an error: going on
 /// would silently use another one.
-pub fn apply(name: &str, env: Vec<String>) -> Result<Vec<String>, String> {
-    let account = find(name).ok_or_else(|| say!(("The account '{name}' isn't in the list", "'{name}' 계정이 목록에 없습니다")))?;
-    let mut env = without(env, &["CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR"]);
-    if account.name == DEFAULT { return Ok(env); }
-    if !fs::metadata(account.folder.as_str()).is_ok_and(|it| it.is_dir()) {
-        return Err(say!(("The folder of the account '{name}' is gone: {}", "'{name}' 계정의 폴더가 없습니다: {}"), account.folder));
+pub fn apply(id: &str, env: Vec<String>) -> Result<Vec<String>, String> {
+    let account = find(id).ok_or_else(|| gone(id))?;
+    let Some((agent, own)) = agent_of(account.program) else { return Ok(env) };
+    let variable = agent.home.map_or("", |it| it.0);
+    if is_usual(&account.id) {
+        return Ok(if own.is_fixed { without(without(env, &[variable]), own.also) } else { env });
     }
-    if is_ours(&account.folder) { share(&account.folder)?; }
-    env = without(env, &INSTEAD_OF_LOGIN);
-    env.push(format!("CLAUDE_CONFIG_DIR={}", account.folder));
+    if !fs::metadata(account.folder.as_str()).is_ok_and(|it| it.is_dir()) {
+        let name = shown(id);
+        return Err(say!(("The folder of the account “{name}” is gone: {}", "‘{name}’ 계정의 폴더가 없습니다: {}"), account.folder));
+    }
+    if is_ours(&account) { share(&account)?; }
+    let mut env = without(without(without(env, &[variable]), own.also), own.instead);
+    env.push(format!("{variable}={}", account.folder));
     Ok(env)
 }
 
+/// Which account a session of `program` gets: the one that was chosen, or else the person's default. None is the usual login, with
+/// nothing changed. One of another program is an error, as the program would run with a login that nobody chose.
+pub fn for_start(chosen: Option<&str>, program: &str) -> Result<Option<String>, String> {
+    let program = agent::base(program);
+    let Some(id) = chosen else { return Ok(default_of(program)) };
+    // With one login there is nothing to write down, and a session goes on also when nobody has looked for the program yet.
+    if is_only(program) && program_of(id) == program { return Ok(None); }
+    let account = find(id).ok_or_else(|| gone(id))?;
+    // Of a program that battle doesn't know, such as a shell, it can't say that this makes no sense.
+    if account.program != program && agent::of(program).is_some() { return Err(wrong_program(&account, program)); }
+    Ok(Some(account.id.clone()))
+}
+
+fn wrong_program(it: &Account, program: &str) -> String {
+    let (name, own) = (shown(&it.id), title(it.program));
+    if agent_of(program).is_none() {
+        return say!(("not started: “{name}” is an account of {own}, and battle can't choose an account for {program}. Leave the account out", "시작하지 않았습니다. ‘{name}’ 계정은 {own} 계정이고, {program}의 계정은 battle에서 고를 수 없습니다. 계정을 빼고 여세요"));
+    }
+    say!(("not started: “{name}” is an account of {own}, not of {}", "시작하지 않았습니다. ‘{name}’ 계정은 {} 계정이 아니라 {own} 계정입니다"), title(program))
+}
+
+// ---- The one that the person starts with.
+
+fn setting(program: &str) -> Option<&'static options::Setting> { agent_of(program).and_then(|it| options::named(it.1.setting)) }
+
+/// The account that the person has chosen for new sessions of a program. None if that is the usual login. One that is gone is given
+/// too: starting with it says so, and doesn't quietly take another.
+pub fn default_of(program: &str) -> Option<String> { chosen_in(agent_of(program)?.0.program, setting(program)?).filter(|it| !is_usual(it)) }
+
+/// The id of the account that a setting names, which may be the usual login. In the file a person may have written an alias or email.
+pub fn chosen_in(program: &str, setting: &options::Setting) -> Option<String> {
+    let written = settings::text(setting.name).map(|it| it.trim().to_owned()).filter(|it| !it.is_empty())?;
+    Some(pick(program, &written).map_or(written, |it| it.id.clone()))
+}
+
+pub fn is_default(it: &Account) -> bool { default_of(it.program).unwrap_or_else(|| usual(it.program)) == it.id }
+
+/// For the person on the screen only.
+pub fn make_default(it: &Account) {
+    let Some(setting) = setting(it.program) else { return };
+    options::put(setting, Some(it.id.clone()).filter(|id| !is_usual(id)));
+}
+
+// ---- What it is called.
+
+/// Who is signed in, as the program says it. Empty where it doesn't.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+pub struct Person { pub email: String, pub plan: String, pub organization: String }
+
+impl Person {
+    /// What tells it from another with the same email.
+    fn differs(&self, from: &Person) -> Option<String> {
+        if !self.plan.is_empty() && self.plan != from.plan { return Some(self.plan_words()); }
+        Some(self.organization.clone()).filter(|it| !it.is_empty() && *it != from.organization)
+    }
+    /// `Max`, of `max`.
+    pub fn plan_words(&self) -> String {
+        let mut letters = self.plan.chars();
+        letters.next().map_or(String::new(), |it| it.to_uppercase().chain(letters).collect())
+    }
+}
+
+/// What is known of an account besides where it is.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+struct Named { account: Account, alias: Option<String>, person: Person }
+
+/// Whether it still has the name that it got when it was taken over from Orca, which nobody chose.
+fn is_numbered(name: &str) -> bool {
+    name.strip_prefix("Orca ").is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '-'))
+}
+
+fn named() -> Vec<Named> {
+    let (aliases, people) = (read(ALIASES), read(PEOPLE));
+    all().into_iter().map(|account| {
+        // Before there were aliases the name was all there was.
+        let alias = match aliases.iter().find(|it| it.len() == 2 && it[0] == account.id) {
+            Some(line) => line[1].clone(),
+            None if is_usual(&account.id) || is_numbered(&account.id) => String::new(),
+            None => bare(&account.id).to_owned(),
+        };
+        let person = people.iter().find(|it| it.len() == 4 && it[0] == account.folder)
+            .map_or(Person::default(), |it| Person { email: it[1].clone(), plan: it[2].clone(), organization: it[3].clone() });
+        Named { account, alias: Some(alias).filter(|it| !it.is_empty()), person }
+    }).collect()
+}
+
+impl Named {
+    /// The whole email, and what tells it from another account with the same.
+    fn email(&self, all: &[Named]) -> Option<String> {
+        if self.person.email.is_empty() { return None; }
+        let same: Vec<&Named> = all.iter().filter(|it| it.account.program == self.account.program && it.person.email.eq_ignore_ascii_case(&self.person.email)).collect();
+        let at = same.iter().position(|it| it.account.id == self.account.id).unwrap_or(0);
+        if same.len() < 2 { return Some(self.person.email.clone()); }
+        let what = same.iter().enumerate().filter(|it| it.0 != at).map(|it| self.person.differs(&it.1.person)).collect::<Option<Vec<String>>>()
+            .and_then(|all| all.first().cloned());
+        Some(format!("{} ({})", self.person.email, what.unwrap_or_else(|| (at + 1).to_string())))
+    }
+
+    /// Where neither the person nor the program calls it anything.
+    fn otherwise(&self) -> String { bare_name(&self.account.id) }
+    /// For whoever isn't the person: an email is theirs alone.
+    fn told(&self, all: &[Named]) -> String {
+        if let Some(it) = self.alias.as_ref().filter(|it| !it.contains('@')) { return it.clone(); }
+        let name = self.otherwise();
+        if !name.contains('@') { return name; }
+        // From before there were aliases: its name was an email.
+        let at = all.iter().filter(|it| it.account.program == self.account.program).position(|it| it.account.id == self.account.id).unwrap_or(0);
+        format!("{} #{}", title(self.account.program), at + 1)
+    }
+    fn whole(&self, all: &[Named]) -> String { self.alias.clone().or_else(|| self.email(all)).unwrap_or_else(|| self.otherwise()) }
+    fn short(&self) -> String {
+        // An alias may be an email, too, of a program that doesn't say it.
+        if let Some(it) = &self.alias { return it.split('@').next().filter(|it| !it.is_empty()).unwrap_or(it).to_owned(); }
+        self.person.email.split('@').next().filter(|it| !it.is_empty()).map(|it| it.to_owned()).unwrap_or_else(|| self.otherwise())
+    }
+    /// The short one, or more of it where that would be another's too.
+    fn narrow(&self, all: &[Named]) -> String {
+        let short = self.short();
+        let is_alike = all.iter().any(|it| it.account.program == self.account.program && it.account.id != self.account.id && it.short() == short);
+        if is_alike { self.whole(all) } else { short }
+    }
+}
+
+fn bare_name(id: &str) -> String {
+    if is_usual(id) || id == "default" { return tr("Usual login", "원래 로그인").to_owned(); }
+    // `claude-2`, for which nobody had a name.
+    for (it, _) in agents() {
+        if let Some(number) = bare(id).strip_prefix(it.program).and_then(|it| it.strip_prefix('-')) && number.chars().all(|c| c.is_ascii_digit()) { return format!("{} {number}", it.title); }
+    }
+    bare(id).to_owned()
+}
+
+/// The names as they were, for a screen that asks for them with each picture. Told by the files, which are looked at twice a second.
+#[derive(Drop)]
+struct Kept { korean: bool, stamp: String, at: Instant, names: Vec<(String, &'static str)> }
+static NAMES: Mutex<Option<Kept>> = Mutex::new(None);
+/// Every name that was ever shown stays. There are as many as a person gives.
+static SAID: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+pub(crate) fn for_good(text: &str) -> &'static str {
+    let mut all = SAID.lock();
+    if let Some(it) = all.iter().find(|it| **it == text) { return *it; }
+    let new: &'static str = String::leak(text.to_owned());
+    all.push(new);
+    new
+}
+
+fn stamp() -> String {
+    let files = programs().into_iter().map(list_of).chain([ALIASES.to_owned(), PEOPLE.to_owned()]);
+    files.map(|it| fs::metadata(format!("{}/{it}", place()).as_str()).map_or("-".to_owned(), |it| format!("{}.{}.{}", it.ino(), it.mtime(), it.mtime_nsec()))).collect::<Vec<_>>().join(" ")
+}
+
+/// Whether there is more than one account of a program to choose from. As cheap as [`shown`], for a list that asks for each row.
+pub fn is_choice(program: &str) -> bool {
+    let Some((agent, _)) = agent_of(program) else { return false };
+    shown(&usual(agent.program));
+    NAMES.lock().as_ref().is_some_and(|it| it.names.iter().filter(|it| program_of(&it.0) == agent.program).count() > 1)
+}
+
+/// What an account is called where there is little room: its alias, or its email up to the @. Of one that is gone it is the id.
+pub fn shown(id: &str) -> &'static str {
+    let korean = crate::words::is_korean();
+    let mut kept = NAMES.lock();
+    let is_new = kept.as_ref().is_some_and(|it| it.korean == korean && it.at.elapsed() < Duration::from_millis(500));
+    if !is_new {
+        let stamp = stamp();
+        match kept.as_mut() {
+            Some(it) if it.korean == korean && it.stamp == stamp => it.at = Instant::now(),
+            _ => {
+                let all = named();
+                *kept = Some(Kept { korean, stamp, at: Instant::now(), names: all.iter().map(|it| (it.account.id.clone(), for_good(&it.narrow(&all)))).collect() });
+            }
+        }
+    }
+    let found = kept.as_ref().and_then(|it| it.names.iter().find(|it| it.0 == id)).map(|it| it.1);
+    found.unwrap_or_else(|| for_good(&bare_name(id)))
+}
+
+/// What an account is called where it doesn't stay with the person, as in the name of a session or in what an agent hears: never by
+/// its email. `--account` takes this too.
+pub fn told(id: &str) -> String {
+    let all = named();
+    all.iter().find(|it| it.account.id == id).map_or_else(|| bare_name(id), |it| it.told(&all))
+}
+
+/// Whether an agent hears what is printed.
+pub fn is_heard() -> bool { std::env::var("TARAE_SESSION").is_ok_and(|it| !it.is_empty()) }
+
+/// What an account is called on a page about it: the first line, and what is below it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+pub struct Card { pub name: String, pub alias: Option<String>, pub email: Option<String>, pub plan: String }
+
+pub fn cards() -> Vec<(Account, Card)> {
+    let all = named();
+    all.iter().map(|it| (it.account.clone(), Card { name: it.whole(&all), alias: it.alias.clone(), email: it.email(&all), plan: it.person.plan_words() })).collect()
+}
+
+pub fn has_alias(id: &str) -> bool { read(ALIASES).iter().any(|it| it.len() == 2 && it[0] == id && !it[1].is_empty()) }
+
+/// The name with the whole email, if that is what it has.
+pub fn whole(id: &str) -> String { cards().into_iter().find(|it| it.0.id == id).map_or_else(|| shown(id).to_owned(), |it| it.1.name.clone()) }
+
+/// The account of a program that a person means: by its id, alias or email, or a beginning of these that no other has. An error
+/// says what there is.
+pub fn pick(program: &str, written: &str) -> Result<Account, String> { pick_for(program, written, is_heard()) }
+
+fn pick_for(program: &str, written: &str, is_heard: bool) -> Result<Account, String> {
+    let (written, all) = (written.trim(), named());
+    let text = written.to_lowercase();
+    let own: Vec<&Named> = all.iter().filter(|it| it.account.program == agent::base(program)).collect();
+    let names = |it: &Named| {
+        let mut names = vec![it.account.id.clone(), bare(&it.account.id).to_owned(), it.whole(&all), it.narrow(&all), it.told(&all), it.person.email.clone()];
+        names.extend(it.alias.clone());
+        let usual = ("usual login", "원래 로그인");
+        if is_usual(&it.account.id) { for word in ["default", usual.0, usual.1] { names.push(word.to_owned()); } }
+        names.retain(|it| !it.is_empty());
+        for it in &mut names { *it = it.to_lowercase(); }
+        names
+    };
+    // The one that has the id is meant, whatever another is called.
+    if let Some(it) = own.iter().find(|it| it.account.id == written) { return Ok(it.account.clone()); }
+    let mut found: Vec<&Named> = own.iter().filter(|it| names(it).contains(&text)).copied().collect();
+    if found.is_empty() && !text.is_empty() { found = own.iter().filter(|it| names(it).iter().any(|it| it.starts_with(&text))).copied().collect(); }
+    let list = |of: &[&Named]| of.iter().map(|it| format!("  {}", if is_heard { it.told(&all) } else { it.narrow(&all) })).collect::<Vec<_>>().join("\n");
+    match found.as_slice() {
+        [one] => Ok(one.account.clone()),
+        [] => {
+            // It may be right, and of another program.
+            if let Some(other) = all.iter().find(|it| it.account.program != agent::base(program) && names(it).contains(&text)) { return Err(wrong_program(&other.account, agent::base(program))); }
+            if own.is_empty() { return Err(say!(("battle can't choose an account for {program}", "{program}의 계정은 battle에서 고를 수 없습니다"))); }
+            Err(say!(("there is no account “{written}” of {}. There are:\n{}", "{} 계정 ‘{written}’이(가) 없습니다. 있는 계정:\n{}"), title(program), list(&own)))
+        }
+        more => Err(say!(("“{written}” could be several accounts. Write more of the name:\n{}", "‘{written}’에 맞는 계정이 여럿입니다. 이름을 더 써 주세요:\n{}"), list(more))),
+    }
+}
+
+/// [`pick`] for the command line, where nobody may have asked yet whose the accounts are.
+pub fn pick_or_ask(program: &str, written: &str) -> Result<Account, String> {
+    let first = pick(program, written);
+    let unknown: Vec<String> = named().into_iter().filter(|it| it.account.program == agent::base(program) && it.person == Person::default()).map(|it| it.account.id.clone()).collect();
+    if first.is_ok() || !says_who(program) || !unknown.iter().map(|it| look_up(it)).fold(false, |any, is| any | is) { return first; }
+    pick(program, written)
+}
+
+/// Whether an account of the program has this name already.
+pub fn is_taken(program: &str, name: &str) -> bool { taken(&named(), agent::base(program), name.trim(), "") }
+
+/// Asks the program who is signed in, with the account's folder and no request to anybody by battle. It takes a second: not on the main
+/// thread. Gives whether that was answered; what was known stays if it wasn't.
+pub fn look_up(id: &str) -> bool {
+    let Some(account) = find(id) else { return false };
+    let Some((agent, Accounts { who: Some(who), .. })) = agent_of(account.program) else { return false };
+    let Ok(env) = apply(id, env::for_sessions()) else { return false };
+    // In a test never the person's own, whose email would be in its pictures.
+    let Some((program, _)) = program_at(agent.program) else { return false };
+    let argv: Vec<&str> = [program.as_str()].into_iter().chain(who.iter().copied()).collect();
+    let Ok(said) = env::output(&argv, &env, env::Limits { time: Duration::from_secs(15), bytes: 1 << 16 }) else { return false };
+    let Some(person) = person_in(&String::from_utf8_lossy(&said)) else { return false };
+    note(&account.folder, &person);
+    true
+}
+
+/// The three fields that are wanted, and nothing else of the answer. Signed out is an answer, too.
+fn person_in(said: &str) -> Option<Person> {
+    let it = json::parse(said).ok()?;
+    if !it.get("loggedIn").and_then(Value::as_bool)? { return Some(Person::default()); }
+    let field = |name: &str| it.get(name).and_then(Value::as_str).filter(|it| it.len() < 255 && !it.chars().any(|c| c.is_control())).unwrap_or("").trim().to_owned();
+    Some(Person { email: field("email"), plan: field("subscriptionType"), organization: field("orgName") })
+}
+
+fn note(folder: &str, person: &Person) {
+    let _held = FILES.lock();
+    let mut lines = read(PEOPLE);
+    let before = lines.clone();
+    lines.retain(|it| it.len() == 4 && it[0] != folder);
+    if *person != Person::default() { lines.push(vec![folder.to_owned(), person.email.clone(), person.plan.clone(), person.organization.clone()]); }
+    if lines != before && let Err(why) = write(PEOPLE, &lines) { eprintln!("battle: who is signed in: {why}"); }
+}
+
+/// For an account that is about to sign in: it may be somebody else's then.
+pub fn forget_who(folder: &str) { note(folder, &Person::default()); }
+
+/// Whether a command is a program's own way to sign in.
+pub fn is_login(argv: &[String]) -> bool {
+    argv.split_first().and_then(|(program, rest)| Some((agent_of(program)?.1, rest))).is_some_and(|(own, rest)| rest.iter().map(|it| it.as_str()).eq(own.login.iter().copied()))
+}
+
+/// Asks who it is once the session that signs in has ended.
+pub fn after_login(session: String, id: String) {
+    crate::thread::aside(move || {
+        // As long as a person may take for it. The page asks again anyway.
+        for _ in 0..900 {
+            std::thread::sleep(Duration::from_secs(1));
+            let Ok(all) = daemon::list() else { continue };
+            if all.iter().any(|it| it.id == session && !it.exited) { continue; }
+            look_up(&id);
+            return;
+        }
+    });
+}
+
+// ---- Its folder.
+
 /// Whether battle made the folder. Others, such as Orca's, are used but never written to.
-fn is_ours(folder: &str) -> bool { folder.starts_with(&format!("{}/", accounts_folder())) }
+fn is_ours(it: &Account) -> bool { it.folder.starts_with(&format!("{}/", accounts_folder(it.program))) }
+
+/// What all accounts of a program have in common, by its names in the usual folder. `*.x` in the table is all that end so.
+fn shared(from: &str, own: &Accounts) -> Vec<String> {
+    let mut all: Vec<String> = Vec::new();
+    for name in own.shared {
+        let Some(end) = name.strip_prefix('*') else { all.push((*name).to_owned()); continue };
+        for it in fs::read_dir(from).into_iter().flatten().filter_map(|it| it.ok()?.file_name().to_str().map(|it| it.to_owned())) { if it.ends_with(end) && !it.starts_with('.') { all.push(it); } }
+    }
+    all.retain(|name| !is_apart(from, name, own));
+    all
+}
+
+/// A file that would sign the other accounts out, or keep them in one login.
+fn is_apart(from: &str, name: &str, own: &Accounts) -> bool { own.not_with.is_some_and(|word| name.ends_with(".toml") && has_word(&format!("{from}/{name}"), word)) }
+fn has_word(file: &str, word: &str) -> bool { fs::read_to_string(file).is_ok_and(|it| it.lines().any(|line| line.trim_start().starts_with(word))) }
 
 /// Makes the links that are missing. What is already there stays, whatever it is.
-fn share(folder: &str) -> Result<(), String> {
-    let from = format!("{}/.claude", home());
-    for name in SHARED {
+fn share(account: &Account) -> Result<(), String> {
+    let Some((agent, own)) = agent_of(account.program) else { return Ok(()) };
+    let (from, folder) = (usual_folder(agent), &account.folder);
+    for name in shared(&from, own) {
         let (original, link) = (format!("{from}/{name}"), format!("{folder}/{name}"));
         if there(&original) && !there(&link) {
             symlink(original.as_str(), link.as_str()).map_err(|e| format!("{link}: {e}"))?;
         }
     }
+    // One that was linked before that line was in it.
+    for name in own.shared.iter().filter(|it| is_apart(&from, it, own)) {
+        let link = format!("{folder}/{name}");
+        if fs::read_link(link.as_str()).is_ok_and(|it| it.to_str() == Some(format!("{from}/{name}").as_str())) { fs::remove_file(link.as_str()).map_err(|e| format!("{link}: {e}"))?; }
+    }
     // Not a link: what this file refers to by a relative path is then still looked for beside the original.
-    let ours = format!("{folder}/CLAUDE.md");
-    if there(&format!("{from}/CLAUDE.md")) && !there(&ours) {
-        fs::write(ours.as_str(), "@~/.claude/CLAUDE.md\n").map_err(|e| format!("{ours}: {e}"))?;
+    if let Some((name, words)) = own.refers {
+        let ours = format!("{folder}/{name}");
+        if there(&format!("{from}/{name}")) && !there(&ours) { fs::write(ours.as_str(), words).map_err(|e| format!("{ours}: {e}"))?; }
     }
     Ok(())
 }
 
 /// What should be shared but is the account's own, because it was there before the original was.
-pub fn unshared(name: &str) -> Vec<String> {
-    let Some(account) = find(name) else { return Vec::new() };
-    if account.name == DEFAULT { return Vec::new(); }
-    SHARED.iter().filter(|it| {
-        there(&format!("{}/.claude/{it}", home()))
-            && fs::symlink_metadata(format!("{}/{it}", account.folder).as_str()).is_ok_and(|m| !m.file_type().is_symlink())
-    }).map(|it| (*it).to_owned()).collect()
+pub fn unshared(id: &str) -> Vec<String> {
+    let Some(account) = find(id).filter(|it| !is_usual(&it.id)) else { return Vec::new() };
+    let Some((agent, own)) = agent_of(account.program) else { return Vec::new() };
+    let from = usual_folder(agent);
+    shared(&from, own).into_iter().filter(|it| {
+        there(&format!("{from}/{it}")) && fs::symlink_metadata(format!("{}/{it}", account.folder).as_str()).is_ok_and(|m| !m.file_type().is_symlink())
+    }).collect()
 }
 
 fn good_name(name: &str) -> Result<String, String> {
@@ -188,8 +578,8 @@ fn free(word: &str, taken: impl Fn(&str) -> bool + Drop) -> String {
 }
 
 /// Makes a folder of battle's own for an account of this name.
-fn folder_for(name: &str, all: &[Account], also_not: impl Fn(&str) -> bool + Drop) -> Result<String, String> {
-    let root = accounts_folder();
+fn folder_for(program: &'static str, name: &str, all: &[Account], also_not: impl Fn(&str) -> bool + Drop) -> Result<String, String> {
+    let root = accounts_folder(program);
     private_folder(&root)?;
     let last = free(&plain(name), |it| {
         let folder = format!("{root}/{it}");
@@ -197,63 +587,106 @@ fn folder_for(name: &str, all: &[Account], also_not: impl Fn(&str) -> bool + Dro
     });
     let folder = format!("{root}/{last}");
     private_folder(&folder)?;
-    share(&folder)?;
+    share(&Account { id: String::new(), folder: folder.clone(), program })?;
     Ok(folder)
 }
 
-/// Adds an account with a folder of its own, not logged in. For one that is there it makes the links that are missing. One that
-/// was taken off the list gets its old folder back if its name is in plain Latin letters, and with it its login.
-pub fn make(name: &str) -> Result<Account, String> {
-    let name = good_name(name)?;
+/// Whether another account of the program has this name, or had it at first: that is its id still.
+fn taken(all: &[Named], program: &str, name: &str, but: &str) -> bool {
+    all.iter().any(|it| it.account.program == program && it.account.id != but && (it.alias.as_deref() == Some(name) || bare(&it.account.id) == name))
+}
+
+/// Adds an account of Claude; see [`make_of`].
+pub fn make(name: &str) -> Result<Account, String> { make_of(CLAUDE, name) }
+
+/// Adds an account with a folder of its own, not signed in. The name may be empty: then it is called by its email once that is
+/// known. For one that is there it makes the links that are missing. One that was taken off the list gets its old folder back if its
+/// name is in plain Latin letters, and with it its login.
+pub fn make_of(program: &str, name: &str) -> Result<Account, String> {
+    let Some((agent, _)) = agent_of(program).filter(|it| !it.1.is_only) else { return Err(say!(("battle can't have accounts for {program}", "{program}의 계정은 둘 수 없습니다"))) };
+    let program = agent.program;
+    let name = if name.trim().is_empty() { String::new() } else { good_name(name)? };
     let _held = FILES.lock();
-    if let Some(account) = find(&name) {
-        if is_ours(&account.folder) { private_folder(&account.folder)?; share(&account.folder)?; }
+    let mut all = listed(program);
+    // Files, paths and environments have the id, and an email isn't for whoever reads those.
+    if (name.is_empty() || name.contains('@')) && !taken(&named(), program, &name, "") {
+        // Never a folder that is there: it could have a login of which the person has just said nothing.
+        let known = named();
+        let mut number = 2;
+        let (id, folder) = loop {
+            let own = format!("{program}-{number}");
+            let folder = format!("{}/{own}", accounts_folder(program));
+            if !there(&folder) && !taken(&known, program, &own, "") { break (id_for(program, &own), folder); }
+            number += 1;
+        };
+        private_folder(&accounts_folder(program))?;
+        private_folder(&folder)?;
+        let account = Account { id, folder, program };
+        share(&account)?;
+        call(&account.id, &name)?;
+        all.push(account.clone());
+        keep(program, &all)?;
         return Ok(account);
     }
-    let mut all = listed();
+    if let Some(it) = named().into_iter().find(|it| it.account.program == program && (it.alias.as_ref() == Some(&name) || bare(&it.account.id) == name)) {
+        if is_ours(&it.account) { private_folder(&it.account.folder)?; share(&it.account)?; }
+        return Ok(it.account.clone());
+    }
     // Any other name becomes "account", which says nothing about whose folder it was.
     let vague = plain(&name) != name.to_ascii_lowercase();
-    let folder = folder_for(&name, &all, move |it| vague && there(it))?;
-    let account = Account { name, folder };
+    let folder = folder_for(program, &name, &all, move |it| vague && there(it))?;
+    let account = Account { id: id_for(program, &name), folder, program };
+    // It may have been another's.
+    call(&account.id, &name)?;
     all.push(account.clone());
-    keep(&all)?;
+    keep(program, &all)?;
     Ok(account)
 }
 
-/// A new name; the folder stays where it is.
-pub fn rename(name: &str, new: &str) -> Result<(), String> {
-    let new = good_name(new)?;
-    if name == DEFAULT { return Err(tr("The default account can't be renamed", "기본 계정의 이름은 바꿀 수 없습니다").to_owned()); }
+/// Notes an alias. `FILES` is held.
+fn call(id: &str, alias: &str) -> Result<(), String> {
+    let mut lines = read(ALIASES);
+    lines.retain(|it| it.len() == 2 && it[0] != id);
+    lines.push(vec![id.to_owned(), alias.to_owned()]);
+    write(ALIASES, &lines)
+}
+
+/// Gives an alias, or takes it away if that is empty. The id and the folder stay, so nothing that names the account changes.
+pub fn rename(id: &str, alias: &str) -> Result<(), String> {
+    let alias = if alias.trim().is_empty() { String::new() } else { good_name(alias)? };
     let _held = FILES.lock();
-    if new != name && find(&new).is_some() { return Err(say!(("There is an account '{new}' already", "'{new}' 계정이 이미 있습니다"))); }
-    let mut all = listed();
-    let Some(it) = all.iter_mut().find(|a| a.name == name) else { return Err(say!(("There is no account '{name}'", "'{name}' 계정이 없습니다"))) };
-    it.name = new.clone();
-    keep(&all)?;
-    let mut sessions = read(SESSIONS);
-    for line in sessions.iter_mut() { if line.len() == 3 && line[2] == name { line[2] = new.clone(); } }
-    write(SESSIONS, &sessions)
+    let Some(it) = find(id) else { return Err(gone(id)) };
+    if !alias.is_empty() && taken(&named(), it.program, &alias, &it.id) {
+        return Err(say!(("Another account is called “{alias}”, or was at first", "‘{alias}’은(는) 다른 계정이 쓰는 이름이거나 처음에 썼던 이름입니다")));
+    }
+    call(&it.id, &alias)
 }
 
 /// Takes it off the list. The folder and the login stay.
-pub fn remove(name: &str) -> Result<(), String> {
-    if name == DEFAULT { return Err(tr("The default account can't be removed", "기본 계정은 뺄 수 없습니다").to_owned()); }
+pub fn remove(id: &str) -> Result<(), String> {
+    if is_usual(id) { return Err(tr("The usual login can't be removed", "원래 로그인은 뺄 수 없습니다").to_owned()); }
     let _held = FILES.lock();
-    let all: Vec<Account> = listed().into_iter().filter(|a| a.name != name).collect();
-    keep(&all)
+    let Some(it) = find(id) else { return Err(gone(id)) };
+    if is_default(&it) { return Err(tr("It is the default account. Choose another as the default first", "기본 계정입니다. 먼저 다른 계정을 기본으로 고르세요").to_owned()); }
+    if chosen_in(CLAUDE, options::META_ACCOUNT.setting()).as_deref() == Some(id) { return Err(tr("The lead is set to this account. Choose another for the lead first", "리드가 쓰는 계정입니다. 먼저 리드의 계정을 바꾸세요").to_owned()); }
+    let all: Vec<Account> = listed(it.program).into_iter().filter(|a| a.id != id).collect();
+    keep(it.program, &all)
 }
 
-/// Puts it at this place among the accounts after the default one, counted from 0.
-pub fn reorder(name: &str, to: usize) -> Result<(), String> {
+/// Puts it at this place among the accounts of its program after the usual login, counted from 0.
+pub fn reorder(id: &str, to: usize) -> Result<(), String> {
     let _held = FILES.lock();
-    let mut all = listed();
-    let Some(from) = all.iter().position(|a| a.name == name) else { return Err(say!(("The account '{name}' can't be moved", "'{name}' 계정을 옮길 수 없습니다"))) };
-    let it = all.remove(from);
+    let it = find(id).filter(|it| !is_usual(&it.id)).ok_or_else(|| gone(id))?;
+    let mut all = listed(it.program);
+    all.retain(|a| a.id != id);
     let to = to.min(all.len());
+    let program = it.program;
     all.insert(to, it);
-    keep(&all)
+    keep(program, &all)
 }
 
+/// The accounts that Orca has and the list doesn't. Orca calls them by address, which battle doesn't read there, so they are
+/// numbered until `claude` has said whose they are.
 /// The accounts that Orca has and the list doesn't. Orca calls them by address, which battle doesn't read, so they are numbered;
 /// [`who_command`] shows the person which is which.
 pub fn import_candidates() -> Vec<Account> {
@@ -262,11 +695,11 @@ pub fn import_candidates() -> Vec<Account> {
     let mut ids: Vec<String> = entries.filter_map(|it| it.ok())
         .filter_map(|it| it.file_name().to_str().map(|s| s.to_owned())).collect();
     ids.sort();
-    let known = listed();
+    let known = listed(CLAUDE);
     ids.into_iter().map(|id| format!("{root}/{id}/home"))
         .filter(|folder| fs::metadata(folder.as_str()).is_ok_and(|it| it.is_dir()))
         .enumerate()
-        .map(|(n, folder)| Account { name: format!("Orca {}", n + 1), folder })
+        .map(|(n, folder)| Account { id: format!("Orca {}", n + 1), folder, program: CLAUDE })
         .filter(|a| !known.iter().any(|k| k.folder == a.folder))
         .collect()
 }
@@ -275,7 +708,7 @@ pub fn import_candidates() -> Vec<Account> {
 /// nothing there. It is gone when the other app deletes the folder; see [`move_out`]. To begin with a folder of its own
 /// instead, [`make`] one of the same name.
 pub fn adopt(candidate: &Account) -> Result<Account, String> {
-    let name = good_name(&candidate.name)?;
+    let name = good_name(&candidate.id)?;
     if !candidate.folder.starts_with('/') || candidate.folder.chars().any(|c| c.is_control()) {
         return Err(say!(("This folder can't be used: {}", "쓸 수 없는 폴더입니다: {}"), candidate.folder));
     }
@@ -283,62 +716,70 @@ pub fn adopt(candidate: &Account) -> Result<Account, String> {
         return Err(say!(("There is no such folder: {}", "폴더가 없습니다: {}"), candidate.folder));
     }
     let _held = FILES.lock();
-    let before = all();
-    if let Some(same) = before.iter().find(|a| a.folder == candidate.folder) { return Ok(same.clone()); }
-    let account = Account { name: free(&name, |it| before.iter().any(|a| a.name == it)), folder: candidate.folder.clone() };
-    let mut all = listed();
+    if let Some(same) = of_program(CLAUDE).iter().find(|a| a.folder == candidate.folder) { return Ok(same.clone()); }
+    let known = named();
+    let account = Account { id: free(&name, |it| taken(&known, CLAUDE, it, "")), folder: candidate.folder.clone(), program: CLAUDE };
+    call(&account.id, if is_numbered(&account.id) { "" } else { &account.id })?;
+    let mut all = listed(CLAUDE);
     all.push(account.clone());
-    keep(&all)?;
+    keep(CLAUDE, &all)?;
     Ok(account)
 }
 
 /// Gives an account from another app a folder of battle's own, before that app goes. The person has to log in once more.
-pub fn move_out(name: &str) -> Result<Account, String> {
+pub fn move_out(id: &str) -> Result<Account, String> {
     let _held = FILES.lock();
-    let mut all = listed();
-    let Some(at) = all.iter().position(|a| a.name == name) else { return Err(say!(("The account '{name}' can't be moved", "'{name}' 계정을 옮길 수 없습니다"))) };
-    if is_ours(&all[at].folder) { return Ok(all[at].clone()); }
+    let own = find(id).filter(|it| !is_usual(&it.id)).ok_or_else(|| gone(id))?;
+    if is_ours(&own) { return Ok(own); }
+    let mut all = listed(own.program);
     // Not a folder that was there before: it could have the login of another account.
-    let folder = folder_for(name, &all, |it| there(it))?;
-    all[at].folder = folder;
-    keep(&all)?;
-    Ok(all[at].clone())
+    let folder = folder_for(own.program, bare(id), &all, |it| there(it))?;
+    for it in &mut all { if it.id == id { it.folder = folder.clone(); } }
+    keep(own.program, &all)?;
+    Ok(Account { folder, ..own.clone() })
 }
 
 /// Whether the account's folder is another app's.
-pub fn is_borrowed(name: &str) -> bool { name != DEFAULT && find(name).is_some_and(|a| !is_ours(&a.folder)) }
+pub fn is_borrowed(id: &str) -> bool { !is_usual(id) && find(id).is_some_and(|a| !is_ours(&a)) }
 
-/// Logs in, in a session of the account: it opens the browser, and ends when it is done.
-pub fn login_command(_name: &str) -> Vec<String> { words(&["claude", "auth", "login"]) }
+/// Signs in, in a session of the account: the program opens the browser, and ends when it is done.
+pub fn login_command(id: &str) -> Vec<String> {
+    let program = find(id).map_or(CLAUDE, |it| it.program);
+    [program].into_iter().chain(agent_of(program).map_or(&[][..], |it| it.1.login).iter().copied()).map(|it| it.to_owned()).collect()
+}
 
-/// Shows, in a session of the account, whose login it has. For the person's eyes: battle doesn't read it.
-pub fn who_command(_name: &str) -> Vec<String> { words(&["claude", "auth", "status", "--text"]) }
+/// Goes on with a conversation, in a session of any account of Claude: they share the conversations. End the session that has it first.
+pub fn resume_command(conversation: &str) -> Vec<String> { ["claude", "--resume", conversation].iter().map(|it| (*it).to_owned()).collect() }
 
-/// Goes on with a conversation, in a session of any account: they share the conversations. End the session that has it first.
-pub fn resume_command(conversation: &str) -> Vec<String> { words(&["claude", "--resume", conversation]) }
-
-fn words(all: &[&str]) -> Vec<String> { all.iter().map(|word| (*word).to_owned()).collect() }
+/// Whether battle can ask the program who is signed in.
+pub fn says_who(program: &str) -> bool { agent_of(program).is_some_and(|it| it.1.who.is_some()) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
 pub enum Login {
-    /// There is one. Whether it is still good, only `claude` can tell.
+    /// There is one. Whether it is still good, only the program can tell.
     Stored,
     Missing,
     Unknown,
 }
 
-/// Whether the account has a login, from the names in the Keychain alone. Takes some 20ms: not for the main thread.
-pub fn state(name: &str) -> Login {
-    let Some(account) = find(name) else { return Login::Unknown };
-    if there(&format!("{}/.credentials.json", account.folder)) { return Login::Stored; }
-    let item = if name == DEFAULT { "Claude Code-credentials".to_owned() } else { keychain_item(&account.folder) };
+/// Whether the account has a login: by the file that would have it, which isn't opened, and the names in the Keychain. Takes some
+/// 20ms: not for the main thread.
+pub fn state(id: &str) -> Login {
+    let Some((account, (_, own))) = find(id).and_then(|it| { let own = agent_of(it.program)?; Some((it, own)) }) else { return Login::Unknown };
+    let Some(keychain) = own.keychain else { return Login::Unknown };
+    if there(&format!("{}/{}", account.folder, own.file)) { return Login::Stored; }
+    // The person may have a folder of their own for it, of which battle knows nothing.
+    let none = if is_usual(&account.id) && !own.is_fixed || own.elsewhere.is_some_and(|(file, word)| has_word(&format!("{}/{file}", account.folder), word)) { Login::Unknown } else { Login::Missing };
+    let (service, item) = item_of(keychain, &account);
+    let mut words = vec!["find-generic-password", "-s", service.as_str()];
+    if let Some(item) = &item { words.extend(["-a", item.as_str()]); }
     // Without -g and -w it neither prints the secret nor asks the person for leave.
-    let status = Command::new("/usr/bin/security").args(&["find-generic-password", "-s", &item])
+    let status = Command::new("/usr/bin/security").args(&words)
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
     match status.ok().and_then(|it| it.code()) {
         Some(0) => Login::Stored,
         // errSecItemNotFound
-        Some(44) => Login::Missing,
+        Some(44) => none,
         _ => Login::Unknown,
     }
 }
@@ -348,14 +789,28 @@ unsafe extern "C" {
     fn CC_SHA256(data: *const u8, length: u32, digest: *mut u8) -> *mut u8;
 }
 
-/// The name of the login of a `CLAUDE_CONFIG_DIR`: not documented, but so in 2.1.356 for each folder that was tried.
-fn keychain_item(folder: &str) -> String {
+/// The first bytes of a hash, in letters.
+fn hash(text: &str, bytes: usize) -> String {
     let mut digest = [0u8; 32];
-    // SAFETY: of libSystem; it reads `folder` and writes 32 bytes.
-    unsafe { CC_SHA256(folder.as_ptr(), folder.len() as u32, digest.as_mut_ptr()); }
-    let start: String = digest[..4].iter().map(|byte| format!("{byte:02x}")).collect();
-    format!("Claude Code-credentials-{start}")
+    // SAFETY: of libSystem; it reads `text` and writes 32 bytes.
+    unsafe { CC_SHA256(text.as_ptr(), text.len() as u32, digest.as_mut_ptr()); }
+    digest.iter().take(bytes).map(|byte| format!("{byte:02x}")).collect()
 }
+
+/// The service in the Keychain that has the login, and the item if there are several.
+fn item_of(how: Keychain, account: &Account) -> (String, Option<String>) {
+    match how {
+        Keychain::Claude if is_usual(&account.id) => ("Claude Code-credentials".to_owned(), None),
+        Keychain::Claude => (keychain_item(&account.folder), None),
+        Keychain::Codex => {
+            let real = fs::canonicalize(account.folder.as_str()).ok().and_then(|it| it.to_str().map(|it| it.to_owned())).unwrap_or_else(|| account.folder.clone());
+            ("Codex Auth".to_owned(), Some(format!("cli|{}", hash(&real, 8))))
+        }
+    }
+}
+
+/// The name of the login of a `CLAUDE_CONFIG_DIR`: not documented, but so in 2.1.356 for each folder that was tried.
+fn keychain_item(folder: &str) -> String { format!("Claude Code-credentials-{}", hash(folder, 4)) }
 
 /// Tells a session from an earlier one of the same number: tarae goes on from the highest that is left, so numbers come back.
 /// The folder that it makes for each has another inode every time; APFS doesn't give one out twice.
@@ -366,16 +821,17 @@ fn mark(session: &str) -> Option<String> {
     Some(format!("{}.{}", folder.dev(), folder.ino()))
 }
 
-pub fn remember(session: &str, name: &str) {
+/// `id` is the account's.
+pub fn remember(session: &str, id: &str) {
     let Some(now) = mark(session) else { return };
     let _held = FILES.lock();
     let mut lines: Vec<Vec<String>> = read(SESSIONS).into_iter()
         .filter(|line| line.len() == 3 && line[0] != session && mark(&line[0]).as_ref() == Some(&line[1])).collect();
-    lines.push(vec![session.to_owned(), now, name.to_owned()]);
-    if let Err(why) = write(SESSIONS, &lines) { eprintln!("battle: {why}"); }
+    lines.push(vec![session.to_owned(), now, id.to_owned()]);
+    if let Err(why) = write(SESSIONS, &lines) { eprintln!("battle: which account a session has: {why}"); }
 }
 
-/// The account that a session was started with.
+/// The id of the account that a session was started with. None if nobody chose one: it has the usual login.
 pub fn of(session: &str) -> Option<String> {
     let line = read(SESSIONS).into_iter().find(|line| line.len() == 3 && line[0] == session)?;
     (mark(session).as_ref() == Some(&line[1])).then(|| line[2].clone())
@@ -384,6 +840,14 @@ pub fn of(session: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_with_one_login_has_no_account_to_choose() {
+        assert!(is_only("agy") && !has_several("agy") && has_several("codex") && !is_only("zsh"));
+        // Nobody has looked for it here.
+        assert!(of_program("agy").is_empty() && for_start(Some("agy:기본"), "/opt/bin/agy") == Ok(None) && for_start(None, "agy") == Ok(None));
+        assert!(make_of("agy", "x").is_err() && state("agy:기본") == Login::Unknown);
+    }
 
     #[test]
     fn a_folder_is_named_in_small_latin_letters() {
@@ -418,6 +882,151 @@ mod tests {
     #[test]
     fn what_would_be_used_instead_of_the_login_goes() {
         let env = vec!["PATH=/bin".to_owned(), "ANTHROPIC_API_KEY=x=y".to_owned(), "ANTHROPIC_API_KEYS=z".to_owned()];
-        assert_eq!(without(env, &INSTEAD_OF_LOGIN), vec!["PATH=/bin".to_owned(), "ANTHROPIC_API_KEYS=z".to_owned()]);
+        assert_eq!(without(env, agent::of("claude").unwrap().accounts.as_ref().unwrap().instead), vec!["PATH=/bin".to_owned(), "ANTHROPIC_API_KEYS=z".to_owned()]);
+    }
+
+    /// Tests share a folder, one after the other.
+    fn fresh() {
+        crate::words::set_korean(false);
+        for file in [LIST, "accounts-codex.txt", ALIASES, PEOPLE, "settings.txt"] { let _ = fs::remove_file(format!("{}/{file}", place()).as_str()); }
+        *NAMES.lock() = None;
+    }
+
+    fn know(account: &Account, email: &str, plan: &str, organization: &str) {
+        note(&account.folder, &Person { email: email.to_owned(), plan: plan.to_owned(), organization: organization.to_owned() });
+    }
+
+    #[test]
+    fn accounts_from_before_keep_their_names() {
+        fresh();
+        // As 0.1.2 wrote them.
+        write(LIST, &[vec!["회사".to_owned(), "/b/accounts/account".to_owned()], vec!["Orca 1".to_owned(), "/orca/a/home".to_owned()]]).unwrap();
+        crate::words::set_korean(true);
+        assert_eq!((shown("회사"), shown("Orca 1"), shown("기본"), shown("없음")), ("회사", "Orca 1", "원래 로그인", "없음"));
+        rename("회사", "새 회사").unwrap();
+        // What was stored under the old name means the same account, and 0.1.2 reads its list as before.
+        assert!(shown("회사") == "새 회사" && find("회사").is_some() && pick("claude", "새 회사").unwrap().id == "회사");
+        assert!(read(LIST)[0].join(" ") == "회사 /b/accounts/account" && find("default").unwrap().id == USUAL);
+        assert!(rename("Orca 1", "회사").is_err() && rename("Orca 1", "새 회사").is_err());
+        know(&find("Orca 1").unwrap(), "lab@example.test", "pro", "");
+        assert_eq!((shown("Orca 1"), whole("Orca 1").as_str()), ("lab", "lab@example.test"));
+        rename("회사", "").unwrap();
+        assert_eq!(shown("회사"), "회사");
+        crate::words::set_korean(false);
+        assert_eq!(shown(USUAL), "Usual login");
+    }
+
+    #[test]
+    fn accounts_are_told_apart_by_their_emails() {
+        fresh();
+        let pick = |program: &str, written: &str| pick_for(program, written, false);
+        let (a, b, c) = (make_of("claude", "").unwrap(), make_of("claude", "").unwrap(), make_of("claude", "Lab").unwrap());
+        assert_eq!((a.id.as_str(), shown(&a.id), b.id.as_str()), ("claude-2", "Claude 2", "claude-3"));
+        know(&a, "mina@example.test", "max", "");
+        know(&b, "mina@example2.test", "team", "");
+        assert_eq!((shown(&a.id), shown(&b.id)), ("mina@example.test", "mina@example2.test"));
+        for (written, is) in [("mina@example.test", Ok("claude-2")), ("MINA@example2.test", Ok("claude-3")), ("lab", Ok("Lab")), ("la", Ok("Lab")), ("default", Ok(USUAL)),
+            ("mina", Err("mina@example.test")), ("nobody", Err("Lab")), ("", Err("Usual login"))] {
+            match (pick("claude", written), is) {
+                (Ok(it), Ok(id)) => assert_eq!(it.id, id),
+                (Err(why), Err(word)) => assert!(why.contains(word), "{written}: {why}"),
+                (it, _) => panic!("{written}: {it:?}"),
+            }
+        }
+        // An agent hears no email.
+        let why = pick_for("claude", "mina", true).unwrap_err();
+        assert!(!why.contains('@') && why.contains("Claude 2") && pick("claude", "Claude 2").unwrap().id == a.id && told(&b.id) == "Claude 3");
+        // The same email twice: the plan says which, or the organization, or their order.
+        know(&b, "mina@example.test", "team", "One");
+        assert_eq!((shown(&a.id), shown(&b.id)), ("mina@example.test (Max)", "mina@example.test (Team)"));
+        assert!(pick("claude", "mina@example.test").is_err() && pick("claude", "mina@example.test (team)").unwrap().id == b.id);
+        know(&a, "mina@example.test", "team", "Two");
+        assert_eq!(shown(&b.id), "mina@example.test (One)");
+        know(&a, "mina@example.test", "team", "One");
+        assert_eq!((shown(&a.id), shown(&b.id)), ("mina@example.test (1)", "mina@example.test (2)"));
+        rename(&a.id, "Home").unwrap();
+        assert_eq!((shown(&a.id), shown(&b.id), shown(&c.id)), ("Home", "mina", "Lab"));
+        assert!(fs::metadata(format!("{}/{PEOPLE}", place()).as_str()).unwrap().mode() & 0o777 == 0o600);
+    }
+
+    #[test]
+    fn accounts_with_an_email_for_an_alias_keep_it_to_the_person() {
+        fresh();
+        let it = make_of("codex", "studio@example.test").unwrap();
+        assert!(it.id == "codex:codex-2" && it.folder.ends_with("/codex-2") && make_of("codex", "studio@example.test").unwrap() == it);
+        assert_eq!((shown(&it.id), whole(&it.id).as_str(), told(&it.id).as_str()), ("studio", "studio@example.test", "Codex 2"));
+        assert!(pick("codex", "studio@example.test").unwrap() == it && pick("codex", "Codex 2").unwrap() == it);
+        // As 0.1.2 could have it.
+        write(LIST, &[vec!["old@example.test".to_owned(), "/b/accounts/old-example-com".to_owned()]]).unwrap();
+        assert!(told("old@example.test") == "Claude #2" && pick("claude", "Claude #2").unwrap().id == "old@example.test" && shown("old@example.test") == "old");
+    }
+
+    #[test]
+    fn accounts_belong_to_a_program() {
+        fresh();
+        let (one, two) = (make("Work").unwrap(), make_of("codex", "Work").unwrap());
+        assert!(one.id == "Work" && two.id == "codex:Work" && one.folder != two.folder && shown(&two.id) == "Work");
+        assert!(pick("codex", "work").unwrap() == two && pick("/x/claude", "work").unwrap() == one);
+        assert!(for_start(Some("Work"), "/x/codex").unwrap_err().contains("is an account of Claude, not of Codex"));
+        assert!(for_start(Some("Work"), "grok").unwrap_err().contains("can't choose an account for grok"));
+        assert!(for_start(Some("codex:Work"), "claude").is_err() && for_start(Some("gone"), "claude").is_err());
+        assert!(for_start(Some("codex:Work"), "codex").unwrap().as_deref() == Some("codex:Work") && for_start(Some("Work"), "/bin/zsh").is_ok());
+        let only = make("Lab").unwrap();
+        assert!(pick("codex", "Lab").unwrap_err().contains("not of Codex") && pick("claude", "Lab").unwrap() == only);
+    }
+
+    #[test]
+    fn accounts_have_a_default_for_each_program() {
+        fresh();
+        let (work, other) = (make("Work").unwrap(), make_of("codex", "Other").unwrap());
+        assert!(for_start(None, "claude") == Ok(None) && is_default(&find(USUAL).unwrap()));
+        make_default(&work);
+        assert!(for_start(None, "/x/claude").unwrap().as_deref() == Some("Work") && for_start(None, "codex") == Ok(None) && for_start(None, "zsh") == Ok(None));
+        // The usual login can still be chosen.
+        assert!(for_start(Some(USUAL), "claude").unwrap().as_deref() == Some(USUAL) && !is_default(&find(USUAL).unwrap()));
+        make_default(&other);
+        assert_eq!(for_start(None, "codex").unwrap().as_deref(), Some("codex:Other"));
+        rename("Work", "회사").unwrap();
+        assert!(default_of("claude").as_deref() == Some("Work") && remove("Work").is_err());
+        make_default(&find(USUAL).unwrap());
+        remove("Work").unwrap();
+        // One that is gone doesn't become the usual login by itself.
+        settings::change(options::named("account.claude").unwrap().name, |_| Some("Gone".to_owned())).unwrap();
+        assert!(default_of("claude").as_deref() == Some("Gone") && apply("Gone", Vec::new()).is_err());
+    }
+
+    #[test]
+    fn accounts_of_codex_share_settings_and_nothing_else() {
+        fresh();
+        let from = format!("{}/usual", place());
+        let own = agent_of("codex").unwrap().1;
+        let put = |name: &str, text: &str| { private_folder(&from).unwrap(); fs::write(format!("{from}/{name}").as_str(), text).unwrap(); };
+        put("config.toml", "model = \"x\"\n");
+        put("deep.config.toml", "");
+        let has = |name: &str| shared(&from, own).iter().any(|it| it == name);
+        assert!(has("config.toml") && has("deep.config.toml") && has("skills") && has("AGENTS.md"));
+        // `config.toml` names a theme of the person's, which is a file in there. Of the plugins their data comes along.
+        assert!(has("themes") && has("plugins"));
+        for name in ["auth.json", "sessions", "history.jsonl", ".credentials.json", "state_5.sqlite", "memories"] { assert!(!has(name), "{name}"); }
+        put("config.toml", "# forced_chatgpt_workspace_id\nforced_chatgpt_workspace_id = \"x\"\n");
+        assert!(!has("config.toml"));
+    }
+
+    #[test]
+    fn accounts_hear_three_things_and_no_more() {
+        let of = |text: &str| person_in(text);
+        let it = of(r#"{"loggedIn":true,"email":"a@example.test","subscriptionType":"max","orgName":"One","other":"x"}"#).unwrap();
+        assert!(it.email == "a@example.test" && it.plan_words() == "Max" && it.organization == "One");
+        assert!(of(r#"{"loggedIn":false,"email":"a@example.test"}"#) == Some(Person::default()));
+        assert!(of(r#"{"loggedIn":true}"#) == Some(Person::default()) && of("no").is_none() && of("{}").is_none());
+        assert!(of("{\"loggedIn\":true,\"email\":\"a\\tb\"}").unwrap().email.is_empty());
+    }
+
+    #[test]
+    fn accounts_know_a_command_that_signs_in() {
+        for (command, is) in [("claude auth login", true), ("/x/codex login", true), ("codex login status", false), ("claude", false), ("grok login", false), ("", false)] {
+            let argv: Vec<String> = command.split(' ').map(|it| it.to_owned()).collect();
+            assert!(is_login(&argv) == is, "{command}");
+        }
     }
 }

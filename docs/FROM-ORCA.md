@@ -26,7 +26,7 @@ Then `open -a battle`, and let the person answer what it asks at its first start
 
 ## 1. The account
 
-If Claude Code in Orca runs with an account that Orca manages, the person opens *Claude Accounts…* in the battle menu, and *Import from Orca…*.
+If Claude Code in Orca runs with an account that Orca manages, the person opens *Accounts…* in the battle menu, and *Import from Orca…*.
 battle uses the same folder, so there is no new login. Who logged in with `claude` alone has nothing to do.
 
 Keep to the account that each conversation has now.
@@ -68,4 +68,4 @@ in its folder. What `me` did is in `~/Library/Application Support/battle/from-or
 ## 4. Afterwards
 
 Say what moved, what didn't, and why. Leave Orca installed for some days. Its folders have the logins of the accounts that were imported:
-**before the person removes Orca**, they move each one in *Claude Accounts…* with *Move to battle…* and log in again.
+**before the person removes Orca**, they move each one in *Accounts…* with *Move to battle…*, in the menu at the end of its row, and log in again.

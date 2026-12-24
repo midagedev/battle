@@ -1,17 +1,117 @@
-//! Where Codex keeps the record of a conversation: `~/.codex/sessions/YYYY/MM/DD/rollout-<local time>-<number>.jsonl`, or
+//! Where Codex keeps the record of a conversation: `sessions/YYYY/MM/DD/rollout-<local time>-<number>.jsonl`, or
+//! in `~/.codex` or the account's folder, or
 //! `…-<number>_<another>.jsonl` after a return to an earlier turn, of which the newest counts. By the source of 0.177.4.
 //!
 //! Which conversation a session has is only known from Codex itself, by what it says brings it back (OSC 7577). It says nothing with
-//! a `CODEX_HOME`, `-c`, or without its sandbox. Then there is no record here, as a guess could be another session's.
+//! a `CODEX_HOME`, `-c`, or without its sandbox. Then there is the file by which it keeps others from writing the same conversation, open
+//! while it does: `thread-writer-locks/<number>.lock`. Its name is looked at and nothing else. Without either there is no record here, as a
+//! guess could be another session's.
 
+use crate::account;
 use crate::agent::{self, Record};
 use std::fs::{self, File};
 use std::io::Read;
+use std::ffi::{c_int, c_void};
+use std::lang::rust::native::sync::Mutex;
+use std::time::{Duration, Instant};
 use tarae::json::Value;
+use tarae::sys::c;
 
 const DAY: u64 = 86_400_000;
 /// A first line that is longer isn't read. It has all of Codex's own instructions, 22 KB of them.
 const FIRST: u64 = 1 << 22;
+
+/// A conversation, and the `CODEX_HOME` that it is in.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Talk { pub home: String, pub number: String }
+
+/// The conversation that a session has, as it said or as far as its files show.
+pub fn talk(session: &Value) -> Option<Talk> {
+    // It says so only in the usual folder.
+    if let Some(number) = conversation(session) { return Some(Talk { home: usual()?, number }); }
+    let program = session.get("argv").and_then(Value::as_array)?.first()?.as_str()?;
+    if agent::of(program)?.record != Record::Codex || !session.get("exit").is_none_or(|it| it.is_null()) { return None; }
+    held(session.get("pid").and_then(Value::as_u64)? as i32)
+}
+
+fn usual() -> Option<String> { Some(account::find(&account::usual("codex"))?.folder.clone()) }
+
+unsafe extern "C" {
+    fn proc_listchildpids(parent: c_int, out: *mut c_void, size: c_int) -> c_int;
+    fn proc_pidfdinfo(pid: c_int, fd: c_int, kind: c_int, out: *mut c_void, size: c_int) -> c_int;
+}
+
+/// The conversation that a program or one below it is writing. What it wrote last stays while it runs, as nobody knows whether it keeps the
+/// file open while it rests. Looked for every few seconds at the most.
+pub fn held(pid: i32) -> Option<Talk> {
+    static LAST: Mutex<Vec<(i32, u64, Instant, Option<Talk>)>> = Mutex::new(Vec::new());
+    let born = born(pid)?;
+    let before = LAST.lock().iter().find(|it| it.0 == pid && it.1 == born).cloned();
+    if let Some(it) = &before && it.2.elapsed() < Duration::from_secs(4) { return it.3.clone(); }
+    let mut pids = vec![pid];
+    // The program of a package manager has the real one below it.
+    let mut at = 0;
+    while at < pids.len().min(16) {
+        let mut below = [0i32; 64];
+        // SAFETY: the size is the buffer's. The numbers that it wrote are taken by what they are.
+        unsafe { proc_listchildpids(pids[at], below.as_mut_ptr().cast(), size_of_val(&below) as c_int); }
+        pids.extend(below.iter().copied().filter(|it| *it > 0));
+        at += 1;
+    }
+    let mut open: Vec<Talk> = pids.iter().take(16).flat_map(|it| files(*it)).filter_map(|it| lock(&it)).collect();
+    open.dedup();
+    // Those that it handed work to are conversations, too, and say whose they are.
+    if open.len() > 1 { let now = crate::talk::now(); open.retain(|it| file(it, now).is_some_and(|path| !has_parent(&path))); }
+    let now = if open.len() == 1 { open.pop() } else { before.and_then(|it| it.3.clone()) };
+    let mut last = LAST.lock();
+    last.retain(|it| it.0 != pid && it.2.elapsed() < Duration::from_secs(600));
+    last.push((pid, born, Instant::now(), now.clone()));
+    now
+}
+
+fn born(pid: i32) -> Option<u64> {
+    // SAFETY: zeroed is a valid value, and the kernel writes at most its size.
+    unsafe {
+        let mut info: c::proc_bsdinfo = std::mem::zeroed();
+        let size = size_of::<c::proc_bsdinfo>() as c_int;
+        (c::proc_pidinfo(pid, c::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) == size).then(|| info.pbi_start_tvsec.wrapping_mul(1_000_000).wrapping_add(info.pbi_start_tvusec))
+    }
+}
+
+/// The paths of the files that a process of this person has open.
+fn files(pid: i32) -> Vec<String> {
+    const LIST: c_int = 1;
+    const FILE: u32 = 1;
+    const PATH: c_int = 2;
+    // `vnode_fdinfowithpath`: the path is after a `proc_fileinfo` and a `vnode_info`.
+    const AT: usize = 176;
+    let mut all = vec![(0i32, 0u32); 1024];
+    // SAFETY: a `proc_fdinfo` is a number and its kind, and the kernel writes at most as many bytes as it is told there are.
+    let size = unsafe { c::proc_pidinfo(pid, LIST, 0, all.as_mut_ptr().cast(), (all.len() * 8) as c_int) }.max(0) as usize;
+    all.truncate(size / 8);
+    all.into_iter().filter(|it| it.1 == FILE).filter_map(|(fd, _)| {
+        let mut info = [0u8; AT + 1024];
+        // SAFETY: as above.
+        let size = unsafe { proc_pidfdinfo(pid, fd, PATH, info.as_mut_ptr().cast(), info.len() as c_int) };
+        if size as usize != info.len() { return None; }
+        std::str::from_utf8(info[AT..].split(|it| *it == 0).next()?).ok().map(|it| it.to_owned())
+    }).collect()
+}
+
+fn lock(path: &str) -> Option<Talk> {
+    let (folder, name) = path.rsplit_once('/')?;
+    let number = name.strip_suffix(".lock")?;
+    made(number)?;
+    Some(Talk { home: folder.strip_suffix("/thread-writer-locks")?.to_owned(), number: number.to_owned() })
+}
+
+/// Whether another conversation began this one. In doubt it did.
+fn has_parent(path: &str) -> bool {
+    let Some(line) = first_line(path) else { return true };
+    let Some(payload) = super::field(&line, "payload") else { return true };
+    let is_there = |name: &str| super::field(payload, name).is_some_and(|it| it != b"null");
+    is_there("parent_thread_id") || super::field(payload, "source").is_some_and(|it| super::find_all(b"subagent", it).is_some())
+}
 
 /// The number of the conversation that a session has said it has, if it is Codex.
 pub fn conversation(session: &Value) -> Option<String> {
@@ -28,7 +128,7 @@ pub fn conversation(session: &Value) -> Option<String> {
 }
 
 /// Its newest record, if that is of the kind that is understood here.
-pub fn file(conversation: &str, now: u64) -> Option<String> { file_in(&format!("{}/.codex/sessions", std::env::var("HOME").ok()?), conversation, now) }
+pub fn file(talk: &Talk, now: u64) -> Option<String> { file_in(&format!("{}/sessions", talk.home), &talk.number, now) }
 
 fn file_in(folder: &str, conversation: &str, now: u64) -> Option<String> {
     // A day more on either side, as the folders are named by the local time.
@@ -76,21 +176,25 @@ fn date(days: u64) -> (u64, u64, u64) {
 
 /// Older ones have other rows.
 fn is_known(path: &str) -> bool {
-    if !fs::metadata(path).is_ok_and(|it| it.is_file()) { return false; }
-    let Ok(file) = File::open(path) else { return false };
+    first_line(path).is_some_and(|line| super::field(&line, "type") == Some(b"\"session_meta\"")
+        && super::field(&line, "payload").and_then(|it| super::field(it, "history_mode")) == Some(b"\"paginated\""))
+}
+
+fn first_line(path: &str) -> Option<Vec<u8>> {
+    if !fs::metadata(path).is_ok_and(|it| it.is_file()) { return None; }
+    let file = File::open(path).ok()?;
     let mut file = file.take(FIRST);
     let mut held = Vec::new();
     let mut part = vec![0; 1 << 16];
     let end = loop {
-        let Ok(size) = file.read(&mut part) else { return false };
-        if size == 0 { return false; }
+        let size = file.read(&mut part).ok()?;
+        if size == 0 { return None; }
         let from = held.len();
         held.extend_from_slice(part.get(..size).unwrap_or(&[]));
         if let Some(at) = super::find(b'\n', held.get(from..).unwrap_or(&[])) { break from + at; }
     };
-    let line = held.get(..end).unwrap_or(&[]);
-    super::field(line, "type") == Some(b"\"session_meta\"")
-        && super::field(line, "payload").and_then(|it| super::field(it, "history_mode")) == Some(b"\"paginated\"")
+    held.truncate(end);
+    Some(held)
 }
 
 #[cfg(test)]
@@ -136,6 +240,26 @@ mod tests {
         put(began + 2 * DAY, &format!("09-00-00-{ONE}.jsonl.zst"), "paginated");
         assert!(file_in(&root, ONE, now).is_none());
         for other in ["../../x", "", "01a2a10c-d395-4081-812d-398c3283209e"] { assert!(file_in(&root, other, now).is_none()); }
+    }
+
+    #[test]
+    fn the_lock_that_is_open_names_the_conversation() {
+        let home = fs::canonicalize(tarae::home::dir().unwrap()).unwrap().to_str().unwrap().to_owned() + "/held";
+        fs::create_dir_all(format!("{home}/thread-writer-locks").as_str()).unwrap();
+        let open = |name: &str| File::create(format!("{home}/thread-writer-locks/{name}").as_str()).unwrap();
+        let me = std::process::id() as i32;
+        let _other = open(".coordination.lock");
+        let of = |pid: i32| files(pid).iter().filter_map(|it| lock(it)).collect::<Vec<_>>();
+        assert!(of(me).is_empty());
+        let one = open(&format!("{ONE}.lock"));
+        let talk = Talk { home: home.clone(), number: ONE.to_owned() };
+        assert!(of(me) == vec![talk.clone()] && held(me) == Some(talk.clone()));
+        drop(one);
+        assert!(of(me).is_empty() && held(me) == Some(talk));
+        // One that was handed work names the one that did it.
+        let put = |name: &str, more: &str| { let path = format!("{home}/{name}"); fs::write(&path, format!("{{\"type\":\"session_meta\",\"payload\":{{\"history_mode\":\"paginated\"{more}}}}}\n")).unwrap(); path };
+        assert!(!has_parent(&put("a", "")) && !has_parent(&put("b", ",\"source\":\"cli\",\"parent_thread_id\":null")));
+        assert!(has_parent(&put("c", ",\"source\":{\"subagent\":{\"other\":\"x\"}}")) && has_parent(&put("d", ",\"parent_thread_id\":\"x\"")) && has_parent("/no"));
     }
 
     #[test]

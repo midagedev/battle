@@ -1,51 +1,189 @@
-//! A session that the person is done with, in one go: its program ends, its worktree goes if nothing would be lost, and it is off the
-//! list. The menu of the list and `battle close` both come here.
+//! A session that the person is done with, in one go: it is off the list, its program ends, and its worktree goes, with whatever is
+//! left in it set aside. The menu of the list, `battle close` and the phone all come here.
+//!
+//! For the person it is over at once, but all of it can take a while. So it is written down first, in `closing` beside the sessions,
+//! and whoever starts battle next goes on with what was broken off.
 #![dialect(Rust)]
 use crate::words::tr;
-use crate::worktree::{self, Verdict};
-use crate::{daemon, list, restore, say};
+use crate::worktree::{self, Fate};
+use crate::{daemon, list, restore, say, talk};
+use std::cell::Cell;
+use std::fs::{self, File};
+use std::os::unix::fs::DirBuilderExt;
 use std::time::{Duration, Instant};
+use tarae::client::Client;
+use tarae::json::{self, Value};
 
 /// How long a program may take to end.
 const PATIENCE: Duration = Duration::from_secs(15);
 
 /// The folder of the checkout that `cwd` is in.
 fn top(cwd: &str) -> String {
-    let real = std::fs::canonicalize(cwd).ok().and_then(|it| it.to_str().map(|it| it.to_owned())).unwrap_or_else(|| cwd.to_owned());
+    let real = fs::canonicalize(cwd).ok().and_then(|it| it.to_str().map(|it| it.to_owned())).unwrap_or_else(|| cwd.to_owned());
     let below = list::place(&real).below.unwrap_or_default();
     real.strip_suffix(below.as_str()).unwrap_or(&real).trim_end_matches('/').to_owned()
 }
 
-/// Does it, and says why the worktree is still there if it was to go and is. Nothing that would be lost is removed, and what
-/// ended stays ended. It takes seconds, so not on the main thread.
+// ---- What is written down ----
+
+/// A session to close.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Job {
+    pub id: String,
+    /// Tells it from another one of the same number.
+    pub mark: String,
+    cwd: String,
+    with_folder: bool,
+    /// When that was wanted, in milliseconds.
+    pub at: u64,
+    /// It was at rest, so nobody was asked. If it has begun to work since, it stays.
+    rested: bool,
+}
+
+fn folder() -> Result<String, String> {
+    let home = tarae::home::dir().map_err(|e| format!("tarae's folder: {e}"))?;
+    Ok(format!("{}/closing", home.to_str().ok_or("the folder's name isn't text")?))
+}
+
+impl Job {
+    fn path(&self) -> Result<String, String> { Ok(format!("{}/{}-{}.json", folder()?, self.id, self.mark)) }
+
+    fn write(&self) -> Result<(), String> {
+        let folder = folder()?;
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(&folder).map_err(|e| format!("{folder}: {e}"))?;
+        let body = Value::object([("id", self.id.as_str().into()), ("mark", self.mark.as_str().into()), ("cwd", self.cwd.as_str().into()), ("with_folder", self.with_folder.into()),
+            ("at", self.at.into()), ("rested", self.rested.into())]);
+        talk::write_private(&self.path()?, &body.to_string())
+    }
+
+    fn read(path: &str) -> Option<Job> {
+        let it = json::parse(&fs::read_to_string(path).ok()?).ok()?;
+        let text = |key: &str| it.get(key).and_then(Value::as_str).map(|it| it.to_owned());
+        Some(Job { id: text("id")?, mark: text("mark")?, cwd: text("cwd")?, with_folder: it.get("with_folder").and_then(Value::as_bool)?,
+            at: it.get("at").and_then(Value::as_u64).unwrap_or(0), rested: it.get("rested").and_then(Value::as_bool).unwrap_or(false) })
+    }
+
+    /// Only one process does it at a time, and the lock ends with that process. `None` if another one has done it.
+    fn take(&self) -> Option<File> {
+        let path = self.path().ok()?;
+        let file = File::open(&path).ok()?;
+        file.lock().ok()?;
+        fs::metadata(&path).is_ok().then_some(file)
+    }
+
+    /// Nothing more is to be done.
+    fn done(&self) {
+        if let Ok(path) = self.path() { let _ = fs::remove_file(path); }
+    }
+}
+
+/// All that is written down, by any process: what is being closed, or was when battle ended last.
+pub fn all() -> Vec<Job> {
+    let entries = folder().ok().and_then(|it| fs::read_dir(it).ok());
+    entries.map_or(Vec::new(), |all| all.filter_map(|it| Job::read(it.ok()?.path().to_str().filter(|it| it.ends_with(".json"))?)).collect())
+}
+
+/// Without those that are being closed, whoever does that: for the person they are gone.
+pub fn without(mut sessions: Vec<list::Session>) -> Vec<list::Session> {
+    let closing = all();
+    if !closing.is_empty() { sessions.retain(|it| !closing.iter().any(|job| job.id == it.id && it.mark.as_ref() == Some(&job.mark))); }
+    sessions
+}
+
+/// Waits until the one with this mark is closed, if it is to be. Not until it can be: git gives up after a while, too.
+pub fn wait_for(mark: &str) -> Result<(), String> {
+    let began = Instant::now();
+    while all().iter().any(|it| it.mark == mark) {
+        if began.elapsed() > PATIENCE * 8 { return Err(tr("It is still being closed", "아직 닫는 중입니다").to_owned()); }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+// ---- Doing it ----
+
+/// Writes down that this session is to be closed. That is quick. `rested`: it was at rest, and nobody was asked.
+pub fn begin(id: &str, cwd: &str, with_folder: bool, rested: bool) -> Result<Job, String> {
+    let mark = talk::mark(id).ok_or_else(no_session)?;
+    let job = Job { id: id.to_owned(), mark, cwd: cwd.to_owned(), with_folder, at: restore::now(), rested };
+    job.write()?;
+    Ok(job)
+}
+
+fn no_session() -> String { tr("There is no such session any more", "이제 없는 세션입니다").to_owned() }
+
+/// Closes it, and says why the worktree is still there if it was to go and is. An error means that the session is still there. It
+/// takes seconds, so not on the main thread.
+pub fn run(job: &Job) -> Result<Option<String>, String> {
+    // Somebody else is at it already, and it is theirs to say how it went.
+    let held = job.take();
+    let done = if held.is_some() { close(job) } else { Ok(None) };
+    job.done();
+    done
+}
+
+/// The same for whoever waits for it.
 pub fn finish(id: &str, with_folder: bool) -> Result<Option<String>, String> {
-    let session = daemon::list()?.into_iter().find(|it| it.id == id).ok_or_else(|| tr("There is no such session any more", "이제 없는 세션입니다").to_owned())?;
-    if !session.exited {
-        restore::end(id)?;
+    let session = daemon::list()?.into_iter().find(|it| it.id == id).ok_or_else(no_session)?;
+    let is_other = with_folder && list::place(&session.cwd).linked && !worktree::is_ours(&session.cwd);
+    let kept = run(&begin(id, &session.cwd, with_folder && !is_other, false)?)?;
+    Ok(if is_other { Some(format!("{}\n{}", tr("battle didn't make this worktree", "battle이 만든 worktree가 아닙니다"), top(&session.cwd))) } else { kept })
+}
+
+fn close(job: &Job) -> Result<Option<String>, String> {
+    let is_it = |it: &list::Session| it.id == job.id && it.mark.as_ref() == Some(&job.mark);
+    let it = daemon::list()?.into_iter().find(|it| is_it(it));
+    let runs = || Ok::<bool, String>(daemon::list()?.iter().any(|it| is_it(it) && !it.exited));
+    if let Some(it) = it.filter(|it| !it.exited) {
+        if job.rested && list::is_at_work(&it) { return Err(tr("It has begun to work, so it is still open", "그 사이 일을 시작해서 닫지 않았습니다").to_owned()); }
+        restore::end(&job.id)?;
         let began = Instant::now();
-        while daemon::list()?.iter().any(|it| it.id == id && !it.exited) {
-            if began.elapsed() > PATIENCE { return Err(tr("Its program doesn't end. Nothing was removed", "프로그램이 끝나지 않습니다. 지운 것은 없습니다").to_owned()); }
+        while runs()? {
+            if began.elapsed() > PATIENCE { return Err(tr("Not closed: its program doesn't end", "닫지 못함: 프로그램이 끝나지 않습니다").to_owned()); }
             std::thread::sleep(Duration::from_millis(50));
         }
     }
-    let kept = if with_folder && list::place(&session.cwd).linked { remove(&session.cwd)? } else { None };
-    daemon::forget(id)?;
+    // Among the past ones it has its place already, and keeps it from here on.
+    if let Err(why) = restore::closed_at(&job.mark, job.at) { eprintln!("battle: a closed session: {why}"); }
+    let kept = if job.with_folder { put_away(&job.cwd) } else { None };
+    let is_there = || daemon::list().is_ok_and(|all| all.iter().any(|it| is_it(it)));
+    // Somebody else may have been quicker.
+    if is_there() && let Err(why) = daemon::forget(&job.id) && is_there() { return Err(why); }
     Ok(kept)
 }
 
-/// Removes the worktree, or says why not.
-fn remove(folder: &str) -> Result<Option<String>, String> {
-    let own = top(folder);
-    if let Some(other) = daemon::list()?.into_iter().find(|it| !it.exited && top(&it.cwd) == own) {
-        let name = other.label.unwrap_or(other.program);
-        return Ok(Some(say!(("“{name}” runs in the same folder\n{own}", "‘{name}’ 세션이 같은 폴더에서 돌고 있습니다\n{own}"))));
+/// Who else is in a folder.
+enum Other { Nobody, /** It is about to go, and takes the folder along. */ Closing, Stays(String) }
+
+/// Those of the moment count too, which are in no list.
+fn other(own: &str) -> Result<Other, String> {
+    let mut client = Client::connect().map_err(|e| format!("cannot reach the daemon: {e}"))?;
+    let sessions = client.call("list", Value::object([])).map_err(|e| e.to_string())?.map_err(|refused| refused.message)?;
+    let closing = all();
+    let mut found = Other::Nobody;
+    for it in sessions.as_array().into_iter().flatten() {
+        let text = |key: &str| it.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
+        if talk::has_ended(it) || top(&text("cwd")) != own { continue; }
+        let (id, mark) = (text("id"), talk::mark(&text("id")));
+        if closing.iter().any(|job| job.with_folder && job.id == id && Some(&job.mark) == mark.as_ref()) { found = Other::Closing; continue; }
+        if crate::instant::is_one(it) { return Ok(Other::Stays(tr("A terminal is open in it", "그 폴더에 터미널이 열려 있습니다").to_owned())); }
+        let program = it.get("argv").and_then(Value::as_array).and_then(|all| all.first()).and_then(Value::as_str).unwrap_or_default();
+        let name = Some(text("label")).filter(|it| !it.is_empty()).unwrap_or_else(|| list::base(program).to_owned());
+        return Ok(Other::Stays(say!(("“{name}” runs in the same folder", "‘{name}’ 세션이 같은 폴더에서 돌고 있습니다"))));
     }
-    // One that is gone already is no trouble.
-    if !std::path::Path::new(&own).exists() { return Ok(None); }
-    let why = match worktree::check(&own)? {
-        Verdict::Safe => match worktree::remove(&own) { Ok(()) => return Ok(None), Err(why) => why },
-        Verdict::Keep(why) => why.join("\n"),
-        Verdict::NotOurs => tr("battle didn't make this worktree", "battle이 만든 worktree가 아닙니다").to_owned(),
-    };
-    Ok(Some(format!("{why}\n{own}")))
+    Ok(found)
+}
+
+/// Has the worktree go, or says why not.
+fn put_away(cwd: &str) -> Option<String> {
+    let own = top(cwd);
+    // One that is gone already is no trouble, and one that isn't battle's is none of its business.
+    if !list::place(&own).linked || !std::path::Path::new(&own).exists() || worktree::fate(&own) == Fate::NotOurs { return None; }
+    let is_theirs = Cell::new(false);
+    let done = worktree::put_away(&own, || match other(&own) {
+        Ok(Other::Nobody) => None,
+        Ok(Other::Closing) => { is_theirs.set(true); Some(String::new()) }
+        Ok(Other::Stays(why)) | Err(why) => Some(why),
+    });
+    done.err().filter(|_| !is_theirs.get()).map(|why| format!("{why}\n{}", crate::sidebar::tilde(&own, &std::env::var("HOME").unwrap_or_default())))
 }

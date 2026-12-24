@@ -61,6 +61,7 @@ def body(text):
             number = re.match(r"## (\d+)\. (.+)", block)
             out.append(f'<h2><span>{number[1]}</span>{inline(number[2])}</h2>' if number else f"<h2>{inline(block[3:])}</h2>")
         elif block.startswith("- "): out.append("<ul>" + "".join(f"<li>{inline(it[2:])}</li>" for it in block.split("\n")) + "</ul>")
+        elif block.startswith("1. "): out.append("<ol>" + "".join(f"<li>{inline(it.split('. ', 1)[1])}</li>" for it in block.split("\n")) + "</ol>")
         elif block.startswith("> "): out.append(f"<blockquote>{inline(block[2:])}</blockquote>")
         else:
             sure = re.match(r"\*\*(어디까지 믿을 만한가)\.\*\* (.+)", block, re.S)
@@ -80,8 +81,8 @@ h1 span,main p a{white-space:nowrap}h1 span{display:inline-block}
 h2{font-size:clamp(23px,6vw,29px);line-height:1.35;letter-spacing:-.02em;margin:88px 0 18px;text-wrap:balance}
 h2 span{display:block;font-size:15px;font-weight:500;letter-spacing:0;color:var(--quiet);margin-bottom:4px}
 h1+p{font-size:19px;line-height:1.7}
-p,ul{margin:0 0 20px}
-ul{padding-left:1.15em}li{margin:0 0 8px}li::marker{color:var(--quiet)}
+p,ul,ol{margin:0 0 20px}
+ul{padding-left:1.15em}ol{padding-left:1.4em}li{margin:0 0 8px}li::marker{color:var(--quiet)}
 a{color:inherit;text-decoration-color:var(--quiet);text-decoration-thickness:1px;text-underline-offset:3px}
 code{font:.88em ui-monospace,Menlo,monospace}
 figure{margin:36px 0}
