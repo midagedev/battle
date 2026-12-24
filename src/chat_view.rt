@@ -1,0 +1,1701 @@
+//! The conversation of the session on screen, above its terminal: what both said, from the record that the agent keeps. The person turns it
+//! on and off, and drags the edge between the two. `docs/DESIGN.md`, "대화와 터미널".
+//!
+//! It lies over the upper part of the terminal, which keeps its size, so no program draws anew. The terminal shows its last rows below, and
+//! a wheel over it leads to those that are hidden before it goes on into the past ([`wheel`]). Each half moves by itself.
+//!
+//! `said.rt` says what stands on the page. Here it becomes one text of AppKit's, so that selecting, copying and VoiceOver are the Mac's own.
+//! Of a page that changes only the turns are set anew that look different. The record is read on threads of its own, and nobody is asked.
+//! `CHAT` is never locked across a call to AppKit.
+
+use crate::mac::objc::*;
+use crate::options::{CHAT_ON, CHAT_PART};
+use crate::phone::chat::{Page, Part, Source};
+use crate::phone::names;
+use crate::said::{self, About, Block, Helper, Opened, Press, Run, Style};
+use crate::theme::{self, APART, EDGE, FLOAT, Face, HAIR, NEAR, ROUND, Role, TIGHT};
+use crate::words::tr;
+use crate::{app, back_view, clipboard, daemon, glow, link, say, sidebar, tidy, view};
+use std::lang::rust::native::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+use tarae::client::Client;
+use tarae::json::Value;
+use tarae_vt::lists::{Grow, ToList};
+
+/// What is known of a conversation: a part of its record, from `begin` to `end`.
+#[derive(Clone, Default, Drop)]
+struct Talk {
+    source: Option<Source>,
+    /// The name of the agent whose own conversation this is, if work was handed to it.
+    agent: String,
+    parts: Vec<Part>,
+    begin: u64,
+    end: u64,
+    /// Names in it, and the files that they are.
+    names: Vec<(String, Option<String>)>,
+    helpers: Vec<Helper>,
+    opened: Opened,
+}
+
+/// A turn as it stands on the page: its blocks, and how long it is.
+#[derive(Drop)]
+struct Set { blocks: Vec<Block>, length: usize, /** Lines of the record, and where in it their texts begin. */ places: Vec<(u64, usize)> }
+
+/// Something is looked for in the conversation. What was found is by its line in the record, the last one first.
+#[derive(Default, Drop)]
+struct Seek { asked: String, hits: Vec<u64>, /** The one that is on the page, or is to be. */ at: Option<usize>, is_on_way: bool, turn: u64, /** When something was typed last. */ typed: Option<Instant>, is_over: bool }
+
+/// The place of a picture on the page. Its image is there from the start, and the picture is drawn into it once somebody sees the place.
+#[derive(Drop)]
+struct Tile { key: (String, u64, usize), size: Size, image: usize, is_asked: bool }
+
+/// What a thread has read.
+#[derive(Drop)]
+struct Came { turn: u64, is_other: bool, before: bool, source: Option<Source>, page: Option<Page>, names: Vec<(String, Option<String>)>, helpers: Vec<Helper> }
+
+#[derive(Drop)]
+struct Chat {
+    view: usize, terminal: usize, scroll: usize, words: usize, up: usize, down: usize, back: usize, title: usize,
+    /// The field, what it says beside it, and the three buttons while something is looked for.
+    field: usize, count: usize, older: usize, newer: usize, done: usize,
+    /// In the corner of the code under the mouse, and where that code is in the text.
+    copies: usize, code: Option<Range>,
+    session: String,
+    turn: u64,
+    /// None as long as nobody has looked, or where there is no record.
+    talk: Option<Talk>,
+    /// That of the session, and where it stood, while the one of an agent is open.
+    main: Option<(Talk, f64)>,
+    works: bool,
+    set: Vec<Set>,
+    /// The width that the words were set for.
+    column: f64,
+    /// What is left of them.
+    side: f64,
+    /// It stays at the end, and how much came while it didn't.
+    is_at_end: bool,
+    fresh: usize,
+    reads: bool,
+    is_due: bool,
+    stirred: Option<Instant>,
+    /// How much of the height the terminal has.
+    part: f64,
+    /// The mouse holds the edge, so far below its upper side.
+    held: Option<f64>,
+    /// How far the terminal is pushed down, and how far when nobody has moved it.
+    lift: f64,
+    rest: f64,
+    is_moved: bool,
+    /// Of the record, the line, the number.
+    tiles: Vec<Tile>,
+    files: Vec<((String, u64, usize), String)>,
+    seeks: Option<Seek>,
+    lays: bool,
+    /// See [`pane`].
+    row: (f64, f64),
+}
+
+static CHAT: Mutex<Chat> = Mutex::new(Chat {
+    view: 0, terminal: 0, scroll: 0, words: 0, up: 0, down: 0, back: 0, title: 0, field: 0, count: 0, older: 0, newer: 0, done: 0, copies: 0, code: None, session: String::new(), turn: 0, talk: None, main: None, works: false, set: Vec::new(), column: 0.0, side: 0.0,
+    is_at_end: true, fresh: 0, reads: false, is_due: false, stirred: None, part: HALF, held: None, lift: 0.0, rest: 0.0, is_moved: false, tiles: Vec::new(), files: Vec::new(), seeks: None, lays: false, row: (0.0, 0.0),
+});
+static CAME: Mutex<Vec<Came>> = Mutex::new(Vec::new());
+static PICTURES: Mutex<Vec<((String, u64, usize), Vec<u8>)>> = Mutex::new(Vec::new());
+/// The search that is on, or that was. It only goes up, so what comes of an older one is known by it.
+static SEEKS: AtomicU64 = AtomicU64::new(0);
+static FOUND: Mutex<Vec<(u64, Vec<u64>)>> = Mutex::new(Vec::new());
+static OPENED: Mutex<Vec<Result<((String, u64, usize), String), String>>> = Mutex::new(Vec::new());
+/// Asked at every key and every turn of the wheel.
+static IS_SHOWN: AtomicBool = AtomicBool::new(false);
+/// Something lies over all of the terminal, such as the settings. It is there and waits.
+static IS_VEILED: AtomicBool = AtomicBool::new(false);
+fn is_open() -> bool { IS_SHOWN.load(Ordering::Acquire) && !IS_VEILED.load(Ordering::Acquire) }
+
+const HALF: f64 = 0.5;
+/// Seconds after something moved in the terminal until the record is looked at, and how long after the last time it still is: the record can be
+/// a little behind the screen.
+const SOON: f64 = theme::CHAT_SOON;
+/// The same where there is no record yet.
+const SELDOM: f64 = 2.0;
+const LATE: Duration = Duration::from_secs(3);
+/// Nearer to the top than this, what was before is read.
+const NEAR_TOP: f64 = theme::CHAT_AHEAD;
+
+fn with<R>(f: impl FnOnce(&mut Chat) -> R) -> R { f(&mut CHAT.lock()) }
+
+unsafe extern "C" {
+    #[link_name = "class_addMethod"]
+    fn add_link(class: Id, sel: Sel, f: extern "C" fn(Id, Sel, Id, usize), types: *const u8) -> bool;
+    #[link_name = "objc_msgSendSuper"]
+    fn super_rect(to: *const Super, sel: Sel, area: Rect);
+    #[link_name = "objc_msgSend"]
+    fn forget(to: Id, sel: Sel, who: Id, name: Id, of: Id);
+    #[link_name = "class_addMethod"]
+    fn add_ask(class: Id, sel: Sel, f: extern "C" fn(Id, Sel, Id, Id, Sel) -> bool, types: *const u8) -> bool;
+    /// `rangeOfString:options:range:`.
+    #[link_name = "objc_msgSend"]
+    fn find_in(to: Id, sel: Sel, what: Id, options: usize, range: Range) -> Range;
+    /// `addTemporaryAttribute:value:forCharacterRange:` and `removeTemporaryAttribute:forCharacterRange:`.
+    #[link_name = "objc_msgSend"]
+    fn mark_with(to: Id, sel: Sel, name: Id, value: Id, range: Range);
+    #[link_name = "objc_msgSend"]
+    fn unmark(to: Id, sel: Sel, name: Id, range: Range);
+    #[link_name = "class_addMethod"]
+    fn add_line(class: Id, sel: Sel, f: extern "C" fn(Id, Sel, Id, *mut Rect, *mut Rect, *mut f64, Id, Range) -> bool, types: *const u8) -> bool;
+    #[link_name = "objc_msgSendSuper"]
+    fn super_id(to: *const Super, sel: Sel, it: Id);
+    #[link_name = "objc_msgSend"]
+    fn send_range(to: Id, sel: Sel, range: Range) -> Id;
+    #[link_name = "objc_msgSend"]
+    fn send_range_id(to: Id, sel: Sel, range: Range, it: Id) -> Id;
+    /// `addAttribute:value:range:`.
+    #[link_name = "objc_msgSend"]
+    fn put(to: Id, sel: Sel, name: Id, value: Id, range: Range) -> Id;
+    /// `glyphRangeForCharacterRange:actualCharacterRange:` and its opposite.
+    #[link_name = "objc_msgSend"]
+    fn other_range(to: Id, sel: Sel, range: Range, actual: *mut Range) -> Range;
+    #[link_name = "objc_msgSend"]
+    fn range_in(to: Id, sel: Sel, area: Rect, container: Id) -> Range;
+    #[link_name = "objc_msgSend"]
+    fn get_range(to: Id, sel: Sel) -> Range;
+    /// `lineFragmentRectForGlyphAtIndex:effectiveRange:`.
+    #[link_name = "objc_msgSend"]
+    fn line_of(to: Id, sel: Sel, glyph: usize, range: *mut Range) -> Rect;
+    #[link_name = "objc_msgSend"]
+    fn place_of(to: Id, sel: Sel, glyph: usize) -> Point;
+    /// `attribute:atIndex:longestEffectiveRange:inRange:`.
+    #[link_name = "objc_msgSend"]
+    fn look_at(to: Id, sel: Sel, name: Id, at: usize, range: *mut Range, within: Range) -> Id;
+    /// `addObserver:selector:name:object:`.
+    #[link_name = "objc_msgSend"]
+    fn observe(to: Id, sel: Sel, who: Id, what: Sel, name: Id, object: Id);
+    /// `initWithTextAlignment:location:options:`.
+    #[link_name = "objc_msgSend"]
+    fn new_tab(to: Id, sel: Sel, alignment: isize, at: f64, options: Id) -> Id;
+    /// `initWithTable:startingRow:rowSpan:startingColumn:columnSpan:`.
+    #[link_name = "objc_msgSend"]
+    fn new_cell(to: Id, sel: Sel, table: Id, row: isize, rows: isize, column: isize, columns: isize) -> Id;
+    /// `setWidth:type:forLayer:edge:`.
+    #[link_name = "objc_msgSend"]
+    fn set_edge(to: Id, sel: Sel, width: f64, kind: usize, layer: isize, edge: usize) -> Id;
+    #[link_name = "objc_msgSend"]
+    fn new_data(to: Id, sel: Sel, bytes: *const u8, length: usize) -> Id;
+    /// `drawInRect:fromRect:operation:fraction:`.
+    #[link_name = "objc_msgSend"]
+    fn draw_part(to: Id, sel: Sel, at: Rect, from: Rect, operation: usize, much: f64) -> Id;
+    #[link_name = "objc_msgSend"]
+    fn round(to: Id, sel: Sel, area: Rect, x: f64, y: f64) -> Id;
+}
+
+#[repr(C)]
+#[derive(Drop)]
+struct Super { object: Id, class: Id }
+
+// ---- What the app calls
+
+/// The view over `terminal`, which has nothing to show yet. Once.
+pub fn create(terminal: Id) -> Id {
+    with(|it| it.part = CHAT_PART.get().and_then(|it| it.parse::<f64>().ok()).filter(|it| (0.0..=1.0).contains(it)).unwrap_or(HALF));
+    // SAFETY: the functions have the shape that AppKit's headers give the methods, and the views live as long as the app.
+    unsafe {
+        let it = subclass("NSView\0", "BattleChat\0");
+        let mut ok = add_draw(it, sel("drawRect:\0"), draw, types::DRAW.as_ptr());
+        for name in ["isFlipped\0", "isOpaque\0"] { ok &= add_flag(it, sel(name), yes, types::FLAG.as_ptr()); }
+        ok &= add_flag_one(it, sel("acceptsFirstMouse:\0"), yes_one, types::FLAG_ONE.as_ptr());
+        ok &= add_none(it, sel("resetCursorRects\0"), pointers, types::NONE.as_ptr());
+        let actions: [(&str, fn(Id, Id)); 23] = [("mouseExited:\0", away), ("mouseMoved:\0", over), ("mouseEntered:\0", over), ("battleCopy:\0", copy_code), ("controlTextDidChange:\0", asked), ("battleSeek:\0", paused), ("battleEdited:\0", edited), ("battleFound:\0", found), ("battleOlder:\0", older), ("battleNewer:\0", newer), ("battleDone:\0", done),
+            ("mouseDown:\0", hold), ("mouseDragged:\0", pull), ("mouseUp:\0", let_go), ("battleCame:\0", came), ("battleLook:\0", due), ("battleMoved:\0", moved),
+            ("battlePicture:\0", picture_came), ("battleOpened:\0", opened), ("battleHush:\0", hush), ("battleUp:\0", up), ("battleDown:\0", down), ("battleBack:\0", back)];
+        for (name, f) in actions { ok &= add_action(it, name, f); }
+        ok &= add_ask(it, sel("control:textView:doCommandBySelector:\0"), command, "B@:@@:\0".as_ptr());
+        ok &= add_line(it, sel("layoutManager:shouldSetLineFragmentRect:lineFragmentUsedRect:baselineOffset:inTextContainer:forGlyphRange:\0"), stand_on_line, "B@:@^{CGRect={CGPoint=dd}{CGSize=dd}}^{CGRect={CGPoint=dd}{CGSize=dd}}^d@{_NSRange=QQ}\0".as_ptr());
+        objc_registerClassPair(it);
+        let own = subclass("NSTextView\0", "BattleChatWords\0");
+        ok &= add_draw(own, sel("drawViewBackgroundInRect:\0"), draw_behind, types::DRAW.as_ptr());
+        ok &= add_link(own, sel("clickedOnLink:atIndex:\0"), pressed, "v@:@Q\0".as_ptr());
+        ok &= add_flag_one(own, sel("acceptsFirstMouse:\0"), yes_one, types::FLAG_ONE.as_ptr());
+        ok &= add_flag_one(own, sel("validateUserInterfaceItem:\0"), yes_one, types::FLAG_ONE.as_ptr());
+        for (name, f) in [("keyDown:\0", key as fn(Id, Id)), ("mouseDown:\0", clicked), ("copy:\0", copy), ("paste:\0", paste)] { ok &= add_action(own, name, f); }
+        assert!(ok, "a method was not added");
+        objc_registerClassPair(own);
+
+        let above = subclass("NSButton\0", "BattleChatCopy\0");
+        assert!(add_draw(above, sel("drawRect:\0"), draw_copy, types::DRAW.as_ptr()), "a method was not added");
+        objc_registerClassPair(above);
+
+        let view = send_rect(send(it, sel("alloc\0")), sel("initWithFrame:\0"), Rect::default());
+        send_flag(view, sel("setClipsToBounds:\0"), true);
+        send_flag(view, sel("setHidden:\0"), true);
+        send_int(view, sel("setAutoresizingMask:\0"), 2 | 16);
+        send_flag(view, sel("setAccessibilityElement:\0"), true);
+        send_id(view, sel("setAccessibilityRole:\0"), string("AXGroup"));
+        let made = |name: &str| send(send(class(name), sel("alloc\0")), sel("init\0"));
+        let scroll = made("NSScrollView\0");
+        send_flag(scroll, sel("setDrawsBackground:\0"), false);
+        send_flag(scroll, sel("setHasVerticalScroller:\0"), true);
+        // It would leave room for a title bar above it, which this window has none of.
+        send_flag(scroll, sel("setAutomaticallyAdjustsContentInsets:\0"), false);
+        send_flag(scroll, sel("setAutohidesScrollers:\0"), true);
+        // The older of the two kinds of text, which has tables and tells where a line is.
+        let (storage, layout) = (made("NSTextStorage\0"), made("NSLayoutManager\0"));
+        let container = send_size(send(class("NSTextContainer\0"), sel("alloc\0")), sel("initWithContainerSize:\0"), Size { w: 1e2, h: 1e7 });
+        send_real(container, sel("setLineFragmentPadding:\0"), 0.0);
+        send_id(layout, sel("addTextContainer:\0"), container);
+        send_id(storage, sel("addLayoutManager:\0"), layout);
+        send_id(layout, sel("setDelegate:\0"), view);
+        let words = send_rect_id(send(own, sel("alloc\0")), sel("initWithFrame:textContainer:\0"), Rect::default(), container);
+        for (name, is) in [("setEditable:\0", false), ("setSelectable:\0", true), ("setDrawsBackground:\0", true), ("setVerticallyResizable:\0", true), ("setHorizontallyResizable:\0", false),
+            ("setAutomaticLinkDetectionEnabled:\0", false), ("setUsesFontPanel:\0", false), ("setDisplaysLinkToolTips:\0", false)] { send_flag(words, sel(name), is); }
+        let look = send(class("NSMutableDictionary\0"), sel("dictionary\0"));
+        send_ids(look, sel("setObject:forKey:\0"), send(class("NSCursor\0"), sel("pointingHandCursor\0")), string("NSCursor"));
+        send_id(words, sel("setLinkTextAttributes:\0"), look);
+        send_id(scroll, sel("setDocumentView:\0"), words);
+        let clip = send(scroll, sel("contentView\0"));
+        send_flag(clip, sel("setPostsBoundsChangedNotifications:\0"), true);
+        observe(send(class("NSNotificationCenter\0"), sel("defaultCenter\0")), sel("addObserver:selector:name:object:\0"), view, sel("battleMoved:\0"), string("NSViewBoundsDidChangeNotification"), clip);
+        send_id(view, sel("addSubview:\0"), scroll);
+        let button_of = |kind: &str, action: &str| {
+            let it = made(kind);
+            send_id(it, sel("setTarget:\0"), view);
+            send_sel(it, sel("setAction:\0"), sel(action));
+            send_id(view, sel("addSubview:\0"), it);
+            it
+        };
+        let button = |action: &str| button_of("NSButton\0", action);
+        let (up, down, back) = (button("battleUp:\0"), button("battleDown:\0"), button("battleBack:\0"));
+        let copies = button_of("BattleChatCopy\0", "battleCopy:\0");
+        send_id(words, sel("addSubview:\0"), copies);
+        send_flag(copies, sel("setHidden:\0"), true);
+        glow::track(words, view);
+        with(|it| it.copies = copies as usize);
+        let (older, newer, done) = (button("battleOlder:\0"), button("battleNewer:\0"), button("battleDone:\0"));
+        let field = made("NSTextField\0");
+        send_int(field, sel("setBezelStyle:\0"), 1);
+        send_int(field, sel("setControlSize:\0"), 1);
+        send_id(field, sel("setDelegate:\0"), view);
+        send_id(field, sel("setAccessibilitySubrole:\0"), string("AXSearchField"));
+        let cell = send(field, sel("cell\0"));
+        send_flag(cell, sel("setUsesSingleLineMode:\0"), true);
+        send_flag(cell, sel("setScrollable:\0"), true);
+        let count = theme::label("", Face::Small, Role::Quiet);
+        for it in [field, count] { send_id(view, sel("addSubview:\0"), it); }
+        with(|it| (it.field, it.count, it.older, it.newer, it.done) = (field as usize, count as usize, older as usize, newer as usize, done as usize));
+        let title = theme::label("", Face::SmallStrong, Role::Name);
+        send_id(view, sel("addSubview:\0"), title);
+        with(|it| (it.view, it.terminal, it.scroll, it.words, it.up, it.down, it.back, it.title) = (view as usize, terminal as usize, scroll as usize, words as usize, up as usize, down as usize, back as usize, title as usize));
+        speak();
+        view
+    }
+}
+
+/// Its own words, in the language of now.
+pub fn speak() {
+    let (view, up, back) = with(|it| (it.view as Id, it.up as Id, it.back as Id));
+    if view.is_null() { return; }
+    // SAFETY: our views, on the main thread.
+    unsafe { send_id(view, sel("setAccessibilityLabel:\0"), string(tr("Conversation", "대화"))); }
+    theme::quiet_button(up, tr("↑ What I said", "↑ 앞의 내 말"));
+    theme::quiet_button(back, tr("‹ Back", "‹ 돌아가기"));
+    let (field, older, newer, done) = with(|it| (it.field as Id, it.older as Id, it.newer as Id, it.done as Id));
+    theme::quiet_button(older, tr("↑ Before", "↑ 앞"));
+    theme::quiet_button(newer, tr("↓ After", "↓ 뒤"));
+    theme::quiet_button(done, tr("Close  esc", "닫기  esc"));
+    // SAFETY: as above.
+    unsafe {
+        send_id(field, sel("setFont:\0"), theme::font(Face::Small));
+        send_id(field, sel("setPlaceholderString:\0"), string(tr("Find in the conversation", "대화에서 찾기")));
+        send_id(field, sel("setAccessibilityLabel:\0"), string(tr("Find in the conversation", "대화에서 찾기")));
+    }
+    set_anew();
+}
+
+pub fn is_on() -> bool { CHAT_ON.get().as_deref() == Some("1") }
+/// Whether it is there, and not only wanted.
+pub fn is_shown() -> bool { IS_SHOWN.load(Ordering::Acquire) }
+
+/// By the person's hand. It stays so for all sessions.
+pub fn toggle() {
+    let on = !is_on();
+    CHAT_ON.set(if on { "1" } else { "0" });
+    if !on {
+        // What is being read now would bring it back.
+        with(|it| { it.turn += 1; (it.talk, it.main, it.reads) = (None, None, false); });
+        return show(false);
+    }
+    let session = with(|it| std::mem::take(&mut it.session));
+    open(&session);
+}
+
+/// The person goes to a session. On the main thread.
+pub fn open(session: &str) {
+    if with(|it| it.session == session && it.turn > 0) { return; }
+    let is_on = is_on();
+    with(|it| {
+        it.session = session.to_owned();
+        it.turn += 1;
+        (it.talk, it.main, it.reads, it.stirred) = (None, None, false, None);
+        (it.is_at_end, it.fresh, it.is_moved, it.held) = (true, 0, false, None);
+    });
+    if !is_on || session.is_empty() { return show(false); }
+    drop_tiles();
+    end_seek();
+    // What was there belongs to another session. Its place stays for the moment until this one is read, so that nothing jumps.
+    empty();
+    if is_shown() { place(); }
+    look(None);
+}
+
+/// What the session does, for the line of the last turn.
+pub fn set_works(works: bool) { if with(|it| std::mem::replace(&mut it.works, works) != works) && is_shown() { render(); } }
+
+/// The terminal has something new, and so may the record.
+pub fn stir(terminal: Id) {
+    if with(|it| it.terminal) != terminal as usize { return; }
+    if IS_SHOWN.load(Ordering::Acquire) { settle_terminal(); }
+    // The record of a new session is there only with the first words, and a shell never has one.
+    let is_on = is_shown() || is_on();
+    let (view, soon) = with(|it| {
+        if !is_on || it.session.is_empty() { return (0, SOON); }
+        it.stirred = Some(Instant::now());
+        (if std::mem::replace(&mut it.is_due, true) { 0 } else { it.view }, if it.talk.is_none() { SELDOM } else { SOON })
+    });
+    if view != 0 { sidebar::call_later(view as Id, "battleLook:\0", soon); }
+}
+
+fn due(view: Id, _: Id) {
+    let (goes_on, soon) = with(|it| {
+        it.is_due = !it.session.is_empty() && it.stirred.is_some_and(|at| at.elapsed() < LATE);
+        (it.is_due, if it.talk.is_none() { SELDOM } else { 1.0 })
+    });
+    if !is_on() { with(|it| it.is_due = false); return; }
+    if goes_on { sidebar::call_later(view, "battleLook:\0", soon); }
+    look(None);
+}
+
+/// The person types into the terminal, and wants to see what comes of it.
+pub fn typed(terminal: Id) {
+    if !IS_SHOWN.load(Ordering::Acquire) || with(|it| it.terminal) != terminal as usize { return; }
+    let is_away = with(|it| { it.is_moved = false; !it.is_at_end });
+    if is_away { to_end(); }
+    settle_terminal();
+}
+
+/// The terminal has its frame anew: where it stands with the conversation over it.
+pub fn follow() { if IS_SHOWN.load(Ordering::Acquire) { place(); } }
+
+/// The settings, a passing terminal and the first page stand in the terminal's view, and so below this one: it makes room for them.
+pub fn veil(terminal: Id, is: bool) {
+    let (own, view) = with(|it| (it.terminal, it.view as Id));
+    if own != terminal as usize || IS_VEILED.swap(is, Ordering::AcqRel) == is || !IS_SHOWN.load(Ordering::Acquire) { return; }
+    // SAFETY: our view, on the main thread.
+    unsafe { send_flag(view, sel("setHidden:\0"), is); }
+    place();
+    if !is { settle_terminal(); }
+    view::point_again(terminal);
+}
+
+/// How much of the terminal's upper part is covered, in its own points.
+pub fn covers(terminal: Id) -> f64 {
+    if !is_open() { return 0.0; }
+    let (own, part, lift, row) = with(|it| (it.terminal, it.part, it.lift, it.row));
+    if own != terminal as usize { return 0.0; }
+    // SAFETY: our view.
+    let all = unsafe { get_rect(terminal, sel("bounds\0")).size.h };
+    all - pane(all, part, row) - lift
+}
+
+/// A wheel over the terminal, in points, up being more than 0. Says whether that was for the rows that are hidden.
+pub fn wheel(terminal: Id, by: f64) -> bool {
+    if !is_open() || by == 0.0 { return false; }
+    // SAFETY: our view.
+    let all = unsafe { get_rect(terminal, sel("bounds\0")).size.h };
+    let is_moved = with(|it| {
+        if it.terminal != terminal as usize { return false; }
+        let to = (it.lift + by).clamp(it.rest, (all - pane(all, it.part, it.row)).max(it.rest));
+        if to == it.lift { return false; }
+        it.lift = to;
+        it.is_moved = to > it.rest;
+        true
+    });
+    if is_moved { place_terminal(); }
+    is_moved
+}
+
+// ---- Reading
+
+/// Reads what is new, or, with `before`, what was before that place. One at a time.
+fn look(before: Option<u64>) { look_to(before, u64::MAX); }
+/// The same, and all of it back to a place.
+fn look_to(before: Option<u64>, to: u64) {
+    let Some((session, turn, source, place, is_helper, calls)) = with(|it| {
+        if it.reads || it.session.is_empty() { return None; }
+        it.reads = true;
+        let talk = it.talk.as_ref();
+        let calls: Vec<String> = talk.filter(|it| !it.opened.agents.is_empty()).map(|it| handed(&it.parts)).unwrap_or_default();
+        Some((it.session.clone(), it.turn, talk.and_then(|it| it.source.clone()), talk.map(|it| it.end).filter(|it| *it > 0), talk.is_some_and(|it| !it.agent.is_empty()), calls))
+    }) else { return };
+    crate::thread::aside(move || {
+        // An agent's own record stays where it is. That of a session can be another one from now on.
+        let now = if is_helper { source.clone() } else { source_of(&session).unwrap_or_else(|| source.clone()) };
+        let is_other = now != source;
+        let page = now.as_ref().and_then(|it| match (before, place) {
+            (Some(before), _) if !is_other => it.before(before, to),
+            (None, Some(after)) if !is_other => it.after(after).or_else(|| it.last()),
+            _ => it.last(),
+        });
+        let asked = page.as_ref().map(|it| names_in(&it.parts)).unwrap_or_default();
+        let cwd = if asked.is_empty() { String::new() } else { daemon::folder(&session).unwrap_or_default() };
+        let paths = if asked.is_empty() { Vec::new() } else { names::paths(&asked, &cwd) };
+        let calls = calls.iter().map(|it| it.as_str()).collect::<Vec<&str>>();
+        let helpers = now.as_ref().filter(|_| !calls.is_empty()).map(|it| it.handed(&calls)).unwrap_or_default().iter().filter_map(helper).listed();
+        CAME.lock().put(Came { turn, is_other, before: before.is_some(), source: now, page, names: asked.into_iter().zip(paths).listed(), helpers });
+        let view = with(|it| it.view);
+        later(view as Id, "battleCame:\0");
+    });
+}
+
+/// Its record, or that it has none. `None` if nobody could be asked, which says nothing of it.
+fn source_of(session: &str) -> Option<Option<Source>> { Some(Source::of(&Client::connect_existing().ok()?.call("get", Value::object([("session", session.into())])).ok()?.ok()?)) }
+
+fn handed(parts: &[Part]) -> Vec<String> { parts.iter().filter_map(|it| match it { Part::Handed { call, .. } => Some(call.clone()), _ => None }).listed() }
+
+fn helper(it: &Value) -> Option<Helper> {
+    let text = |name: &str| it.get(name).and_then(|it| it.as_str()).map(|it| it.to_owned());
+    let number = |name: &str| it.get(name).and_then(|it| it.as_u64()).unwrap_or(0);
+    Some(Helper { id: text("id")?, call: text("call")?, is_over: it.get("over").and_then(|it| it.as_bool()) == Some(true), began: number("began"), moved: number("moved") })
+}
+
+/// What may be the name of a file in what the agent said.
+fn names_in(parts: &[Part]) -> Vec<String> {
+    let found: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let ask = |name: &str| -> Option<String> { let mut all = found.lock(); if all.len() < 400 && !all.iter().any(|it| it == name) { all.put(name.to_owned()); } None };
+    for it in parts { if let Part::Said { is_me: false, text, .. } = it { drop(said::words(text, &ask)); } }
+    let all = found.lock().clone();
+    all
+}
+
+fn came(_: Id, _: Id) {
+    for it in std::mem::take(&mut *CAME.lock()) {
+        let is_first = with(|chat| {
+            if it.turn != chat.turn { return None; }
+            chat.reads = false;
+            Some(chat.talk.is_none())
+        });
+        let Some(is_first) = is_first else { continue };
+        let Some(page) = it.page else {
+            // Without a record there is only the terminal. A look that failed once changes nothing.
+            if is_first || it.is_other { with(|it| it.talk = None); show(false); }
+            continue;
+        };
+        let (is_new, is_same) = with(|chat| {
+            let is_same = page.parts.is_empty() && it.names.is_empty() && it.helpers.is_empty();
+            let is_new = is_first || it.is_other || !it.before && !page.is_next;
+            if is_new {
+                let agent = chat.talk.as_ref().map(|it| it.agent.clone()).unwrap_or_default();
+                chat.talk = Some(Talk { source: it.source.clone(), agent, begin: page.begin, end: page.end, ..Talk::default() });
+                (chat.is_at_end, chat.fresh) = (true, 0);
+            }
+            let at_end = chat.is_at_end;
+            let Some(talk) = &mut chat.talk else { return (is_new, false) };
+            if it.before && !is_new {
+                // A line can be too long to be read, and then this is as far as it goes.
+                if page.begin >= talk.begin { talk.begin = 0; } else { let mut all = page.parts; all.append(&mut talk.parts); talk.parts = all; talk.begin = page.begin; }
+            } else {
+                if !is_new {
+                    let said = page.parts.iter().filter(|it| matches!(it, Part::Said { .. })).count();
+                    if !at_end { chat.fresh += said; }
+                    talk.end = page.end;
+                }
+                let mut parts = page.parts;
+                // What comes while somebody looks isn't folded under their eyes.
+                if !is_new { for it in &parts { if let Part::Said { line, .. } = it { talk.opened.whole.put(*line); } } }
+                talk.parts.append(&mut parts);
+            }
+            for it in it.names { if !talk.names.iter().any(|had| had.0 == it.0) { talk.names.put(it); } }
+            if !it.helpers.is_empty() { talk.helpers = it.helpers; }
+            (is_new, is_same && !is_new)
+        });
+        // What was found is in the record from before.
+        if it.is_other { end_seek(); }
+        if !IS_SHOWN.load(Ordering::Acquire) { show(true); } else {
+            if !is_same { render(); }
+            if is_new { place(); }
+        }
+        if with(|it| it.seeks.as_ref().is_some_and(|it| it.is_on_way)) { reach(); continue; }
+        // Many a page of a record has no words in it.
+        if it.before { let (y, _, _) = stands(); if y < NEAR_TOP && !with(|it| it.is_at_end) { earlier(); } }
+    }
+}
+
+// ---- Where it is
+
+/// Between the two halves, and the edge that the mouse takes.
+const HANDLE: f64 = theme::CHAT_HANDLE;
+/// The least of either.
+fn least() -> f64 { theme::chat_least() }
+/// How high the terminal is, of all that there is for both.
+///
+/// `row` is how high a row is, and the room above the first: the edge stands between two rows. While it is held it goes with the mouse, and
+/// `row` is 0.
+fn pane(all: f64, part: f64, row: (f64, f64)) -> f64 {
+    let least = least().min((all / 2.0).floor());
+    let low = (all * part).round().clamp(least, (all - least).max(least));
+    if row.0 <= 0.0 { return low; }
+    let rows = ((all - low - row.1) / row.0).round();
+    (all - row.1 - rows * row.0).max(0.0)
+}
+
+fn show(is: bool) {
+    let was = IS_SHOWN.swap(is, Ordering::AcqRel);
+    let (view, terminal, words) = with(|it| (it.view as Id, it.terminal as Id, it.words as Id));
+    if view.is_null() { return; }
+    if is {
+        // Both say what happened last, and this one says more.
+        back_view::drop_now();
+        // SAFETY: our view, on the main thread.
+        unsafe { send_flag(view, sel("setHidden:\0"), IS_VEILED.load(Ordering::Acquire)); }
+        place();
+        render();
+        settle_terminal();
+        return;
+    }
+    if !was { return; }
+    end_seek();
+    // SAFETY: our views, on the main thread. What is hidden can't have the keys.
+    unsafe {
+        let window = send(view, sel("window\0"));
+        if send(window, sel("firstResponder\0")) == words { send_id(window, sel("makeFirstResponder:\0"), terminal); }
+        send_flag(view, sel("setHidden:\0"), true);
+        let at = get_rect(terminal, sel("frame\0"));
+        send_rect(terminal, sel("setFrame:\0"), rect(at.origin.x, 0.0, at.size.w, at.size.h));
+    }
+    empty();
+    view::point_again(terminal);
+}
+
+/// Puts both halves where they belong, and what is in this one.
+fn place() {
+    let (view, terminal, scroll, up, down, back, title, part, is_at_end, agent, fresh, seeks) = with(|it| {
+        it.lays = true;
+        let agent = it.talk.as_ref().map(|it| it.agent.clone()).unwrap_or_default();
+        (it.view as Id, it.terminal as Id, it.scroll as Id, it.up as Id, it.down as Id, it.back as Id, it.title as Id, it.part, it.is_at_end, agent, it.fresh, it.seeks.is_some())
+    });
+    // SAFETY: our views, on the main thread. What is in the window counts from the bottom, what is in this view from the top.
+    unsafe {
+        let all = get_rect(terminal, sel("frame\0"));
+        let row = view::row(terminal);
+        let row = with(|it| { it.row = if it.held.is_some() { (0.0, 0.0) } else { row }; it.row });
+        let low = pane(all.size.h, part, row);
+        let (w, h) = (all.size.w, all.size.h - low);
+        let area = rect(all.origin.x, low, w, h);
+        if get_rect(view, sel("frame\0")) != area {
+            hide_copy();
+            send_rect(view, sel("setFrame:\0"), area);
+            send_id(send(view, sel("window\0")), sel("invalidateCursorRectsForView:\0"), view);
+            view::point_again(terminal);
+        }
+        send_flag(view, sel("setNeedsDisplay:\0"), true);
+        let is_helper = !agent.is_empty();
+        let head = if is_helper { theme::BUTTON } else { 0.0 };
+        let foot = HANDLE + if is_at_end && !seeks { 0.0 } else { theme::BUTTON };
+        let area = rect(0.0, head, w, (h - head - foot).max(0.0));
+        if get_rect(scroll, sel("frame\0")) != area { send_rect(scroll, sel("setFrame:\0"), area); }
+        // How far words may go to stay easy to read, in the middle of what there is.
+        let column = (w - EDGE * 2.0).min(theme::chat_wide()).max(theme::chat_least()).floor();
+        let side = ((w - column) / 2.0).floor();
+        for (it, is) in [(back, is_helper), (title, is_helper), (up, !is_at_end && !seeks), (down, !is_at_end && !seeks)] { send_flag(it, sel("setHidden:\0"), !is); }
+        if is_helper {
+            send_id(title, sel("setStringValue:\0"), string(&agent));
+            let own = get_rect(back, sel("frame\0")).size;
+            send_rect(back, sel("setFrame:\0"), rect(side - NEAR, ((head - own.h) / 2.0).round(), own.w, own.h));
+            let high = get_rect(title, sel("frame\0")).size.h.max(theme::Face::Small.line());
+            send(title, sel("sizeToFit\0"));
+            send_rect(title, sel("setFrame:\0"), rect(side + own.w + NEAR, ((head - high) / 2.0).round() + 1.0, (column - own.w - EDGE).max(0.0), high));
+        }
+        let (field, count, older, newer, done) = with(|it| (it.field as Id, it.count as Id, it.older as Id, it.newer as Id, it.done as Id));
+        for it in [field, count, older, newer, done] { send_flag(it, sel("setHidden:\0"), !seeks); }
+        if seeks {
+            let y = |high: f64| h - foot + ((theme::BUTTON - high) / 2.0).round();
+            let mut right = side + column + NEAR;
+            for it in [done, newer, older] {
+                let own = get_rect(it, sel("frame\0")).size;
+                right -= own.w;
+                send_rect(it, sel("setFrame:\0"), rect(right, y(own.h), own.w, own.h));
+            }
+            let high = theme::chat_field();
+            let wide = theme::chat_field_wide(right - side);
+            send_rect(field, sel("setFrame:\0"), rect(side, y(high), wide, high));
+            let high = Face::Small.line();
+            send_rect(count, sel("setFrame:\0"), rect(side + wide + NEAR, y(high), (right - side - wide - NEAR * 2.0).max(0.0), high));
+        } else if !is_at_end {
+            theme::quiet_button(down, &if fresh > 0 { say!(("{fresh} new ↓", "새 말 {fresh} ↓")) } else { tr("Newest ↓", "맨 아래로 ↓").to_owned() });
+            let y = |high: f64| h - foot + ((theme::BUTTON - high) / 2.0).round();
+            let own = get_rect(up, sel("frame\0")).size;
+            send_rect(up, sel("setFrame:\0"), rect(side - NEAR, y(own.h), own.w, own.h));
+            let own = get_rect(down, sel("frame\0")).size;
+            send_rect(down, sel("setFrame:\0"), rect(side + column + NEAR - own.w, y(own.h), own.w, own.h));
+        }
+        let words = with(|it| it.words as Id);
+        let is_other = with(|it| std::mem::replace(&mut it.column, column) != column);
+        let is_moved = with(|it| std::mem::replace(&mut it.side, side) != side);
+        let own = get_rect(words, sel("frame\0")).size.w;
+        if own != w || is_other || is_moved {
+            send_size(words, sel("setTextContainerInset:\0"), Size { w: side, h: EDGE });
+            send_size(send(words, sel("textContainer\0")), sel("setContainerSize:\0"), Size { w: column, h: 1e7 });
+            send(words, sel("invalidateTextContainerOrigin\0"));
+            send_flag(words, sel("setNeedsDisplay:\0"), true);
+            send_size(words, sel("setMinSize:\0"), Size { w, h: 0.0 });
+            send_size(words, sel("setMaxSize:\0"), Size { w, h: 1e7 });
+            send_size(words, sel("setFrameSize:\0"), Size { w, h: get_rect(words, sel("frame\0")).size.h });
+        }
+        with(|it| it.lays = false);
+        if is_other { set_anew(); } else if is_at_end { stand_at_end(); }
+    }
+    place_terminal();
+}
+
+fn place_terminal() {
+    // SAFETY: our view, on the main thread.
+    unsafe {
+        let (terminal, part, row) = with(|it| (it.terminal as Id, it.part, it.row));
+        let at = get_rect(terminal, sel("frame\0"));
+        let hidden = (at.size.h - pane(at.size.h, part, row)).max(0.0);
+        let lift = with(|it| { it.lift = it.lift.clamp(0.0, hidden); it.lift });
+        let lift = if IS_VEILED.load(Ordering::Acquire) { 0.0 } else { lift };
+        if at.origin.y != -lift { send_rect(terminal, sel("setFrame:\0"), rect(at.origin.x, -lift, at.size.w, at.size.h)); }
+    }
+}
+
+/// Below the last row that has something, there is nothing to see: a session that has said little stands at the top of its terminal.
+fn settle_terminal() {
+    let (terminal, part, row) = with(|it| (it.terminal as Id, it.part, it.row));
+    let blank = view::blank(terminal);
+    // SAFETY: our view.
+    let all = unsafe { get_rect(terminal, sel("frame\0")).size.h };
+    let hidden = (all - pane(all, part, row)).max(0.0);
+    with(|it| {
+        it.rest = blank.min(hidden);
+        it.lift = if it.is_moved { it.lift.clamp(it.rest, hidden) } else { it.rest };
+    });
+    place_terminal();
+}
+
+/// The part of the edge that the mouse can take.
+fn edge(view: Id) -> Rect {
+    // SAFETY: our view.
+    let all = unsafe { get_rect(view, sel("bounds\0")).size };
+    rect(0.0, all.h - HANDLE, all.w, HANDLE)
+}
+fn height_of(view: Id, event: Id) -> f64 {
+    // SAFETY: an event of the mouse in our window.
+    unsafe { convert_point(view, sel("convertPoint:fromView:\0"), get_point(event, sel("locationInWindow\0")), NIL).y }
+}
+
+fn hold(view: Id, event: Id) {
+    let (y, area) = (height_of(view, event), edge(view));
+    if y < area.origin.y { return; }
+    // SAFETY: an event of a button.
+    if unsafe { get_int(event, sel("clickCount\0")) } == 2 { set_part(HALF); keep_part(); return; }
+    with(|it| it.held = Some(area.origin.y + HANDLE - y));
+    // SAFETY: our view.
+    unsafe { send_rect(view, sel("setNeedsDisplayInRect:\0"), area); }
+}
+fn pull(view: Id, event: Id) {
+    let Some(below) = with(|it| it.held) else { return };
+    // SAFETY: our terminal.
+    let all = unsafe { get_rect(with(|it| it.terminal as Id), sel("frame\0")).size.h };
+    if all > 0.0 { set_part(pane(all, (all - height_of(view, event) - below) / all, (0.0, 0.0)) / all); }
+}
+fn let_go(view: Id, _: Id) {
+    if with(|it| it.held.take()).is_none() { return; }
+    keep_part();
+    place();
+    settle_terminal();
+    // SAFETY: our view.
+    unsafe { send_rect(view, sel("setNeedsDisplayInRect:\0"), edge(view)); }
+}
+fn keep_part() { let part = with(|it| it.part); CHAT_PART.set(&format!("{part:.3}")); }
+
+/// The terminal gets this much of the height.
+pub fn set_part(part: f64) {
+    with(|it| it.part = part.clamp(0.0, 1.0));
+    place();
+    settle_terminal();
+}
+
+extern "C" fn pointers(view: Id, _: Sel) {
+    // SAFETY: our view, as AppKit asks for it.
+    unsafe { send_rect_id(view, sel("addCursorRect:cursor:\0"), edge(view), send(class("NSCursor\0"), sel("resizeUpDownCursor\0"))); }
+}
+
+extern "C" fn yes(_: Id, _: Sel) -> bool { true }
+extern "C" fn yes_one(_: Id, _: Sel, _: Id) -> bool { true }
+
+extern "C" fn draw(view: Id, _: Sel, _: Rect) {
+    let (is_held, has_head) = with(|it| (it.held.is_some(), it.talk.as_ref().is_some_and(|it| !it.agent.is_empty())));
+    // SAFETY: our view, while AppKit draws it.
+    let (all, line) = unsafe { (get_rect(view, sel("bounds\0")).size, theme::pixel(send(view, sel("window\0")))) };
+    theme::fill(Role::Page, rect(0.0, 0.0, all.w, all.h), 0.0);
+    if has_head { theme::fill(Role::Line, rect(0.0, theme::BUTTON - line, all.w, line), 0.0); }
+    theme::fill(Role::Line, rect(0.0, all.h - line, all.w, line), 0.0);
+    // What can be taken there.
+    let wide = theme::BUTTON;
+    theme::fill(if is_held { Role::Quiet } else { Role::Track }, rect(((all.w - wide) / 2.0).round(), all.h - HANDLE / 2.0 - HAIR, wide, HAIR + 1.0), HAIR);
+}
+
+// ---- Moving through it
+
+/// Where the view stands, how much of it one sees, and how high all is.
+fn stands() -> (f64, f64, f64) {
+    let (scroll, words) = with(|it| (it.scroll as Id, it.words as Id));
+    // SAFETY: our views.
+    unsafe {
+        let seen = get_rect(send(scroll, sel("contentView\0")), sel("bounds\0"));
+        (seen.origin.y, seen.size.h, get_rect(words, sel("frame\0")).size.h)
+    }
+}
+fn stand(y: f64) {
+    let scroll = with(|it| { it.lays = true; it.scroll as Id });
+    // SAFETY: our view, on the main thread.
+    unsafe {
+        let clip = send(scroll, sel("contentView\0"));
+        send_point(clip, sel("scrollToPoint:\0"), Point { x: 0.0, y: y.max(0.0) });
+        send_id(scroll, sel("reflectScrolledClipView:\0"), clip);
+    }
+    with(|it| it.lays = false);
+}
+fn stand_at_end() { let (_, high, all) = stands(); stand(all - high); }
+fn to_end() { with(|it| (it.is_at_end, it.fresh) = (true, 0)); place(); stand_at_end(); }
+
+fn moved(_: Id, _: Id) {
+    if !IS_SHOWN.load(Ordering::Acquire) || with(|it| it.lays) { return; }
+    let (y, high, all) = stands();
+    let is_at_end = all - high - y < NEAR;
+    let is_other = with(|it| { if is_at_end { it.fresh = 0; } std::mem::replace(&mut it.is_at_end, is_at_end) != is_at_end });
+    if is_other {
+        place();
+        // The line below takes its room from the words, and they stay where they are.
+        if !is_at_end { stand(y); }
+    }
+    if y < NEAR_TOP && !is_at_end { earlier(); }
+}
+
+fn earlier() { if let Some(begin) = with(|it| it.talk.as_ref().map(|it| it.begin).filter(|it| *it > 0)) { look(Some(begin)); } }
+
+fn down(_: Id, _: Id) { to_end(); }
+/// To what the person said before what is at the top.
+fn up(_: Id, _: Id) {
+    let (y, _, _) = stands();
+    let mut from = 0;
+    let starts: Vec<usize> = with(|it| it.set.iter().map(|it| { let at = from; from += it.length; (at, matches!(it.blocks.iter().find(|it| !matches!(it, Block::Place(_))), Some(Block::Said { .. } | Block::Pictures { is_me: true, .. }))) }).filter(|it| it.1).map(|it| it.0).collect());
+    let before = starts.iter().map(|it| top_of(*it) - EDGE).rfind(|it| *it < y - TIGHT);
+    match before { Some(y) => stand(y), None => { stand(0.0); earlier(); } }
+    moved(NIL, NIL);
+}
+
+/// Where the line with this character begins.
+fn top_of(at: usize) -> f64 {
+    // SAFETY: our view, on the main thread, and a place in its text or right behind it.
+    unsafe {
+        let words = with(|it| it.words as Id);
+        let layout = send(words, sel("layoutManager\0"));
+        let glyph = other_range(layout, sel("glyphRangeForCharacterRange:actualCharacterRange:\0"), Range { location: at, length: 1 }, std::ptr::null_mut()).location;
+        if glyph as isize >= get_int(layout, sel("numberOfGlyphs\0")) { return 0.0; }
+        line_of(layout, sel("lineFragmentRectForGlyphAtIndex:effectiveRange:\0"), glyph, std::ptr::null_mut()).origin.y + EDGE
+    }
+}
+
+// ---- Setting the words
+
+/// Nothing on the page.
+fn empty() {
+    hide_copy();
+    let words = with(|it| { it.set.clear(); it.words as Id });
+    // SAFETY: our view, on the main thread.
+    unsafe { send_id(words, sel("setString:\0"), string("")); }
+}
+/// Everything anew, as the width or the letters are others.
+pub fn set_anew() {
+    if !IS_SHOWN.load(Ordering::Acquire) { return; }
+    let (y, _, all) = stands();
+    let is_at_end = with(|it| it.is_at_end);
+    empty();
+    render();
+    if !is_at_end { let (_, _, now) = stands(); stand(if all > 0.0 { y * now / all } else { y }); }
+}
+
+fn render() {
+    let Some((new, words, column, key, is_at_end)) = with(|it| {
+        let (works, talk) = (it.works, it.talk.as_ref()?);
+        let turns = said::turns(&talk.parts);
+        let known = |name: &str| talk.names.iter().find(|it| it.0 == name).and_then(|it| it.1.clone());
+        let about = About { opened: &talk.opened, helpers: &talk.helpers, now: tidy::now(), known: &known };
+        // A request that nothing came of yet doesn't fold the answer before it.
+        let last = turns.iter().rposition(|it| !it.its.is_empty()).unwrap_or(0);
+        let new = turns.iter().enumerate().map(|(n, turn)| said::page(turn, n >= last, works && n + 1 == turns.len(), &about)).listed();
+        Some((new, it.words as Id, it.column, key_of(talk), it.is_at_end))
+    }) else { return };
+    // Which turns are the same at the start and at the end.
+    let (from, to, kept, length, before) = with(|it| {
+        let is_same = |a: usize, b: usize| it.set[a].blocks == new[b];
+        let most = it.set.len().min(new.len());
+        let start = (0..most).take_while(|n| is_same(*n, *n)).count();
+        let end = (0..most - start).take_while(|n| is_same(it.set.len() - 1 - n, new.len() - 1 - n)).count();
+        let from: usize = it.set[..start].iter().map(|it| it.length).sum();
+        let length: usize = it.set[start..it.set.len() - end].iter().map(|it| it.length).sum();
+        (start, new.len() - end, it.set.len() - end, length, from)
+    });
+    if from == to && length == 0 { return; }
+    hide_copy();
+    // What is at the top of the view stays there.
+    let anchor = if is_at_end { None } else { first_seen(words) };
+    let spot = anchor.and_then(|it| spot_of(it.0));
+    // SAFETY: our view, on the main thread, and a range of its text.
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let mut sets = Vec::new();
+        let all = send(send(class("NSMutableAttributedString\0"), sel("alloc\0")), sel("init\0"));
+        for n in from..to {
+            let mut setter = Setter { text: all, column, after: 0.0, is_first: n == 0, is_sent: false, key: key.clone(), places: Vec::new() };
+            let had = get_int(all, sel("length\0")) as usize;
+            for it in &new[n] { setter.block(it); }
+            let places = setter.places.iter().map(|it| (it.0, it.1 - had)).listed();
+            sets.put(Set { blocks: new[n].clone(), length: get_int(all, sel("length\0")) as usize - had, places });
+        }
+        let added = get_int(all, sel("length\0")) as usize;
+        with(|it| { it.lays = true; let rest = it.set.split_off(kept); it.set.truncate(from); it.set.append(&mut sets); it.set.put_all(rest); });
+        let storage = send(words, sel("textStorage\0"));
+        send_range_id(storage, sel("replaceCharactersInRange:withAttributedString:\0"), Range { location: before, length }, all);
+        send(all, sel("release\0"));
+        // The empty line behind the last end of a line takes no room.
+        let style = send(send(class("NSMutableParagraphStyle\0"), sel("new\0")), sel("autorelease\0"));
+        send_real(style, sel("setMaximumLineHeight:\0"), 1.0);
+        let look = send(class("NSMutableDictionary\0"), sel("dictionary\0"));
+        send_ids(look, sel("setObject:forKey:\0"), style, string("NSParagraphStyle"));
+        send_ids(look, sel("setObject:forKey:\0"), theme::font(Face::Small), string("NSFont"));
+        send_id(words, sel("setTypingAttributes:\0"), look);
+        send_id(send(words, sel("layoutManager\0")), sel("ensureLayoutForTextContainer:\0"), send(words, sel("textContainer\0")));
+        send(words, sel("sizeToFit\0"));
+        with(|it| it.lays = false);
+        match anchor {
+            None => stand_at_end(),
+            Some((at, below)) => if at >= before + length { stand(top_of(at + added - length) + below); } else if at < before { stand(top_of(at) + below); }
+                // A turn of which the start was still missing is set anew as a whole.
+                else if let Some(at) = spot.and_then(spot_at) { stand(top_of(at) + below); }
+        }
+        objc_autoreleasePoolPop(pool);
+    }
+    if !is_at_end { place(); }
+    // A page that isn't higher than the view can't be moved, and so would never ask for what was before.
+    let (_, high, all) = stands();
+    if all <= high { earlier(); }
+}
+
+fn key_of(talk: &Talk) -> String { talk.source.as_ref().map(|it| it.name()).unwrap_or_default() }
+
+/// A character by the text that it is in: the line of the record, which of its texts, and how far in.
+fn spot_of(at: usize) -> Option<(u64, usize, usize)> {
+    with(|it| {
+        let (mut start, mut found, mut nth) = (0, None, 0);
+        for set in &it.set {
+            for (line, from) in &set.places {
+                if start + from > at { return found; }
+                nth = if found.is_some_and(|it: (u64, usize, usize)| it.0 == *line) { nth + 1 } else { 0 };
+                found = Some((*line, nth, at - start - from));
+            }
+            start += set.length;
+        }
+        found
+    })
+}
+fn spot_at((line, nth, far): (u64, usize, usize)) -> Option<usize> {
+    with(|it| {
+        let mut start = 0;
+        for set in &it.set {
+            if let Some(from) = set.places.iter().filter(|it| it.0 == line).nth(nth) { return Some((start + from.1 + far).min(start + set.length)); }
+            start += set.length;
+        }
+        None
+    })
+}
+
+/// The first character that one sees, and how far the view stands below the top of its line.
+fn first_seen(words: Id) -> Option<(usize, f64)> {
+    let (y, _, _) = stands();
+    // SAFETY: our view, on the main thread.
+    unsafe {
+        let (layout, container) = (send(words, sel("layoutManager\0")), send(words, sel("textContainer\0")));
+        let glyphs = range_in(layout, sel("glyphRangeForBoundingRect:inTextContainer:\0"), rect(0.0, (y - EDGE).max(0.0), 1e4, 1.0), container);
+        if glyphs.length == 0 { return None; }
+        let at = other_range(layout, sel("characterRangeForGlyphRange:actualGlyphRange:\0"), Range { location: glyphs.location, length: 1 }, std::ptr::null_mut()).location;
+        Some((at, y - top_of(at)))
+    }
+}
+
+/// Puts blocks into one text.
+struct Setter { text: Id, column: f64, /** What the one before needs below it. */ after: f64, is_first: bool, /** The person's pictures are right above. */ is_sent: bool, key: String, places: Vec<(u64, usize)> }
+
+/// How a paragraph stands.
+#[derive(Clone, Copy)]
+struct Way { face: Face, role: Role, before: f64, first: f64, left: f64, right: f64, line: f64, cut: bool, alignment: isize, cell: Id }
+
+/// What lies behind words: drawn by [`draw_behind`]. Attributes that are equal and touch would be one, so each has a number.
+const BEHIND: &str = "BattleBehind";
+static BEHINDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+impl Setter {
+    fn block(&mut self, it: &Block) {
+        let line = theme::chat_line();
+        let way = Way { face: Face::Name, role: Role::Name, before: 0.0, first: 0.0, left: 0.0, right: 0.0, line, cut: false, alignment: 0, cell: NIL };
+        let small = Face::Small.line() + TIGHT;
+        if let Block::Place(line) = it {
+            // SAFETY: a text of ours.
+            self.places.put((*line, unsafe { get_int(self.text, sel("length\0")) } as usize));
+            return;
+        }
+        let is_sent = std::mem::replace(&mut self.is_sent, matches!(it, Block::Pictures { is_me: true, .. }));
+        match it {
+            Block::Said { text, more } => {
+                let text = text.replace('\n', LINE);
+                let most = (self.column * theme::CHAT_SAID).floor() - APART * 2.0;
+                let wide = text.split(LINE).map(|it| theme::width(it, Face::Name)).fold(0.0, f64::max).ceil() + 2.0;
+                let wide = wide.min(most);
+                let mut runs = vec![Run { text, ..Run::default() }];
+                if !more.is_empty() { runs.put(Run { text: format!("  {}", tr("Show all", "모두 보기")), link: more.clone(), ..Run::default() }); }
+                let left = self.column - APART - wide;
+                self.put(&runs, Way { before: if is_sent { TIGHT } else { EDGE + NEAR + TIGHT }, first: left, left, right: APART, ..way }, Some(("s", left - APART, wide + APART * 2.0, NEAR)));
+            }
+            Block::About(runs) => {
+                let mut all = Vec::new();
+                for it in runs { if !all.is_empty() { all.put(Run { text: "\u{2003}".to_owned(), ..Run::default() }); } all.put(it.clone()); }
+                self.put(&all, Way { face: Face::Small, role: Role::Quiet, before: APART, line: small, ..way }, None);
+            }
+            Block::Words(runs) => self.put(runs, Way { before: NEAR, ..way }, None),
+            Block::Quote(runs) => self.put(runs, Way { before: NEAR, role: Role::Quiet, first: EDGE, left: EDGE, ..way }, None),
+            Block::Head(runs) => { let runs = runs.iter().map(|it| Run { style: if it.style == Style::Plain { Style::Strong } else { it.style }, ..it.clone() }).listed(); self.put(&runs, Way { before: EDGE, ..way }, None); }
+            Block::Item { mark, depth, words } => {
+                let left = *depth as f64 * EDGE;
+                let mut all = vec![Run { text: format!("{mark}\t"), ..Run::default() }];
+                all.put_all(words.iter().cloned());
+                self.put(&all, Way { before: TIGHT, first: left, left: left + EDGE + if mark.len() > 3 { NEAR } else { TIGHT }, ..way }, None);
+            }
+            Block::Code(text) => {
+                let text = if text.trim().is_empty() { " ".to_owned() } else { text.trim_end().replace('\n', LINE) };
+                self.put(&[Run { text, style: Style::Code, ..Run::default() }], Way { before: NEAR, first: APART, left: APART, right: APART, line: Face::Command.line() + TIGHT, ..way }, Some(("c", 0.0, self.column, NEAR)));
+            }
+            Block::Rule => self.put(&[Run { text: " ".to_owned(), ..Run::default() }], Way { before: TIGHT, line: NEAR, ..way }, Some(("r", 0.0, self.column, 0.0))),
+            Block::Fold(run) => self.put(std::slice::from_ref(run), Way { role: Role::Quiet, before: NEAR, cut: true, ..way }, None),
+            Block::Row(runs) => {
+                let mut all = Vec::new();
+                for it in runs { if !all.is_empty() { all.put(Run { text: "\u{2003}".to_owned(), ..Run::default() }); } all.put(it.clone()); }
+                self.put(&all, Way { face: Face::Small, role: Role::Quiet, before: TIGHT, first: EDGE, left: EDGE, line: small, cut: true, ..way }, None);
+            }
+            Block::Place(_) => {}
+            Block::Table(rows) => self.table(rows, way),
+            Block::Pictures { is_me, all, more } => self.pictures(*is_me, all, *more, way),
+        }
+    }
+
+    fn put(&mut self, runs: &[Run], way: Way, behind: Option<(&str, f64, f64, f64)>) {
+        // SAFETY: a text of ours that is being made, on the main thread. The names of attributes are AppKit's.
+        unsafe {
+            let pad = behind.map_or(0.0, |it| it.3);
+            let before = if self.is_first { pad } else { way.before + pad + self.after };
+            (self.after, self.is_first) = (pad, false);
+            let style = send(send(class("NSMutableParagraphStyle\0"), sel("new\0")), sel("autorelease\0"));
+            for (name, value) in [("setParagraphSpacingBefore:\0", before), ("setFirstLineHeadIndent:\0", way.first), ("setHeadIndent:\0", way.left), ("setTailIndent:\0", -way.right),
+                ("setMinimumLineHeight:\0", way.line), ("setMaximumLineHeight:\0", if way.line > 1e2 { 0.0 } else { way.line })] { send_real(style, sel(name), value); }
+            // Hangul breaks between words, as it is read.
+            send_int(style, sel("setLineBreakStrategy:\0"), 2);
+            if way.cut { send_int(style, sel("setLineBreakMode:\0"), 4); }
+            if way.alignment != 0 { send_int(style, sel("setAlignment:\0"), way.alignment); }
+            if !way.cell.is_null() { send_id(style, sel("setTextBlocks:\0"), send_id(class("NSArray\0"), sel("arrayWithObject:\0"), way.cell)); }
+            if way.left > way.first {
+                let tab = new_tab(send(class("NSTextTab\0"), sel("alloc\0")), sel("initWithTextAlignment:location:options:\0"), 0, way.left, send(class("NSDictionary\0"), sel("dictionary\0")));
+                send_id(style, sel("setTabStops:\0"), send_id(class("NSArray\0"), sel("arrayWithObject:\0"), tab));
+                send(tab, sel("release\0"));
+            }
+            let start = get_int(self.text, sel("length\0")) as usize;
+            let last = runs.len().saturating_sub(1);
+            for (n, it) in runs.iter().enumerate() {
+                let face = match it.style { Style::Plain => way.face, Style::Strong => way.face.strong(), Style::Code => Face::Command };
+                let look = send(class("NSMutableDictionary\0"), sel("dictionary\0"));
+                let mut set = |name: &str, value: Id| { send_ids(look, sel("setObject:forKey:\0"), value, string(name)); };
+                set("NSFont", theme::font(face));
+                set("NSColor", theme::color(way.role));
+                set("NSParagraphStyle", style);
+                if !it.link.is_empty() {
+                    set("NSLink", string(&it.link));
+                    if !it.link.starts_with("whole ") || behind.is_some() {
+                        set("NSUnderline", send_int(class("NSNumber\0"), sel("numberWithInteger:\0"), 1));
+                        set("NSUnderlineColor", theme::color(Role::Faint));
+                    }
+                }
+                let mut text = it.text.clone();
+                if n == last { text.push('\n'); }
+                let made = send_ids(send(class("NSAttributedString\0"), sel("alloc\0")), sel("initWithString:attributes:\0"), string(&text), look);
+                send_id(self.text, sel("appendAttributedString:\0"), made);
+                send(made, sel("release\0"));
+            }
+            if let Some((kind, x, wide, pad)) = behind {
+                let length = get_int(self.text, sel("length\0")) as usize - start - 1;
+                let number = BEHINDS.fetch_add(1, Ordering::Relaxed);
+                put(self.text, sel("addAttribute:value:range:\0"), string(BEHIND), string(&format!("{kind} {x} {wide} {pad} {number}")), Range { location: start, length });
+            }
+        }
+    }
+
+    fn table(&mut self, rows: &[Vec<Vec<Run>>], way: Way) {
+        let columns = rows.iter().map(|it| it.len()).max().unwrap_or(0).max(1);
+        // As wide as the longest words in each, and if that is too much, those that need more than their part give way.
+        let wide = |it: &Vec<Run>| it.iter().map(|it| theme::width(&it.text, if it.style == Style::Code { Face::Command } else { Face::Strong })).sum::<f64>().ceil() + EDGE;
+        let mut wides: Vec<f64> = (0..columns).map(|n| rows.iter().filter_map(|it| it.get(n)).map(|it| wide(it)).fold(theme::BUTTON, f64::max)).collect();
+        for _ in 0..columns {
+            let over = wides.iter().sum::<f64>() - self.column;
+            if over <= 0.0 { break; }
+            let fair = self.column / columns as f64;
+            let large: f64 = wides.iter().filter(|it| **it > fair).map(|it| *it - fair).sum();
+            if large <= 0.0 { break; }
+            for it in &mut wides { if *it > fair { *it -= over * (*it - fair) / large; } }
+        }
+        // SAFETY: as above.
+        unsafe {
+            let table = send(send(class("NSTextTable\0"), sel("new\0")), sel("autorelease\0"));
+            send_int(table, sel("setNumberOfColumns:\0"), columns as isize);
+            let before = if self.is_first { 0.0 } else { NEAR + self.after };
+            for (y, row) in rows.iter().enumerate() {
+                for (x, wide) in wides.iter().enumerate() {
+                    let cell = new_cell(send(class("NSTextTableBlock\0"), sel("alloc\0")), sel("initWithTable:startingRow:rowSpan:startingColumn:columnSpan:\0"), table, y as isize, 1, x as isize, 1);
+                    let edge = |width: f64, layer: isize, edge: usize| { set_edge(cell, sel("setWidth:type:forLayer:edge:\0"), width, 0, layer, edge); };
+                    set_width(cell, sel("setContentWidth:type:\0"), (*wide - EDGE).floor(), 0);
+                    edge(EDGE, -1, 2);
+                    edge(TIGHT, -1, 1);
+                    edge(TIGHT, -1, 3);
+                    if y == 0 { edge(before, 1, 1); }
+                    let empty = Vec::new();
+                    let words = row.get(x).unwrap_or(&empty);
+                    let words = if words.is_empty() { vec![Run { text: " ".to_owned(), ..Run::default() }] } else if y == 0 { words.iter().map(|it| Run { style: if it.style == Style::Plain { Style::Strong } else { it.style }, ..it.clone() }).listed() } else { words.clone() };
+                    (self.after, self.is_first) = (0.0, true);
+                    // The line above a row goes by its first cell, as only the tops of cells are level.
+                    self.put(&words, Way { cell, ..way }, if x == 0 && y > 0 { Some(("t", 0.0, wides.iter().sum(), 0.0)) } else { None });
+                    send(cell, sel("release\0"));
+                }
+            }
+            self.after = 0.0;
+        }
+    }
+
+    fn pictures(&mut self, is_me: bool, all: &[(u64, usize)], more: usize, way: Way) {
+        let size = if all.len() == 1 && more == 0 { theme::chat_picture() } else { theme::chat_tile() };
+        // SAFETY: as above.
+        unsafe {
+            if more > 0 { self.put(&[Run { text: say!(("{more} more before", "그 앞에 {more}")), ..Run::default() }], Way { face: Face::Small, role: Role::Quiet, before: NEAR, line: Face::Small.line() + TIGHT, alignment: if is_me { 2 } else { 0 }, ..way }, None); }
+            let start = get_int(self.text, sel("length\0")) as usize;
+            self.put(&[Run { text: String::new(), ..Run::default() }], Way { before: if more > 0 { TIGHT } else if is_me { EDGE + NEAR } else { NEAR }, line: 0.0, alignment: if is_me { 2 } else { 0 }, ..way }, None);
+            // Its paragraph has no greatest height, or the pictures would be cut.
+            for (n, (line, of)) in all.iter().enumerate().rev() {
+                let key = (self.key.clone(), *line, *of);
+                let it = send(send(class("NSTextAttachment\0"), sel("alloc\0")), sel("init\0"));
+                send_id(it, sel("setImage:\0"), tile(&key, size));
+                send_rect(it, sel("setBounds:\0"), rect(0.0, 0.0, size.w, size.h));
+                let made = send(send_id(class("NSAttributedString\0"), sel("attributedStringWithAttachment:\0"), it), sel("mutableCopy\0"));
+                put(made, sel("addAttribute:value:range:\0"), string("NSLink"), string(&Press::Picture(*line, *of).text()), Range { location: 0, length: 1 });
+                if n > 0 {
+                    let gap = send_id(send(class("NSAttributedString\0"), sel("alloc\0")), sel("initWithString:\0"), string(" "));
+                    insert(made, sel("insertAttributedString:atIndex:\0"), gap, 0);
+                    send(gap, sel("release\0"));
+                }
+                insert(self.text, sel("insertAttributedString:atIndex:\0"), made, start);
+                send(made, sel("release\0"));
+                send(it, sel("release\0"));
+            }
+            let end = get_int(self.text, sel("length\0")) as usize;
+            let style = look_at(self.text, sel("attribute:atIndex:longestEffectiveRange:inRange:\0"), string("NSParagraphStyle"), end - 1, std::ptr::null_mut(), Range { location: start, length: end - start });
+            put(self.text, sel("addAttribute:value:range:\0"), string("NSParagraphStyle"), style, Range { location: start, length: end - start });
+        }
+    }
+}
+
+unsafe extern "C" {
+    /// `setContentWidth:type:`.
+    #[link_name = "objc_msgSend"]
+    fn set_width(to: Id, sel: Sel, width: f64, kind: usize) -> Id;
+    /// `attribute:atIndex:effectiveRange:`.
+    #[link_name = "objc_msgSend"]
+    fn attribute(to: Id, sel: Sel, name: Id, at: usize, range: Id) -> Id;
+    #[link_name = "objc_msgSend"]
+    fn insert(to: Id, sel: Sel, text: Id, at: usize) -> Id;
+}
+
+/// Puts the capitals of a line in the middle of its box. By itself it goes by the tallest font in it, so that one with Hangul stands lower
+/// than one without.
+extern "C" fn stand_on_line(_: Id, _: Sel, layout: Id, area: *mut Rect, _: *mut Rect, base: *mut f64, _: Id, glyphs: Range) -> bool {
+    // SAFETY: AppKit gives places for all of them while it lays out a line of our text.
+    unsafe {
+        let at = other_range(layout, sel("characterRangeForGlyphRange:actualGlyphRange:\0"), glyphs, std::ptr::null_mut()).location;
+        let storage = send(layout, sel("textStorage\0"));
+        if at as isize >= get_int(storage, sel("length\0")) { return false; }
+        let look = |name: &str| attribute(storage, sel("attribute:atIndex:effectiveRange:\0"), string(name), at, NIL);
+        let line = get_real(look("NSParagraphStyle"), sel("minimumLineHeight\0"));
+        if line <= 0.0 { return false; }
+        let capital = get_real(look("NSFont"), sel("capHeight\0"));
+        // What a paragraph has above it is in the first of its lines.
+        *base = (*area).size.h - line + ((line + capital) / 2.0).round();
+        true
+    }
+}
+
+/// Breaks a line without ending the paragraph. What is copied has a line's end there.
+const LINE: &str = "\u{2028}";
+
+/// The grounds behind words of the person's and code, and rules.
+/// The base line of a glyph, in the view.
+fn base_of(layout: Id, glyph: usize) -> f64 {
+    // SAFETY: a glyph that there is.
+    unsafe { line_of(layout, sel("lineFragmentRectForGlyphAtIndex:effectiveRange:\0"), glyph, std::ptr::null_mut()).origin.y + place_of(layout, sel("locationForGlyphAtIndex:\0"), glyph).y + EDGE }
+}
+
+// ---- Copying code
+
+/// The code at this height of the page, and where its ground begins.
+fn code_at(y: f64) -> Option<(Range, f64)> {
+    let words = with(|it| it.words as Id);
+    // SAFETY: our view, on the main thread, and ranges of its text.
+    unsafe {
+        let (layout, container, storage) = (send(words, sel("layoutManager\0")), send(words, sel("textContainer\0")), send(words, sel("textStorage\0")));
+        let length = get_int(storage, sel("length\0")) as usize;
+        let glyphs = range_in(layout, sel("glyphRangeForBoundingRect:inTextContainer:\0"), rect(0.0, y - EDGE, 1e4, 1.0), container);
+        let at = other_range(layout, sel("characterRangeForGlyphRange:actualGlyphRange:\0"), glyphs, std::ptr::null_mut()).location;
+        if glyphs.length == 0 || at >= length { return None; }
+        let mut range = Range { location: at, length: 1 };
+        let it = look_at(storage, sel("attribute:atIndex:longestEffectiveRange:inRange:\0"), string(BEHIND), at, &mut range, Range { location: 0, length });
+        if it.is_null() || !text_of(it).starts_with("c ") { return None; }
+        let its = other_range(layout, sel("glyphRangeForCharacterRange:actualCharacterRange:\0"), range, std::ptr::null_mut());
+        Some((range, base_of(layout, its.location).round() - (Face::Command.size() * theme::ABOVE + NEAR).round()))
+    }
+}
+
+/// The mouse is somewhere over the words.
+fn over(_: Id, event: Id) {
+    let words = with(|it| it.words as Id);
+    // SAFETY: an event of the mouse, from AppKit, and our view.
+    show_copy(unsafe { convert_point(words, sel("convertPoint:fromView:\0"), get_point(event, sel("locationInWindow\0")), NIL) });
+}
+
+pub fn show_copy(at: Point) {
+    let found = code_at(at.y);
+    let (button, words, side) = with(|it| (it.copies as Id, it.words as Id, it.column));
+    if with(|it| std::mem::replace(&mut it.code, found.map(|it| it.0))) == found.map(|it| it.0) { return; }
+    // SAFETY: our button in our view.
+    unsafe {
+        send_flag(button, sel("setHidden:\0"), found.is_none());
+        let Some((_, top)) = found else { return };
+        theme::quiet_button(button, tr("Copy", "복사"));
+        let own = get_rect(button, sel("frame\0")).size;
+        let left = ((get_rect(words, sel("bounds\0")).size.w - side) / 2.0).floor();
+        send_rect(button, sel("setFrame:\0"), rect(left + side - own.w - TIGHT, top, own.w, own.h));
+    }
+}
+
+pub fn copy_code(button: Id, _: Id) {
+    let Some(range) = with(|it| it.code) else { return };
+    let words = with(|it| it.words as Id);
+    // SAFETY: our view, and a range of its text, which is taken back when the page changes.
+    let text = unsafe {
+        let all = send(words, sel("string\0"));
+        if range.location + range.length > get_int(all, sel("length\0")) as usize { return; }
+        text_of(send_range(all, sel("substringWithRange:\0"), range))
+    };
+    clipboard::copy(&text.replace(LINE, "\n"));
+    theme::quiet_button(button, tr("Copied", "복사함"));
+}
+/// It stands on the words, so it has the ground of the code with it.
+extern "C" fn draw_copy(button: Id, _: Sel, area: Rect) {
+    // SAFETY: our button, while AppKit draws it, and a class right below NSButton.
+    unsafe {
+        theme::fill(Role::Ground, get_rect(button, sel("bounds\0")), ROUND);
+        super_rect(&Super { object: button, class: class("NSButton\0") }, sel("drawRect:\0"), area);
+    }
+}
+
+fn away(_: Id, _: Id) { hide_copy(); }
+/// Also when what it stands for has moved.
+fn hide_copy() {
+    if with(|it| it.code.take()).is_none() { return; }
+    // SAFETY: our button.
+    unsafe { send_flag(with(|it| it.copies as Id), sel("setHidden:\0"), true); }
+}
+
+extern "C" fn draw_behind(words: Id, _: Sel, area: Rect) {
+    // SAFETY: our view, while AppKit draws it, and ranges of its text.
+    unsafe {
+        theme::fill(Role::Page, area, 0.0);
+        let (layout, container, storage) = (send(words, sel("layoutManager\0")), send(words, sel("textContainer\0")), send(words, sel("textStorage\0")));
+        let length = get_int(storage, sel("length\0")) as usize;
+        if length == 0 { return; }
+        let left = get_rect(words, sel("bounds\0")).size.w;
+        let left = ((left - with(|it| it.column)) / 2.0).floor();
+        // A little more, as a ground goes beyond its words.
+        let glyphs = range_in(layout, sel("glyphRangeForBoundingRect:inTextContainer:\0"), rect(0.0, area.origin.y - EDGE - APART * 2.0, 1e4, area.size.h + (APART + APART) * 2.0), container);
+        let shown = other_range(layout, sel("characterRangeForGlyphRange:actualGlyphRange:\0"), glyphs, std::ptr::null_mut());
+        let mut at = shown.location;
+        while at < (shown.location + shown.length).min(length) {
+            let mut range = Range { location: at, length: 1 };
+            let it = look_at(storage, sel("attribute:atIndex:longestEffectiveRange:inRange:\0"), string("NSAttachment"), at, &mut range, Range { location: 0, length });
+            if !it.is_null() { if let Some(Press::Picture(line, n)) = Press::of(&text_of(attribute(storage, sel("attribute:atIndex:effectiveRange:\0"), string("NSLink"), at, NIL))) { seen(line, n); } }
+            at = range.location + range.length.max(1);
+        }
+        let name = string(BEHIND);
+        let mut at = shown.location;
+        while at < (shown.location + shown.length).min(length) {
+            let mut range = Range { location: at, length: 1 };
+            let it = look_at(storage, sel("attribute:atIndex:longestEffectiveRange:inRange:\0"), name, at, &mut range, Range { location: 0, length });
+            at = range.location + range.length.max(1);
+            if it.is_null() { continue; }
+            let about = text_of(it);
+            let mut parts = about.split(' ');
+            let kind = parts.next().unwrap_or("");
+            let mut number = || parts.next().and_then(|it| it.parse::<f64>().ok()).unwrap_or(0.0);
+            let (x, wide, pad) = (number() + left, number(), number());
+            let its = other_range(layout, sel("glyphRangeForCharacterRange:actualCharacterRange:\0"), range, std::ptr::null_mut());
+            if its.length == 0 { continue; }
+            let (first, last) = (base_of(layout, its.location), base_of(layout, its.location + its.length - 1));
+            let (face, role, corner) = match kind { "s" => (Face::Name, Role::Strip, FLOAT), _ => (Face::Command, Role::Ground, ROUND) };
+            if kind == "t" {
+                let over = theme::chat_line() / 2.0 + Face::Name.size() * theme::MIDDLE + TIGHT;
+                theme::fill(Role::Line, rect(x, (first - over).round(), wide, theme::pixel(send(words, sel("window\0")))), 0.0);
+                continue;
+            }
+            if kind == "r" { theme::fill(Role::Line, rect(x, (first - TIGHT).round(), wide, theme::pixel(send(words, sel("window\0")))), 0.0); continue; }
+            // Capitals are in the middle of a line's box.
+            let (over, under) = ((face.size() * theme::ABOVE + pad).round(), (face.size() * theme::BELOW + pad).round());
+            theme::fill(role, rect(x, first.round() - over, wide, last.round() - first.round() + over + under), corner);
+        }
+    }
+}
+
+// ---- Finding something
+
+/// ⌘F: the line below the words becomes a field. Again, and what is in it is selected.
+pub fn seek() {
+    if !is_open() || with(|it| it.talk.is_none()) { return; }
+    let field = with(|it| { if it.seeks.is_none() { it.seeks = Some(Seek { is_over: true, ..Seek::default() }); } it.field as Id });
+    place();
+    // SAFETY: our field in our window, on the main thread.
+    unsafe { send_id(send(field, sel("window\0")), sel("makeFirstResponder:\0"), field); send_id(field, sel("selectText:\0"), NIL); }
+    // The field says nothing of a syllable that is still being put together, but its editor's text does.
+    // SAFETY: our view hears of it once, however often the field is opened: the editor is the window's.
+    unsafe {
+        let (text, name) = (send(send(field, sel("currentEditor\0")), sel("textStorage\0")), string("NSTextStorageDidProcessEditingNotification"));
+        let (center, view) = (send(class("NSNotificationCenter\0"), sel("defaultCenter\0")), with(|it| it.view as Id));
+        forget(center, sel("removeObserver:name:object:\0"), view, name, NIL);
+        if !text.is_null() { observe(center, sel("addObserver:selector:name:object:\0"), view, sel("battleEdited:\0"), name, text); }
+    }
+    say_count();
+}
+
+fn asked(view: Id, _: Id) {
+    let is_on = with(|it| it.seeks.as_mut().map(|it| it.typed = Some(Instant::now())).is_some());
+    if is_on { sidebar::call_later(view, "battleSeek:\0", theme::CHAT_TYPED); }
+}
+/// In the middle of a change, where nothing can be asked of the text.
+fn edited(view: Id, _: Id) { later(view, "controlTextDidChange:\0"); }
+/// Only the last letter begins a search.
+fn paused(view: Id, _: Id) {
+    let is_last = with(|it| it.seeks.as_ref().and_then(|it| it.typed).is_some_and(|it| it.elapsed().as_secs_f64() > theme::CHAT_TYPED * 0.5));
+    if is_last { begin_seek(view, NIL); }
+}
+/// What is in the field, with the syllable that is still being put together.
+fn wanted() -> String {
+    let field = with(|it| it.field as Id);
+    // SAFETY: our field, and its editor while it has one.
+    let text = text_of(unsafe { let editor = send(field, sel("currentEditor\0")); if editor.is_null() { send(field, sel("stringValue\0")) } else { send(editor, sel("string\0")) } });
+    text.trim().to_owned()
+}
+
+fn begin_seek(_: Id, _: Id) {
+    let asked = wanted();
+    let Some((source, turn)) = with(|it| {
+        let source = it.talk.as_ref()?.source.clone()?;
+        let seek = it.seeks.as_mut()?;
+        if seek.asked == asked { return None; }
+        *seek = Seek { asked: asked.clone(), turn: SEEKS.fetch_add(1, Ordering::AcqRel) + 1, typed: seek.typed, is_over: asked.is_empty(), ..Seek::default() };
+        Some((source, seek.turn))
+    }) else { return };
+    say_count();
+    if asked.is_empty() { return unmark_all(); }
+    crate::thread::aside(move || {
+        let hits = source.found(&asked, &|| SEEKS.load(Ordering::Acquire) == turn);
+        FOUND.lock().put((turn, hits));
+        later(with(|it| it.view) as Id, "battleFound:\0");
+    });
+}
+
+fn found(_: Id, _: Id) {
+    for (turn, hits) in std::mem::take(&mut *FOUND.lock()) {
+        let is_ours = with(|it| match &mut it.seeks { Some(it) if it.turn == turn => { (it.hits, it.is_over) = (hits, true); true } _ => false });
+        if !is_ours { continue; }
+        if with(|it| it.seeks.as_ref().is_some_and(|it| it.hits.is_empty())) { unmark_all(); say_count(); } else { go_to(0); }
+    }
+}
+
+fn older(_: Id, _: Id) { if let Some(at) = with(|it| it.seeks.as_ref().map(|it| it.at.map_or(0, |at| at + 1))) { go_to(at); } }
+fn newer(_: Id, _: Id) { if let Some(at) = with(|it| it.seeks.as_ref().and_then(|it| it.at)).filter(|it| *it > 0) { go_to(at - 1); } }
+fn done(_: Id, _: Id) {
+    end_seek();
+    to_terminal(with(|it| it.words as Id));
+    place();
+}
+fn end_seek() {
+    if with(|it| it.seeks.take()).is_none() { return; }
+    SEEKS.fetch_add(1, Ordering::AcqRel);
+    unmark_all();
+    // SAFETY: our field. What is hidden can't have the keys.
+    unsafe {
+        if !send(with(|it| it.field as Id), sel("currentEditor\0")).is_null() { to_terminal(with(|it| it.words as Id)); }
+        send_id(with(|it| it.field as Id), sel("setStringValue:\0"), string(""));
+    }
+}
+
+fn go_to(at: usize) {
+    let is_one = with(|it| match &mut it.seeks { Some(it) if at < it.hits.len() => { (it.at, it.is_on_way) = (Some(at), true); true } _ => false });
+    if is_one { say_count(); reach(); }
+}
+
+/// To what is looked for, as soon as it is on the page.
+fn reach() {
+    let Some((line, begin, asked)) = with(|it| { let seek = it.seeks.as_ref()?; Some((*seek.hits.get(seek.at?)?, it.talk.as_ref()?.begin, seek.asked.clone())) }) else { return };
+    // While something else is read it is asked for when that has come.
+    if line < begin { return look_to(Some(begin), line); }
+    with(|it| {
+        if let Some(seek) = &mut it.seeks { seek.is_on_way = false; }
+        it.is_at_end = false;
+        let Some(talk) = &mut it.talk else { return };
+        let turns = said::turns(&talk.parts);
+        let last = turns.iter().rposition(|it| !it.its.is_empty()).unwrap_or(0);
+        // On the way to an answer it may be folded, by one line or altogether.
+        if let Some((n, turn)) = turns.iter().enumerate().find(|it| it.1.its.iter().rev().skip(1).any(|it| it.line == line)) {
+            if (n >= last) == talk.opened.between.contains(&turn.id()) { said::toggle(&mut talk.opened.between, turn.id()); }
+        }
+        if !talk.opened.whole.contains(&line) { talk.opened.whole.put(line); }
+    });
+    render();
+    place();
+    let Some((from, to)) = with(|it| {
+        let mut start = 0;
+        for set in &it.set {
+            if let Some(n) = set.places.iter().position(|it| it.0 == line) {
+                // Several texts of one line stand together.
+                let end = set.places[n..].iter().find(|it| it.0 != line).map_or(set.length, |it| it.1);
+                return Some((start + set.places[n].1, start + end));
+            }
+            start += set.length;
+        }
+        None
+    }) else { return };
+    unmark_all();
+    let words = with(|it| it.words as Id);
+    // SAFETY: our view, on the main thread, and ranges of its text.
+    let first = unsafe {
+        let (layout, text, wanted) = (send(words, sel("layoutManager\0")), send(words, sel("string\0")), string(&asked));
+        let (mut first, mut at) = (None, from);
+        while at < to {
+            // 1 is NSCaseInsensitiveSearch.
+            let it = find_in(text, sel("rangeOfString:options:range:\0"), wanted, 1, Range { location: at, length: to - at });
+            if it.length == 0 || it.location >= to { break; }
+            for (name, role) in [("NSBackgroundColor", Role::Name), ("NSColor", Role::Page)] { mark_with(layout, sel("addTemporaryAttribute:value:forCharacterRange:\0"), string(name), theme::color(role), it); }
+            first = first.or(Some(it.location));
+            at = it.location + it.length;
+        }
+        first
+    };
+    let (_, high, _) = stands();
+    let y = (top_of(first.unwrap_or(from)) - high * theme::CHAT_FOUND).round();
+    stand(y);
+    // What was said before it belongs to it, so it goes on until that is there.
+    if y < 0.0 && begin > 0 { with(|it| if let Some(it) = &mut it.seeks { it.is_on_way = true; }); earlier(); }
+}
+
+fn unmark_all() {
+    let words = with(|it| it.words as Id);
+    // SAFETY: our view, and all of its text.
+    unsafe {
+        let layout = send(words, sel("layoutManager\0"));
+        let all = Range { location: 0, length: get_int(send(words, sel("textStorage\0")), sel("length\0")) as usize };
+        for name in ["NSBackgroundColor", "NSColor"] { unmark(layout, sel("removeTemporaryAttribute:forCharacterRange:\0"), string(name), all); }
+    }
+}
+
+fn say_count() {
+    let Some((text, has_older, has_newer)) = with(|it| {
+        let seek = it.seeks.as_ref()?;
+        let (count, at) = (seek.hits.len(), seek.at.map_or(0, |it| it + 1));
+        let text = if seek.asked.is_empty() { String::new() } else if !seek.is_over { "…".to_owned() } else if count == 0 { tr("Nobody said that", "그런 말이 없습니다").to_owned() } else { format!("{at} / {count}") };
+        Some((text, at < count, at > 1))
+    }) else { return };
+    let (count, older, newer) = with(|it| (it.count as Id, it.older as Id, it.newer as Id));
+    // SAFETY: our views.
+    unsafe {
+        send_id(count, sel("setStringValue:\0"), string(&text));
+        send_flag(older, sel("setEnabled:\0"), has_older);
+        send_flag(newer, sel("setEnabled:\0"), has_newer);
+    }
+}
+
+/// In the field: Return and the arrows go through what was found, Esc closes it.
+extern "C" fn command(_: Id, _: Sel, _: Id, editor: Id, what: Sel) -> bool {
+    let what = name_of(what);
+    if !matches!(what.as_str(), "insertNewline:" | "cancelOperation:" | "moveDown:" | "moveUp:") { return false; }
+    // SAFETY: the editor of our field, and the key that is being pressed.
+    let is_shifted = unsafe {
+        if get_flag(editor, sel("hasMarkedText\0")) { send(editor, sel("unmarkText\0")); return true; }
+        let event = send(send(class("NSApplication\0"), sel("sharedApplication\0")), sel("currentEvent\0"));
+        !event.is_null() && get_int(event, sel("modifierFlags\0")) & 1 << 17 != 0
+    };
+    match what.as_str() {
+        "cancelOperation:" => done(NIL, NIL),
+        "moveDown:" => newer(NIL, NIL),
+        "insertNewline:" if is_shifted => newer(NIL, NIL),
+        // What was typed may not have been looked for yet.
+        "insertNewline:" if is_waiting() => begin_seek(NIL, NIL),
+        _ => older(NIL, NIL),
+    }
+    true
+}
+fn is_waiting() -> bool {
+    let text = wanted();
+    with(|it| it.seeks.as_ref().is_some_and(|it| it.asked != text))
+}
+
+// ---- Pictures
+
+/// The image for a place, which is a ground until the picture is drawn into it.
+fn tile(key: &(String, u64, usize), size: Size) -> Id {
+    let there = with(|it| it.tiles.iter().find(|it| it.key == *key && it.size == size).map_or(0, |it| it.image));
+    if there != 0 { return there as Id; }
+    // SAFETY: an image of ours, on the main thread.
+    let image = unsafe { send_size(send(class("NSImage\0"), sel("alloc\0")), sel("initWithSize:\0"), size) };
+    draw_tile(image, size, NIL);
+    with(|it| it.tiles.put(Tile { key: key.clone(), size, image: image as usize, is_asked: false }));
+    image
+}
+
+fn draw_tile(image: Id, size: Size, picture: Id) {
+    // SAFETY: images of ours, drawn into on the main thread.
+    unsafe {
+        send(image, sel("lockFocus\0"));
+        let whole = rect(0.0, 0.0, size.w, size.h);
+        send(round(class("NSBezierPath\0"), sel("bezierPathWithRoundedRect:xRadius:yRadius:\0"), whole, ROUND, ROUND), sel("addClip\0"));
+        theme::fill(Role::Track, whole, 0.0);
+        if !picture.is_null() {
+            let own = get_point(picture, sel("size\0"));
+            // All of the tile, with what is at the top of the picture.
+            let by = (size.w / own.x.max(1.0)).max(size.h / own.y.max(1.0));
+            let part = Size { w: size.w / by, h: size.h / by };
+            draw_part(picture, sel("drawInRect:fromRect:operation:fraction:\0"), whole, rect((own.x - part.w) / 2.0, own.y - part.h, part.w, part.h), 2, 1.0);
+        }
+        send(image, sel("unlockFocus\0"));
+    }
+}
+
+/// Somebody sees the place of a picture. It is read once.
+fn seen(line: u64, n: usize) {
+    let Some((source, key)) = with(|it| {
+        let source = it.talk.as_ref()?.source.clone()?;
+        let key = (source.name(), line, n);
+        let mut is_new = false;
+        for tile in it.tiles.iter_mut().filter(|it| it.key == key) { is_new |= !std::mem::replace(&mut tile.is_asked, true); }
+        is_new.then_some((source, key))
+    }) else { return };
+    crate::thread::aside(move || {
+        let Some(it) = source.picture(key.1, key.2).and_then(|it| Source::small(it)) else { return };
+        PICTURES.lock().put((key, it.bytes));
+        later(with(|it| it.view) as Id, "battlePicture:\0");
+    });
+}
+
+fn picture_came(_: Id, _: Id) {
+    for (key, bytes) in std::mem::take(&mut *PICTURES.lock()) {
+        let tiles: Vec<(usize, Size)> = with(|it| it.tiles.iter().filter(|it| it.key == key).map(|it| (it.image, it.size)).collect());
+        // SAFETY: an image of ours, which copies the bytes, and the view of the words.
+        unsafe {
+            let data = new_data(class("NSData\0"), sel("dataWithBytes:length:\0"), bytes.as_ptr(), bytes.len());
+            let picture = send_id(send(class("NSImage\0"), sel("alloc\0")), sel("initWithData:\0"), data);
+            if picture.is_null() { continue; }
+            for (image, size) in tiles { draw_tile(image as Id, size, picture); }
+            send(picture, sel("release\0"));
+            send_flag(with(|it| it.words as Id), sel("setNeedsDisplay:\0"), true);
+        }
+    }
+}
+
+/// Those of another session. What is still on the page holds its own.
+fn drop_tiles() {
+    // SAFETY: made by `tile`, each of them once.
+    for it in with(|it| std::mem::take(&mut it.tiles)) { unsafe { send(it.image as Id, sel("release\0")); } }
+}
+
+/// Opens one as large as it is, in the app that the Mac has for it.
+fn open_picture(line: u64, n: usize) {
+    let Some((source, key, path)) = with(|it| {
+        let source = it.talk.as_ref()?.source.clone()?;
+        let key = (source.name(), line, n);
+        let path = it.files.iter().find(|it| it.0 == key).map(|it| it.1.clone());
+        Some((source, key, path))
+    }) else { return };
+    if let Some(path) = path.filter(|it| std::fs::metadata(it).is_ok()) { return open_file(&path); }
+    crate::thread::aside(move || {
+        let made = source.picture(line, n).ok_or_else(|| "it isn't in the record any more".to_owned())
+            .and_then(|bytes| { let end = ending(&bytes); clipboard::file(&bytes, end) }).map(|path| (key, path));
+        OPENED.lock().put(made);
+        later(with(|it| it.view) as Id, "battleOpened:\0");
+    });
+}
+fn ending(bytes: &[u8]) -> &'static str { if bytes.starts_with(b"\xff\xd8") { "jpg" } else if bytes.starts_with(b"GIF8") { "gif" } else if bytes.get(8..12) == Some(b"WEBP") { "webp" } else { "png" } }
+fn opened(_: Id, _: Id) {
+    for it in std::mem::take(&mut *OPENED.lock()) {
+        match it { Ok((key, path)) => { open_file(&path); with(|it| it.files.put((key, path))); } Err(why) => hint(&why) }
+    }
+}
+
+fn open_file(path: &str) {
+    // What isn't safe to open, or has no app, is shown in the Finder.
+    if link::open_path(path).is_err() && link::reveal(path).is_err() {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        hint(&say!(("{name} isn't on this Mac", "{name}: 이 Mac에 없는 파일입니다")));
+    }
+}
+
+/// Over the terminal for a moment.
+fn hint(what: &str) { app::hint(what); sidebar::call_later(with(|it| it.view) as Id, "battleHush:\0", theme::CHAT_HUSH); }
+fn hush(_: Id, _: Id) { app::hint(""); }
+
+// ---- The keys and the mouse in the words
+
+extern "C" fn pressed(_: Id, _: Sel, what: Id, _: usize) { if let Some(it) = Press::of(&text_of(what)) { press(it); } }
+
+pub fn press(it: Press) {
+    let change = |f: fn(&mut Opened) -> &mut Vec<u64>, one: u64| { with(|it| if let Some(talk) = &mut it.talk { said::toggle(f(&mut talk.opened), one); }); };
+    match it {
+        Press::Between(id) => change(|it| &mut it.between, id),
+        Press::Files(id) => change(|it| &mut it.files, id),
+        Press::Agents(id) => { change(|it| &mut it.agents, id); look(None); }
+        Press::Whole(line) => change(|it| &mut it.whole, line),
+        Press::Agent(id) => return enter(&id),
+        Press::Picture(line, n) => return open_picture(line, n),
+        Press::File(path) => return open_file(&path),
+        Press::Web(url) => { if let Err(why) = link::open(&url) { hint(&why); } return; }
+    }
+    // What opens does so below what was pressed, which stays under the mouse.
+    let is_at_end = with(|it| std::mem::replace(&mut it.is_at_end, false));
+    render();
+    if is_at_end { let (y, high, all) = stands(); if all - high - y < NEAR { with(|it| it.is_at_end = true); } }
+    place();
+}
+
+/// The conversation of an agent to whom work was handed, in the place of this one.
+fn enter(id: &str) {
+    let (y, _, _) = stands();
+    let is_there = with(|it| {
+        let Some(talk) = &it.talk else { return false };
+        let Some(source) = talk.source.as_ref().and_then(|it| it.helper(id)) else { return false };
+        let call = talk.helpers.iter().find(|it| it.id == id).map(|it| it.call.clone()).unwrap_or_default();
+        let name = talk.parts.iter().find_map(|it| match it { Part::Handed { call: its, name } if *its == call => Some(name.clone()), _ => None }).filter(|it| !it.is_empty()).unwrap_or_else(|| tr("Agent", "에이전트").to_owned());
+        let next = Talk { source: Some(source), agent: name, ..Talk::default() };
+        it.turn += 1;
+        it.reads = false;
+        it.main = it.talk.replace(next).map(|talk| (talk, y));
+        (it.is_at_end, it.fresh) = (true, 0);
+        true
+    });
+    if is_there { end_seek(); empty(); place(); look(None); }
+}
+
+fn back(_: Id, _: Id) {
+    let Some(y) = with(|it| {
+        let (talk, y) = it.main.take()?;
+        it.turn += 1;
+        it.reads = false;
+        it.talk = Some(talk);
+        it.is_at_end = false;
+        Some(y)
+    }) else { return };
+    end_seek();
+    empty();
+    render();
+    stand(y);
+    moved(NIL, NIL);
+    place();
+    look(None);
+}
+
+fn above(words: Id, name: &str, event: Id) {
+    // SAFETY: a view of a class right below NSTextView, and an event that AppKit gave for it.
+    unsafe { super_id(&Super { object: words, class: class("NSTextView\0") }, sel(name), event); }
+}
+
+/// What a person types is for the terminal, also after a click here. Only what moves the page stays.
+fn key(words: Id, event: Id) {
+    // SAFETY: an event of a key, from AppKit.
+    let code = unsafe { get_int(event, sel("keyCode\0")) };
+    if matches!(code, 115 | 116 | 119 | 121) { return above(words, "keyDown:\0", event); }
+    let terminal = to_terminal(words);
+    // SAFETY: our view, which has the keys now.
+    unsafe { send_id(terminal, sel("keyDown:\0"), event); }
+}
+fn to_terminal(words: Id) -> Id {
+    let terminal = with(|it| it.terminal as Id);
+    // SAFETY: our views in our window.
+    unsafe { send_id(send(words, sel("window\0")), sel("makeFirstResponder:\0"), terminal); }
+    terminal
+}
+
+/// The keys go back to the terminal, unless something is selected, which one wants to copy.
+fn clicked(words: Id, event: Id) {
+    // It comes back when the button is up.
+    above(words, "mouseDown:\0", event);
+    // SAFETY: our view.
+    let is_none = unsafe { get_range(words, sel("selectedRange\0")).length == 0 };
+    if is_none && IS_SHOWN.load(Ordering::Acquire) { to_terminal(words); }
+}
+
+/// The words alone, as they were written.
+fn copy(words: Id, _: Id) {
+    // SAFETY: our view, and a range of its text.
+    let text = unsafe {
+        let range = get_range(words, sel("selectedRange\0"));
+        if range.length == 0 { return; }
+        text_of(send_range(send(words, sel("string\0")), sel("substringWithRange:\0"), range))
+    };
+    clipboard::copy(&text.replace(LINE, "\n").replace('\u{fffc}', "").replace('\u{2003}', "  "));
+}
+fn paste(words: Id, from: Id) {
+    let terminal = to_terminal(words);
+    // SAFETY: our view.
+    unsafe { send_id(terminal, sel("paste:\0"), from); }
+}
+
+// ---- For tests
+
+/// What stands on the page.
+pub fn text() -> String {
+    let words = with(|it| it.words as Id);
+    // SAFETY: our view.
+    text_of(unsafe { send(words, sel("string\0")) })
+}
+/// What the line of the search says.
+pub fn count() -> String { text_of(unsafe { send(with(|it| it.count as Id), sel("stringValue\0")) }) }
+pub fn is_copying() -> bool { with(|it| it.code.is_some()) }
+pub fn copies() -> Id { with(|it| it.copies as Id) }
+pub fn field() -> Id { with(|it| it.field as Id) }
+/// How high the terminal is of all, how far it is pushed down, and whether the page is at its end.
+pub fn state() -> (f64, f64, bool) { with(|it| (it.part, it.lift, it.is_at_end)) }
+/// The view of the words, and the one around them.
+/// Where the words begin in their view, and where what lies behind them does.
+pub fn sides() -> (f64, f64) {
+    let words = with(|it| it.words as Id);
+    // SAFETY: our view.
+    unsafe { (get_point(words, sel("textContainerOrigin\0")).x, ((get_rect(words, sel("bounds\0")).size.w - with(|it| it.column)) / 2.0).floor()) }
+}
+pub fn views() -> (Id, Id) { with(|it| (it.words as Id, it.view as Id)) }

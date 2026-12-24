@@ -169,22 +169,34 @@ const battleFile = (() => {
     piece.box.replaceChildren();
     if (piece.line) piece.box.append(element("pre", "numbers", Array.from({ length: lines(clean) + (clean.endsWith("\n") ? 0 : 1) }, (_, n) => piece.line + n).join("\n")));
     if (piece.line) piece.box.firstChild.setAttribute("aria-hidden", "true");
+    // One long line that isn't broken is hundreds of thousands of points wide, and with colours in it Safari on an iPhone never comes back.
+    const isLong = clean.split("\n").some(it => it.length > 2000);
+    if (isLong) body.classList.add("wraps");
     piece.box.append(words);
     piece.box.style.height = "";
     piece.words = words.firstChild;
-    colour(piece, clean);
+    if (!isLong) colour(piece, clean);
   }
   /// The browser paints ranges, so that no word needs an element. One that can't has plain text.
   function colour(piece, text) {
     if (!window.Highlight || !at.grammar || !piece.words) return;
+    const words = piece.words, all = text.matchAll(at.grammar);
     piece.ranges = [];
-    for (const it of text.matchAll(at.grammar)) {
-      const name = "file-" + (it[1] ? "note" : it[2] ? "text" : it[3] ? "number" : "word");
-      const range = new StaticRange({ startContainer: piece.words, startOffset: it.index, endContainer: piece.words, endOffset: it.index + it[0].length });
-      if (!CSS.highlights.has(name)) CSS.highlights.set(name, new Highlight());
-      CSS.highlights.get(name).add(range);
-      piece.ranges.push([name, range]);
-    }
+    // A few at a time, as Safari takes long over many, and a finger waits for it.
+    const some = () => {
+      if (piece.words !== words || !at) return;
+      for (let n = 0; n < 500; n++) {
+        const { value: it, done } = all.next();
+        if (done) return;
+        const name = "file-" + (it[1] ? "note" : it[2] ? "text" : it[3] ? "number" : "word");
+        const range = new StaticRange({ startContainer: piece.words, startOffset: it.index, endContainer: piece.words, endOffset: it.index + it[0].length });
+        if (!CSS.highlights.has(name)) CSS.highlights.set(name, new Highlight());
+        CSS.highlights.get(name).add(range);
+        piece.ranges.push([name, range]);
+      }
+      setTimeout(some, 16);
+    };
+    some();
   }
   function drop(piece) {
     piece.box.style.height = piece.box.offsetHeight + "px";
@@ -263,7 +275,6 @@ const battleFile = (() => {
       if (!some) return;
       end.hidden = !isEnd && some.to >= at.about.size;
       end.textContent = isEnd ? t("Start ↑", "처음 ↑") : t("End ↓", "끝 ↓");
-      if (some.text.split("\n").some(it => it.length > 2000)) body.classList.add("wraps");
       if (!at.about.size) { said(t("The file is empty.", "빈 파일입니다.")); return; }
       if (some.from) {
         const button = element("button", "plain", t("Earlier lines", "지난 줄 더 보기"));

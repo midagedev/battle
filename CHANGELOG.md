@@ -1,5 +1,24 @@
 # Changes
 
+## 0.3.0 · 2026-12-25
+
+- **A session on your phone is a conversation**: what you said and what the agent answered, from the record that the agent keeps on your Mac, and
+  the lower half is its terminal, with the same keys as ever. Scroll up for the whole of a long session, and there a line has the way to your request before that, and to the end.
+  What you write goes to the terminal as before, a question of the agent brings its terminal and the buttons, and *Terminal* at the top is one press away.
+  For Claude Code, Codex and Antigravity.
+- **The conversation has its pictures and files**: what you sent and what the agent looked at, small and one press from large, also when the file is gone by now. A
+  name is underlined only if there is such a file, and opens it at its line. Code has a button to copy it.
+- **The conversation is on your Mac too**: ⇧⌘C, or *Conversation Above the Terminal* in the View menu. Above is what you both said, with its tables, code, pictures and
+  files, a button to copy code, and below the terminal itself, where you go on writing. Each scrolls by itself, and the agent doesn't draw anew. The key can be changed in the settings.
+- **Drag the edge between the conversation and the terminal**, on the Mac and on the phone. It stays where you put it, and two clicks make halves again.
+- **Each answer says what it took**: the time, the tokens that the model wrote, commands, edits and agents. Press the edits for the files, or an agent for its own conversation.
+  Of earlier requests only the answer is there, and the texts on the way to it are one press away.
+- **Find something in a conversation**, however long ago it was said: ⌘F on the Mac, and *Find* on your phone after scrolling up.
+- The app is 8.3 MB on disk, for all of this 0.3 more.
+- Fixed: on an iPhone the source of a page with a very long line stopped the browser.
+- Fixed: a session that a phone shows at its own width went back to the Mac's when only the mouse moved there.
+- Fixed: the key that detaches `battle attach` did nothing while Caps Lock or Num Lock was on.
+
 ## 0.2.1 · 2026-12-24
 
 - **⌘-click a file's name, and it opens in its app**: now pictures, video, sound, PDF, web pages and documents too, which were only shown in the

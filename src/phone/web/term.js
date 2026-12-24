@@ -104,7 +104,7 @@ const battleTerm = (() => {
     if (shown && cursor.row * high < top) top = Math.max(0, cursor.row * high - box.clientHeight / 3);
     return top;
   }
-  let placed = [0, 0], beyond = [0, 0], spare = 1, drawnTop = 0, reading = false;
+  let hides = 0, placed = [0, 0], beyond = [0, 0], spare = 1, drawnTop = 0, reading = false;
   function place() {
     if (!view || !at || !at.cols) return;
     const hidden = room(), high = view.cell.height, { offset } = view.info;
@@ -117,6 +117,9 @@ const battleTerm = (() => {
     const y = top + (offset ? (topRow() - drawnTop) * high : 0), sharp = it => Math.round(it * devicePixelRatio) / devicePixelRatio;
     const now = [sharp(hidden.x ? SIDE - at.left : Math.max(SIDE, (box.clientWidth - view.cols * view.cell.width) / 2)), sharp(-y)];
     if (now.join() !== placed.join()) { shift(`translate(${(placed = now)[0]}px, ${now[1]}px)`); small.soon(); watch(); }
+    // Below a conversation nothing says why the first row would be cut in half, so it isn't there until a finger moves the terminal.
+    const cut = at.top === null && !offset ? Math.ceil(y / high - .02) * high - y : 0;
+    if (cut !== hides) box.style.setProperty("--cut", (hides = cut) + "px");
     glass.style.width = since.style.width = view.cols * view.cell.width + "px";
     grips();
     $("latest").hidden = !offset;
@@ -649,6 +652,7 @@ const battleTerm = (() => {
     lane.classList.toggle("turns", turns());
     // With nothing to move, the finger would move the page.
     lane.style.touchAction = all >= 1 || across ? "" : "none";
+    lane.classList.toggle("rests", all < 1 && !across);
     if (Math.abs(lane.scrollTop - top) >= 1) lane.scrollTop = top;
     if (Math.abs(lane.scrollLeft - at.left) >= 1) lane.scrollLeft = at.left;
     // It may say half a pixel more than there is.
@@ -907,7 +911,7 @@ const battleTerm = (() => {
     point = [event.clientX, event.clientY];
     // A press that stops the lines, or ends a selection, does only that. That a finger has left may never have been said, so what counts
     // is when they last moved.
-    finger = { x: event.clientX, y: event.clientY, time: event.timeStamp, moved: false, still: !(gliding && performance.now() - rolled < CALM) && !view?.hasSelection, selects: end || (isMouse ? "mouse" : "") };
+    finger = { x: event.clientX, y: event.clientY, time: event.timeStamp, moved: false, still: !(gliding && performance.now() - rolled < CALM) && !on.glides() && !view?.hasSelection, selects: end || (isMouse ? "mouse" : "") };
     if (finger.selects) box.setPointerCapture(event.pointerId);
     else holding = setTimeout(() => {
       if (!finger || !view || !at || !at.shown) return;
@@ -994,6 +998,8 @@ const battleTerm = (() => {
     isOwn, lends: () => !!at && at.lends, isOver: id => !!at && at.id === id && at.over,
     /// The number of the row above which everything has to be seen, or `null`.
     edge(row) { if (at && at.edge !== row) { at.edge = row; at.top = null; place(); } },
+    /// To its last lines, as it is only to be looked at below a conversation.
+    toEnd() { if (at && view && at.shown) toEnd(); },
     /// Whether these are the words on it, but for what counts by itself.
     agrees(text) { return !!at && at.shown && letters(view.engine.copy([0, 0], [view.rows - 1, view.cols - 1], false)) === letters(text); },
     /// For tests.

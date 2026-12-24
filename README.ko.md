@@ -15,7 +15,7 @@
 brew install --cask midagedev/tap/battle
 ```
 
-**[Mac용 내려받기](https://github.com/midagedev/battle/releases/download/v0.2.1/battle-0.2.1-arm64.dmg)** · Apple silicon, macOS 15 이상 · [English](README.md)
+**[Mac용 내려받기](https://github.com/midagedev/battle/releases/download/v0.3.0/battle-0.3.0-arm64.dmg)** · Apple silicon, macOS 15 이상 · [English](README.md)
 
 ### Orca를 쓰고 있다면, Orca 세션에 이렇게 말하세요
 
@@ -79,6 +79,18 @@ battle이 없으면 먼저 설치해 줘. 그다음 Orca에 열려 있는 것을
   <img alt="터미널 아래에 42분 전에 내가 한 말과, 지금 묻는 말." src="docs/pictures/back-light.png">
 </picture>
 
+## 대화로 읽고 터미널에 쓰기
+
+<kbd>⇧⌘C</kbd>를 누르면 터미널 위에 대화가 나옵니다. 내가 한 말과 답, 걸린 시간, 그 안의 그림과 파일이 있습니다. 아래의 터미널은 늘 쓰던 그대로입니다. 둘 사이의 경계는
+끌어서 옮기고, <kbd>⌘F</kbd>로 오래전에 한 말도 찾습니다. 폰에서는 세션이 처음부터 이렇게 열립니다.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/chat-dark.png">
+  <img alt="세션의 위쪽 절반이 대화다. 오른쪽에 부탁한 말, 그 아래에 걸린 시간, 그다음에 표와 코드가 든 답이 있다. 아래쪽 절반은 에이전트의 터미널이다." src="docs/pictures/chat-light.png">
+</picture>
+
+에이전트가 이 Mac에 남기는 기록에서 읽습니다. Claude Code, Codex, Antigravity에서 됩니다.
+
 ## 다 했으면 닫기
 
 git 저장소에서는 세션마다 worktree가 따로 생기니 금방 쌓입니다. battle에서는 세션과 함께 없어집니다. <kbd>⌘W</kbd>나 ×를 누르면 줄이 바로
@@ -132,7 +144,7 @@ git 저장소에서는 세션마다 worktree가 따로 생기니 금방 쌓입�
 잰 값이고, 앱마다 하는 일이 다릅니다. 잰 방법과 다른 앱들, battle에 불리한 점은 [docs/COMPARE.md](docs/COMPARE.md)에 있습니다. 거기의
 battle은 릴리스 조금 전의 판이고, 릴리스한 판은 담은 것이 더 많은 [자체 시험](docs/SIZE.md)에서 128MB입니다.
 
-앱은 디스크에서 8.0MB, 내려받을 때 3.1MB입니다. AppKit과 CoreText로 그리고, 웹뷰도 외부 패키지도 없습니다. 터미널 엔진은
+앱은 디스크에서 8.3MB, 내려받을 때 3.2MB입니다. AppKit과 CoreText로 그리고, 웹뷰도 외부 패키지도 없습니다. 터미널 엔진은
 [여울](https://github.com/midagedev/yeoul), 세션을 쥐는 것은 [타래](https://github.com/midagedev/tarae)입니다.
 
 ## 설치
@@ -141,7 +153,7 @@ battle은 릴리스 조금 전의 판이고, 릴리스한 판은 담은 것이 �
 brew install --cask midagedev/tap/battle
 ```
 
-[디스크 이미지를 받아](<https://github.com/midagedev/battle/releases/download/v0.2.1/battle-0.2.1-arm64.dmg>) battle을 응용 프로그램 폴더로 끌어 옮긴 뒤 거기서 열어도 됩니다. 서명하고 Apple의 공증을 거친 앱입니다.
+[디스크 이미지를 받아](<https://github.com/midagedev/battle/releases/download/v0.3.0/battle-0.3.0-arm64.dmg>) battle을 응용 프로그램 폴더로 끌어 옮긴 뒤 거기서 열어도 됩니다. 서명하고 Apple의 공증을 거친 앱입니다.
 [직접 빌드](CONTRIBUTING.md#build)할 수도 있습니다.
 
 Apple silicon Mac과 macOS 15 이상이 필요합니다. **지금까지 써 본 것은 macOS 27뿐입니다.** Claude Code는

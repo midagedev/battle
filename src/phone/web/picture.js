@@ -7,7 +7,7 @@ const battlePicture = (() => {
   /// `size` 1 fits it to the page. `x` and `y` are the picture's corner.
   let at = null, url = "", shown = 0;
   const down = new Map();
-  let was = null, pressed = 0;
+  let was = null, pressed = 0, turn = null;
 
   function place(fade = 1) {
     it.style.transform = `translate(${at.x}px, ${at.y}px) scale(${at.fit * at.size})`;
@@ -34,7 +34,8 @@ const battlePicture = (() => {
     at.size = size;
   }
 
-  async function show(bytes, name) {
+  /// `beside` gets 1 or -1 when the finger asks for the next picture or the one before, if there are more than this.
+  async function show(bytes, name, beside) {
     const mine = ++shown, address = URL.createObjectURL(bytes);
     it.src = address;
     try { await it.decode(); } catch { URL.revokeObjectURL(address); throw new Error("not a picture"); }
@@ -42,6 +43,7 @@ const battlePicture = (() => {
     if (url) URL.revokeObjectURL(url);
     url = address;
     it.alt = name;
+    turn = beside || null;
     at = { width: it.naturalWidth, height: it.naturalHeight, fit: 1, size: 1, x: 0, y: 0 };
     if (box.hidden) {
       box.hidden = false;
@@ -77,7 +79,7 @@ const battlePicture = (() => {
     box.setPointerCapture(event.pointerId);
     down.set(event.pointerId, { x: event.clientX, y: event.clientY });
     const now = fingers();
-    was = { ...now, pull: 0, moved: down.size > 1 || !!was && was.moved, from: event.timeStamp };
+    was = { ...now, pull: 0, side: 0, moved: down.size > 1 || !!was && was.moved, from: event.timeStamp };
   });
   box.addEventListener("pointermove", event => {
     if (!down.has(event.pointerId) || !at) return;
@@ -89,17 +91,18 @@ const battlePicture = (() => {
     at.x += dx;
     at.y += dy;
     // At its first size there is nothing to move to, so a pull means away with it.
-    if (now.count === 1 && at.size === 1) was.pull += dy;
+    if (now.count === 1 && at.size === 1) { was.pull += dy; was.side += dx; }
     else hold();
     Object.assign(was, now);
     place(1 - Math.min(.6, Math.max(0, was.pull) / 500));
   });
   function up(event) {
     if (!down.delete(event.pointerId) || !at) return;
-    if (down.size) { Object.assign(was, fingers(), { pull: 0 }); return; }
-    const { pull, moved, from, x, y } = was;
+    if (down.size) { Object.assign(was, fingers(), { pull: 0, side: 0 }); return; }
+    const { pull, side, moved, from, x, y } = was;
     was = null;
-    if (event.type === "pointerup" && pull > 90) return close();
+    if (event.type === "pointerup" && turn && Math.abs(side) > 60 && Math.abs(side) > Math.abs(pull)) turn(side < 0 ? 1 : -1);
+    else if (event.type === "pointerup" && pull > 90) return close();
     if (!moved && event.type === "pointerup") {
       // Twice at the same place: closer, and back.
       if (event.timeStamp - pressed < 350) { zoom(at.size > 1 ? 0 : 2.5, x, y); pressed = 0; } else pressed = from;

@@ -29,7 +29,7 @@
 없앤 이름: `session.program` · `session.model` · `session.folder` · `session.rest`(0.1.2까지 이름만 있고 한 일이 없다). 파일에 있어도 오류가 아니고 그대로 남는다. `battle config`가 예전 설정이라고 말한다(`options::GONE`).
 
 **단축키**: `key.new`(⌘N) · `key.close`(⌘W) · `key.past`(⇧⌘T) · `key.terminal`(⌘T) · `key.terminal.keep`(⌃⇧`) · `key.next`(⌘J) · `key.find`(⌘K) · `key.lead`(⇧⌘L) · `key.up`(⌘↑) · `key.down`(⌘↓) ·
-`key.move`(⌥⇧⌘↑↓) · `key.focus`(⇧⌘F) · `key.copy.plain`(⌥⌘C) · `key.phone`(⇧⌘P). `cmd+shift+f`처럼 적고, 글자는 미국 자판의 자리다. `none`이면 키가 없다. `key.move`의 `arrow`는 위아래 화살표다.
+`key.move`(⌥⇧⌘↑↓) · `key.focus`(⇧⌘F) · `key.chat`(⇧⌘C) · `key.chat.find`(⌘F) · `key.copy.plain`(⌥⌘C) · `key.phone`(⇧⌘P). `cmd+shift+f`처럼 적고, 글자는 미국 자판의 자리다. `none`이면 키가 없다. `key.move`의 `arrow`는 위아래 화살표다.
 ⌘가 꼭 들고, ⌘C나 ⌘Q처럼 굳은 키는 받지 않는다. 다른 것이 쓰는 키면 하나도 바꾸지 않고 누가 쓰는지 말한다. 옮기려면 한 번에 적는다: `battle config key.focus cmd+j key.next none`.
 규칙은 `docs/DESIGN.md`의 "단축키", 표는 `src/chords.rt`에 있다.
 

@@ -15,7 +15,7 @@ one needs you.
 brew install --cask midagedev/tap/battle
 ```
 
-**[Download for Mac](https://github.com/midagedev/battle/releases/download/v0.2.1/battle-0.2.1-arm64.dmg)** · Apple silicon, macOS 15 or newer · [한국어](README.ko.md)
+**[Download for Mac](https://github.com/midagedev/battle/releases/download/v0.3.0/battle-0.3.0-arm64.dmg)** · Apple silicon, macOS 15 or newer · [한국어](README.ko.md)
 
 ### Using Orca? Say this to a session there
 
@@ -79,6 +79,18 @@ the agent answered. Then it folds away. It is read from what Claude Code and Cod
   <img alt="Under the terminal: “You, 42m ago: One client can starve the others…”, and the question that is open now: “Run load test against staging?”" src="docs/pictures/back-light.png">
 </picture>
 
+## Read the conversation, write in the terminal
+
+<kbd>⇧⌘C</kbd> puts the conversation above the terminal: what you said, what was answered, how long it took, and the pictures and files in it. The
+terminal below is the agent's own, as ever. Drag the edge between them, and <kbd>⌘F</kbd> finds what was said, however long ago. On your phone each session opens like this.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/chat-dark.png">
+  <img alt="The upper half of a session is a conversation: a request on the right, below it how long the answer took, then the answer with a table and code. The lower half is the terminal of the agent." src="docs/pictures/chat-light.png">
+</picture>
+
+It is read from the record that the agent keeps on this Mac, and works for Claude Code, Codex and Antigravity.
+
 ## Done with it? Close it
 
 Each session in a git repository gets a worktree of its own, so they pile up. In battle they go with the session: <kbd>⌘W</kbd> or the ×, and
@@ -137,7 +149,7 @@ minutes. This is one Mac on one day, and the apps don't all do the same: [docs/C
 measured, has more apps, and what speaks against battle. battle was measured there shortly before the release; the released one has
 128 MB in [our own test](docs/SIZE.md), which gives it more to hold.
 
-The app is 8.0 MB on disk and 3.1 MB to download. It is AppKit and CoreText, without a web view or a package. The terminal
+The app is 8.3 MB on disk and 3.2 MB to download. It is AppKit and CoreText, without a web view or a package. The terminal
 engine is [yeoul](https://github.com/midagedev/yeoul), and [tarae](https://github.com/midagedev/tarae) keeps the sessions.
 
 ## Install
@@ -146,7 +158,7 @@ engine is [yeoul](https://github.com/midagedev/yeoul), and [tarae](https://githu
 brew install --cask midagedev/tap/battle
 ```
 
-Or [download the disk image](https://github.com/midagedev/battle/releases/download/v0.2.1/battle-0.2.1-arm64.dmg) and drag
+Or [download the disk image](https://github.com/midagedev/battle/releases/download/v0.3.0/battle-0.3.0-arm64.dmg) and drag
 battle to Applications before you open it there. It is signed, and notarized by Apple. You can also [build it](CONTRIBUTING.md#build).
 
 Needs a Mac with Apple silicon and macOS 15 or newer. **It has only been used on macOS 27.** For Claude Code, install

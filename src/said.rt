@@ -1,0 +1,521 @@
+//! What a conversation is made of, for `chat_view.rt`: turns of what the person said and what the agent did and answered, and of each
+//! the blocks that stand on the page. The words are those of the record (`phone/chat.rt`), and `phone/web/chat.js` goes by the same rules.
+//! Nothing here knows of AppKit or of the disk.
+
+use crate::phone::chat::Part;
+use crate::quota;
+use crate::say;
+use crate::words::tr;
+use tarae_vt::lists::{Grow, ToList};
+
+/// A text of the person or of the agent, with the pictures that came with it: the line of the record, and which one there.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+pub struct Text { pub at: u64, pub line: u64, pub text: String, pub pictures: Vec<(u64, usize)> }
+
+/// What the person said, and all that came of it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+pub struct Turn {
+    /// None where the page begins in the middle of one.
+    pub me: Option<Text>,
+    pub its: Vec<Text>,
+    pub ran: usize,
+    pub edited: Vec<String>,
+    /// The call by which work was handed over, and its name.
+    pub agents: Vec<(String, String)>,
+    pub took: u64,
+    /// By answer, as each line of one says it again.
+    pub used: Vec<(u64, u64)>,
+}
+
+impl Turn {
+    /// By which it is known again.
+    pub fn id(&self) -> u64 { self.me.as_ref().or(self.its.first()).map_or(0, |it| it.line) }
+    fn tokens(&self) -> u64 { self.used.iter().fold(0, |all: u64, it| all.saturating_add(it.1)) }
+    /// The clock of the agent leaves out when it only waited.
+    fn time(&self) -> u64 {
+        let between = match (&self.me, self.its.last()) { (Some(me), Some(it)) => it.at.saturating_sub(me.at), _ => 0 };
+        if self.took > 0 && between > 0 { self.took.min(between.saturating_add(2000)) } else { self.took.max(between) }
+    }
+}
+
+pub(crate) fn turns(parts: &[Part]) -> Vec<Turn> {
+    let mut all: Vec<Turn> = Vec::new();
+    // What the person sent comes right before their words, what the agent looked at before what it said of it.
+    let (mut sent, mut seen) = (Vec::new(), Vec::new());
+    for it in parts {
+        if let Part::Said { is_me: true, at, line, text } = it {
+            all.put(Turn { me: Some(Text { at: *at, line: *line, text: text.clone(), pictures: std::mem::take(&mut sent) }), ..Turn::default() });
+            continue;
+        }
+        if let Part::Saw { is_me: true, line, n } = it { sent.put((*line, *n)); continue; }
+        // A picture in the person's name that no words of theirs followed was shown to the agent by its own tool.
+        if matches!(it, Part::Ran | Part::Edited(_) | Part::Said { .. }) { seen.append(&mut sent); }
+        if all.is_empty() { all.put(Turn::default()); }
+        let Some(now) = all.last_mut() else { continue };
+        match it {
+            Part::Said { at, line, text, .. } => now.its.put(Text { at: *at, line: *line, text: text.clone(), pictures: std::mem::take(&mut seen) }),
+            Part::Used { answer, tokens } | Part::Spent { answer, tokens } => match now.used.iter_mut().find(|it| it.0 == *answer) {
+                Some(it) => it.1 = *tokens,
+                None => now.used.put((*answer, *tokens)),
+            },
+            Part::Took(time) => now.took = now.took.saturating_add(*time),
+            Part::Handed { call, name } => now.agents.put((call.clone(), name.clone())),
+            Part::Ran => now.ran += 1,
+            Part::Edited(path) => now.edited.put(path.clone()),
+            Part::Saw { line, n, .. } => seen.put((*line, *n)),
+        }
+    }
+    all
+}
+
+// ---- What stands on the page
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Style { #[default] Plain, Strong, Code }
+
+/// Words that look the same. `link` is what a press does: a [`Press`] as text, or nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+pub struct Run { pub text: String, pub style: Style, pub link: String }
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub enum Block {
+    /// The text of this line of the record begins here. Nothing stands for it.
+    Place(u64),
+    /// The person's words. `more` leads to the rest of long ones.
+    Said { text: String, more: String },
+    /// What a turn came to: small and quiet.
+    About(Vec<Run>),
+    Words(Vec<Run>), Quote(Vec<Run>), Head(Vec<Run>),
+    Item { mark: String, depth: usize, words: Vec<Run> },
+    Code(String),
+    Table(Vec<Vec<Vec<Run>>>),
+    Rule,
+    /// A text on the way to the answer, of which one line stands there.
+    Fold(Run),
+    /// A row of what a word in [`Block::About`] opened.
+    Row(Vec<Run>),
+    /// The last few, and how many there are before those.
+    Pictures { is_me: bool, all: Vec<(u64, usize)>, more: usize },
+}
+
+/// What a press does.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub enum Press { Between(u64), Files(u64), Agents(u64), Whole(u64), Agent(String), Picture(u64, usize), File(String), Web(String) }
+
+impl Press {
+    pub fn text(&self) -> String {
+        match self {
+            Press::Between(id) => format!("between {id}"),
+            Press::Files(id) => format!("files {id}"),
+            Press::Agents(id) => format!("agents {id}"),
+            Press::Whole(line) => format!("whole {line}"),
+            Press::Agent(id) => format!("agent {id}"),
+            Press::Picture(line, n) => format!("picture {line} {n}"),
+            Press::File(path) => format!("file {path}"),
+            Press::Web(url) => format!("web {url}"),
+        }
+    }
+    pub fn of(text: &str) -> Option<Press> {
+        let (what, rest) = text.split_once(' ')?;
+        let number = || rest.parse::<u64>().ok();
+        Some(match what {
+            "between" => Press::Between(number()?),
+            "files" => Press::Files(number()?),
+            "agents" => Press::Agents(number()?),
+            "whole" => Press::Whole(number()?),
+            "agent" => Press::Agent(rest.to_owned()),
+            "picture" => { let (line, n) = rest.split_once(' ')?; Press::Picture(line.parse::<u64>().ok()?, n.parse::<usize>().ok()?) }
+            "file" => Press::File(rest.to_owned()),
+            "web" => Press::Web(rest.to_owned()),
+            _ => return None,
+        })
+    }
+}
+
+/// How an agent is to whom work was handed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+pub struct Helper { pub id: String, pub call: String, pub is_over: bool, pub began: u64, pub moved: u64 }
+
+/// What the person opened and folded.
+#[derive(Clone, Debug, Default, Drop)]
+pub struct Opened {
+    /// Turns whose texts on the way are the other way round than by themselves.
+    pub between: Vec<u64>,
+    pub files: Vec<u64>,
+    pub agents: Vec<u64>,
+    /// Texts that stand there whole: those that were pressed, and those that came while somebody looked.
+    pub whole: Vec<u64>,
+}
+
+pub fn toggle(all: &mut Vec<u64>, one: u64) {
+    if let Some(at) = all.iter().position(|it| *it == one) { all.remove(at); } else { all.put(one); }
+}
+
+/// Pictures that stand beside each other.
+pub const SHOWN: usize = 4;
+/// Of what the person said: so many lines, or letters.
+const LINES: usize = 12;
+const LETTERS: usize = 900;
+/// A text on the way that is no longer than this is there whole.
+const SHORT: usize = 90;
+
+/// What is the same for all turns. `known` gives the path of a name, if there is such a file.
+pub struct About<'a> { pub opened: &'a Opened, pub helpers: &'a [Helper], pub now: u64, pub known: &'a dyn Fn(&str) -> Option<String> }
+
+pub fn page(turn: &Turn, is_last: bool, goes_on: bool, about: &About) -> Vec<Block> {
+    let (id, mut out) = (turn.id(), Vec::new());
+    let pictures = |out: &mut Vec<Block>, it: &Text, is_me: bool| if !it.pictures.is_empty() {
+        let more = it.pictures.len().saturating_sub(SHOWN);
+        out.put(Block::Pictures { is_me, all: it.pictures[more..].to_vec(), more });
+    };
+    if let Some(me) = &turn.me {
+        out.put(Block::Place(me.line));
+        pictures(&mut out, me, true);
+        let (text, is_cut) = if about.opened.whole.contains(&me.line) { (me.text.clone(), false) } else { cut(&me.text) };
+        if !me.text.is_empty() { out.put(Block::Said { text, more: if is_cut { Press::Whole(me.line).text() } else { String::new() } }); }
+    }
+    let is_open = is_last != about.opened.between.contains(&id);
+    let line = summary(turn, is_open, goes_on && is_last, about);
+    if !line.is_empty() { out.put(Block::About(line)); }
+    if about.opened.files.contains(&id) {
+        let mut paths: Vec<&String> = Vec::new();
+        for it in &turn.edited { if !it.is_empty() && !paths.contains(&it) { paths.put(it); } }
+        out.put_all(paths.into_iter().map(|it| Block::Row(vec![Run { text: tail(it), link: Press::File(it.clone()).text(), ..Run::default() }])));
+    }
+    if about.opened.agents.contains(&id) { out.put_all(turn.agents.iter().map(|it| Block::Row(helper(it, about)))); }
+    for (n, it) in turn.its.iter().enumerate() {
+        let is_answer = n + 1 == turn.its.len();
+        if !is_answer && !is_open { continue; }
+        out.put(Block::Place(it.line));
+        if is_answer || it.text.chars().count() <= SHORT || about.opened.whole.contains(&it.line) {
+            pictures(&mut out, it, false);
+            out.put_all(words(&it.text, about.known));
+        } else {
+            let first = it.text.lines().map(|it| it.trim()).find(|it| !it.is_empty()).unwrap_or("");
+            out.put(Block::Fold(Run { text: bare(first), link: Press::Whole(it.line).text(), ..Run::default() }));
+        }
+    }
+    out
+}
+
+/// The first of a long text, and whether that isn't all.
+fn cut(text: &str) -> (String, bool) {
+    let mut end = text.char_indices().nth(LETTERS).map_or(text.len(), |it| it.0);
+    if let Some(at) = text.match_indices('\n').nth(LINES - 1) { end = end.min(at.0); }
+    // Not for a few words more.
+    if text.len() - end < 160 && text[end..].matches('\n').count() < 4 { return (text.to_owned(), false); }
+    (format!("{}…", text[..end].trim_end()), true)
+}
+
+fn bare(text: &str) -> String { text.chars().filter(|it| !matches!(it, '*' | '`' | '#')).collect::<String>().trim().to_owned() }
+
+/// The last two parts of a path, by which a person knows a file.
+fn tail(path: &str) -> String {
+    let parts = path.rsplit('/').take(3).collect::<Vec<&str>>();
+    if path.matches('/').count() < 3 { return path.to_owned(); }
+    parts.into_iter().rev().collect::<Vec<&str>>().join("/")
+}
+
+fn plain(text: String) -> Run { Run { text, ..Run::default() } }
+
+fn summary(turn: &Turn, is_open: bool, goes_on: bool, about: &About) -> Vec<Run> {
+    let id = turn.id();
+    let Some(last) = turn.its.last() else {
+        // It has done something and said nothing yet.
+        return if turn.ran + turn.edited.len() + turn.agents.len() == 0 { Vec::new() } else { counts(turn, id) };
+    };
+    let mut out = vec![plain(quota::clock(last.at / 1000, about.now))];
+    let time = if goes_on { 0 } else { turn.time() };
+    if time > 0 { let time = long(time); out.put(plain(say!(("Took {time}", "{time} 걸림")))); }
+    let tokens = turn.tokens();
+    if tokens > 0 { let tokens = short(tokens); out.put(plain(say!(("{tokens} tokens", "토큰 {tokens}")))); }
+    out.put_all(counts(turn, id));
+    let between = turn.its.len() - 1;
+    if between > 0 {
+        let text = match (is_open, between) {
+            (true, _) => tr("Only the answer", "답만 보기").to_owned(),
+            (false, 1) => tr("1 text before it", "그 앞의 말 1").to_owned(),
+            (false, n) => say!(("{n} texts before it", "그 앞의 말 {n}")),
+        };
+        out.put(Run { text, link: Press::Between(id).text(), ..Run::default() });
+    }
+    out
+}
+
+fn counts(turn: &Turn, id: u64) -> Vec<Run> {
+    let mut out = Vec::new();
+    let (ran, edits, agents) = (turn.ran, turn.edited.len(), turn.agents.len());
+    if ran > 0 { out.put(plain(if ran == 1 { tr("1 command", "명령 1").to_owned() } else { say!(("{ran} commands", "명령 {ran}")) })); }
+    if edits > 0 { out.put(Run { text: if edits == 1 { tr("1 edit", "고침 1").to_owned() } else { say!(("{edits} edits", "고침 {edits}")) }, link: Press::Files(id).text(), ..Run::default() }); }
+    if agents > 0 { out.put(Run { text: if agents == 1 { tr("1 agent", "에이전트 1").to_owned() } else { say!(("{agents} agents", "에이전트 {agents}")) }, link: Press::Agents(id).text(), ..Run::default() }); }
+    out
+}
+
+fn helper((call, name): &(String, String), about: &About) -> Vec<Run> {
+    let name = if name.is_empty() { tr("Agent", "에이전트").to_owned() } else { name.clone() };
+    let Some(it) = about.helpers.iter().find(|it| it.call == *call) else { return vec![plain(name)] };
+    let how = if it.is_over { let time = long(it.moved.saturating_sub(it.began)); say!(("done in {time}", "{time} 만에 끝남")) } else { let at = quota::clock(it.moved / 1000, about.now); say!(("last moved {at}", "마지막 움직임 {at}")) };
+    vec![Run { text: name, link: Press::Agent(it.id.clone()).text(), ..Run::default() }, plain(how)]
+}
+
+pub fn long(ms: u64) -> String {
+    let s = (ms.saturating_add(500) / 1000).max(1);
+    let (m, h) = (s / 60, s / 3600);
+    if h > 0 { let m = m % 60; return say!(("{h} h {m} min", "{h}시간 {m}분")); }
+    if m > 0 && s % 60 == 0 { return say!(("{m} min", "{m}분")); }
+    if m > 0 { let s = s % 60; return say!(("{m} min {s} s", "{m}분 {s}초")); }
+    say!(("{s} s", "{s}초"))
+}
+
+fn short(n: u64) -> String {
+    let tenth = |n: u64, of: u64, unit: &str| { let it = (n.saturating_mul(10).saturating_add(of / 2)) / of; if it % 10 == 0 { format!("{}{unit}", it / 10) } else { format!("{}.{}{unit}", it / 10, it % 10) } };
+    if n < 1000 { n.to_string() } else if n < 100_000 { tenth(n, 1000, "k") } else if n < 1_000_000 { format!("{}k", (n + 500) / 1000) } else { tenth(n, 1_000_000, "M") }
+}
+
+// ---- What an agent writes has marks for headings, lists, tables and code
+
+pub fn words(text: &str, known: &dyn Fn(&str) -> Option<String>) -> Vec<Block> {
+    let lines = text.lines().collect::<Vec<&str>>();
+    let (mut out, mut at, mut goes_on) = (Vec::new(), 0, false);
+    while at < lines.len() {
+        let line = lines[at];
+        let bare = line.trim();
+        at += 1;
+        if let Some(fence) = ["```", "~~~"].iter().find(|it| bare.starts_with(**it)) {
+            let mark = bare.chars().take_while(|it| fence.starts_with(*it)).count();
+            let end = bare[..mark].to_owned();
+            let from = at;
+            while at < lines.len() && !lines[at].trim().starts_with(&end) { at += 1; }
+            out.put(Block::Code(lines[from..at].join("\n").replace('\t', "    ")));
+            at += 1;
+            goes_on = false;
+            continue;
+        }
+        if bare.is_empty() { goes_on = false; continue; }
+        if bare.starts_with('|') && lines.get(at).is_some_and(|it| is_rule_of_table(it)) {
+            let mut rows = vec![cells(bare, known)];
+            at += 1;
+            while at < lines.len() && lines[at].trim().starts_with('|') { rows.put(cells(lines[at], known)); at += 1; }
+            out.put(Block::Table(rows));
+            goes_on = false;
+            continue;
+        }
+        if is_rule(bare) { out.put(Block::Rule); goes_on = false; continue; }
+        let hashes = bare.bytes().take_while(|it| *it == b'#').count();
+        if (1..=6).contains(&hashes) && bare[hashes..].starts_with(' ') { out.put(Block::Head(inline(bare[hashes..].trim(), known))); goes_on = false; continue; }
+        if let Some((mark, rest)) = item(bare) {
+            let depth = (line.len() - line.trim_start().len()).div_ceil(3).min(3);
+            out.put(Block::Item { mark, depth, words: inline(rest, known) });
+            goes_on = true;
+            continue;
+        }
+        let quoted = bare.strip_prefix('>').map(|it| it.trim());
+        let more = inline(quoted.unwrap_or(bare), known);
+        match out.last_mut() {
+            Some(Block::Words(words) | Block::Quote(words) | Block::Item { words, .. }) if goes_on => { words.put(plain(" ".to_owned())); words.put_all(more); }
+            _ => out.put(if quoted.is_some() { Block::Quote(more) } else { Block::Words(more) }),
+        }
+        goes_on = true;
+    }
+    out
+}
+
+fn is_rule(line: &str) -> bool {
+    let mut all = line.chars().filter(|it| !it.is_whitespace());
+    let Some(first) = all.next().filter(|it| matches!(it, '-' | '*' | '_')) else { return false };
+    all.clone().count() >= 2 && all.all(|it| it == first)
+}
+fn is_rule_of_table(line: &str) -> bool { line.contains('-') && line.trim().starts_with('|') && line.chars().all(|it| matches!(it, '|' | ':' | '-') || it.is_whitespace()) }
+
+fn cells(line: &str, known: &dyn Fn(&str) -> Option<String>) -> Vec<Vec<Run>> {
+    let line = line.trim();
+    let line = line.strip_prefix('|').unwrap_or(line);
+    let line = line.strip_suffix('|').filter(|it| !it.ends_with('\\')).unwrap_or(line);
+    let (mut all, mut one, mut before) = (Vec::new(), String::new(), ' ');
+    for c in line.chars() {
+        if c == '|' && before != '\\' { all.put(std::mem::take(&mut one)); } else { if c == '|' { one.pop(); } one.push(c); }
+        before = c;
+    }
+    all.put(one);
+    all.iter().map(|it| inline(it.trim(), known)).listed()
+}
+
+/// The mark of an item and its words.
+fn item(line: &str) -> Option<(String, &str)> {
+    let first = line.chars().next()?;
+    if matches!(first, '-' | '*' | '+') { return line[1..].strip_prefix(' ').map(|it| ("•".to_owned(), it.trim())); }
+    let digits = line.bytes().take_while(|it| it.is_ascii_digit()).count();
+    if digits == 0 || digits > 4 { return None; }
+    let rest = line[digits..].strip_prefix(['.', ')'])?.strip_prefix(' ')?;
+    Some((format!("{}.", &line[..digits]), rest.trim()))
+}
+
+fn inline(text: &str, known: &dyn Fn(&str) -> Option<String>) -> Vec<Run> { let mut out = Vec::new(); spans(text, Style::Plain, known, &mut out); out }
+
+fn spans(text: &str, style: Style, known: &dyn Fn(&str) -> Option<String>, out: &mut Vec<Run>) {
+    let (mut from, mut at) = (0, 0);
+    while at < text.len() {
+        let rest = &text[at..];
+        // What it is, how much of the text it takes, and whether it is one at all.
+        let taken = if rest.starts_with('`') {
+            let ticks = rest.bytes().take_while(|it| *it == b'`').count();
+            rest[ticks..].find(&rest[..ticks]).filter(|it| *it > 0).map(|it| {
+                let words = &rest[ticks..ticks + it];
+                bare_words(&text[from..at], style, known, out);
+                let link = if could_be_file(words) { known(words).map(|it| Press::File(it).text()) } else { None };
+                out.put(Run { text: words.to_owned(), style: Style::Code, link: link.or_else(|| web(words)).unwrap_or_default() });
+                ticks * 2 + it
+            })
+        } else if rest.starts_with("**") {
+            rest[2..].find("**").filter(|it| *it > 0).map(|it| {
+                bare_words(&text[from..at], style, known, out);
+                spans(&rest[2..2 + it], Style::Strong, known, out);
+                it + 4
+            })
+        } else if rest.starts_with('[') || rest.starts_with("![") {
+            link(rest).map(|(words, to, end)| {
+                bare_words(&text[from..at], style, known, out);
+                let press = web(to).or_else(|| known(&unescaped(to)).map(|it| Press::File(it).text()));
+                out.put(Run { text: if words.is_empty() { to.to_owned() } else { words.replace('`', "") }, style, link: press.unwrap_or_default() });
+                end
+            })
+        } else { None };
+        match taken {
+            Some(end) => { at += end; from = at; }
+            None => at += rest.chars().next().map_or(1, |it| it.len_utf8()),
+        }
+    }
+    bare_words(&text[from..], style, known, out);
+}
+
+/// `[words](to)` at the start of the text, and where it ends.
+fn link(text: &str) -> Option<(&str, &str, usize)> {
+    let open = text.find('[')? + 1;
+    let close = open + text[open..].find("](")?;
+    if text[open..close].contains(['\n', '[']) { return None; }
+    let (mut depth, from) = (1, close + 2);
+    for (at, c) in text[from..].char_indices() {
+        match c { '(' => depth += 1, ')' => depth -= 1, _ => {} }
+        if depth == 0 {
+            let to = text[from..from + at].trim();
+            let to = to.split_once(" \"").map_or(to, |it| it.0).trim_start_matches('<').trim_end_matches('>');
+            return if to.is_empty() { None } else { Some((&text[open..close], to, from + at + 1)) };
+        }
+    }
+    None
+}
+
+/// Without `%20`, and the line as `:12`.
+fn unescaped(to: &str) -> String {
+    let (path, line) = to.split_once("#L").unwrap_or((to, ""));
+    let line = line.split(['-', 'C']).next().unwrap_or("");
+    let path = path.replace("%20", " ");
+    if line.is_empty() { path } else { format!("{path}:{line}") }
+}
+
+fn web(text: &str) -> Option<String> { if crate::link::is_web(text) && !text.contains(char::is_whitespace) { Some(Press::Web(text.to_owned()).text()) } else { None } }
+
+fn could_be_file(text: &str) -> bool {
+    (2..=200).contains(&text.len()) && text.contains(['.', '/']) && !text.contains("://") && text.chars().all(|it| it.is_alphanumeric() || matches!(it, '_' | '.' | '@' | '+' | '~' | '/' | ' ' | '-' | ':'))
+}
+
+/// Text without marks, in which addresses and paths are.
+fn bare_words(text: &str, style: Style, known: &dyn Fn(&str) -> Option<String>, out: &mut Vec<Run>) {
+    let mut from = 0;
+    let mut put = |text: &str, link: String| if !text.is_empty() { out.put(Run { text: text.to_owned(), style, link }); };
+    let mut at = 0;
+    while at < text.len() {
+        let rest = &text[at..];
+        if rest.starts_with(['(', '[']) { at += 1; continue; }
+        let long = rest.find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | ',')).unwrap_or(rest.len());
+        let mut word = rest[..long].trim_end_matches(['.', ':', ';', '!', '?', '*']);
+        while word.ends_with(')') && word.matches(')').count() > word.matches('(').count() { word = word[..word.len() - 1].trim_end_matches(['.', ':', ';', '!', '?', '*']); }
+        if word.contains('/') {
+            // Korean words stand right behind an address.
+            let word = match word.find(|c: char| !c.is_ascii()) { Some(end) if word.contains("://") => &word[..end], _ => word };
+            if let Some(link) = web(word).filter(|_| word.contains("://")).or_else(|| if could_be_file(word) { known(word).map(|it| Press::File(it).text()) } else { None }) {
+                put(&text[from..at], String::new());
+                put(word, link);
+                at += word.len();
+                from = at;
+                continue;
+            }
+        }
+        at += long;
+        at += text[at..].chars().next().map_or(0, |it| it.len_utf8());
+    }
+    put(&text[from..], String::new());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn none(_: &str) -> Option<String> { None }
+    fn it(at: u64, line: u64, text: &str) -> Part { Part::Said { is_me: false, at, line, text: text.to_owned() } }
+    fn me(at: u64, line: u64, text: &str) -> Part { Part::Said { is_me: true, at, line, text: text.to_owned() } }
+    fn flat(all: &[Run]) -> String { all.iter().map(|it| if it.link.is_empty() { it.text.clone() } else { format!("<{}|{}>", it.text, it.link) }).collect::<Vec<String>>().join("") }
+
+    #[test]
+    fn said_turns_have_all_that_was_done_for_them() {
+        let parts = [it(1, 1, "the end of one before"), Part::Saw { is_me: true, line: 5, n: 0 }, me(1000, 6, "look"), Part::Used { answer: 7, tokens: 10 }, Part::Ran, it(2000, 8, "on the way"),
+            Part::Used { answer: 7, tokens: 30 }, Part::Edited("/a/b.rt".to_owned()), Part::Saw { is_me: false, line: 9, n: 1 }, it(9000, 10, "the answer"), Part::Spent { answer: 8, tokens: 5 }, Part::Took(4000), me(20_000, 12, "and now")];
+        let all = turns(&parts);
+        assert!(all.len() == 3 && all[0].me.is_none() && all[2].its.is_empty());
+        let turn = &all[1];
+        assert!(turn.me.as_ref().is_some_and(|it| it.pictures == [(5, 0)]) && turn.its[1].pictures == [(9, 1)] && turn.its[0].pictures.is_empty());
+        assert!((turn.tokens(), turn.time(), turn.ran, turn.edited.len()) == (35, 4000, 1, 1));
+        // The clock of an agent that waited for a person says too much.
+        assert!(Turn { took: 60_000, ..turn.clone() }.time() == 10_000);
+    }
+
+    #[test]
+    fn said_page_has_the_answer_and_folds_the_way_to_it() {
+        let way = "I will look at the handler first, as that is where the size is read, and then at everything that stands before it on the way.";
+        let all = turns(&[me(1000, 1, "why"), it(2000, 2, way), it(3000, 3, "short"), it(9000, 4, "because")]);
+        let opened = |between: &[u64], whole: &[u64]| Opened { between: between.to_vec(), whole: whole.to_vec(), ..Opened::default() };
+        let page = |is_last: bool, opened: &Opened| page(&all[0], is_last, false, &About { opened, helpers: &[], now: 10_000, known: &none });
+        let texts = |all: &[Block]| all.iter().filter(|it| !matches!(it, Block::Place(_))).map(|it| match it { Block::Said { text, .. } => format!("me {text}"), Block::Fold(it) => format!("fold {}", it.link), Block::Words(it) => flat(it), Block::About(_) => "about".to_owned(), _ => "?".to_owned() }).collect::<Vec<String>>().join("; ");
+        assert!(texts(&page(true, &opened(&[], &[]))) == "me why; about; fold whole 2; short; because");
+        assert!(texts(&page(false, &opened(&[], &[]))) == "me why; about; because");
+        assert!(texts(&page(true, &opened(&[1], &[]))) == "me why; about; because");
+        assert!(texts(&page(false, &opened(&[1], &[2]))) == format!("me why; about; {way}; short; because"));
+    }
+
+    #[test]
+    fn said_marks_become_blocks() {
+        let text = "## Found **it**\n\nThe limit is in the **proxy**, not in `upload.go`:\nand more\n\n1. nginx refuses\n2. the handler never sees it\n   - not even\n     its head\n\n| Path | Limit |\n|---|---|\n| `/upload` | 50 \\| MB |\n\n```sh\nclient max\n  two\n```\n---\n> quoted\nlast";
+        let all = words(text, &none);
+        assert!(matches!(&all[0], Block::Head(it) if flat(it) == "Found it" && it[1].style == Style::Strong));
+        assert!(matches!(&all[1], Block::Words(it) if flat(it) == "The limit is in the proxy, not in upload.go: and more"));
+        assert!(matches!(&all[2], Block::Item { mark, depth: 0, .. } if mark == "1."));
+        assert!(matches!(&all[4], Block::Item { mark, depth: 1, words } if mark == "•" && flat(words) == "not even its head"));
+        assert!(matches!(&all[5], Block::Table(rows) if rows.len() == 2 && flat(&rows[1][1]) == "50 | MB" && rows[1][0][0].style == Style::Code));
+        assert!(matches!(&all[6], Block::Code(it) if it == "client max\n  two"));
+        assert!(matches!((&all[7], &all[8]), (Block::Rule, Block::Quote(it)) if flat(it) == "quoted last"));
+    }
+
+    #[test]
+    fn said_links_lead_somewhere() {
+        let known = |name: &str| if name.starts_with("src/a b") || name.starts_with("src/x.rt") { Some(format!("/r/{name}")) } else { None };
+        let of = |text: &str| flat(&inline(text, &known));
+        assert!(of("see https://a.b/c_(d), or `src/x.rt:12` and src/x.rt.") == "see <https://a.b/c_(d)|web https://a.b/c_(d)>, or <src/x.rt:12|file /r/src/x.rt:12> and <src/x.rt|file /r/src/x.rt>.");
+        assert!(of("[the file](src/a%20b.ts#L9) and [a page](https://x.y/z(1)) and [nothing](gone.md)") == "<the file|file /r/src/a b.ts:9> and <a page|web https://x.y/z(1)> and nothing");
+        assert!(of("https://a.b/c에서 **두 번** 2 * 3 * 4 ** and `open") == "<https://a.b/c|web https://a.b/c>에서 두 번 2 * 3 * 4 ** and `open");
+        for it in [Press::Between(3), Press::Picture(7, 1), Press::File("/a b".to_owned()), Press::Agent("x-1".to_owned())] { assert!(Press::of(&it.text()).as_ref() == Some(&it)); }
+    }
+
+    #[test]
+    fn numbers_of_a_damaged_record_are_only_large() {
+        let parts = [Part::Took(u64::MAX), Part::Took(5), Part::Used { answer: 1, tokens: u64::MAX }, Part::Used { answer: 2, tokens: 9 }];
+        let all = turns(&parts);
+        assert!(all[0].time() == u64::MAX && all[0].tokens() == u64::MAX && !short(u64::MAX).is_empty() && !long(u64::MAX).is_empty());
+    }
+
+    #[test]
+    fn said_numbers_are_short() {
+        assert!([999, 1000, 12_340, 123_456, 2_500_000].iter().map(|it| short(*it)).collect::<Vec<String>>().join(" ") == "999 1k 12.3k 123k 2.5M");
+        let (text, is_cut) = cut(&"a line\n".repeat(40));
+        assert!(is_cut && text.lines().count() == LINES && !cut("a\nb").1);
+    }
+}

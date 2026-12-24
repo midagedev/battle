@@ -9,6 +9,7 @@ trap 'rm -rf "$at"' EXIT
 export SECONDS_MAX=120
 bash "$here/tools/drive.sh" scene "$at" 9
 bash "$here/tools/drive.sh" scene "$at" 4 back found
+bash "$here/tools/drive.sh" scene "$at" 9 talk
 bash "$here/tools/drive.sh" scene "$at" new
 bash "$here/tools/drive.sh" load_window "$at" pictures
 # The card under the pointer, from the sessions of the film; and the page of the phone, in a Chrome of its own.
@@ -61,6 +62,7 @@ Image.open(sys.argv[1]).convert("RGB").quantize(256, method=Image.Quantize.MEDIA
   done << 'E2'
 app-9 waiting
 app-4-back back
+app-9-talk chat
 app-new new
 busy-disk-en load
 hover hover

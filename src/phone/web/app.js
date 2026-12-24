@@ -306,6 +306,7 @@ function told(it) {
       if (waits(s) || turn !== open.told) { open.told = turn; look(); }
       return;
     }
+    if (drawsChat()) battleChat.soon();
     // While the person reads further up, what is new waits behind a button.
     if (stuck || !open.lines.length) look(); else $("newer").hidden = false;
   }
@@ -795,7 +796,8 @@ function show(v, said) {
   }
   const s = current(), found = (s ? waits(s) : said.state === "blocked") ? optionsOf(lines) : null;
   v.options = found && found.all;
-  const isTerm = drawsTerm();
+  const isTerm = drawsTerm() || drawsChat();
+  if (drawsChat()) { battleChat.show(v.id); battleChat.screen(lines); }
   // Its rows are those of the screen, as nothing above it was asked for.
   glass.edge(isTerm && found && !said.history ? found.from : null);
   if (isTerm) lines = [];
@@ -817,23 +819,37 @@ let asText = store.get("text") === "1";
 /// Should this browser not even take the file with the terminal in it, everything else still has to work.
 /// While one reads further up in the terminal, what is around it slides away. It comes back at the end, and for all that has to be seen.
 let reading = false;
-const drawBare = () => document.body.classList.toggle("bare", reading && folds() && !open.note && !question() && !pad.panel && !writing && !straight);
+const drawBare = () => document.body.classList.toggle("bare", reading && folds() && !drawsChat() && !open.note && !question() && !pad.panel && !writing && !straight);
 const glass = (() => {
-  try { return battleTerm; } catch { return { begin() {}, show() {}, used() {}, edge() {}, toggle() {}, letterSize() {}, agrees: () => true, can: () => false, isOver: () => false, lends: () => false, isOwn: () => false }; }
+  try { return battleTerm; } catch { return { begin() {}, show() {}, used() {}, edge() {}, toEnd() {}, toggle() {}, letterSize() {}, agrees: () => true, can: () => false, isOver: () => false, lends: () => false, isOwn: () => false }; }
 })();
 const links = (() => {
   try { return battleLink; } catch { return { find: () => [], judge: () => ({ is: "no" }), go() {}, isPlain: () => false, isFile: () => false, isPicture: () => false, pictures: () => [], files: () => [] }; }
 })();
+/// A session is a conversation if its agent keeps a record. At a question it is the terminal, where the question is.
+let asChat = store.get("chat") !== "0";
+/// Those whose record `chat.rt` can read.
+const TALKS = ["claude", "codex", "agy"];
+const canChat = () => { const s = current(); return !!open && !!s && !open.noChat && TALKS.includes(s.program.split("/").pop()); };
+const drawsChat = () => asChat && canChat() && !waits(current());
+/// The lower half of a conversation is its terminal, with all its keys: it is the terminal as ever, only that what is further up is the
+/// conversation and not the lines that ran out of it.
+function drawsPane() {
+  const s = current();
+  return drawsChat() && !over(s) && !asText && !open.asText && glass.can() && !glass.isOver(open.id);
+}
 function drawsTerm() {
   const s = current();
-  return !!open && !!s && !over(s) && !asText && !open.asText && glass.can() && !glass.isOver(open.id);
+  return !drawsChat() && !!open && !!s && !over(s) && !asText && !open.asText && glass.can() && !glass.isOver(open.id);
 }
 /// The last picture that the session speaks of, if there is no room beside its name.
 let newest = null;
+/// The person writes or presses a key here.
+function uses() { glass.used(); battleChat.used(); }
 glass.begin({
   newest: it => { newest = it; if (open) drawFoot(); },
   token: () => store.get("token"), forgotten: () => forgotten(store.get("token")), change: () => { if (open) { drawFoot(); if (!drawsTerm() && !open.lines.length) look(); } },
-  link: follow, picture, live: () => link.live, asks: () => { const s = current(); return !!s && waits(s); }, write: goWrite, tint, reading: is => { reading = is; if (open) drawBare(); },
+  glides: () => battleChat.glides(), link: follow, picture, live: () => link.live, asks: () => { const s = current(); return !!s && waits(s); }, write: goWrite, tint, reading: is => { reading = is; if (open) drawBare(); },
   failed(id) {
     const v = open;
     if (!v || v.id !== id) return;
@@ -843,6 +859,35 @@ glass.begin({
     look();
   },
   copied(good) { if (open) { const it = { text: good ? t("Copied.", "복사했습니다.") : t("This browser doesn't let it be copied.", "이 브라우저가 복사를 막았습니다."), bad: !good }, v = open; note(v, it); setTimeout(() => { if (v.note === it) note(v, null); }, 2500); } },
+});
+battleChat.begin({
+  pane: drawsPane,
+  linked, link: linkTo, works: () => { const s = current(); return !!s && s.need === "working" && !over(s); },
+  ask: async (id, from) => (await ask("GET", "/api/chat?" + new URLSearchParams({ session: id, ...from }), null, 20000)).body,
+  agents: async (id, calls) => (await ask("GET", "/api/chat/agents?" + new URLSearchParams({ session: id, calls: calls.join() }), null, 20000)).body.agents,
+  file: (path, text) => links.isPicture(path) ? pictureLink(path, text) : fileLink(path, text),
+  picture: async (id, from) => {
+    const token = store.get("token"), answer = await fetch("/api/chat/picture?" + new URLSearchParams({ session: id, ...from }), { cache: "no-store", credentials: "omit", redirect: "error", signal: AbortSignal.timeout(30000), headers: { "Authorization": "Bearer " + token } });
+    if (answer.status === 401) forgotten(token);
+    if (!answer.ok) throw new Error("status " + answer.status);
+    return answer.blob();
+  },
+  find: async (id, from) => (await ask("GET", "/api/chat/find?" + new URLSearchParams({ session: id, ...from }), null, 30000)).body,
+  files: async (id, names) => (await ask("POST", "/api/files", { session: id, names }, 20000)).body.files,
+  /// Without what every path here begins with.
+  short: path => { const bare = it => it.replace(/^\/private(?=\/(tmp|var)\/)/, ""), s = current(), its = s ? [s.cwd, s.root].filter(Boolean).map(bare).find(it => bare(path).startsWith(it + "/")) : ""; path = bare(path); return its ? path.slice(its.length + 1) : path.replace(/^\/Users\/[^/]+/, "~"); },
+  show: (file, name, beside) => picture({ file, name, beside }),
+  none(id) { if (open && open.id === id) { open.noChat = true; open.lines = []; drawFoot(); look(); } },
+});
+$("swap").addEventListener("click", () => {
+  asChat = !asChat;
+  store.set("chat", asChat ? "1" : "0");
+  closePad();
+  writing = false;
+  open.lines = [];
+  $("text").replaceChildren();
+  drawFoot();
+  look();
 });
 /// Where it works and with which account is one press away.
 $("about").addEventListener("click", () => { $("about").setAttribute("aria-expanded", $("about").getAttribute("aria-expanded") !== "true"); closes = 0; drawHere(); });
@@ -878,7 +923,7 @@ function follow({ uri, text, file, lines, more }) {
   else note(v, { text: t("It goes to ", "가는 곳: ") + short(to.href), acts: [go(to.href, t("Open", "열기")), copy, close] });
 }
 /// A picture that the session shows or speaks of. `file` is a promise of its bytes; `lines` and `url` are for the Mac to find it by.
-async function picture({ file, lines, url, name }) {
+async function picture({ file, lines, url, name, beside }) {
   const v = open, token = store.get("token");
   if (!v) return;
   const wait = setTimeout(() => { if (v === open) note(v, { text: t("Getting the picture…", "그림을 가져오는 중…") }); }, 400);
@@ -899,7 +944,7 @@ async function picture({ file, lines, url, name }) {
     }
     if (v !== open) return;
     note(v, null);
-    battlePicture.show(bytes, name || t("A picture in the terminal", "터미널의 그림"));
+    battlePicture.show(bytes, name || t("A picture in the terminal", "터미널의 그림"), beside);
   } catch { say(t("The picture didn't come. Press it again.", "그림을 가져오지 못했습니다. 다시 눌러 보세요."), []); }
   finally { clearTimeout(wait); }
 }
@@ -933,11 +978,13 @@ async function openFile(where, name, only) {
 function fileLink(name, text) {
   const it = pictureLink(name, text, () => follow({ uri: name, text, file: true }));
   it.className = "file";
+  it.dataset.name = name;
   return it;
 }
 /// A name of a picture in the words of the terminal. In quotes, as it may have spaces.
 function pictureLink(name, text, go = () => picture({ lines: [{ before: '"', after: name + '"' }], name })) {
   const it = make("a", "", text);
+  it.dataset.name = name;
   it.tabIndex = 0;
   it.setAttribute("role", "button");
   const act = event => { event.preventDefault(); go(); };
@@ -974,7 +1021,8 @@ async function look() {
   if (!v || document.hidden || !store.get("token")) return;
   if (v.reading) { v.once = true; return; }
   // Of what the terminal shows only a question has to be read, for its answers and its mark.
-  const isTerm = drawsTerm();
+  const isTerm = drawsTerm() || drawsChat();
+  if (drawsChat()) battleChat.soon();
   if (isTerm) v.history = 0; else if (stuck || !v.history) v.history = TAIL;
   const turn = ++v.turn;
   v.reading = true;
@@ -1143,6 +1191,7 @@ function goWrite() {
   if (!open || question() || $("row").hidden && $("write").hidden) return;
   if (straight) endStraight();
   closePad();
+  battleChat.used();
   writing = true;
   drawFoot();
   draft.focus();
@@ -1284,7 +1333,7 @@ function strike(key, held) {
     stuck = true;
     flush();
     push(v, [{ key }], held);
-    glass.used();
+    uses();
   }
   drawFoot();
 }
@@ -1407,7 +1456,7 @@ function drawPad(asked, off) {
 function push(v, steps, held) {
   if (!steps.length) return;
   if (!link.live) return halt(v, t("Not connected, so it didn't go.", "연결이 끊겨 보내지 못했습니다."), steps);
-  if (steps.some(step => step.text)) glass.used();
+  if (steps.some(step => step.text)) uses();
   const queue = v.queue;
   for (const { text, key } of steps) {
     const last = queue[queue.length - 1];
@@ -1641,10 +1690,19 @@ function drawFoot() {
   document.body.classList.toggle("straight", straight);
   document.body.classList.toggle("free", free);
 
-  const isTerm = drawsTerm();
-  screen.hidden = isTerm;
-  $("term").hidden = !isTerm;
-  glass.show(isTerm ? v.id : null);
+  const isTerm = drawsTerm(), isChat = drawsChat();
+  screen.hidden = isTerm || isChat;
+  $("talk").hidden = !isChat;
+  document.body.classList.toggle("chats", isChat);
+  battleChat.show(isChat ? v.id : null);
+  if (isChat) battleChat.tail();
+  $("swap").hidden = !canChat() || asked;
+  $("swap").textContent = isChat ? t("Terminal", "터미널") : t("Chat", "대화");
+  const isPane = drawsPane(), term = $("term"), inside = $("chat-now").contains(term);
+  if (isPane && !inside) { $("chat-now").append(term); glass.toEnd(); } else if (!isPane && inside) { $("talk").before(term); glass.toEnd(); }
+  term.hidden = !isTerm && !isPane;
+  $("chat-lines").hidden = isPane;
+  glass.show(isTerm || isPane ? v.id : null);
 
   const to = asked ? null : following(), next = $("next");
   const hides = !to || !link.live;
@@ -1670,9 +1728,9 @@ function drawFoot() {
   $("letters-size").hidden = !isTerm;
   $("as-mac").hidden = !isTerm || !glass.lends();
   $("as-mac").textContent = glass.isOwn() ? t("Show at the Mac's size", "Mac 크기로 보기") : t("Fit to this screen", "이 화면 폭으로 보기");
-  $("as-text").hidden = gone || !glass.can();
+  $("as-text").hidden = gone || !glass.can() || isChat;
   $("as-text").textContent = isTerm ? t("Show as text", "글로 보기") : t("Show the terminal", "터미널로 보기");
-  $("wide").hidden = isTerm || $("wide").classList.contains("needless") && !wants;
+  $("wide").hidden = isTerm || isChat || $("wide").classList.contains("needless") && !wants;
 
   const wasHidden = $("write").hidden;
   $("write").hidden = !!gone || asked && !free || straight || !!pad.panel || folds() && !writing && !free;
@@ -1790,7 +1848,7 @@ async function deliver(v, text, force) {
   let sent = unanswered(v);
   if (!sent || sent.text !== text || sent.force !== force) sent = { request: newName(), text, force };
   v.sending = true;
-  glass.used();
+  uses();
   // Kept first, in case the page is gone before the answer comes.
   store.set("sent." + v.id, JSON.stringify(sent));
   note(v, null);
@@ -2450,7 +2508,7 @@ function route() {
   left = "";
   if (open && open.note && !open.note.keep && open.id !== id) open.note = null;
   open = null;
-  if (which !== "session") glass.show(null);
+  if (which !== "session") { glass.show(null); battleChat.show(null); }
   if (which === "session") {
     const v = open = view(id), s = current();
     // What was there last is shown at once, and can't be answered before the Mac has said that it still is so.

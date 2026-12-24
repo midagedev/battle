@@ -104,7 +104,7 @@ In MB. "On disk" is what `du` says of the app.
 
 | | On disk | Download | Built for |
 |---|---:|---:|---|
-| battle 0.2.1 | **8.0** | 3.1 (dmg) | Apple silicon |
+| battle 0.3.0 | **8.3** | 3.2 (dmg) | Apple silicon |
 | Ghostty 1.4.0 | **67** | 33 (dmg) | Apple silicon and Intel |
 | iTerm2 3.7.10 | **283** | 77 (zip) | Apple silicon and Intel |
 | T3 Code (Beta) 0.1.17 | **591** | 229 (zip) | Apple silicon |
@@ -113,7 +113,7 @@ In MB. "On disk" is what `du` says of the app.
 | Parallel Code 7.0.0 | **823** | 303 (zip) | Apple silicon and Intel |
 
 An app for both kinds of Mac has its programs twice. With the Apple half alone, Ghostty would be about 41 MB, iTerm2 179, and Parallel Code
-597. battle's size is that of the release of 2026-12-24; the memory above was measured with a build of the day before.
+597. battle's size is that of the release of 2026-12-25; the memory above was measured with a build of 2026-12-23.
 
 ## The engine alone
 
