@@ -822,7 +822,7 @@ const glass = (() => {
   try { return battleTerm; } catch { return { begin() {}, show() {}, used() {}, edge() {}, toggle() {}, letterSize() {}, agrees: () => true, can: () => false, isOver: () => false, lends: () => false, isOwn: () => false }; }
 })();
 const links = (() => {
-  try { return battleLink; } catch { return { find: () => [], judge: () => ({ is: "no" }), go() {}, isPlain: () => false, isFile: () => false, isPicture: () => false, pictures: () => [] }; }
+  try { return battleLink; } catch { return { find: () => [], judge: () => ({ is: "no" }), go() {}, isPlain: () => false, isFile: () => false, isPicture: () => false, pictures: () => [], files: () => [] }; }
 })();
 function drawsTerm() {
   const s = current();
@@ -864,12 +864,13 @@ $("as-text").addEventListener("click", () => {
 
 /// What was pressed in the terminal or in the words of it. A page or a mail opens here. What is only on the Mac is said to be so: no
 /// press on a phone opens anything there.
-function follow({ uri, text, file, more }) {
+function follow({ uri, text, file, lines, more }) {
   const v = open, to = file ? { is: "mac" } : links.judge(uri), short = it => it.length > 200 ? it.slice(0, 160) + "…" + it.slice(-30) : it;
   if (!v) return;
   const copy = [t("Copy", "복사"), async () => { let good = true; try { await navigator.clipboard.writeText(uri); } catch { good = false; } note(v, { text: good ? t("Copied.", "복사했습니다.") : t("This browser doesn't let it be copied.", "이 브라우저가 복사를 막았습니다."), bad: !good }); }];
   const close = [CLOSE, () => note(v, null)], go = (href, words) => [words, () => { links.go(href); note(v, null); }];
   if (to.is === "mac" && links.isPicture(uri)) return picture({ url: uri, name: text });
+  if (file || /^file:/i.test(uri)) return openFile(file ? { lines: lines || [{ before: '"', after: uri + '"' }] } : { url: uri }, uri, () => note(v, { text: t("This is on the Mac: ", "Mac에 있는 것입니다: ") + short(uri), acts: [copy, close] }));
   if (to.is === "mac") note(v, { text: t("This is on the Mac: ", "Mac에 있는 것입니다: ") + short(uri), acts: [copy, close] });
   else if (to.is !== "open") note(v, { text: t("Not an address that opens here: ", "여기서 열지 않는 주소입니다: ") + short(uri), acts: [copy, close] });
   else if (more && links.judge(more).is === "open") note(v, { text: t("The address may go on in the next line: ", "주소가 다음 줄로 이어지는 듯합니다: ") + short(more), acts: [go(more, t("Open it all", "이어서 열기")), go(to.href, t("Only the first line", "첫 줄만 열기")), close] });
@@ -902,12 +903,44 @@ async function picture({ file, lines, url, name }) {
   } catch { say(t("The picture didn't come. Press it again.", "그림을 가져오지 못했습니다. 다시 눌러 보세요."), []); }
   finally { clearTimeout(wait); }
 }
+/// Any other file. `where` is for the Mac to find it by, and `only` says of one that can't be shown what was always said.
+async function openFile(where, name, only) {
+  const v = open, token = store.get("token");
+  if (!v) return;
+  const post = async (body, keepalive) => {
+    const answer = await fetch("/api/file", { method: "POST", cache: "no-store", credentials: "omit", redirect: "error", keepalive: !!keepalive, signal: AbortSignal.timeout(30000),
+      headers: { "Authorization": "Bearer " + token, "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    if (answer.status === 401) forgotten(token);
+    if (!answer.ok) throw new Error((await answer.json().catch(() => ({}))).error || "status " + answer.status);
+    return answer;
+  };
+  const ask = async () => (await post({ session: v.id, ...where })).json();
+  const wait = setTimeout(() => { if (v === open) note(v, { text: t("Getting the file…", "파일을 가져오는 중…") }); }, 400);
+  const say = (text, bad = true) => note(v, { text, bad, acts: [[CLOSE, () => note(v, null)]] });
+  try {
+    const about = await ask();
+    if (v !== open) { if (about.ticket) post({ ticket: about.ticket, close: true }).catch(() => {}); return; }
+    note(v, null);
+    if (about.is === "picture") picture({ ...where, name }); else battleFile.show(about, post, ask);
+  } catch (error) {
+    if (v !== open) return;
+    if (error.message === "not_shown") only();
+    else if (error.message === "no_file") say(t("No file by this name on the Mac: ", "Mac에서 이 파일을 찾지 못했습니다: ") + name);
+    else if (error.message === "secret") say(t("Files like this often hold keys or passwords, so battle doesn't open them here.", "열쇠나 비밀번호가 들어 있을 때가 많은 파일이라 여기서는 열지 않습니다."), false);
+    else say(t("The file didn't come. Press it again.", "파일을 가져오지 못했습니다. 다시 눌러 보세요."));
+  } finally { clearTimeout(wait); }
+}
+function fileLink(name, text) {
+  const it = pictureLink(name, text, () => follow({ uri: name, text, file: true }));
+  it.className = "file";
+  return it;
+}
 /// A name of a picture in the words of the terminal. In quotes, as it may have spaces.
-function pictureLink(name, text) {
+function pictureLink(name, text, go = () => picture({ lines: [{ before: '"', after: name + '"' }], name })) {
   const it = make("a", "", text);
   it.tabIndex = 0;
   it.setAttribute("role", "button");
-  const act = event => { event.preventDefault(); picture({ lines: [{ before: '"', after: name + '"' }], name }); };
+  const act = event => { event.preventDefault(); go(); };
   it.addEventListener("click", act);
   it.addEventListener("keydown", event => { if (event.key === "Enter") act(event); });
   return it;
@@ -926,7 +959,7 @@ function linkTo(uri, text) {
 function linked(text) {
   const all = [];
   let from = 0;
-  const found = [...links.find(text).map(it => ({ ...it, to: linkTo })), ...links.pictures(text).map(it => ({ ...it, to: pictureLink }))].sort((a, b) => a.start - b.start);
+  const found = [...links.find(text).map(it => ({ ...it, to: linkTo })), ...links.pictures(text).map(it => ({ ...it, to: pictureLink })), ...links.files(text).map(it => ({ ...it, to: fileLink }))].sort((a, b) => a.start - b.start);
   for (const { start, end, to } of found) { all.push(text.slice(from, start), to(text.slice(start, end), text.slice(start, end))); from = end; }
   return [...all, text.slice(from)].filter(Boolean);
 }
@@ -1318,7 +1351,7 @@ function drawPad(asked, off) {
     glimpse.setAttribute("aria-label", t("Picture ", "그림 ") + newest.name);
   }
   const begun = one(draft.value);
-  pen.lastChild.textContent = begun.slice(0, 40) || t("Write", "쓰기");
+  pen.lastChild.textContent = begun.slice(0, 40) || (pen.classList.contains("arrived") ? t("Sent", "보냄") : t("Write", "쓰기"));
   pen.classList.toggle("has", !!begun);
   pen.setAttribute("aria-label", begun ? t("Go on writing: ", "이어 쓰기: ") + begun.slice(0, 80) : t("Write", "글 쓰기"));
   for (const it of asking) it.hidden = !asked;
@@ -1648,7 +1681,7 @@ function drawFoot() {
   $("keys").setAttribute("aria-label", free ? t("Back to the answers", "고르는 답으로") : t("More keys", "다른 키"));
   draft.placeholder = free ? t("Your answer", "답") : t("Write to it", "보낼 글");
   $("send").disabled = busy || !link.live || !draft.value.trim() || free && !v.mark;
-  $("send").textContent = v.sending ? t("Sending", "보내는 중") : t("Send", "보내기");
+  $("send").lastChild.textContent = v.sending ? t("Sending", "보내는 중") : t("Send", "보내기");
   draft.readOnly = v.sending;
   $("write-photo").disabled = v.sending || !link.live || adding;
   $("write-paste").disabled = v.sending || adding || pasting;
@@ -1725,6 +1758,31 @@ async function send() {
   if (v === open && hasMouse.matches && !$("write").hidden) draft.focus(); else foldAway();
 }
 
+const drawn = (name, all) => {
+  const it = document.createElementNS("http://www.w3.org/2000/svg", name);
+  for (const [key, value] of Object.entries(all)) it.setAttribute(key, value);
+  return it;
+};
+const tick = drawn("svg", { class: "tick", viewBox: "0 0 24 24", "aria-hidden": "true" });
+tick.append(drawn("path", { pathLength: 1, d: "M5 12.5 10 17.5 19.5 7" }));
+let ticks = 0;
+
+/// The button that one writes with is a tick for a moment, so nothing covers the lines that one waits for now. Only for what was
+/// seen to arrive: all else has words to read.
+function arrived() {
+  const on = folds() ? pen : $("send");
+  on.prepend(tick);
+  on.classList.add("arrived");
+  $("aloud").textContent = t("Sent.", "보냈습니다.");
+  clearTimeout(ticks);
+  ticks = setTimeout(() => {
+    for (const it of [pen, $("send")]) it.classList.remove("arrived");
+    tick.remove();
+    $("aloud").textContent = "";
+    drawFoot();
+  }, 1400);
+}
+
 /// Sends once. Whatever comes of it, a second time is for the person to decide. The draft stays until it was seen to arrive.
 async function deliver(v, text, force) {
   if (v.sending || !text.trim() || !link.live) return;
@@ -1742,10 +1800,8 @@ async function deliver(v, text, force) {
     heard();
     store.drop("sent." + v.id);
     if (submitted === "observed") {
+      if (v === open) arrived();
       setDraft(v, "");
-      const done = { text: t("Sent.", "보냈습니다.") };
-      note(v, done);
-      setTimeout(() => { if (v.note === done) note(v, null); }, 4000);
     } else if (submitted === "unconfirmed") {
       note(v, { text: t("It may not have arrived: the screen changed, but the text may still be in the field on the Mac.", "갔는지 확실하지 않습니다. 화면은 바뀌었지만 글이 아직 Mac의 입력 칸에 있을 수 있습니다."), ...clear });
     } else note(v, { text: t("It may not have arrived: nothing happened on the screen.", "갔는지 확실하지 않습니다. 화면에 아무 반응이 없습니다."), ...clear });

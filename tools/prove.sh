@@ -3,7 +3,9 @@
 #   ways and expects a refusal. The code is the app's own: proof/source.pl takes it out of src/.
 # prove.sh verdict: also proves the standard library below them and links it all into one verdict. Without this, what the
 #   library's contracts say is assumed. Not run to its end so far: the library's core needs more than 8 GB, so set LIMIT.
-# prove.sh refusals: only the broken ones.
+# prove.sh refusals: only the broken ones. prove.sh proofs: only the proofs.
+# prove.sh fresh: proves nothing and needs no compiler. Fails if what is proved isn't what was proved last, by the hash in
+#   proof/phone/proved, which goes into the commit. tools/test.sh asks this each time.
 #
 # RATTLE_HOME is as in build.sh. PROVE (default: out/prove) keeps what was checked and a sparse checkout of the
 # compiler's repository, 0.5 GB, which has the logic. THREADS is 4, and a step that takes more than LIMIT GB, 8, is killed.
@@ -16,6 +18,22 @@ commit=e55aea5994e86983059ef7f77f05e139abdb7888
 library='core global heap alloc os access std'
 source=$at/source
 mkdir -p "$at"
+
+crate() { # crate FOLDER [FROM TO]: proof/phone with the app's code, and maybe with FROM in it replaced by TO
+  rm -rf "$1"
+  mkdir -p "$1/src"
+  cp -R "$here/proof/phone/specs" "$here/proof/phone/proofs" "$1/"
+  perl "$here/proof/source.pl" "$here" "${@:2}" < "$here/proof/phone/lib.rt.in" > "$1/src/lib.rt"
+}
+hash() { (cd "$1" && find src specs proofs -type f | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256 | cut -d ' ' -f 1); }
+
+if [ "${1:-}" = fresh ]; then
+  now=$(mktemp -d)
+  trap 'rm -rf "$now"' EXIT
+  crate "$now/phone" && [ "$(hash "$now/phone")" = "$(cat "$here/proof/phone/proved")" ] && exit
+  echo "prove.sh: a function that is proved, or its proof, has changed since it was proved. Run tools/prove.sh and commit proof/phone/proved" >&2
+  exit 1
+fi
 
 if [ ! -f "$source/.whole" ]; then
   rm -rf "$source"
@@ -64,21 +82,16 @@ prover() { # prover RATTLE CACHE ARGUMENT...
   "$source/rattle/tools/prove/rattle-prove" --source "$source/rattle" --rattle "$1" --cache "$at/$2" \
     --threads "${THREADS:-4}" "${@:3}"
 }
-crate() { # crate FOLDER [FROM TO]: proof/phone with the app's code, and maybe with FROM in it replaced by TO
-  rm -rf "$1"
-  mkdir -p "$1/src"
-  cp -R "$here/proof/phone/specs" "$here/proof/phone/proofs" "$1/"
-  perl "$here/proof/source.pl" "$here" "${@:2}" < "$here/proof/phone/lib.rt.in" > "$1/src/lib.rt"
-}
 
 mode=${1:-all}
 if [ "$mode" != refusals ]; then
   crate "$at/phone"
   prover "$at/rattle-assuming" assuming --work "$at/phone.work" --prove-only "phone=$at/phone,std"
   echo "proved, given the library's contracts: $(sed -nE 's/^(pub |pub\(crate\) )?fn ([a-z_]*).*/\2/p' "$at/phone/src/lib.rt" | paste -sd ' ' -)"
+  hash "$at/phone" > "$here/proof/phone/proved"
 fi
 
-if [ "$mode" != verdict ]; then
+if [ "$mode" = all ] || [ "$mode" = refusals ]; then
   count=0
   while IFS= read -r line; do
     case $line in '' | '#'*) continue ;; esac

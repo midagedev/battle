@@ -9,6 +9,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::lang::rust::native::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+use tarae_vt::lists::{self, Grow};
 
 const MAX_TARGET: usize = 4 << 10;
 const MAX_HEAD: usize = 16 << 10;
@@ -109,7 +110,7 @@ fn head(bytes: &[u8], most: fn(&Request) -> usize) -> Result<Head, u16> {
         // A folded line begins with a space, which is no part of a name.
         let Some((name, value)) = line.split_once(':') else { return Err(400) };
         if !is_token(name) { return Err(400); }
-        headers.push((name.to_ascii_lowercase(), value.trim_matches(|c: char| c == ' ' || c == '\t').to_owned()));
+        headers.put((name.to_ascii_lowercase(), value.trim_matches(|c: char| c == ' ' || c == '\t').to_owned()));
     }
     let request = Request { method: method.to_owned(), path, query, headers, body: Vec::new() };
 
@@ -162,7 +163,7 @@ fn address(target: &str) -> Result<(String, Vec<(String, String)>), u16> {
     for pair in rest.split('&') {
         if pair.is_empty() { continue; }
         let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-        query.push((decode(name, true)?, decode(value, true)?));
+        query.put((decode(name, true)?, decode(value, true)?));
     }
     if query.iter().any(|(name, value): &(String, String)| name.contains('\0') || value.contains('\0')) { return Err(400); }
     Ok((path, query))
@@ -174,6 +175,7 @@ fn decode(text: &str, plus: bool) -> Result<String, u16> {
     let mut out = Vec::with_capacity(text.len());
     let mut bytes = text.bytes();
     while let Some(byte) = bytes.next() {
+        // Of the library, as this function is proved with its contract.
         out.push(match byte {
             b'%' => { let high = hex(bytes.next())?; high << 4 | hex(bytes.next())? }
             b'+' if plus => b' ',
@@ -195,12 +197,14 @@ pub struct Reply<'a> {
     streams: bool,
     closes: bool,
     failed: bool,
+    /// Bytes that were promised and haven't come yet.
+    left: u64,
 }
 
 impl<'a> Reply<'a> {
     /// What is written goes to `out` as HTTP. `flush` has to fail if nobody reads any more.
     pub fn new(out: &'a mut dyn Write) -> Reply<'a> {
-        Reply { out, status: 0, is_head: false, streams: false, closes: false, failed: false }
+        Reply { out, status: 0, is_head: false, streams: false, closes: false, failed: false, left: 0 }
     }
 }
 
@@ -214,6 +218,21 @@ impl Reply<'_> {
         all.extend_from_slice(b"\r\n");
         if has_body && !self.is_head { all.extend_from_slice(body); }
         self.write(&all)
+    }
+
+    /// Begins an answer of `length` bytes that come with `piece`, so that a large file is never in memory as a whole. If they don't all
+    /// come, the connection ends, which tells the other side.
+    pub fn begin_long(&mut self, status: u16, kind: &str, headers: &[(&str, &str)], length: u64) -> io::Result<()> {
+        let mut all = self.begin(status, kind, headers)?;
+        all.extend_from_slice(format!("Content-Length: {length}\r\n{}\r\n", if self.closes { "Connection: close\r\n" } else { "" }).as_bytes());
+        self.left = if self.is_head { 0 } else { length };
+        self.write(&all)
+    }
+
+    pub fn piece(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if self.failed || bytes.len() as u64 > self.left { return Err(io::Error::other("more than was said")); }
+        self.left -= bytes.len() as u64;
+        self.write(bytes)
     }
 
     /// Begins an answer whose length isn't known. The connection ends with it.
@@ -271,7 +290,7 @@ impl Reply<'_> {
             (_, true) => self.write(b"0\r\n\r\n"),
             _ => Ok(()),
         };
-        !self.closes && !self.failed
+        !self.closes && !self.failed && self.left == 0
     }
 }
 
@@ -279,10 +298,10 @@ fn is_value(value: &str) -> bool { !value.chars().any(|c| c.is_control() && c !=
 
 fn reason(status: u16) -> &'static str {
     match status {
-        200 => "OK", 201 => "Created", 202 => "Accepted", 204 => "No Content", 304 => "Not Modified",
+        200 => "OK", 201 => "Created", 202 => "Accepted", 204 => "No Content", 206 => "Partial Content", 304 => "Not Modified",
         400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed",
-        408 => "Request Timeout", 409 => "Conflict", 413 => "Content Too Large", 414 => "URI Too Long",
-        417 => "Expectation Failed", 429 => "Too Many Requests", 431 => "Request Header Fields Too Large",
+        408 => "Request Timeout", 409 => "Conflict", 410 => "Gone", 413 => "Content Too Large", 414 => "URI Too Long",
+        416 => "Range Not Satisfiable", 417 => "Expectation Failed", 429 => "Too Many Requests", 431 => "Request Header Fields Too Large",
         500 => "Internal Server Error", 503 => "Service Unavailable", 505 => "HTTP Version Not Supported",
         _ => "Other",
     }
@@ -347,9 +366,9 @@ fn enter(room: &Room, id: u64, stream: &Arc<TcpStream>) -> bool {
             // Its thread wakes up with the end of the stream, and leaves.
             let _ = it.stream.shutdown(Shutdown::Both);
         }
-        open.retain(|it| it.id != oldest);
+        lists::keep(&mut open, |it| it.id != oldest);
     }
-    open.push(Open { id, stream: stream.clone(), waits_since: Some(Instant::now()) });
+    open.put(Open { id, stream: stream.clone(), waits_since: Some(Instant::now()) });
     true
 }
 
@@ -511,9 +530,9 @@ pub fn serve(listener: TcpListener, handle: fn(&Request, &mut Reply<'_>), most: 
             let own = room.clone();
             let started = thread::Builder::new().spawn(move || {
                 Connection { stream, rest: Vec::new(), is_new: true, most }.run(&own, id, handle);
-                own.lock().retain(|it| it.id != id);
+                lists::keep(&mut own.lock(), |it| it.id != id);
             });
-            if started.is_err() { room.lock().retain(|it| it.id != id); }
+            if started.is_err() { lists::keep(&mut room.lock(), |it| it.id != id); }
             continue;
         }
         let count = turned_away.clone();

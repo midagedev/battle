@@ -16,13 +16,14 @@ use crate::sidebar::{self, Act, Choice, Load, Work};
 use crate::start::{self, Request};
 use crate::theme::GAP;
 use crate::words::tr;
-use crate::{aloud, back_view, chords, clipboard, daemon, env, find, finish, first, hints, instant, launch, load, load_window, look, menu, meta, most, notify, order, pace, phone_tab, restore, settings, settings_view, task_window, say, slow, focus, theme, themes, tidy, view, worktree, wrap};
+use crate::{aloud, back_view, chords, clipboard, daemon, env, find, finish, first, hints, instant, launch, load, load_window, look, menu, meta, most, notify, order, pace, phone_tab, restore, settings, settings_view, task_window, say, slow, focus, switch, theme, themes, tidy, view, worktree, wrap};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::lang::rust::native::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tarae::client::Client;
 use tarae::json::Value;
+use tarae_vt::lists::{self, Grow, ToList};
 use yeoul::Event;
 
 #[derive(Drop)]
@@ -69,6 +70,14 @@ enum News {
     Failed(&'static str, String),
     /// This one could not be closed, and why.
     Open(String, String),
+    /// Whether that session can go on with that account.
+    Checked(String, String, Result<(), switch::No>),
+    /// The first one goes on as the second one, among these.
+    Became(String, String, Option<Vec<Session>>),
+    /// What this one's row says while it changes accounts, or nothing any more.
+    Changing(String, Option<String>),
+    /// Its account is the one it had, and why.
+    NotChanged(String, String),
     /// Something that is only to be known.
     Note(String),
     /// The sessions are the same, but what the list shows of them may not be.
@@ -91,7 +100,7 @@ fn wake() {
 }
 
 fn tell(news: News) {
-    NEWS.lock().push(news);
+    NEWS.lock().put(news);
     wake();
 }
 
@@ -101,7 +110,7 @@ fn sessions_changed(all: Vec<Session>) {
     tell(News::Sessions(all));
 }
 
-extern "C" fn woken(_: Id, _: Sel, _: Id) {
+fn woken(_: Id, _: Id) {
     slow::looked();
     let news = std::mem::take(&mut *NEWS.lock());
     for one in news {
@@ -111,6 +120,10 @@ extern "C" fn woken(_: Id, _: Sel, _: Id) {
             News::Made(key) => sidebar::made(key),
             News::Failed(what, why) => complain(what, &why),
             News::Open(id, why) => still_open(&id, &why),
+            News::Checked(id, account, is) => checked(&id, &account, is),
+            News::Became(from, to, all) => became(&from, &to, all),
+            News::NotChanged(id, why) => not_changed(&id, &why),
+            News::Changing(id, words) => { sidebar::set_changing(&id, words); refresh(); }
             News::Note(what) => note(what),
             News::Look => refresh(),
             News::Load(load) => sidebar::set_load(load),
@@ -143,6 +156,7 @@ fn say_link(one: &Attached) {
     let said = match one.link() {
         Link::Rejoining => tr("Reconnecting… what you type now will be thrown away soon", "다시 잇는 중… 지금 치는 글자는 곧 버려집니다").to_owned(),
         Link::Lost(why) => say!(("Disconnected. Pick it in the list again to reconnect ({why})", "끊겼습니다. 목록에서 다시 고르면 잇습니다 ({why})")),
+        Link::Ended | Link::Rejoining | Link::Lost(_) if sidebar::is_changing(one.session()) => sidebar::says_of(one.session()).unwrap_or_default(),
         Link::Ended => tr("This session has ended", "끝난 세션").to_owned(),
         _ if dropped > 0 => tr("Some of what you typed while disconnected did not arrive. Check the screen", "끊긴 사이에 친 글자 일부가 전해지지 않았습니다. 화면을 확인하세요").to_owned(),
         _ => note.clone(),
@@ -157,7 +171,7 @@ fn say_link(one: &Attached) {
         if before.is_some() { app.keep_said = dropped > 0; app.said = now; app.said_of = one.session().to_owned(); }
         let about = app.list.get(one.session()).map(|s| {
             let mut all = vec![list::base(&list::place(&s.cwd).root).to_owned(), s.program.clone()];
-            all.extend(s.account.clone());
+            all.put_all(s.account.clone());
             all
         }).unwrap_or_default();
         (app.window as Id, name, about, before)
@@ -173,12 +187,23 @@ fn say_link(one: &Attached) {
 /// Says something quietly over the terminal, once.
 fn note(what: String) {
     eprintln!("battle: {what}");
+    if let Some(window) = over_terminal(&what) { aloud::announce(window, &what); }
+}
+/// The same for a moment, about something that the person just did. The next one, or nothing, takes its place.
+pub fn hint(what: &str) {
+    static LAST: Mutex<String> = Mutex::new(String::new());
+    let before = std::mem::replace(&mut *LAST.lock(), what.to_owned());
+    if !what.is_empty() { return note(what.to_owned()); }
+    // Something else may be said by now.
+    if !before.is_empty() && with(|app| app.note == before) == Some(true) { over_terminal(""); }
+}
+fn over_terminal(what: &str) -> Option<Id> {
     let Some((window, one)) = with(|app| {
-        app.note = what.clone();
+        app.note = what.to_owned();
         (app.window as Id, app.list.shown().and_then(|id| app.attached.iter().find(|it| it.session() == id).cloned()))
-    }) else { return };
-    match one { Some(one) => say_link(&one), None => frame::say(Title { wrong: what.clone(), is_calm: true, ..Title::default() }) }
-    aloud::announce(window, &what);
+    }) else { return None };
+    match one { Some(one) => say_link(&one), None => frame::say(Title { wrong: what.to_owned(), is_calm: true, ..Title::default() }) }
+    Some(window)
 }
 
 /// One that the person closed is there again.
@@ -193,13 +218,18 @@ fn still_open(id: &str, why: &str) {
 static IS_FIRST: AtomicBool = AtomicBool::new(false);
 
 fn take_sessions(all: Vec<Session>) {
+    // One that changes accounts would be there twice, or not at all. The list comes anew in a moment.
+    if !switch::is_between() { take_these(all); }
+}
+
+fn take_these(all: Vec<Session>) {
     // Those that the person has closed are gone for them, however long that takes.
-    let all = finish::without(all);
+    let all = switch::calm(finish::without(all));
     let is_first = IS_FIRST.swap(false, Ordering::AcqRel) && all.is_empty();
     let lead = meta::id();
     with(|app| {
         app.list.set_lead(lead);
-        app.attached.retain(|a| all.iter().any(|s| s.id == a.session()));
+        lists::keep(&mut app.attached, |a| all.iter().any(|s| s.id == a.session()));
         tidy::prepare(&mut app.list);
         app.list.update(all);
     });
@@ -222,7 +252,7 @@ fn look_when(delegate: Id, due: Option<u64>) {
         send_later(delegate, sel("performSelector:withObject:afterDelay:\0"), sel("battleDue:\0"), NIL, left + 0.1);
     }
 }
-extern "C" fn is_due(_: Id, _: Sel, _: Id) { refresh(); }
+fn is_due(_: Id, _: Id) { refresh(); }
 
 /// The person puts off what a session asks, or takes that back.
 fn put_off(id: &str, until: Option<Until>) {
@@ -240,18 +270,20 @@ fn refresh() {
     let Some((lines, rows, shown, lead, due)) = with(|app| {
         let due = tidy::look(&mut app.list);
         look_when(DELEGATE.load(Ordering::Acquire) as Id, later::next(app.list.later()));
-        let rows: Vec<(Need, Session)> = app.list.urgent().into_iter().map(|(need, s)| (need, s.clone())).collect();
+        let rows: Vec<(Need, Session)> = app.list.urgent().into_iter().map(|(need, s)| (need, s.clone())).listed();
         (app.list.lines(), rows, app.list.shown().map(|s| s.to_owned()), meta::look(&app.list), due)
     }) else { return };
+    settings_view::set_lead(lead.now.as_ref().map(|it| &it.1).filter(|it| !list::over(it) && !sidebar::is_changing(&it.id))
+        .map(|it| (it.id.clone(), it.account.clone().unwrap_or_else(|| crate::account::usual("claude")))));
     let lead_asks = lead.now.as_ref().is_some_and(|(need, _)| *need == Need::Answer);
     notify::badge(rows.iter().filter(|(need, _)| *need <= Need::Look).count() + usize::from(lead_asks));
-    let all: Vec<Session> = rows.iter().chain(&lead.now).map(|(_, s)| s.clone()).collect();
+    let all: Vec<Session> = rows.iter().chain(&lead.now).map(|(_, s)| s.clone()).listed();
     notify::update(&all, shown.as_deref());
     crate::quota::asked::watch(&all);
     for id in &due { notify::again(id); }
     aloud::update(rows.iter().chain(&lead.now));
     // The lead can be found too, though it is in no order.
-    if find::panel().is_some() { find::update(lead.now.iter().cloned().chain(rows.iter().cloned()).collect(), shown.clone()); }
+    if find::panel().is_some() { find::update(lead.now.iter().cloned().chain(rows.iter().cloned()).listed(), shown.clone()); }
     WORKS.store(rows.iter().chain(&lead.now).any(|(need, _)| *need == Need::Working), Ordering::Release);
     if !all.iter().any(|it| shown.as_deref() == Some(&it.id) && it.state == "blocked" && !it.exited) { back_view::asks_no_more(); }
     // `tidy::look` above has told the list what is shelved, so this comes after it.
@@ -267,8 +299,11 @@ pub fn show(id: &str) {
     first::close();
     settings_view::close();
     instant::close_now();
+    // What its row had no room for is over the terminal, until the person goes on.
+    let why = if sidebar::is_changing(id) { None } else { sidebar::says_of(id) };
     sidebar::seen(id);
     bring(id);
+    if let Some(why) = why { over_terminal(&why); }
     if let Some(one) = with(|app| app.attached.iter().find(|it| it.session() == id).cloned()).flatten() { one.here(); }
 }
 
@@ -283,13 +318,13 @@ fn set_focus(on: bool) {
     sidebar::turn();
     refresh();
 }
-extern "C" fn toggle_focus(_: Id, _: Sel, _: Id) { if !instant::is_repeated() { set_focus(!focus::is_on()); } }
+fn toggle_focus(_: Id, _: Id) { if !instant::is_repeated() { set_focus(!focus::is_on()); } }
 /// The window has another size, and the sessions out of sight hear of it now. If they did only when the person goes to them, that
 /// would fold their long past anew on the main thread, and an agent draws all of its screen again: it looks as if battle stood still.
 pub fn even_out(view: Id) {
     if with(|app| app.terminal) != Some(view as usize) { return; }
     let ((cols, rows), cell) = (view::size(view), view::cell(view));
-    let others = with(|app| app.attached.iter().filter(|it| app.list.shown() != Some(it.session())).cloned().collect::<Vec<_>>()).unwrap_or_default();
+    let others = with(|app| app.attached.iter().filter(|it| app.list.shown() != Some(it.session())).cloned().listed()).unwrap_or_default();
     if others.is_empty() { return; }
     crate::thread::aside(move || {
         for one in others {
@@ -306,7 +341,7 @@ fn bring(id: &str) {
         if app.list.shown() != Some(id) { app.note = String::new(); }
         app.list.show(id);
         // One that was given up on is joined anew.
-        app.attached.retain(|a| a.session() != id || !matches!(a.link(), Link::Lost(_)));
+        lists::keep(&mut app.attached, |a| a.session() != id || !matches!(a.link(), Link::Lost(_)));
         for one in &app.attached { one.set_shown(one.session() == id); }
         (app.terminal as Id, app.attached.iter().find(|a| a.session() == id).cloned(), left)
     }) else { return };
@@ -317,7 +352,7 @@ fn bring(id: &str) {
         None => match attach::open(id, cols, rows, view::cell(terminal), wake) {
             Ok(attached) => {
                 let attached = Arc::new(attached);
-                with(|app| app.attached.push(Arc::clone(&attached)));
+                with(|app| app.attached.put(Arc::clone(&attached)));
                 Some(attached)
             }
             Err(e) => { complain(tr("Could not attach to the session", "세션에 붙지 못했습니다"), &e.to_string()); None }
@@ -384,6 +419,7 @@ fn reorder(f: impl FnOnce(&List, &mut Order) + Drop) {
 /// Closes a session: it is off the list now, and the rest goes on without the person, in the next run of battle if need be.
 fn finish(id: &str, with_folder: bool, rested: bool) {
     let begun = with(|app| app.list.get(id).map(|it| it.cwd.clone())).flatten().map(|cwd| finish::begin(id, &cwd, with_folder, rested));
+    let is_lead = meta::id().as_deref() == Some(id);
     // The one below it takes its place on screen, as it does in the list.
     let next = if with(|app| app.list.shown() == Some(id)) == Some(true) { sidebar::beside(id) } else { None };
     match begun {
@@ -391,13 +427,20 @@ fn finish(id: &str, with_folder: bool, rested: bool) {
             // Its end is no news to who asked for it.
             with(|app| app.list.close(id));
             if let Some(next) = next { bring(&next); }
-            let rest = with(|app| app.list.all().into_iter().filter(|it| it.id != id).cloned().collect());
+            let rest = with(|app| app.list.all().into_iter().filter(|it| it.id != id).cloned().listed());
             if let Some(rest) = rest { take_sessions(rest); }
+            if is_lead { note(lead_closed()); }
             crate::thread::aside(move || close(&job));
         }
         Some(Err(why)) => { sidebar::back(id); still_open(id, &why); }
         None => {}
     }
+}
+/// Who closed it by mistake hears the way back.
+fn lead_closed() -> String {
+    let key = chords::key(chords::Do::Lead);
+    if key.is_empty() { return tr("The lead is closed. Its notes stay, and the first row of the list opens it again.", "리드를 닫았습니다. 적어 둔 것은 남아 있고, 목록의 맨 윗줄로 다시 엽니다.").to_owned(); }
+    say!(("The lead is closed. Its notes stay, and {key} opens it again.", "리드를 닫았습니다. 적어 둔 것은 남아 있고, {key} 키로 다시 엽니다."))
 }
 fn close(job: &finish::Job) {
     let done = finish::run(job);
@@ -407,6 +450,68 @@ fn close(job: &finish::Job) {
         Ok(Some(why)) => { let why = why.replace('\n', " · "); tell(News::Note(say!(("Closed, and the worktree stays: {why}", "닫았고 worktree는 남겼습니다: {why}")))); }
         Err(why) => tell(News::Open(job.id.clone(), why)),
     }
+}
+
+// ---- Another account for a session, which only the person can want: from its row's menu, or beside the lead's account in the settings
+
+/// They have picked this account for it. Whether somebody is signed in there takes a moment to know.
+pub fn change_account(id: &str, account: &str) {
+    if with(|app| app.list.get(id).is_none()) != Some(false) || sidebar::is_changing(id) { return; }
+    let (id, account) = (id.to_owned(), account.to_owned());
+    crate::thread::aside(move || { let is = switch::check(&account); tell(News::Checked(id, account, is)); });
+}
+fn checked(id: &str, account: &str, is: Result<(), switch::No>) {
+    match is {
+        Err(switch::No::Other(why)) => still_open(id, &why),
+        is => sidebar::go_on_with(id, account, is.is_ok()),
+    }
+}
+
+/// Its conversation goes on with that account, in the next run of battle if need be. The row stays, and says so meanwhile.
+fn switch_account(id: &str, account: &str, rested: bool) {
+    let lead = meta::id();
+    let Some((session, marks)) = with(|app| {
+        let session = app.list.get(id)?.clone();
+        let marks = app.list.there().into_iter().map(|it| it.1.clone()).find(|it| it.iter().any(|it| Some(it) == session.mark.as_ref()));
+        Some((session, marks))
+    }).flatten() else { return };
+    let job = match switch::begin(&session, account, rested, lead.as_deref() == Some(id)) { Ok(job) => job, Err(why) => return still_open(id, &why) };
+    // A session that begins now would be the last of its project, and this one isn't new.
+    if let Some(marks) = marks.filter(|it| it.last() != session.mark.as_ref()) && order::change(|it| it.hold(&marks)) { order::save_soon(); }
+    with(|app| app.list.calm(id));
+    sidebar::set_changing(id, Some(job.words()));
+    refresh();
+    crate::thread::aside(move || switching(&job));
+}
+
+fn switching(job: &switch::Job) {
+    let ears = switch::Ears {
+        became: |from, to| tell(News::Became(from.to_owned(), to.to_owned(), daemon::list().ok())),
+        says: |id, words| tell(News::Changing(id.to_owned(), Some(words.to_owned()))),
+    };
+    let done = switch::run(job, ears);
+    if let Ok(all) = daemon::list() { tell(News::Sessions(all)); }
+    tell(News::Changing(job.now().to_owned(), None));
+    if let Err(it) = done { tell(News::Changing(it.id.clone(), None)); tell(News::NotChanged(it.id.clone(), it.why.clone())); }
+}
+
+/// Its row has room for the beginning only.
+fn not_changed(id: &str, why: &str) {
+    still_open(id, why);
+    if with(|app| app.list.shown() == Some(id)) == Some(true) { over_terminal(why); }
+}
+
+/// The same row, the same place, and on screen if it was.
+fn became(from: &str, to: &str, all: Option<Vec<Session>>) {
+    let is_shown = with(|app| {
+        app.list.go_on_as(from, to);
+        app.list.shown() == Some(to)
+    }) == Some(true);
+    sidebar::go_on_as(from, to);
+    sidebar::set_changing(to, None);
+    switch::told();
+    if let Some(all) = all { take_these(all); }
+    if is_shown { bring(to); }
 }
 
 /// Says something that went wrong on another thread.
@@ -429,6 +534,8 @@ fn act(what: Act) {
         Act::PutProject(root, beside) => reorder(|list, order| { list.put_project(order, &root, &beside); }),
         Act::Unsort => reorder(|_, order| *order = Order::default()),
         Act::Finish(id, with_folder, rested) => finish(&id, with_folder, rested),
+        Act::Account(id, account) => change_account(&id, &account),
+        Act::Switch(id, account, rested) => switch_account(&id, &account, rested),
         // Ending a program can take seconds.
         other => {
             // Its end is no news to who asked for it.
@@ -437,7 +544,7 @@ fn act(what: Act) {
                 let done = match &other {
                     Act::Rename(id, label) => daemon::rename(id, label),
                     Act::End(id) => restore::end(id),
-                    Act::Finish(..) | Act::Show(_) | Act::New | Act::NewIn(_) | Act::Lead | Act::Load(_) | Act::Usage(_) | Act::Unfocus | Act::PutOff(..) | Act::PutSession(..) | Act::PutProject(..) | Act::Unsort => Ok(()),
+                    Act::Finish(..) | Act::Account(..) | Act::Switch(..) | Act::Show(_) | Act::New | Act::NewIn(_) | Act::Lead | Act::Load(_) | Act::Usage(_) | Act::Unfocus | Act::PutOff(..) | Act::PutSession(..) | Act::PutProject(..) | Act::Unsort => Ok(()),
                 };
                 match done {
                     Ok(()) => if let Ok(all) = daemon::list() { tell(News::Sessions(all)); },
@@ -461,8 +568,8 @@ fn instant() {
 }
 /// The bar has had those with ⌘ already, unless AppKit didn't ask it.
 fn first_key(_: Id, code: u16, mods: Mods) -> bool { sidebar::drag::key(code) || menu::press(code, mods) }
-extern "C" fn toggle_instant(_: Id, _: Sel, _: Id) { if !instant::is_repeated() { instant(); } }
-extern "C" fn keep_instant(_: Id, _: Sel, _: Id) { if !instant::is_repeated() { instant::keep(); } }
+fn toggle_instant(_: Id, _: Id) { if !instant::is_repeated() { instant(); } }
+fn keep_instant(_: Id, _: Id) { if !instant::is_repeated() { instant::keep(); } }
 fn instant_kept(id: &str) {
     let id = id.to_owned();
     start_with(move || Ok(id));
@@ -564,9 +671,9 @@ pub fn homeless() -> Id {
             "받은 자리에서 열면 macOS가 임시 사본으로 돌리고, 그 사본이 없어지면 새 세션이 열리지 않습니다. Finder에서 응용 프로그램 폴더로 끌어다 놓고 거기서 여세요."))
 }
 
-extern "C" fn new_session(_: Id, _: Sel, _: Id) { ask_new(None); }
+fn new_session(_: Id, _: Id) { ask_new(None); }
 /// What is in front goes first, and only then the session, as by its item in the menu.
-extern "C" fn close_session(_: Id, _: Sel, _: Id) { close_front(); }
+fn close_session(_: Id, _: Id) { close_front(); }
 fn close_front() {
     if instant::is_repeated() { return; }
     let Some(window) = with(|app| app.window as Id) else { return };
@@ -582,32 +689,32 @@ fn close_front() {
     if instant::is_open() { return instant::close(); }
     if let Some(id) = with(|app| app.list.shown().map(|it| it.to_owned())).flatten() { sidebar::choose(&id, Choice::Finish); }
 }
-extern "C" fn next_waiting(_: Id, _: Sel, _: Id) {
+fn next_waiting(_: Id, _: Id) {
     if first::has_list() { if let Some(id) = first::next() { show(&id); } return; }
     if let Some(id) = with(|app| app.list.go_on()).flatten() { show(&id); }
 }
-extern "C" fn find_session(_: Id, _: Sel, _: Id) {
+fn find_session(_: Id, _: Id) {
     let Some((window, terminal, rows, shown)) = with(|app| {
-        let rows: Vec<(Need, Session)> = app.list.lead().into_iter().chain(app.list.urgent()).map(|(need, s)| (need, s.clone())).collect();
+        let rows: Vec<(Need, Session)> = app.list.lead().into_iter().chain(app.list.urgent()).map(|(need, s)| (need, s.clone())).listed();
         (app.window as Id, app.terminal as Id, rows, app.list.shown().map(|s| s.to_owned()))
     }) else { return };
     // Before the letters go elsewhere, whether or not this window has the keys.
     view::finish_composing(in_use().unwrap_or(terminal));
     find::open(window, rows, shown, show);
 }
-extern "C" fn lead_and_back(_: Id, _: Sel, _: Id) { to_lead(true); }
-extern "C" fn go_down(_: Id, _: Sel, _: Id) { if let Some(id) = sidebar::next() { show(&id); } }
-extern "C" fn go_up(_: Id, _: Sel, _: Id) { if let Some(id) = sidebar::previous() { show(&id); } }
-extern "C" fn move_up(_: Id, _: Sel, _: Id) { sidebar::drag::step(-1); }
-extern "C" fn move_down(_: Id, _: Sel, _: Id) { sidebar::drag::step(1); }
+fn lead_and_back(_: Id, _: Id) { to_lead(true); }
+fn go_down(_: Id, _: Id) { if let Some(id) = sidebar::next() { show(&id); } }
+fn go_up(_: Id, _: Id) { if let Some(id) = sidebar::previous() { show(&id); } }
+fn move_up(_: Id, _: Id) { sidebar::drag::step(-1); }
+fn move_down(_: Id, _: Id) { sidebar::drag::step(1); }
 /// To the one that the item names, though the list may have changed since the menu opened; or by a key to the one at that place now.
-extern "C" fn go_to(_: Id, _: Sel, item: Id) {
+fn go_to(_: Id, item: Id) {
     let (id, place) = menu::about(item);
     let id = if id.is_empty() { usize::try_from(place).ok().and_then(sidebar::nth) } else { Some(id) };
     if let Some(id) = id { show(&id); }
 }
-extern "C" fn went_away(_: Id, _: Sel, _: Id) { keep_place(); sidebar::drag::let_go(); with(|app| { app.list.set_now(tidy::now()); app.list.set_away(true); }); }
-extern "C" fn came_back(_: Id, _: Sel, _: Id) {
+fn went_away(_: Id, _: Id) { keep_place(); sidebar::drag::let_go(); with(|app| { app.list.set_now(tidy::now()); app.list.set_away(true); }); }
+fn came_back(_: Id, _: Id) {
     let back = with(|app| {
         app.list.set_now(tidy::now());
         let shown = app.list.shown().map(|id| (id.to_owned(), app.list.left(id)));
@@ -624,7 +731,7 @@ extern "C" fn came_back(_: Id, _: Sel, _: Id) {
 static WORKS: AtomicBool = AtomicBool::new(false);
 
 /// Nothing is measured or counted for a window that nobody can see.
-extern "C" fn seen_or_not(_: Id, _: Sel, _: Id) {
+fn seen_or_not(_: Id, _: Id) {
     let Some(window) = with(|app| app.window as Id) else { return };
     // SAFETY: the window, on the main thread. NSWindowOcclusionStateVisible.
     let is_seen = unsafe { get_int(window, sel("occlusionState\0")) } & 2 != 0;
@@ -672,7 +779,7 @@ fn keep_place() {
     let place = unsafe { text_of(send(window, sel("stringWithSavedFrame\0"))) };
     if !place.is_empty() && WINDOW_PLACE.get().as_deref() != Some(&place) { WINDOW_PLACE.set(&place); }
 }
-extern "C" fn ends(_: Id, _: Sel, _: Id) {
+fn ends(_: Id, _: Id) {
     phone_tab::stop();
     keep_place();
     crate::flow::quit();
@@ -684,7 +791,7 @@ extern "C" fn ends(_: Id, _: Sel, _: Id) {
     }
 }
 /// The settings lie over the terminal.
-extern "C" fn open_settings(_: Id, _: Sel, _: Id) {
+fn open_settings(_: Id, _: Id) {
     if instant::is_repeated() { return; }
     first::close();
     let Some(terminal) = in_use() else { return };
@@ -699,9 +806,9 @@ fn introduce() {
     back_view::fold();
     first::open(terminal, first::Hooks { changed: follow, started: start_first, list: refresh });
 }
-extern "C" fn open_first(_: Id, _: Sel, _: Id) { if !instant::is_repeated() { introduce(); } }
-extern "C" fn open_accounts(_: Id, _: Sel, _: Id) { if !instant::is_repeated() { show_settings(settings_view::Tab::Accounts); } }
-extern "C" fn open_phones(_: Id, _: Sel, _: Id) { if !instant::is_repeated() { show_settings(settings_view::Tab::Phone); } }
+fn open_first(_: Id, _: Id) { if !instant::is_repeated() { introduce(); } }
+fn open_accounts(_: Id, _: Id) { if !instant::is_repeated() { show_settings(settings_view::Tab::Accounts); } }
+fn open_phones(_: Id, _: Id) { if !instant::is_repeated() { show_settings(settings_view::Tab::Phone); } }
 /// Phones could be reaching another program. Said first, as it comes by itself: the settings would take the letters of whoever writes.
 fn phones_in_danger(what: &str, why: &str) {
     complain(what, why);
@@ -715,18 +822,18 @@ fn show_settings(tab: settings_view::Tab) {
 }
 fn start_first(request: Request) { open_if_room(Want::Start(request)); }
 /// Those that the person may be done with. Never by itself.
-extern "C" fn open_loose(_: Id, _: Sel, _: Id) {
+fn open_loose(_: Id, _: Id) {
     let Some((window, loose)) = with(|app| { app.list.set_now(tidy::now()); (app.window as Id, app.list.loose()) }) else { return };
     if let Some(view) = in_use() { view::finish_composing(view); }
     *WANTED.lock() = None;
     wrap::open(window, loose, show);
 }
-extern "C" fn open_past(_: Id, _: Sel, _: Id) { restore::open(); }
+fn open_past(_: Id, _: Id) { restore::open(); }
 fn to_load(line: load_window::Topic) { if let Some(window) = with(|app| app.window as Id) { load_window::open(window, line, show); } }
 fn to_usage(account: Option<String>) { if let Some(window) = with(|app| app.window as Id) { load_window::usage::open(window, account, show); } }
-extern "C" fn open_usage(_: Id, _: Sel, _: Id) { to_usage(None); }
-extern "C" fn open_load(_: Id, _: Sel, _: Id) { to_load(load_window::Topic::Cpu); }
-extern "C" fn open_tasks(_: Id, _: Sel, _: Id) {
+fn open_usage(_: Id, _: Id) { to_usage(None); }
+fn open_load(_: Id, _: Id) { to_load(load_window::Topic::Cpu); }
+fn open_tasks(_: Id, _: Id) {
     if let Some(window) = with(|app| app.window as Id) { task_window::open(window); }
 }
 /// The letters of the terminal as the person set them.
@@ -754,7 +861,7 @@ fn recolor() {
 fn theme_changed() { tell(News::Theme); }
 /// The window's buttons came or went.
 fn framed() { sidebar::put_all(); }
-extern "C" fn turned(_: Id, _: Sel, _: Id) {
+fn turned(_: Id, _: Id) {
     tell_colors();
 }
 
@@ -792,9 +899,9 @@ fn follow(changed: &[&'static Setting]) {
     settings_view::follow(changed);
     first::follow(changed);
 }
-extern "C" fn larger(_: Id, _: Sel, _: Id) { resize_text(1.0); }
-extern "C" fn smaller(_: Id, _: Sel, _: Id) { resize_text(-1.0); }
-extern "C" fn as_it_was(_: Id, _: Sel, _: Id) { resize_text(0.0); }
+fn larger(_: Id, _: Id) { resize_text(1.0); }
+fn smaller(_: Id, _: Id) { resize_text(-1.0); }
+fn as_it_was(_: Id, _: Id) { resize_text(0.0); }
 extern "C" fn yes_one(_: Id, _: Sel, _: Id) -> bool { true }
 
 /// For the menus.
@@ -803,7 +910,7 @@ fn menu_now() -> menu::Now {
         let (all, numbered) = (first::rows(), sidebar::numbered());
         return menu::Now {
             has_focus: focus::is_on(), has_above: sidebar::previous().is_some(), has_below: sidebar::next().is_some(), has_next: first::next().is_some(), can_lead: true,
-            rows: numbered.iter().filter_map(|id| all.iter().find(|it| it.1.id == *id).cloned()).collect(), ..menu::Now::default()
+            rows: numbered.iter().filter_map(|id| all.iter().find(|it| it.1.id == *id).cloned()).listed(), ..menu::Now::default()
         };
     }
     let (lead, has_instant) = (meta::id(), instant::is_open());
@@ -813,10 +920,10 @@ fn menu_now() -> menu::Now {
         let list = &app.list;
         let shown = list.shown().and_then(|id| list.get(id)).cloned();
         // Among those of its project that the list has above the line for what rests.
-        let off: Vec<String> = [list::Shelf::Past, list::Shelf::Resting].into_iter().flat_map(|it| list.shelved(it)).filter_map(|id| list.get(&id).and_then(|it| it.mark.clone())).collect();
+        let off: Vec<String> = [list::Shelf::Past, list::Shelf::Resting].into_iter().flat_map(|it| list.shelved(it)).filter_map(|id| list.get(&id).and_then(|it| it.mark.clone())).listed();
         let mark = shown.as_ref().and_then(|it| it.mark.clone());
         let place = list.there().into_iter().find_map(|(_, marks)| {
-            let marks: Vec<&String> = marks.iter().filter(|it| !off.contains(it)).collect();
+            let marks: Vec<&String> = marks.iter().filter(|it| !off.contains(it)).listed();
             Some((marks.iter().position(|it| Some(*it) == mark.as_ref())?, marks.len()))
         });
         let all = list.ordered();
@@ -826,7 +933,7 @@ fn menu_now() -> menu::Now {
             can_move_up: place.is_some_and(|(at, _)| at > 0), can_move_down: place.is_some_and(|(at, count)| at + 1 < count),
             has_next: list.next_stop().is_some(), can_lead: !matches!(list.way_to_lead(true), Way::Stay),
             can_instant: has_instant || is_ready && shown.is_some(),
-            rows: numbered.iter().filter_map(|id| all.iter().find(|it| it.1.id == *id).map(|(need, it)| (*need, (*it).clone()))).collect(),
+            rows: numbered.iter().filter_map(|id| all.iter().find(|it| it.1.id == *id).map(|(need, it)| (*need, (*it).clone()))).listed(),
             shown,
         }, app.sidebar as Id)
     }) else { return menu::Now::default() };
@@ -836,7 +943,7 @@ fn menu_now() -> menu::Now {
     now
 }
 /// Something for the session that was on screen when the menu opened.
-extern "C" fn choose_here(_: Id, _: Sel, item: Id) {
+fn choose_here(_: Id, item: Id) {
     let (id, tag) = menu::about(item);
     // A menu that is closed doesn't say which one.
     if id.is_empty() && tag == Choice::Finish as isize { return close_front(); }
@@ -854,39 +961,39 @@ pub fn open(background: bool) -> (Id, Id) {
         themes::put_on();
 
         let it = subclass("NSObject\0", "BattleDelegate\0");
-        let mut ok = add_one(it, sel("battleWoken:\0"), woken, types::ONE.as_ptr());
-        ok &= add_one(it, sel("battleTurned:\0"), turned, types::ONE.as_ptr());
-        ok &= add_one(it, sel("battleDue:\0"), is_due, types::ONE.as_ptr());
-        ok &= add_one(it, sel("newSession:\0"), new_session, types::ONE.as_ptr());
-        ok &= add_one(it, sel("closeSession:\0"), close_session, types::ONE.as_ptr());
-        ok &= add_one(it, sel("nextWaiting:\0"), next_waiting, types::ONE.as_ptr());
-        ok &= add_one(it, sel("findSession:\0"), find_session, types::ONE.as_ptr());
-        ok &= add_one(it, sel("leadAndBack:\0"), lead_and_back, types::ONE.as_ptr());
-        ok &= add_one(it, sel("openSettings:\0"), open_settings, types::ONE.as_ptr());
-        ok &= add_one(it, sel("openFirst:\0"), open_first, types::ONE.as_ptr());
-        ok &= add_one(it, sel("openAccounts:\0"), open_accounts, types::ONE.as_ptr());
-        ok &= add_one(it, sel("openPhones:\0"), open_phones, types::ONE.as_ptr());
-        ok &= add_one(it, sel("openPast:\0"), open_past, types::ONE.as_ptr());
-        ok &= add_one(it, sel("openLoose:\0"), open_loose, types::ONE.as_ptr());
-        ok &= add_one(it, sel("openTasks:\0"), open_tasks, types::ONE.as_ptr());
-        ok &= add_one(it, sel("openLoad:\0"), open_load, types::ONE.as_ptr());
-        ok &= add_one(it, sel("openUsage:\0"), open_usage, types::ONE.as_ptr());
-        ok &= add_one(it, sel("toggleInstant:\0"), toggle_instant, types::ONE.as_ptr());
-        ok &= add_one(it, sel("keepInstant:\0"), keep_instant, types::ONE.as_ptr());
-        ok &= add_one(it, sel("toggleFocus:\0"), toggle_focus, types::ONE.as_ptr());
-        ok &= add_one(it, sel("largerText:\0"), larger, types::ONE.as_ptr());
-        ok &= add_one(it, sel("smallerText:\0"), smaller, types::ONE.as_ptr());
-        ok &= add_one(it, sel("usualText:\0"), as_it_was, types::ONE.as_ptr());
-        ok &= add_one(it, sel("goDown:\0"), go_down, types::ONE.as_ptr());
-        ok &= add_one(it, sel("goUp:\0"), go_up, types::ONE.as_ptr());
-        ok &= add_one(it, sel("goTo:\0"), go_to, types::ONE.as_ptr());
-        ok &= add_one(it, sel("moveUp:\0"), move_up, types::ONE.as_ptr());
-        ok &= add_one(it, sel("moveDown:\0"), move_down, types::ONE.as_ptr());
-        ok &= add_one(it, sel("applicationDidResignActive:\0"), went_away, types::ONE.as_ptr());
-        ok &= add_one(it, sel("applicationDidBecomeActive:\0"), came_back, types::ONE.as_ptr());
-        ok &= add_one(it, sel("battleSeen:\0"), seen_or_not, types::ONE.as_ptr());
-        ok &= add_one(it, sel("applicationWillTerminate:\0"), ends, types::ONE.as_ptr());
-        ok &= add_one(it, sel("chooseHere:\0"), choose_here, types::ONE.as_ptr());
+        let mut ok = add_action(it, "battleWoken:\0", woken);
+        ok &= add_action(it, "battleTurned:\0", turned);
+        ok &= add_action(it, "battleDue:\0", is_due);
+        ok &= add_action(it, "newSession:\0", new_session);
+        ok &= add_action(it, "closeSession:\0", close_session);
+        ok &= add_action(it, "nextWaiting:\0", next_waiting);
+        ok &= add_action(it, "findSession:\0", find_session);
+        ok &= add_action(it, "leadAndBack:\0", lead_and_back);
+        ok &= add_action(it, "openSettings:\0", open_settings);
+        ok &= add_action(it, "openFirst:\0", open_first);
+        ok &= add_action(it, "openAccounts:\0", open_accounts);
+        ok &= add_action(it, "openPhones:\0", open_phones);
+        ok &= add_action(it, "openPast:\0", open_past);
+        ok &= add_action(it, "openLoose:\0", open_loose);
+        ok &= add_action(it, "openTasks:\0", open_tasks);
+        ok &= add_action(it, "openLoad:\0", open_load);
+        ok &= add_action(it, "openUsage:\0", open_usage);
+        ok &= add_action(it, "toggleInstant:\0", toggle_instant);
+        ok &= add_action(it, "keepInstant:\0", keep_instant);
+        ok &= add_action(it, "toggleFocus:\0", toggle_focus);
+        ok &= add_action(it, "largerText:\0", larger);
+        ok &= add_action(it, "smallerText:\0", smaller);
+        ok &= add_action(it, "usualText:\0", as_it_was);
+        ok &= add_action(it, "goDown:\0", go_down);
+        ok &= add_action(it, "goUp:\0", go_up);
+        ok &= add_action(it, "goTo:\0", go_to);
+        ok &= add_action(it, "moveUp:\0", move_up);
+        ok &= add_action(it, "moveDown:\0", move_down);
+        ok &= add_action(it, "applicationDidResignActive:\0", went_away);
+        ok &= add_action(it, "applicationDidBecomeActive:\0", came_back);
+        ok &= add_action(it, "battleSeen:\0", seen_or_not);
+        ok &= add_action(it, "applicationWillTerminate:\0", ends);
+        ok &= add_action(it, "chooseHere:\0", choose_here);
         ok &= add_flag_one(it, sel("applicationShouldTerminateAfterLastWindowClosed:\0"), yes_one, types::FLAG_ONE.as_ptr());
         objc_registerClassPair(it);
         assert!(ok, "a method was not added");
@@ -929,7 +1036,7 @@ pub fn open(background: bool) -> (Id, Id) {
         observe(send(class("NSNotificationCenter\0"), sel("defaultCenter\0")), sel("addObserver:selector:name:object:\0"), delegate, sel("battleSeen:\0"),
             string("NSWindowDidChangeOcclusionStateNotification"), window);
         send_id(window, sel("makeKeyAndOrderFront:\0"), NIL);
-        seen_or_not(NIL, sel("battleSeen:\0"), NIL);
+        seen_or_not(NIL, NIL);
         DELEGATE.store(delegate as usize, Ordering::Release);
         options::watch(settings_changed);
         themes::watch(theme_changed);
@@ -945,6 +1052,8 @@ pub fn open(background: bool) -> (Id, Id) {
         clipboard::clean();
         // What battle went away from when it ended last.
         let broken_off = finish::all();
+        let changing = switch::all();
+        for it in &changing { sidebar::set_changing(it.now(), Some(it.words())); }
         crate::thread::aside(|| {
             // A daemon of another version goes first, if nothing runs in it.
             if let Err(why) = daemon::fit() { eprintln!("battle: the daemon that runs: {why}"); }
@@ -952,6 +1061,7 @@ pub fn open(background: bool) -> (Id, Id) {
             crate::thread::aside(move || {
                 worktree::go_on();
                 for job in broken_off { crate::thread::aside(move || close(&job)); }
+                for job in changing { crate::thread::aside(move || switching(&job)); }
             });
             load::tender();
             load::watch(weighed);

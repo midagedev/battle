@@ -1,0 +1,409 @@
+//! A conversation goes on with another account: from the menu of its row at rest and at work, where nobody is signed in, where the new one
+//! fails, for the lead and beside its account in the settings, and with battle quit in the middle. `claude` is a script here that keeps the files that the
+//! real one keeps, in a home folder made up for this, and notes whenever two of it have one conversation. Pictures go to OUT.
+//! It takes longer than the others: `SECONDS_MAX=200 tools/drive.sh change_account`.
+#![dialect(Rust)]
+use battle::drive::{self, Driver};
+use battle::list::Session;
+use battle::mac::objc::*;
+use battle::options::{LANGUAGE, META_ACCOUNT, META_SESSION, SESSION_FULL_ACCESS, SETTINGS_TAB};
+use battle::sidebar::{self, Choice};
+use battle::{account, aloud, app, ask, daemon, meta, restore, settings_view, switch, talk, theme, worktree};
+use std::lang::rust::native::sync::Mutex;
+use std::os::darwin::process::Command;
+use std::os::unix::fs::PermissionsExt;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tarae::client::Client;
+use tarae::json::Value;
+
+const CLAUDE: &str = r#"#!/bin/sh
+cfg=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
+if [ "$1" = auth ]; then [ "$2" = status ] && { echo '{}'; exit 0; }; echo "sign in: $cfg"; exec cat; fi
+mkdir -p "$cfg/sessions"
+before= id=
+for word in "$@"; do [ "$before" = --resume ] && id=$word; before=$word; done
+if [ -n "$id" ] && [ -e "$cfg/broken" ]; then echo "No conversation found with session ID: $id"; exit 1; fi
+[ -n "$id" ] || id=$(uuidgen | tr A-Z a-z)
+for other in "$HOME"/.claude/sessions/*.json "$BATTLE_HOME"/accounts/*/sessions/*.json; do
+  [ -e "$other" ] || continue
+  pid=$(basename "$other" .json)
+  grep -q "$id" "$other" && kill -0 "$pid" 2> /dev/null && echo "TWICE $id" >> "$HOME/log"
+done
+printf 'start %s %s %s\n' "$id" "$cfg" "$(printf '%s' "$*" | tr '\n' ' ')" >> "$HOME/log"
+file=$cfg/sessions/$$.json
+[ -e "$HOME/late" ] && sleep 6
+printf '{"pid":%s,"sessionId":"%s","cwd":"%s","startedAt":%s}' $$ "$id" "$PWD" "$(date +%s)000" > "$file"
+trap '[ -e "$HOME/slow" ] && sleep 2; echo "end $id" >> "$HOME/log"; rm -f "$file"; exit 129' HUP TERM
+at=$cfg/projects/$(pwd -P | LC_ALL=C sed 's/[^A-Za-z0-9]/-/g'); mkdir -p "$at"; echo '{}' >> "$at/$id.jsonl"
+say() { printf '\033]7501;state=%s\007' "$1"; }
+say idle; echo "ready: $cfg"
+while read -r line; do
+  echo "heard $line" >> "$HOME/log"
+  case $line in work) say working ;; ask) say 'blocked:kind=question' ;; rest) say idle ;; esac
+  echo "did $line"
+done
+rm -f "$file"; exit 129
+"#;
+
+static BAD: AtomicBool = AtomicBool::new(false);
+static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static MODAL: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn main() -> ExitCode { drive::main(body) }
+fn hears(words: &str) { SAID.lock().push(words.to_owned()); }
+fn modal(what: &str, why: &str) { println!("a dialog: {what}: {why}"); MODAL.lock().push(format!("{what}: {why}")); }
+fn check(what: &str, is: bool) {
+    println!("{} {what}", if is { "ok    " } else { "FAILED" });
+    if !is { BAD.store(true, Ordering::Relaxed); }
+}
+fn sh(folder: &str, script: &str) -> String {
+    let out = Command::new("/bin/sh").args(&["-ec", script]).current_dir(folder).output().expect("sh");
+    assert!(out.status.success(), "{script}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+fn all() -> Vec<Session> { daemon::list().unwrap_or_default() }
+fn named(name: &str) -> Vec<Session> { all().into_iter().filter(|it| it.label.as_deref() == Some(name)).collect() }
+/// The only one of that name that runs.
+fn one(name: &str) -> Option<Session> { let mut found: Vec<Session> = named(name).into_iter().filter(|it| !it.exited).collect(); if found.len() == 1 { found.pop() } else { None } }
+fn id_of(name: &str) -> String { one(name).map(|it| it.id.clone()).unwrap_or_default() }
+fn account_of(name: &str) -> String { one(name).map_or_else(|| "none".to_owned(), |it| it.account.clone().unwrap_or_else(|| account::USUAL.to_owned())) }
+fn names() -> Vec<String> { sidebar::looks().iter().map(|it| all().iter().find(|own| own.id == it.0).and_then(|own| own.label.clone()).unwrap_or_default()).collect() }
+fn rows() -> Vec<String> { sidebar::looks().into_iter().map(|it| it.0.clone()).collect() }
+fn start(argv: &[&str], folder: &str, name: &str) -> String {
+    daemon::run(&argv.iter().map(|it| (*it).to_owned()).collect::<Vec<_>>(), folder, Some(name), &battle::env::for_sessions().into_iter().chain([format!("BATTLE_HOME={}", std::env::var("BATTLE_HOME").unwrap())]).collect::<Vec<_>>()).unwrap()
+}
+fn say(id: &str, line: &str) {
+    let _ = Client::connect().and_then(|mut it| it.call("type", Value::object([("session", id.into()), ("text", format!("{line}\n").into())])));
+}
+fn log() -> String { std::fs::read_to_string(format!("{}/log", std::env::var("HOME").unwrap())).unwrap_or_default() }
+/// The last start in the log that has this in it.
+fn last_start(of: &str) -> String { log().lines().rev().find(|it| it.starts_with("start ") && it.contains(of)).unwrap_or("").to_owned() }
+
+/// The titles of the submenu with the accounts, which one is ticked, and whether it can be opened. None if it isn't there.
+fn accounts(id: &str) -> Option<(Vec<String>, Vec<bool>, bool)> {
+    let (item, all) = submenu(id)?;
+    // SAFETY: items of our own menu.
+    unsafe {
+        let items: Vec<Id> = (0..get_int(all, sel("numberOfItems\0"))).map(|at| send_int(all, sel("itemAtIndex:\0"), at)).collect();
+        Some((items.iter().map(|it| text_of(send(*it, sel("title\0")))).collect(), items.iter().map(|it| get_int(*it, sel("state\0")) == 1 && !get_flag(*it, sel("isEnabled\0"))).collect(), get_flag(item, sel("isEnabled\0"))))
+    }
+}
+fn submenu(id: &str) -> Option<(Id, Id)> {
+    // SAFETY: as above. A message to nil gives nil.
+    unsafe {
+        let menu = sidebar::menu(id);
+        (0..get_int(menu, sel("numberOfItems\0"))).map(|at| send_int(menu, sel("itemAtIndex:\0"), at)).map(|it| (it, send(it, sel("submenu\0")))).find(|it| !it.1.is_null())
+    }
+}
+/// As a click on that account does.
+fn pick(id: &str, name: &str) -> bool {
+    let Some((_, all)) = submenu(id) else { println!("no accounts for {id}"); return false };
+    // SAFETY: as above.
+    unsafe {
+        let Some(item) = (0..get_int(all, sel("numberOfItems\0"))).map(|at| send_int(all, sel("itemAtIndex:\0"), at)).find(|it| text_of(send(*it, sel("title\0"))) == name) else { println!("no “{name}”"); return false };
+        let done = get_flag(item, sel("isEnabled\0"));
+        if !done { println!("“{name}” is off"); }
+        if done { send_id(send(item, sel("target\0")), send_get_action(item, sel("action\0")), item); }
+        done
+    }
+}
+unsafe extern "C" {
+    #[link_name = "objc_msgSend"]
+    fn send_get_action(to: Id, sel: Sel) -> Sel;
+}
+
+#[derive(Drop)]
+struct Try { on: Driver, out: String }
+
+impl Try {
+    fn card(&self) -> Option<Driver> { ask::panel().map(|window| Driver { app: self.on.app, window }) }
+    fn shown(&self) -> String {
+        // SAFETY: our window.
+        unsafe { text_of(send(self.on.window, sel("title\0"))) }
+    }
+    fn state(&self, name: &str, line: &str, state: theme::State) { let id = id_of(name); say(&id, line); self.on.until(5.0, || sidebar::looks().iter().any(|it| it.0 == id && it.1 == state)); }
+    fn both(&self, name: &str) {
+        for (is_dark, word) in [(false, "light"), (true, "dark")] {
+            self.on.wear(is_dark);
+            self.on.wait(0.15);
+            self.on.picture(&format!("{}/{name}-{word}.png", self.out));
+            let Some(card) = self.card() else { continue };
+            // SAFETY: our panel, whose look is that of its window from when it opened.
+            unsafe { send_id(card.window, sel("setAppearance:\0"), send(self.on.window, sel("appearance\0"))); }
+            self.on.wait(0.15);
+            drive::save(drive::image_of(unsafe { send(card.window, sel("contentView\0")) }, 2.0), &format!("{}/{name}-card-{word}.png", self.out));
+        }
+    }
+    /// It runs with that account, and nothing is left to do.
+    fn went(&self, name: &str, account: &str) -> bool { self.on.until(20.0, || account_of(name) == account && switch::all().is_empty()) && { self.on.wait(0.3); named(name).len() == 1 } }
+}
+
+fn body(given: &[String]) -> bool {
+    let test = std::env::var("TARAE_HOME").unwrap();
+    let home = format!("{test}/home");
+    if std::env::var("HOME").unwrap_or_default() != home {
+        std::fs::create_dir_all(&format!("{home}/bin")).unwrap();
+        std::fs::write(&format!("{home}/bin/claude"), CLAUDE).unwrap();
+        std::fs::set_permissions(format!("{home}/bin/claude").as_str(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        for file in [".zprofile", ".bash_profile", ".profile"] { std::fs::write(&format!("{home}/{file}"), "PATH=\"$HOME/bin:/usr/bin:/bin\"; export PATH\n").unwrap(); }
+        let me = std::env::args_os().next().and_then(|it| it.into_string().ok()).unwrap();
+        let out = given.first().cloned().unwrap_or_else(|| ".".to_owned());
+        // Each is a run of battle, as it is quit in the middle of the second and of the third.
+        return ["all", "quit-early", "quit-late", "after", "between", "elsewhere"].iter().all(|part| Command::new(&me).args(&[&out, part]).env("HOME", &home).status().is_ok_and(|it| it.success()));
+    }
+    app::complain_to(modal);
+    aloud::tell_instead(hears);
+    let t = |on: Driver| Try { on, out: given.first().cloned().unwrap_or_else(|| ".".to_owned()) };
+    match given.get(1).map(|it| it.as_str()) {
+        Some("quit-early") => quit(t, false),
+        Some("quit-late") => quit(t, true),
+        Some("after") => after(t),
+        Some("between") => between(t, &home),
+        Some("elsewhere") => elsewhere(t, &home),
+        _ => everything(t, &test, &home),
+    }
+    !BAD.load(Ordering::Relaxed)
+}
+
+fn everything(t: impl FnOnce(Driver) -> Try + Drop, test: &str, home: &str) {
+    std::fs::create_dir_all(&format!("{test}/r/shop")).unwrap();
+    let shop = sh(&format!("{test}/r/shop"), "pwd -P");
+    sh(&shop, "git init -q -b main; git config user.name t; git config user.email t@example.invalid; git config commit.gpgsign false; echo 1 > a; git add .; git commit -qm first");
+    LANGUAGE.set("ko");
+    SESSION_FULL_ACCESS.set(false);
+    // What the script reads of itself only.
+    sh(home, "mkdir -p .claude/projects .claude/sessions; echo {} > .claude/.credentials.json");
+    let tree = worktree::make(&shop, "login").unwrap();
+    let claude = format!("{home}/bin/claude");
+    let cart = start(&[&claude, "--model", "opus"], &tree, "장바구니");
+    start(&[&claude], &shop, "검색");
+    start(&["/bin/cat"], &shop, "셸");
+    let t = t(Driver::open());
+    let on = &t.on;
+    on.resize(1100.0, 720.0);
+    check("they are all there", on.until(10.0, || rows().len() == 3 && restore::has_talk(&cart)));
+    check("with one account there is nothing to pick", accounts(&cart).is_none());
+    for (name, is_in) in [("회사", true), ("개인", true), ("새것", false)] {
+        let it = account::make(name).unwrap();
+        if is_in { sh(&it.folder, "echo {} > .credentials.json"); }
+    }
+    let work_folder = account::find("회사").unwrap().folder.clone();
+    on.wait(0.7);
+    let usual = account::whole(account::USUAL);
+    let found = accounts(&cart);
+    println!("the accounts: {found:?}");
+    check("the menu has the accounts in the person's order, and the own one is ticked and can't be picked",
+        found.is_some_and(|it| it.0.join(" ") == format!("{usual} 회사 개인 새것") && it.1 == [true, false, false, false] && it.2));
+    check("a shell has none", accounts(&id_of("셸")).is_none());
+
+    // ---- At rest
+    sh(&tree, "echo new > new; echo changed > a; echo secret > .env");
+    let before = sh(&tree, "git status --porcelain=v2; cat a .env new");
+    let order = names();
+    app::show(&cart);
+    on.wait(0.5);
+    sh(home, "touch slow");
+    let conversation = last_start("--model opus").split(' ').nth(1).unwrap_or("").to_owned();
+    check("one that rests is picked", pick(&cart, "회사"));
+    check("it is off without a question, and its row says so", on.until(3.0, || sidebar::says_of(&cart).is_some_and(|it| it.contains("‘회사’ 계정으로 바꾸는 중"))) && ask::panel().is_none());
+    on.until(1.0, || false);
+    check("nothing else can be done with it meanwhile", { sidebar::choose(&cart, Choice::Finish); rows().contains(&cart) && accounts(&cart).is_none() });
+    t.both("changing");
+    let always = Mutex::new((true, 0usize));
+    let went = on.until(20.0, || {
+        let now = names();
+        let mut seen = always.lock();
+        // The row has one session or the other, and never both or none.
+        seen.0 &= rows().len() == 3 && now.len() == 3;
+        seen.1 += 1;
+        account_of("장바구니") == "회사" && switch::all().is_empty()
+    });
+    check("it runs with the other account", went && named("장바구니").len() == 1);
+    let looked = always.lock().1;
+    check("its row was there all the time", { let is = always.lock().0; is && looked > 10 });
+    sh(home, "rm slow");
+    check("at the same place, by the same name", names() == order);
+    check("and is on screen as before", t.shown() == "장바구니" && sidebar::says_of(&id_of("장바구니")).is_none());
+    let begun = last_start(&conversation);
+    println!("{begun}");
+    check("with its conversation, its model and the other folder, and it asks as before", begun.contains(&work_folder) && begun.contains(&format!("--resume {conversation}")) && begun.contains("--model=opus") && !begun.contains("dangerously"));
+    check("nothing was said to it", !log().contains("heard"));
+    check("its worktree is as it was", sh(&tree, "git status --porcelain=v2; cat a .env new") == before && one("장바구니").is_some_and(|it| it.cwd == tree));
+    on.wait(0.5);
+    t.both("changed");
+
+    // ---- At work, and at a question
+    let id = id_of("장바구니");
+    app::show(&id_of("셸"));
+    t.state("장바구니", "work", theme::State::Working);
+    pick(&id, "개인");
+    check("one at work is asked about once, in a card", on.until(3.0, || ask::question().is_some_and(|it| it.title.contains("일하는 중") && it.body.contains("‘개인’ 계정으로 이어지고"))));
+    t.both("working");
+    if let Some(card) = t.card() { card.key("\u{1b}", 53, 0); }
+    check("Escape leaves it as it is", ask::panel().is_none() && account_of("장바구니") == "회사" && switch::all().is_empty() && id_of("장바구니") == id);
+    pick(&id, "개인");
+    on.until(3.0, || ask::panel().is_some());
+    on.wait(0.4);
+    if let Some(card) = t.card() { card.key("\r", 36, 0); }
+    check("Return has it go on with the other one", t.went("장바구니", "개인"));
+    check("what was on screen stays there", t.shown() == "셸");
+    LANGUAGE.set("en");
+    on.wait(0.3);
+    // A letter waits for one that is at a question, and goes along.
+    let id = id_of("장바구니");
+    t.state("장바구니", "ask", theme::State::Call);
+    talk::main(&["tell".to_owned(), id.clone(), "hello".to_owned()]);
+    let number = 1;
+    on.wait(0.6);
+    pick(&id, &account::whole(account::USUAL));
+    check("in English, for one that waits for an answer", on.until(3.0, || ask::question().is_some_and(|it| it.title.contains("waiting for an answer") && it.body.contains("The conversation goes on with") && it.button == "Change Account")));
+    t.both("english");
+    on.wait(0.4);
+    check("the card is still there", t.card().is_some());
+    if let Some(card) = t.card() { card.key("\r", 36, 0); }
+    check("back to the usual login", t.went("장바구니", account::USUAL));
+    let letter = talk::Mailbox::open().unwrap().letter(number);
+    println!("{letter:?}");
+    check("the letter waits for it there", letter.is_some_and(|it| it.to.id == id_of("장바구니") && it.state == talk::State::Waiting));
+    LANGUAGE.set("ko");
+    on.wait(0.3);
+
+    // ---- Nobody is signed in there
+    let id = id_of("장바구니");
+    pick(&id, "새것");
+    check("where nobody is signed in, that is said, with the way to sign in", on.until(3.0, || ask::question().is_some_and(|it| it.title.contains("‘새것’ 계정에 로그인되어 있지 않습니다") && it.button == "로그인")));
+    t.both("login");
+    check("and the session is as it was", id_of("장바구니") == id && switch::all().is_empty());
+    on.wait(0.4);
+    if let Some(card) = t.card() { card.key("\r", 36, 0); }
+    check("which opens the sign-in of that account", on.until(8.0, || all().iter().any(|it| it.account.as_deref() == Some("새것") && !it.exited)) && id_of("장바구니") == id);
+    if let Some(it) = all().into_iter().find(|it| it.account.as_deref() == Some("새것")) { let _ = daemon::end(&it.id); on.until(3.0, || all().iter().any(|own| own.id == it.id && own.exited)); let _ = daemon::forget(&it.id); on.wait(0.5); }
+
+    // ---- The new one ends at once
+    sh(&work_folder, "touch broken");
+    app::show(&id);
+    on.wait(0.3);
+    pick(&id, "회사");
+    check("one that can't be opened there is back with its own account", on.until(5.0, || !switch::all().is_empty()) && t.went("장바구니", account::USUAL) && id_of("장바구니") != id);
+    let says = sidebar::says_of(&id_of("장바구니")).unwrap_or_default();
+    println!("the row says: {says}");
+    check("and its row says why", says.contains("‘회사’ 계정으로는 열리지 않음") && says.contains("No conversation found"));
+    check("still on screen, and at its place", t.shown() == "장바구니" && names() == order);
+    t.both("back");
+    sh(&work_folder, "rm broken");
+    check("no one had two programs on one conversation so far", !log().contains("TWICE"));
+
+    // ---- The lead, whose conversation is in the older folder
+    let own = std::env::var("BATTLE_HOME").unwrap();
+    std::fs::create_dir_all(&format!("{own}/meta")).unwrap();
+    let old_folder = sh(&format!("{own}/meta"), "pwd -P");
+    let lead = start(&[&claude, "--model=sonnet"], &old_folder, meta::NAME);
+    META_SESSION.set(&format!("{lead} {}", talk::mark(&lead).unwrap()));
+    check("the lead is there", on.until(8.0, || meta::id().as_deref() == Some(&lead) && restore::has_talk(&lead) && sidebar::looks().first().is_some_and(|it| it.0 == lead)));
+    on.wait(0.5);
+    pick(&lead, "회사");
+    check("it goes on with the other account", t.went(meta::NAME, "회사") && one(meta::NAME).map(|it| it.id.clone()) == meta::id());
+    let begun = last_start(&old_folder.rsplit('/').next().map_or(String::new(), |_| "--append-system-prompt".to_owned()));
+    check("with its conversation where that was, and its role", begun.contains("--resume") && begun.contains("You are the lead session") && one(meta::NAME).is_some_and(|it| it.cwd == old_folder));
+    check("and the next lead has that account too", META_ACCOUNT.get().as_deref() == Some("회사"));
+    SETTINGS_TAB.set("Sessions");
+    // SAFETY: the app's own delegate, as the menu has it.
+    unsafe { send_id(send(on.app, sel("delegate\0")), sel("openSettings:\0"), NIL); }
+    on.wait(0.5);
+    check("in the settings there is nothing to do as long as both are the same", settings_view::is_open() && settings_view::go_on().is_none());
+    META_ACCOUNT.set("개인");
+    check("with another one set, a button has the lead go on with it", on.until(3.0, || settings_view::go_on().is_some()));
+    // SAFETY: a button of ours in the page.
+    if let Some(it) = settings_view::go_on() { unsafe { send_rect(it, sel("scrollRectToVisible:\0"), get_rect(it, sel("bounds\0"))); } }
+    t.both("settings");
+    // SAFETY: as a click does.
+    if let Some(it) = settings_view::go_on() { unsafe { send_id(it, sel("performClick:\0"), NIL); } }
+    check("and it does", t.went(meta::NAME, "개인") && on.until(3.0, || settings_view::go_on().is_none()) && settings_view::is_open());
+    settings_view::close();
+
+    // ---- Closed by mistake
+    let now = meta::id().unwrap_or_default();
+    sidebar::choose(&now, Choice::Finish);
+    on.wait(0.5);
+    let said = SAID.lock().iter().any(|it| it.contains("리드를 닫았습니다") && it.contains("⇧⌘L"));
+    check("who closes the lead hears that its notes stay, and the way back", said);
+    t.both("lead-closed");
+    on.until(10.0, || !all().iter().any(|it| it.id == now));
+    check("no dialog came up", MODAL.lock().is_empty());
+    check("never two programs on one conversation", !log().contains("TWICE"));
+    check("nobody wrote anything to an agent", log().lines().filter(|it| it.starts_with("heard")).all(|it| matches!(it, "heard work" | "heard ask")));
+}
+
+/// Quits while the old one still ends, or as soon as the new one is there.
+fn quit(t: impl FnOnce(Driver) -> Try + Drop, late: bool) {
+    let home = std::env::var("HOME").unwrap();
+    let t = t(Driver::open());
+    if late {
+        check("what was broken off is gone on with: the old one ended, and the new one is there", t.went("검색", "회사") && !log().contains("TWICE"));
+        t.on.until(5.0, || restore::has_talk(&id_of("검색")));
+    } else { t.on.until(8.0, || restore::has_talk(&id_of("검색"))); }
+    if !late { sh(&home, "touch slow"); }
+    let id = id_of("검색");
+    let to = if late { "개인" } else { "회사" };
+    check("it is picked", t.on.until(5.0, || rows().contains(&id)) && pick(&id, to));
+    let is_there = if late { t.on.until(15.0, || account_of("검색") == to && !switch::all().is_empty()) } else { t.on.until(5.0, || !switch::all().is_empty()) };
+    check("battle is quit in the middle of it", is_there && !switch::all().is_empty());
+}
+
+fn after(t: impl FnOnce(Driver) -> Try + Drop) {
+    let home = std::env::var("HOME").unwrap();
+    let t = t(Driver::open());
+    check("one that was there already stays, and is only looked at", t.went("검색", "개인") && !log().contains("TWICE"));
+    sh(&home, "rm -f slow");
+    check("there is one session of each, and nothing is left to do", all().iter().filter(|it| !it.exited).count() == 3 && switch::all().is_empty() && MODAL.lock().is_empty());
+}
+
+/// Until its script has said that it started.
+fn wait_for(id: &str) { for _ in 0..60 { if all().iter().any(|it| it.id == id && it.state == "idle") { break; } std::thread::sleep(std::time::Duration::from_millis(50)); } }
+
+/// As it is if battle was quit when the new one had just started, and nothing had been written down of it yet.
+fn between(t: impl FnOnce(Driver) -> Try + Drop, home: &str) {
+    let old = one("검색").unwrap();
+    let mark = talk::mark(&old.id).unwrap();
+    let conversation = log().lines().rev().find(|it| it.starts_with("start ") && it.contains(&account::find("개인").unwrap().folder) && !it.contains("You are the lead")).and_then(|it| it.split(' ').nth(1)).unwrap().to_owned();
+    let _ = daemon::end(&old.id);
+    let mut looks = 0;
+    while one("검색").is_some() && looks < 100 { std::thread::sleep(std::time::Duration::from_millis(50)); looks += 1; }
+    let to = account::find("회사").unwrap();
+    let env: Vec<String> = battle::env::for_sessions().into_iter().chain([format!("BATTLE_HOME={}", std::env::var("BATTLE_HOME").unwrap()), format!("CLAUDE_CONFIG_DIR={}", to.folder)]).collect();
+    let new = daemon::run(&[format!("{home}/bin/claude"), "--resume".to_owned(), conversation.clone()], &old.cwd, Some("검색"), &env).unwrap();
+    let id = |it: &str| account::find(it).unwrap().id.clone();
+    let folder = format!("{}/switching", std::env::var("TARAE_HOME").unwrap());
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(&format!("{folder}/{}-{mark}.json", old.id), format!("{{\"id\":\"{}\",\"mark\":\"{mark}\",\"from\":\"{}\",\"to\":\"{}\",\"rested\":true,\"is_lead\":false}}\n", old.id, id("개인"), id("회사"))).unwrap();
+    let starts = || log().lines().filter(|it| it.starts_with("start ")).count();
+    wait_for(&new);
+    let before = starts();
+    let t = t(Driver::open());
+    check("one that had just started is found, and no other is started", t.went("검색", "회사") && id_of("검색") == new && starts() == before && !log().contains("TWICE"));
+    check("and it is the only one in the list", t.on.until(3.0, || names().iter().filter(|it| *it == "검색").count() == 1) && sidebar::says_of(&new).is_none() && MODAL.lock().is_empty());
+}
+
+/// The conversation runs with a third account, and its `claude` hasn't written its file yet. Neither the new account nor the way back
+/// may start another.
+fn elsewhere(t: impl FnOnce(Driver) -> Try + Drop, home: &str) {
+    let old = one("검색").unwrap();
+    let mark = talk::mark(&old.id).unwrap();
+    let conversation = log().lines().rev().find(|it| it.starts_with("start ") && it.contains(&account::find("회사").unwrap().folder) && !it.contains("You are the lead")).and_then(|it| it.split(' ').nth(1)).unwrap().to_owned();
+    let _ = daemon::end(&old.id);
+    for _ in 0..100 { if one("검색").is_none() { break; } std::thread::sleep(std::time::Duration::from_millis(50)); }
+    let starts = || log().lines().filter(|it| it.starts_with(&format!("start {conversation} "))).count();
+    let before = starts();
+    sh(home, "touch late");
+    let env: Vec<String> = battle::env::for_sessions().into_iter().chain([format!("BATTLE_HOME={}", std::env::var("BATTLE_HOME").unwrap()), format!("CLAUDE_CONFIG_DIR={}", account::find("개인").unwrap().folder)]).collect();
+    let runs = daemon::run(&[format!("{home}/bin/claude"), "--resume".to_owned(), conversation.clone()], &old.cwd, Some("셋째"), &env).unwrap();
+    let folder = format!("{}/switching", std::env::var("TARAE_HOME").unwrap());
+    std::fs::write(&format!("{folder}/{}-{mark}.json", old.id), format!("{{\"id\":\"{}\",\"mark\":\"{mark}\",\"from\":\"{}\",\"to\":\"{}\",\"rested\":true,\"is_lead\":false}}\n", old.id, account::find("회사").unwrap().id, account::USUAL)).unwrap();
+    let t = t(Driver::open());
+    let is_done = t.on.until(20.0, || switch::all().is_empty());
+    t.on.wait(1.0);
+    println!("{} starts before, {} now", before, starts());
+    check("a conversation that runs with a third account is started by neither of the two", is_done && starts() == before + 1 && one("셋째").is_some_and(|it| it.id == runs) && one("검색").is_none());
+    sh(home, "rm late");
+}

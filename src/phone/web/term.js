@@ -561,7 +561,7 @@ const battleTerm = (() => {
             if (at && at.shown) { if (!at.draws) trace(); small.follow(); watch(); }
           }, failure() { if (at && at.stop) { at.faults++; at.stop.abort(); if (at.faults >= 3) setTimeout(giveUp); } } });
         view.setActive(true);
-        view.addLinks(text => [...battleLink.find(text), ...battleLink.pictures(text)].map(it => ({ ...it, activate() {} })));
+        view.addLinks(text => [...battleLink.find(text), ...battleLink.pictures(text), ...battleLink.shown(text)].map(it => ({ ...it, activate() {} })));
         glass.append(view.element);
       }
     } catch {
@@ -738,9 +738,16 @@ const battleTerm = (() => {
 
   /// The name of a picture under a finger, with the lines that say it. A program that breaks its lines itself leaves a name in two,
   /// and which of them belong together only shows by what there is, so the Mac gets each way to read it.
-  function nameAt(x, y) {
+  function nameAt(x, y, find) {
     const it = view.lineAt(x, y);
-    return it && nameIn(it, it.at);
+    return it && nameIn(it, it.at, find);
+  }
+  /// The name of another file there. Not in an answer that the program waits for, nor a mere word where one writes.
+  function fileAt(x, y, row) {
+    const it = view.lineAt(x, y), { cursor } = view.info.frame;
+    if (!it || on.asks() && /^\s*[\u276f\u203a>]?\s*\d+[.)]\s/.test(it.text)) return null;
+    const named = nameIn(it, it.at, battleLink.files), writes = cursor.visible ? !view.info.offset && row === cursor.row : nearCursor(row);
+    return named && writes && !battleLink.isFile(named.name) ? null : named;
   }
   /// Rows that one name may take on a phone.
   const MOST_ROWS = 8;
@@ -768,7 +775,7 @@ const battleTerm = (() => {
     }
     return all;
   }
-  function nameIn(it, at) {
+  function nameIn(it, at, find = battleLink.pictures) {
     const [before, after] = [it.text.slice(0, at), it.text.slice(at)], start = before.trimStart();
     const above = /\s/.test(start) ? [] : around(it, false), below = /\s/.test(after.trimEnd()) ? [] : around(it, true);
     /// With so many of the lines above, and all below or none.
@@ -780,7 +787,7 @@ const battleTerm = (() => {
     const lines = [];
     let name = "";
     for (const [before, after] of ways) {
-      const text = before + after, found = battleLink.pictures(text).find(one => one.start <= before.length && before.length < one.end);
+      const text = before + after, found = find(text).find(one => one.start <= before.length && before.length < one.end);
       if (!found || lines.length === MOST_ROWS || lines.some(one => one.before + one.after === text) || text.length > 1300) continue;
       name ||= text.slice(found.start, found.end);
       lines.push({ before, after });
@@ -851,7 +858,11 @@ const battleTerm = (() => {
     if (drawn) return on.picture({ file: drawn.file, name: "" });
     const named = nameAt(event.clientX, event.clientY);
     if (named) return on.picture(named);
-    const it = view.linkAt(event.clientX, event.clientY);
+    let it = view.linkAt(event.clientX, event.clientY);
+    const file = it && it.marked ? null : fileAt(event.clientX, event.clientY, view.cellAt(event.clientX, event.clientY).row);
+    if (file) return on.link({ uri: file.name, text: file.name, marked: false, file: true, lines: file.lines });
+    // The name of a file has a line below it too, and is no address.
+    if (it && !it.marked && !battleLink.find(it.uri).length) it = null;
     if (it && battleLink.isPicture(it.uri)) return on.picture({ url: it.uri, name: it.text });
     if (!it) {
       const { row, col } = view.cellAt(event.clientX, event.clientY), had = view.info.offset;

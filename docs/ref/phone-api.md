@@ -4,7 +4,7 @@
 
 ## 모두에 해당하는 것
 
-- `/`, `/app.js`, `/link.js`, `/picture.js`, `/thumbs.js`, `/term.js`, `/view.js`, `/yeoul.wasm`, `/app.css`, `/theme.css`, `/push.js`, `/sw.js`, `/icon.png`, `/manifest.webmanifest`, `/home.webmanifest`와 `POST /api/pair`, `POST /api/home`을 뺀 모든 요청에 `Authorization: Bearer <토큰>`이 필요하다.
+- `/`, `/app.js`, `/link.js`, `/picture.js`, `/file.js`, `/thumbs.js`, `/term.js`, `/view.js`, `/yeoul.wasm`, `/app.css`, `/theme.css`, `/push.js`, `/sw.js`, `/icon.png`, `/manifest.webmanifest`, `/home.webmanifest`와 `POST /api/pair`, `POST /api/home`을 뺀 모든 요청에 `Authorization: Bearer <토큰>`이 필요하다. `GET /file/<표>/`은 토큰 대신 표를 본다.
 - POST의 본문은 JSON 객체 하나다(`/api/upload`만 그림의 바이트 그대로다). 답도 JSON이고(`/api/events`는 줄마다 JSON, `GET /api/screen`은 바이트) `Cache-Control: no-store`가 붙는다.
 - **오류의 답은 언제나 `{"error": 코드, "message": 영어 문장}`이다.** `message`는 고치는 사람이 보라고 있다. 사람에게는 페이지가 `error`를 보고 제 말로(영어·한국어) 말한다.
   `not_started`와 `not_closed`만 `message`를 그대로 보인다. Mac이 말한 까닭이기 때문이다.
@@ -180,6 +180,36 @@
 - 없는 파일도, 그림이 아닌 파일도, 너무 큰 것도 똑같이 404 `no_picture`다.
 - `"small": true`: 사람이 누르지 않은 것. 긴 변 480의 멈춘 그림(JPEG, 비치면 PNG)이고, 아래의 폴더 밖이면 404다. 한 번에 둘까지 묻는다.
 
+## `POST /api/file`
+
+세션이 이름으로 말한 다른 파일. 셋 가운데 하나를 한다.
+
+- **연다**: `/api/picture`와 같은 `session`과 `lines`(또는 `url`) → 200 `{"is": "video", "name": "demo.mp4", "size": 104857600, "ticket": "32자리 16진수"}`. `is`는 `video` `sound` `text` `html`, 그리고 표 없이 `picture`(이때는 `/api/picture`로 다시 묻는다). 이름에 줄이 붙어 있고 그 줄이 있으면 `line`과 그 줄이 시작하는 바이트 `at`이 함께 온다.
+- **글을 읽는다**: `{"ticket": "…", "from": 0, "to": 65536}` → 그 바이트들. 256KB까지이고 `text`와 `html`에만. `File-Size`가 지금의 크기다. 작아지면 `Content-Encoding: deflate`다. 줄과 글자의 경계는 페이지가 맞춘다.
+- **닫는다**: `{"ticket": "…", "close": true}` → 200 `{}`. 모르는 표여도 같다.
+
+| 오류 | 뜻 |
+|---|---|
+| 403 `secret` | 비밀이 들어 있을 때가 많은 이름이거나(링크를 푼 이름도 본다) 첫머리가 개인 열쇠다 |
+| 404 `no_file` | 그런 파일이 없다 |
+| 415 `not_shown` | 있지만 보일 수 없다 |
+| 410 `gone` | 표가 죽었거나 파일이 바뀌었다. 뒤에 덧붙은 글은 바뀐 것으로 치지 않는다 |
+
+## `GET /file/<표>/`
+
+브라우저가 스스로 가져가는 것: 영상, 소리, HTML. `HEAD`도 된다. HTML이면 `/file/<표>/style.css`처럼 그 폴더와 아래의 파일도 준다(링크는 따르지 않는다. 그림·글꼴·영상·소리·`css`·`js`·`svg`·`html`만).
+
+- 표를 받은 사람이 같은 Tailscale 사람으로, 이 이름으로 와야 한다. `Origin`은 없거나 `null`이거나 우리 것이다. 표는 10분 쉬면 죽는다.
+- `Range` 한 도막은 206과 `Content-Range`, 끝을 넘으면 416, 여럿이거나 읽을 수 없으면 200으로 전부다. `If-Range`는 `ETag`와 견준다. 64KB씩 읽어 보낸다. 4MB를 넘는 것은 한 번에 여덟까지(503).
+- HTML과 SVG는 `Sec-Fetch-Dest: iframe`일 때만 준다. 다른 것은 `document`나 `iframe`이면 주지 않는다. 글은 여기서 주지 않는다.
+- 모든 답에 이 정책이 붙는다. `<여기>`는 그 표의 주소다.
+
+```
+sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' data: blob: <여기>; style-src 'unsafe-inline' data: blob: <여기>; img-src data: blob: <여기>; font-src data: blob: <여기>; media-src data: blob: <여기>; connect-src 'none'; worker-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors https://<이름>
+```
+
+- 함께 붙는 것: `Connection-Allowlist: ("<여기>*")`(Chrome 152부터, WebRTC까지 막는다), `Permissions-Policy`(카메라·마이크·위치·클립보드 따위를 모두 `()`로). 표의 파일 자체에는 `Cross-Origin-Resource-Policy: same-origin`도 붙는다. 페이지 옆의 파일에는 붙이지 않는다: 근원이 없는 페이지에는 그것도 남의 것이라 그림과 스타일이 막힌다.
+
 ## `POST /api/upload`
 
 폰의 사진 하나를 Mac에 둔다. 본문은 파일의 바이트 그대로다(JSON도 폼도 아니다) → 200 `{"path": "/Users/…/battle/paste/battle-1798038523411-22745-0.jpg"}`.
@@ -320,12 +350,12 @@
 
 ## 페이지 파일
 
-`/`, `/app.js`, `/link.js`, `/picture.js`, `/thumbs.js`, `/term.js`, `/app.css`, `/push.js`, `/sw.js`, `/icon.png`, `/manifest.webmanifest`, `/home.webmanifest`. `/theme.css`는 Mac의 두 테마(밝음·어두움)에서 그때 만든 색이다.
+`/`, `/app.js`, `/link.js`, `/picture.js`, `/file.js`, `/thumbs.js`, `/term.js`, `/app.css`, `/push.js`, `/sw.js`, `/icon.png`, `/manifest.webmanifest`, `/home.webmanifest`. `/theme.css`는 Mac의 두 테마(밝음·어두움)에서 그때 만든 색이다.
 `/view.js`와 `/yeoul.wasm`은 여울을 묶은 것이다(`src/phone/engine.rt`, `tools/phone-web.sh`가 만든다). gzip으로만 나가고 `ETag`가 맞으면 304다. 비밀이 없어 토큰 없이 준다.
 주소의 `#/s/<id>`는 그 세션, `#/next`는 기다리는 것 가운데 맨 앞이다(알림을 누르면 여기로 온다). CSP가 이렇게 붙는다. 인라인 스크립트와 `style=""` 속성은 막힌다(CSSOM은 된다). `'wasm-unsafe-eval'`은 wasm을 돌리는 것만 풀고 글을 스크립트로 돌리는 것은 여전히 막는다.
 
-터미널 속의 주소는 `link.js`가 가린다. `http` `https` `mailto`만 새 탭으로 열고(`noopener noreferrer`), 표시된 글과 가는 곳이 다르면 먼저 보인다. `localhost`·`file:`·파일 이름은 "Mac에 있는 것"이라 하고 복사만 한다. 그림 파일(`.png` `.jpg` `.jpeg` `.gif` `.webp` `.heic`)의 이름과 `file:` 주소만 `POST /api/picture`로 가져와 크게 보인다. 누름이 Mac에서 여는 것은 없다.
+터미널 속의 주소는 `link.js`가 가린다. `http` `https` `mailto`만 새 탭으로 열고(`noopener noreferrer`), 표시된 글과 가는 곳이 다르면 먼저 보인다. `localhost`와 보일 수 없는 파일은 "Mac에 있는 것"이라 하고 복사만 한다. 그림 파일(`.png` `.jpg` `.jpeg` `.gif` `.webp` `.heic`)의 이름과 `file:` 주소는 `POST /api/picture`로, 다른 파일의 이름은 `POST /api/file`로 가져와 크게 보인다. 누름이 Mac에서 여는 것은 없다.
 
 ```
-default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self' blob:; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self' blob:; media-src 'self'; frame-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
 ```

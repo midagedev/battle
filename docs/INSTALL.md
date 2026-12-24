@@ -16,7 +16,7 @@ With Homebrew it is `brew upgrade --cask battle` with battle closed. Without:
 
 Don't copy a new executable *into* the old app: macOS then kills what runs from it.
 
-**Removing it.** Under *Connect a Phone…* in battle, turn that off first, if it is on, so that Tailscale doesn't go on serving that address. End
+**Removing it.** Under *Connect a Phone…* in the battle menu (the tab *Phone* of the settings), turn that off first, if it is on, so that Tailscale doesn't go on serving that address. End
 the sessions or let the first command do it, which ends **every program in them**.
 
 ```bash

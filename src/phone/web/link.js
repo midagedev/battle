@@ -1,7 +1,7 @@
 "use strict";
 // Which parts of a text are addresses, and what a phone may open. Both rules are those of `src/link.rt`, and `examples/phone_term.rt`
 // holds the two against each other. What a link says comes from whatever wrote to the terminal, so nothing is opened but pages and
-// mails, never anything on the Mac.
+// mails, never anything on the Mac. A file of the Mac's is shown here, if the Mac finds one by the name that was pressed.
 
 const battleLink = (() => {
   const SCHEMES = ["https://", "http://", "file://", "mailto:"], MOST = 8192;
@@ -85,11 +85,19 @@ const battleLink = (() => {
   const PICTURE = "\\.(?:png|jpe?g|gif|webp|heic)";
   const NAMES = new RegExp(`(["'\`])([^"'\`]+${PICTURE})\\1|[^\\s"'\`<>|()[\\]{},;=]+${PICTURE}(?![a-z0-9_/-]|\\.[a-z0-9])`, "giu");
   const isPicture = text => /^(?:file:|[^:]*$)/i.test(text) && new RegExp(PICTURE + "(?:[?#].*)?$", "i").test(text);
-  function pictures(text) {
+  /// Of other files, those that are made to be looked at or heard, and those that are read. A line may come with the name.
+  const SHOWN = "mov|mp4|m4v|webm|mkv|mp3|m4a|wav|aac|flac|ogg|aiff?|html?|svg";
+  const READ = "txt|md|markdown|mdx|rst|log|out|csv|tsv|jsonl?|ya?ml|toml|ini|conf|cfg|lock|xml|plist|diff|patch|sql|graphql|proto|s?css|less|rs|rt|c|h|cc|cpp|hpp|mm?|swift|java|kts?|go|zig|cs|rb|py|php|pl|lua|r|dart|" +
+    "(?:ba|z|fi)?sh|[mc]?[jt]s|[jt]sx|vue|svelte|tf|nix|cmake|gradle|srt|vtt|env|pem|key";
+  const named = endings => new RegExp(`(["'\`])([^"'\`]+\\.(?:${endings})(?::\\d+){0,2})\\1|[^\\s"'\`<>|()[\\]{},;=]+\\.(?:${endings})(?![a-z0-9_/-]|\\.[a-z0-9])(?::\\d+){0,2}`, "giu");
+  const SHOWN_NAMES = named(SHOWN), ALL_NAMES = named(SHOWN + "|" + READ);
+
+  const pictures = text => spans(text, NAMES), shown = text => spans(text, SHOWN_NAMES), files = text => spans(text, ALL_NAMES);
+  function spans(text, names) {
     const addresses = find(text);
-    return Array.from(text.matchAll(NAMES), it => it[2] ? { start: it.index + 1, end: it.index + 1 + it[2].length } : { start: it.index, end: it.index + it[0].length })
+    return Array.from(text.matchAll(names), it => it[2] ? { start: it.index + 1, end: it.index + 1 + it[2].length } : { start: it.index, end: it.index + it[0].length })
       .filter(it => /[\p{L}\p{N}]/u.test(text.slice(it.start, it.end).replace(/\.[^.]*$/, "")) && !addresses.some(one => one.start < it.end && it.start < one.end));
   }
 
-  return { find, judge, go, isPlain, isFile, isPicture, pictures };
+  return { find, judge, go, isPlain, isFile, isPicture, pictures, shown, files };
 })();

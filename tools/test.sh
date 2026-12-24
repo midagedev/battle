@@ -1,31 +1,47 @@
 #!/bin/bash
 # test.sh [WORD...]: runs the library's tests, each in a process of its own; only those with one of the words in the name, if given.
-# Without a word, on a branch other than main: those of the files that differ from main. ALL=1 runs all, for merging and releases.
-# JOBS (4) of them run at a time, each lot with a folder of its own.
+# Without a word, on a branch other than main: those that what differs from main can touch, as tools/affected.py finds them.
+# ALL=1 runs all, for merging and releases, and so do main and CI.
+# OPT=1 runs them in the optimized build, as tools/build.sh makes it for the app.
+# EACH=1 says each one that passes, at once.
+# JOBS (8) of them run at a time, each lot with a folder of its own.
 set -euo pipefail
 # After what the person does on this Mac, however many of these run.
 renice -n 10 -p $$ > /dev/null 2>&1 || true
 here=$(cd "$(dirname "$0")/.." && pwd)
 words=("$@")
 branch=$(git -C "$here" branch --show-current 2> /dev/null || true)
-if [ $# = 0 ] && [ -z "${ALL:-}" ] && [ -n "$branch" ] && [ "$branch" != main ] && base=$(git -C "$here" merge-base main HEAD 2> /dev/null); then
-  while read -r file; do
-    case $file in src/main.rt | src/lib.rt) ;; src/*.rt) file=${file#src/} file=${file%.rt} file=${file%/tests}; words+=("::${file//\//::}::") ;; esac
-  done < <(cd "$here"; { git diff --name-only "$base"; git ls-files --others --exclude-standard; } | sort -u)
-  # What is said in one language only shows up here, whichever file it is in.
-  words+=("::words::")
-  echo "test.sh: the tests of what differs from main: ${words[*]}. ALL=1 runs all" >&2
+picked=
+if [ $# = 0 ] && [ -z "${ALL:-}${CI:-}" ] && [ -n "$branch" ] && [ "$branch" != main ]; then
+  # Without an answer it is all.
+  picked=$(python3 -I "$here/tools/affected.py" --unit) || picked=all
+  case $picked in
+    all) picked= ;;
+    "") echo "test.sh: nothing that a test could notice differs from main. ALL=1 runs all" >&2; exit 0 ;;
+    *) echo "test.sh: the $(($(wc -l <<< "$picked"))) tests that what differs from main can touch (tools/affected.py says why). ALL=1 runs all" >&2 ;;
+  esac
 fi
 # All of them at once, from several checkouts, take longer than one after the other, and tests that wait for something fail.
-if [ ${#words[@]} = 0 ] && [ -z "${BATTLE_TURN:-}" ] && [ -x /usr/bin/lockf ]; then
+if [ ${#words[@]} = 0 ] && [ -z "$picked" ] && [ -z "${BATTLE_TURN:-}" ] && [ -x /usr/bin/lockf ]; then
   echo "test.sh: one full run at a time; this one begins when the others are through" >&2
   ALL=1 BATTLE_TURN=1 exec /usr/bin/lockf -k "/tmp/battle-tests.$(id -u)" bash "$here/tools/test.sh"
 fi
-TEST=1 bash "$here/tools/build.sh" "$here/out/tests"
+opt=${OPT:-}
+[ "$opt" != 0 ] || opt=
+work=$here/out/build-test${opt:+-opt}
+TEST=1 WORK=$work bash "$here/tools/build.sh" "$here/out/tests"
+# Whether what the pass made smaller is still the same program. With a compiler that the pass doesn't know, it did nothing.
+if [ -n "$opt" ] && [ "${SHRINK:-}" != 0 ] && [ ${#words[@]} = 0 ] &&
+  /usr/bin/python3 -I "$here/tools/shrink.py" knows "$work/battle_main.rto" 2> /dev/null; then
+  /usr/bin/python3 -I "$here/tools/test_shrink.py"
+  /usr/bin/python3 -I "$here/tools/test_shrink.py" "$work"
+fi
 top=$(mktemp -d /tmp/ba-test.XXXXXX)
 trap 'rm -rf "$top"' EXIT
-jobs=${JOBS:-4}
+jobs=${JOBS:-8}
+picked=${picked:+ ${picked//$'\n'/ } }
 wanted() { # wanted NAME
+  if [ -n "$picked" ]; then case $picked in *" $1 "*) return 0 ;; esac; return 1; fi
   [ ${#words[@]} != 0 ] || return 0
   local word
   for word in "${words[@]}"; do case $1 in *"$word"*) return 0 ;; esac; done
@@ -35,22 +51,28 @@ lot() {
   # Not the person's own, which a session of battle has in its environment.
   export TARAE_HOME=$top/$1 BATTLE_HOME=$top/$1/settings
   mkdir "$TARAE_HOME"
-  local passed=0 failed=0 at=0 id name expected status said
+  local passed=0 failed=0 id name expected status said began
   while read -r id name expected _; do
-    wanted "$name" || continue
-    at=$((at + 1))
-    [ $((at % jobs)) = "$1" ] || continue
-    status=0
+    # Whoever is free takes the next one: the file can be made only once.
+    { set -C; : > "$top/took.$id"; } 2> /dev/null || { set +C; continue; }
+    set +C
+    status=0 began=$SECONDS
     { said=$("$here/out/tests" "$id" 2>&1 < /dev/null); } 2> /dev/null || status=$?
     # The program exits with 50 after a test that returned.
     case $expected:$status in
       ignored:*) echo "ignored $name" ;;
-      :50 | panics:132) passed=$((passed + 1)) ;;
+      :50 | panics:132) passed=$((passed + 1)); [ -z "${EACH:-}" ] || echo "ok      $name" >&2 ;;
       *) failed=$((failed + 1)); echo "FAILED  $name (status $status)"; echo "$said" ;;
     esac
-  done < "$here/out/build-test/tests.txt"
+    [ $((SECONDS - began)) -lt 2 ] || echo "$name" >> "$top/slow"
+  done < "$top/tests.txt"
   echo "$passed $failed" > "$top/$1.sum"
 }
+# Those that took long the last time go first, or the end waits for one of them.
+slow=$work/slow.txt
+touch "$slow"
+while read -r id name expected; do ! wanted "$name" || echo "$id $name $expected"; done < "$work/tests.txt" > "$top/all.txt"
+for first in 1 0; do awk -v first=$first -v file="$slow" 'BEGIN { while ((getline name < file) > 0) slow[name] } ($2 in slow) == first' "$top/all.txt"; done > "$top/tests.txt"
 for ((n = 0; n < jobs; n++)); do lot "$n" > "$top/$n.out" & done
 wait
 passed=0 failed=0
@@ -60,5 +82,8 @@ for ((n = 0; n < jobs; n++)); do
   read -r p f < "$top/$n.sum"
   passed=$((passed + p)) failed=$((failed + f))
 done
+if [ -s "$top/slow" ]; then sort -u "$top/slow" "$slow" -o "$slow"; fi
 echo "$passed passed, $failed failed"
+# A run for some words says it too, but only the others fail by it, as one is in the middle of a change then.
+bash "$here/tools/prove.sh" fresh || [ ${#words[@]} != 0 ]
 [ $failed = 0 ] && [ $passed -gt 0 ]

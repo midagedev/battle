@@ -15,7 +15,7 @@
 
 | 묶음 | 설정 |
 |---|---|
-| 글자 | `font.name` 글꼴 · `font.korean` 한글 글꼴 · `font.size` · `font.weight` 굵기 · `font.leading` 줄 간격(%) · `font.tracking` 자간(pt) · `font.korean.width` 한글이 두 칸을 채우는 만큼 · `font.ligatures` 합자 |
+| 글자 | `font.name` 글꼴(여럿이면 쉼표로, 차례대로) · `font.korean` 0.2.0까지의 한글 글꼴 · `font.size` · `font.weight` 굵기 · `font.leading` 줄 간격(%) · `font.tracking` 자간(pt) · `font.korean.width` 한글이 두 칸을 채우는 만큼 · `font.ligatures` 합자 |
 | 색과 테마 | `theme.mode` Mac을 따라·밝게·어둡게 · `theme.light` · `theme.dark` · `theme.contrast` · `theme.ask` 기다림의 색 |
 | 화면 | `language` 언어(system·en·ko) · `screen.pad` 여백(8) · `cursor.shape` · `cursor.blink` · `sidebar.width` 목록의 너비(280) · `sidebar.resting` 쉬는 세션을 맨 아래 한 줄로, 또는 저장소마다 · `sidebar.bars` 일한 양 막대 · `copy.tidy` 복사할 때 다듬기(기본 켬) · `screen.motion` 새로 기다릴 때의 움직임 |
 | 키보드 | `option.left` · `option.right` · `key.*` 단축키(아래) · `hints` ⌘를 누르고 있으면 단축키 보기(기본 켬) |
@@ -34,7 +34,11 @@
 규칙은 `docs/DESIGN.md`의 "단축키", 표는 `src/chords.rt`에 있다.
 
 글자의 범위와 기본값은 `src/letters.rt`에 있다: 크기 6~72(13), 굵기 100~900(400, 그 글꼴에 있는 것 가운데 가까운 것), 줄 간격 90~200%(124, 글꼴 자신의 높이에 대한 값), 자간 -2~8pt(0, 장치 픽셀로 맞춘다),
-한글 폭 70~100%(기본 90). 줄이 낮으면 한글은 잘리지 않는 데까지만 커진다. 고정폭이 아닌 글꼴은 `font.name`에 쓸 수 없다. `font.ligatures`는 기본이 꺼짐이고 자간이 0일 때만 된다.
+한글 폭 70~100%(기본 90). 줄이 낮으면 한글은 잘리지 않는 데까지만 커진다. `font.ligatures`는 기본이 꺼짐이고 자간이 0일 때만 된다.
+
+**글꼴의 목록**(`src/fonts.rt`, `letters::fonts`): `font.name = JetBrains Mono, D2Coding, Symbols Nerd Font`. 글자마다 그 글자가 있는 첫 글꼴로 그리고, 없으면 Mac이 고른다. 칸의 크기·줄 높이·기준선은 첫 글꼴의 것이다. 첫 글꼴은 고정폭이어야 하고 아니면 쓰지 않는다. 이름에 쉼표가 있으면 따옴표로 싼다.
+두 칸짜리 이모지는 목록의 기호 글꼴이 아니라 Mac의 색 있는 것으로 그린다. 이 Mac에 없는 글꼴은 건너뛰고(맨 앞이면 다음 고정폭이 칸을 정한다) 파일은 그대로 둔다. 새로 적는 이름이 없는 글꼴이면 `battle config`가 어느 것인지 말하고 받지 않는다.
+`font.korean`이 있으면 한글·한자·가나만 목록보다 먼저 그 글꼴에 묻는다. 0.2.0과 같은 그림이다. 화면은 그것을 목록의 둘째로 보이고, 다음에 목록을 바꿀 때 `font.name`으로 옮기며 `font.korean`을 지운다(한 번에 되돌아간다). 앞선 글꼴에도 한글이 있으면 차례만으로는 같은 뜻이 안 되므로, 그 글꼴을 직접 옮길 때까지 `font.korean`을 남긴다.
 
 **바꾸지 못하게 두는 것**: 상태마다의 뜻(노랑 = 기다림), 간격 하나하나, 창의 배치. 바꿀 수 있으면 가이드가 무너지고 물어보는 화면마다 달라진다.
 

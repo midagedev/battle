@@ -3,6 +3,8 @@
 #   MAIN=file.rt   another program on top of the same library, such as examples/window.rt
 #   TEST=1         the program that runs the library's #[test]s; use tools/test.sh
 #   OPT=1          optimized: specializes, inlines and allocates registers. It also compiles Rattle's library, once
+#   SHRINK=0       leaves the optimized code as the compiler made it. Without this, tools/shrink.py takes out what is unused
+#                  and what is there twice
 #
 # RATTLE_HOME has the compiler for Apple silicon and what belongs to it (default: ~/.cache/battle-rattle):
 #   bin/rattle                              a release of github.com/punnerud/rattle-macos
@@ -68,27 +70,31 @@ compile() { # compile NAME ROOT [OPTION]...
   local name=$1 root=${2#"$here/"} stem=$work/$1
   shift 2
   local front=(--crate-name "$name" --library-crates "$library" --target aarch64-macos "${below[@]}" "$@")
-  last=("${front[@]}")
   # Not again if neither the crate, what is below it, nor the compiler has changed.
   local key
   key=$({ printf '%s\n' "${front[@]}" "$root" "$opt"; stat -f '%m %z' "$home/bin/rattle"
     find "$(dirname "$root")" -type f \( -name '*.rt' -o -name '*.rs' -o -path '*/web/*' \) -print0 | sort -z | xargs -0 shasum
     for it in "${below[@]}" ${exports[@]+"${exports[@]}"}; do case $it in ("$work"/*) shasum "$it" ;; esac; done; } | shasum)
-  if [ -f "$stem.rto" ] && [ "$(cat "$stem.key" 2> /dev/null)" = "$key" ]; then
+  local listed=
+  # The names of the tests take the compiler as long as the interface does.
+  if [ "$name" = battle ] && [ -n "${TEST:-}" ]; then listed=$work/tests.txt; fi
+  if [ -f "$stem.rto" ] && { [ -z "$listed" ] || [ -f "$listed" ]; } && [ "$(cat "$stem.key" 2> /dev/null)" = "$key" ]; then
     add "$stem.rti" "$stem.rtc" "$stem.rto"
     [ -z "$opt" ] || exports+=("$stem.rtg")
     return
   fi
   rm -f "$stem.key"
-  # The two don't need each other.
+  # None of these needs another.
   rattle interface "${front[@]}" --output "$stem.rti" --codegen-output "$stem.rtc" "$root" &
-  local first=$!
+  local first=$! second=
+  if [ -n "$listed" ]; then rattle test-list "${front[@]}" --output "$listed" "$root" & second=$!; fi
   if [ -n "$opt" ]; then
     optimized "$stem" "$root" "${front[@]}"
   else
     rattle object "${front[@]}" --baseline --output "$stem.rto" "$root"
   fi
   wait $first
+  [ -z "$second" ] || wait $second
   [ -z "$opt" ] || exports+=("$stem.rtg")
   echo "$key" > "$stem.key"
   add "$stem.rti" "$stem.rtc" "$stem.rto"
@@ -101,9 +107,8 @@ compile tarae_ring "$tarae/crates/tarae-ring/src/lib.rs"
 compile tarae_vt "$tarae/crates/tarae-vt/src/lib.rs" --env "tarae_vt/CARGO_PKG_VERSION=$v"
 compile tarae "$tarae/crates/tarae/src/lib.rs" --feature tarae/rattle --env "tarae/CARGO_PKG_VERSION=$v"
 # The phone's page, compressed: as it is, it would be a quarter of a megabyte.
-/usr/bin/python3 -I "$here/tools/pack.py" src/phone/web.rt src/phone/web/{index.html,{app,link,picture,push,sw,term,thumbs}.js,app.css}
-compile battle "$here/src/lib.rt" ${tests[@]+"${tests[@]}"}
-[ -z "${TEST:-}" ] || rattle test-list --tests "${last[@]}" --output "$work/tests.txt" src/lib.rt
+/usr/bin/python3 -I "$here/tools/pack.py" src/phone/web.rt src/phone/web/{index.html,{app,file,link,picture,push,sw,term,thumbs}.js,app.css}
+compile battle "$here/src/lib.rt" --env "battle/BATTLE_VERSION=$(cat VERSION)" ${tests[@]+"${tests[@]}"}
 # As in what bundle.sh writes into Info.plist, for `battle --version`.
 commit=$(git rev-parse --short=12 HEAD 2> /dev/null || echo unknown)
 [ -z "$(git status --porcelain 2> /dev/null)" ] || commit=$commit+
@@ -113,12 +118,28 @@ runtime=$home/port/rattle/compiler/backend/runtime/darwin
 for it in shim threads; do
   [ "$work/$it.o" -nt "$runtime/$it.c" ] || clang -arch arm64 -O2 -c "$runtime/$it.c" -o "$work/$it.o"
 done
-rattle link --unproved --target aarch64-macos --library-crates "$library" --crate-name battle_main \
-  --output "$work/linked.o" "${objects[@]}"
+link() {
+  rattle link --unproved --target aarch64-macos --library-crates "$library" --crate-name battle_main --output "$work/linked.o" "$@"
+}
+# It goes on without that if it can't, such as with another compiler, which is what shrink.py then says.
+shrunk() {
+  [ -n "$opt" ] && [ "${SHRINK:-}" != 0 ] || return 1
+  local pass=(/usr/bin/python3 -I "$here/tools/shrink.py") done=1
+  rm -rf "$work/shrunk"
+  "${pass[@]}" objects "$work/shrunk" battle_main "${objects[@]}" && link "$work/shrunk"/*.rto &&
+    "${pass[@]}" linked "$work/shrunk" "$work/linked.o" && done=0
+  rm -rf "$work/shrunk"
+  [ $done = 0 ] || echo "build.sh: the executable will be larger than it could be, and is otherwise the same" >&2
+  return $done
+}
+shrunk || link "${objects[@]}"
 # The frameworks are loaded at their first use, and AppKit when `mac::objc::class` first looks for one of its classes. The
 # daemon, the keepers and the command line are this same file and use none, which saves each of them memory and time.
 delayed=()
 for it in AppKit CoreText CoreGraphics ImageIO CoreFoundation; do delayed+=("-Wl,-delay_framework,$it"); done
+# For each function, the linker would list that nothing is known of how to unwind it. A panic doesn't unwind, and what walks
+# the stack goes by the frame pointers.
+[ -z "$opt" ] || delayed+=(-Wl,-no_compact_unwind)
 # The linker says that it ignores this for CoreGraphics, and then does it.
 cc -arch arm64 "$work/linked.o" "$work/shim.o" "$work/threads.o" "${delayed[@]}" -o "$out" \
   2> >(grep -v "delay-init link with .*/CoreGraphics' will be ignored" >&2)

@@ -15,7 +15,7 @@ one needs you.
 brew install --cask midagedev/tap/battle
 ```
 
-**[Download for Mac](https://github.com/midagedev/battle/releases/download/v0.2.0/battle-0.2.0-arm64.dmg)** · Apple silicon, macOS 15 or newer · [한국어](README.ko.md)
+**[Download for Mac](https://github.com/midagedev/battle/releases/download/v0.2.1/battle-0.2.1-arm64.dmg)** · Apple silicon, macOS 15 or newer · [한국어](README.ko.md)
 
 ### Using Orca? Say this to a session there
 
@@ -40,9 +40,11 @@ battle keeps track of that for you.
 - **One row turns yellow when an agent needs you.** ⌘J takes you there, and back to where you were.
 - **Come back to any session and pick it up.** What you asked for, what was done since and what it asks now are right there.
 - **Close the window, quit the app, update it.** The agents go on.
+- **Close a session, and it is gone at once**, with its worktree. Open it again, and it is back, uncommitted work and all.
+- **Eight at once, unless you say otherwise.** Before a ninth, battle asks which one you are done with.
 - **Answer from your phone**, in the same terminal, over your own Tailscale network.
 - **Your agents, as they are.** Claude Code, Codex, or anything else that runs in a terminal, with its own interface.
-- **Small and private.** 9.6 MB, no web view, no telemetry, no account.
+- **Small and private.** 8 MB, no web view, no telemetry, no account.
 
 ## Made for minds that wander
 
@@ -69,13 +71,31 @@ Rest the pointer on a session. A card says what you asked for last, what was don
 
 ## Pick up where you were
 
-Go back to a session after more than five minutes, and a strip under the terminal tells you the same. Then it folds away. It is
-read from what Claude Code and Codex record on this Mac, without a model; other programs have no strip.
+Go back to a session after more than five minutes, and a strip under the terminal has what you said last, and what is asked now or how
+the agent answered. Then it folds away. It is read from what Claude Code and Codex record on this Mac, without a model; other programs have no strip.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/back-dark.png">
-  <img alt="Under the terminal: “You, 42m ago: One client can starve the others…”, then a changed file, a test that failed, one that worked, and the question that is open now." src="docs/pictures/back-light.png">
+  <img alt="Under the terminal: “You, 42m ago: One client can starve the others…”, and the question that is open now: “Run load test against staging?”" src="docs/pictures/back-light.png">
 </picture>
+
+## Done with it? Close it
+
+Each session in a git repository gets a worktree of its own, so they pile up. In battle they go with the session: <kbd>⌘W</kbd> or the ×, and
+the row is gone at once. What wasn't committed is kept, and <kbd>⇧⌘T</kbd> brings the session back with it. battle asks first only if the session is
+at work, waits for you or couldn't be opened again. If something can't be kept safely, the folder stays, and battle says why.
+
+With eight sessions open, battle asks before it opens one more, and shows you those at rest, one at a time. The number is yours to change in the
+settings, and 0 is no limit.
+
+## Open what they made
+
+An agent says that it wrote a chart, a recording or a page. <kbd>⌘</kbd>-click the name in the terminal, and it opens in the app that your Mac has for
+it. Scripts and whatever else could run are only shown in the Finder.
+
+On your phone press the name, and you see it there: pictures, video, sound, text, source code and web pages. Files that often hold keys, such as
+`.env`, stay closed. The scripts of a page run, without a way to battle or your sessions; but on an iPhone they could send what is in that page to
+the internet.
 
 ## On your phone
 
@@ -115,9 +135,9 @@ Memory with ten sessions open, all processes of the app added up, 30 seconds aft
 What runs in the sessions isn't counted, and an agent takes hundreds of megabytes by itself. Orca goes down to 681 MB when it is left alone for five
 minutes. This is one Mac on one day, and the apps don't all do the same: [docs/COMPARE.md](docs/COMPARE.md) says how it was
 measured, has more apps, and what speaks against battle. battle was measured there shortly before the release; the released one has
-142 MB in [our own test](docs/SIZE.md), which gives it more to hold.
+128 MB in [our own test](docs/SIZE.md), which gives it more to hold.
 
-The app is 9.6 MB on disk and 3.6 MB to download. It is AppKit and CoreText, without a web view or a package. The terminal
+The app is 8.0 MB on disk and 3.1 MB to download. It is AppKit and CoreText, without a web view or a package. The terminal
 engine is [yeoul](https://github.com/midagedev/yeoul), and [tarae](https://github.com/midagedev/tarae) keeps the sessions.
 
 ## Install
@@ -126,8 +146,8 @@ engine is [yeoul](https://github.com/midagedev/yeoul), and [tarae](https://githu
 brew install --cask midagedev/tap/battle
 ```
 
-Or [download the disk image](https://github.com/midagedev/battle/releases/download/v0.2.0/battle-0.2.0-arm64.dmg) and drag battle to Applications before you open it there. It is signed, and notarized
-by Apple. You can also [build it](CONTRIBUTING.md#build).
+Or [download the disk image](https://github.com/midagedev/battle/releases/download/v0.2.1/battle-0.2.1-arm64.dmg) and drag
+battle to Applications before you open it there. It is signed, and notarized by Apple. You can also [build it](CONTRIBUTING.md#build).
 
 Needs a Mac with Apple silicon and macOS 15 or newer. **It has only been used on macOS 27.** For Claude Code, install
 [`claude`](https://code.claude.com/docs/en/setup) and log in with it as usual; battle starts the one that you have, unmodified.
@@ -163,12 +183,20 @@ A click on a link in a terminal opens it. <kbd>⇧⌘T</kbd> has the sessions th
 that hands work to the others and keeps the threads; you don't need it to begin with.
 
 <kbd>⌘,</kbd> has the settings. They are a text file that an agent can change too, with `battle config` and `battle theme`, and the page
-says what it changed. battle reads the themes of Ghostty.
+says what it changed. battle reads the themes of Ghostty, and draws with several fonts in your order: one for Latin, then one for Hangul or for
+symbols.
+
+## More than one account
+
+Claude and Codex can have several accounts, and *Accounts* in the settings shows who each one is. For Claude and `agy` it also has how much of the
+limits is used and when they start over; Codex doesn't say. One account is the default, and a project remembers the one that you chose there.
+
+battle never changes the account of a session by itself. You can: right-click a Claude session, and its conversation goes on with the account that
+you pick. [How it works](docs/ACCOUNTS.md) (in Korean).
 
 ## Agents that work together
 
-`battle` is also a command. A session can ask another one, hand it a task in a worktree of its own, and hear when that is done. When
-you close a session, its worktree goes too. What wasn't committed is kept, and is back when you open the session again.
+`battle` is also a command. A session can ask another one, hand it a task in a worktree of its own, and hear when that is done.
 
 And battle doesn't guess. What a session is doing is what its program reports, not something read off its screen. `claude` reports it by
 itself. A program that says nothing isn't given a state that it might not have.
@@ -197,7 +225,7 @@ For new versions, watch this repository's releases on GitHub (*Watch → Custom 
 
 ## What isn't there yet
 
-- It is young. One person has built it and used it, on one Mac with macOS 27.2.
+- It is young. One person has built it and used it, on one Mac with macOS 27.
 - No diff view, no file editor, no browser, and no hosts to add: it runs on the Mac where your agents run. [Others do that well](#goes-well-with).
 - Agents other than Claude Code run, but battle knows less of what they are doing.
 - The app speaks English and Korean. Most of the documents are in Korean only.
@@ -219,7 +247,7 @@ doesn't install any of them, and has no ties to Cua or ego lite.
 ## How it is made
 
 In [Rattle](https://github.com/anthropics/rattle), with the [port to the Mac](https://github.com/punnerud/rattle-macos),
-mostly by coding agents. A few parts are proved, and [docs/PROOF.md](docs/PROOF.md) says exactly which.
+mostly by coding agents. What decides who may in from the phone is proved, from the code of the app itself: [docs/PROOF.md](docs/PROOF.md) says exactly what, and what it takes for granted.
 [CONTRIBUTING.md](CONTRIBUTING.md) has the way in, for people and for agents.
 
 battle isn't made or endorsed by Anthropic. Claude and Claude Code are theirs.

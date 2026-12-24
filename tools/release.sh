@@ -63,9 +63,9 @@ echo "== look at it"
 wants=$(plutil -extract LSMinimumSystemVersion raw "$app/Contents/Info.plist")
 [ "$(vtool -show-build "$exe" | awk '$1 == "minos" { print $2 }')" = "$wants" ] || stop "the executable and Info.plist name different versions of macOS"
 [ -z "$(otool -L "$exe" | tail -n +2 | grep -vE '^[[:space:]]+(/System/Library/Frameworks|/usr/lib)/')" ] || stop "it needs a library that isn't the Mac's"
-# Of a folder or a person, there is to be nothing. The two that end in a slash are in the source, as names of places, and so is
-# the folder for temporary files, alone in its line (src/phone/unasked.rt).
-found=$(strings -a "$exe" | grep -E "/Users/|/home/[a-z]|/private/tmp|\.cache/|$(id -un)|$(hostname -s)" | grep -vx /private/tmp || true)
+# Of a folder or a person, there is to be nothing. Texts of the source stand there without a gap, so `/api/home` is taken out
+# first, as `/api/pair` may come right after it. `/private/tmp` alone is a name in the source too (src/phone/unasked.rt).
+found=$(strings -a "$exe" | sed 's,/api/home,,g' | grep -E "/Users/|/home/[a-z]|/private/tmp/|\.cache/|$(id -un)|$(hostname -s)" || true)
 [ -z "$found" ] || stop "the executable has names from this Mac in it: $(printf %s "$found" | wc -l) or more lines of strings(1)"
 # Not grep -q, which ends at the first match: codesign would then fail for want of a reader, now and then.
 codesign -d --verbose=2 "$app" 2>&1 | grep 'flags=.*runtime' > /dev/null || stop "no hardened runtime"

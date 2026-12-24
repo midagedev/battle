@@ -24,7 +24,8 @@ git clone https://github.com/midagedev/yeoul
 battle/.github/compiler.sh ~/.cache/battle-rattle   # loads one release, and refuses it if its hash is another
 cd battle
 tools/build.sh              # out/battle, half a minute the first time; a second or two after a change
-tools/test.sh               # all tests, each in a process of its own; a minute or two. A word after it takes only those with it
+tools/test.sh               # all tests, each in a process of its own; a minute or two. On a branch those that your change can touch
+                            # (tools/affected.py), with ALL=1 all of them. A word after it takes only those with it
 ```
 
 The compiler is a release of [rattle-macos](https://github.com/punnerud/rattle-macos). `.github/compiler.sh` names it, and
@@ -42,7 +43,7 @@ sessions of the battle that you work in. The scripts take care of that.
 
 ## Before you send it
 
-- `tools/test.sh` and `bash scripts/scan.sh`, which looks for paths, names and addresses of your machine.
+- `ALL=1 tools/test.sh`, `tools/drive.sh --affected` and `bash scripts/scan.sh`, which looks for paths, names and addresses of your machine.
 - A fix comes with a test that failed before it.
 - A change to the screen comes with pictures, light and dark, and follows [docs/DESIGN.md](docs/DESIGN.md).
 - No calls to the network, no telemetry, and no new package. The app is small on purpose: say what a feature adds

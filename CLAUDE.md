@@ -17,6 +17,7 @@ A native Mac app that runs coding agents in real terminals. The terminal engine 
 ## Tests
 
 - `tools/test.sh [WORD]` runs the tests in `src`, `tools/drive.sh NAME` an example in `examples/` with the app in the background.
+  On a branch both know what your change touches: `tools/test.sh` without a word, and `tools/drive.sh --affected`. `ALL=1` runs all.
 - **By hand, always set `TARAE_HOME=/tmp/SHORT` and `BATTLE_HOME=/tmp/SHORT/settings`,** or you touch the sessions that the person
   works in. The path has to be short. End with `out/battle daemon stop`. The scripts do all that.
 - Take no focus, and leave the clipboard and the input source of the person alone.

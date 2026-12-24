@@ -8,13 +8,14 @@ use crate::mac::objc::{self, class, get_real, objc_autoreleasePoolPop, objc_auto
 use crate::phone::devices::{self, Device};
 use crate::phone::guard::{self, Config, Refusal};
 use crate::phone::http::{Reply, Request};
-use crate::phone::{engine, icon, picture, push, screen, web};
+use crate::phone::{engine, file, icon, picture, push, screen, web};
 use crate::theme::{self, Role};
 use crate::{account, clipboard, daemon, finish, focus, history, hook, launch, load, meta, most, notify, options, order, quota, sidebar, start, themes, tidy};
 use crate::later::Until;
 use crate::options::RECENT_FOLDERS;
 use crate::say;
-use std::collections::BTreeMap;
+use tarae_vt::lists::{self, Grow, ToList};
+use tarae_vt::table::Table;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::lang::rust::native::sync::{LazyLock, Mutex};
@@ -30,10 +31,11 @@ const AGAIN_SAID: (&str, &str) = ("<p>Not let in yet. Trying again.", "<p lang=k
 const MANIFEST: &str = include_str!("web/manifest.webmanifest");
 const START: &str = "  \"start_url\": \"/\",\n";
 
-/// On every answer. Section 5 of `mobile.md`, and what the page itself needs beside its script.
-const HEADERS: [(&str, &str); 4] = [
+/// On every answer but those of `file.rt`. Section 5 of `mobile.md`, and what the page itself needs beside its script. `frame-src` is also
+/// what keeps a page of an agent's from going elsewhere: browsers ask it wherever a frame goes, also by itself.
+pub(super) const HEADERS: [(&str, &str); 4] = [
     ("Content-Security-Policy", "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; \
-        img-src 'self' blob:; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
+        img-src 'self' blob:; media-src 'self'; frame-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
     ("X-Content-Type-Options", "nosniff"),
     ("Referrer-Policy", "no-referrer"),
     ("Cache-Control", "no-store"),
@@ -48,9 +50,11 @@ const MOST_UPLOAD: usize = 32 << 20;
 #[derive(Clone, Debug, PartialEq, Eq, Drop)]
 pub struct Answer { pub status: u16, pub kind: &'static str, pub body: String }
 
+#[inline(never)]
 pub(super) fn good(value: Value) -> Answer { Answer { status: 200, kind: JSON, body: value.to_string() } }
 
 /// `message` is for whoever tries this by hand. The page has words of its own for each `code`, in the language of the phone.
+#[inline(never)]
 pub(super) fn error(status: u16, code: &str, message: &str) -> Answer {
     Answer { status, kind: JSON, body: Value::object([("error", code.into()), ("message", message.into())]).to_string() }
 }
@@ -72,16 +76,20 @@ enum Passed {
     /// A page of ours at a person of the tailnet, who has yet to show a token.
     Open(String),
     Paired(Device),
+    /// Somebody of the tailnet who has yet to show a ticket.
+    Ticket(String),
 }
 
 /// What is answered without a token. Everything that isn't here needs one, also what doesn't exist.
 fn is_open(path: &str) -> bool {
-    matches!(path, "/" | "/app.js" | "/app.css" | "/manifest.webmanifest" | "/theme.css" | "/icon.png" | "/sw.js" | "/push.js" | "/term.js" | "/link.js" | "/picture.js" | "/thumbs.js" | "/yeoul.wasm" | "/view.js" | "/api/pair" | "/api/home" | "/home.webmanifest")
+    matches!(path, "/" | "/app.js" | "/app.css" | "/manifest.webmanifest" | "/theme.css" | "/icon.png" | "/sw.js" | "/push.js" | "/term.js" | "/link.js" | "/picture.js" | "/thumbs.js" | "/file.js" | "/yeoul.wasm" | "/view.js" | "/api/pair" | "/api/home" | "/home.webmanifest")
 }
 
 fn gate(request: &Request, config: &Config) -> Result<Passed, Refusal> {
     if is_open(&request.path) {
         guard::outer(request, config).map(|login| Passed::Open(login))
+    } else if request.path.starts_with("/file/") {
+        guard::ticketed(request, config).map(|login| Passed::Ticket(login))
     } else {
         guard::check(request, config).map(|device| Passed::Paired(device)).map_err(|refusal| {
             // From the right person by the right way, so only the token is missing: the page has to know, to ask for a code.
@@ -114,12 +122,13 @@ pub fn handle(request: &Request, reply: &mut Reply<'_>) {
         Ok(Passed::Open(login)) => match packed(&request.path) {
             Some((kind, body)) if request.method == "GET" => {
                 let mut headers = HEADERS.to_vec();
-                headers.push(PACKED);
+                headers.put(PACKED);
                 let _ = reply.send(200, kind, &headers, body);
                 return;
             }
             _ => open(request, &login),
         },
+        Ok(Passed::Ticket(login)) => { file::serve(request, request.path.strip_prefix("/file/").unwrap_or(""), &login, reply); return; }
         Ok(Passed::Paired(device)) => {
             begin();
             if request.path == "/api/events" && request.method == "GET" {
@@ -143,6 +152,18 @@ pub fn handle(request: &Request, reply: &mut Reply<'_>) {
                     Ok(it) => { let _ = reply.send(200, it.kind, &HEADERS, &it.bytes); return; }
                     Err(refused) => refused,
                 }
+            } else if request.path == "/api/file" && request.method == "POST" {
+                match body(request).and_then(|asked| file::asked(&asked, &device)) {
+                    Ok(file::Said::Answer(it)) => it,
+                    Ok(file::Said::Piece { bytes, is_packed, size }) => {
+                        let (mut headers, size) = (HEADERS.to_vec(), size.to_string());
+                        headers.put(("File-Size", size.as_str()));
+                        if is_packed { headers.put(("Content-Encoding", "deflate")); }
+                        let _ = reply.send(200, "application/octet-stream", &headers, &bytes);
+                        return;
+                    }
+                    Err(refused) => refused,
+                }
             } else if request.path == "/api/upload" {
                 if request.method == "POST" { upload(&request.body) } else { error(405, "bad_method", "only POST here") }
             } else { answer(request, &device) }
@@ -162,6 +183,7 @@ fn packed(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/" => ("text/html; charset=utf-8", web::INDEX_HTML),
         "/app.css" => ("text/css; charset=utf-8", web::APP_CSS),
         "/app.js" => (script, web::APP_JS),
+        "/file.js" => (script, web::FILE_JS),
         "/link.js" => (script, web::LINK_JS),
         "/picture.js" => (script, web::PICTURE_JS),
         "/push.js" => (script, web::PUSH_JS),
@@ -180,8 +202,8 @@ fn terminal(request: &Request, reply: &mut Reply<'_>) {
     let (kind, body): (&str, &[u8]) = if is_engine { ("application/wasm", engine::WASM) } else { ("text/javascript; charset=utf-8", engine::VIEW) };
     let tag = &TAGS[usize::from(!is_engine)];
     let mut headers = HEADERS.to_vec();
-    headers.retain(|(name, _)| *name != "Cache-Control");
-    headers.extend([("Cache-Control", "private, no-cache"), ("ETag", tag.as_str()), PACKED]);
+    lists::keep(&mut headers, |(name, _)| *name != "Cache-Control");
+    headers.put_all([("Cache-Control", "private, no-cache"), ("ETag", tag.as_str()), PACKED]);
     let _ = if request.header("if-none-match") == Some(tag.as_str()) { reply.send(304, kind, &headers, b"") } else { reply.send(200, kind, &headers, body) };
 }
 
@@ -297,6 +319,7 @@ fn colours() -> String {
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock();
     let [light, dark] = themes::sources();
+    let inks = [light.terminal.ansi, dark.terminal.ansi];
     if !theme::wears(&light, &dark) { theme::wear(light, dark); }
     let roles = [("page", Role::Page), ("ground", Role::Ground), ("strip", Role::Strip), ("still", Role::AskStill), ("pressed", Role::Pressed),
         ("line", Role::Line), ("name", Role::Name), ("quiet", Role::Quiet), ("faint", Role::Faint), ("ask", Role::Ask), ("on-ask", Role::OnAsk),
@@ -320,9 +343,12 @@ fn colours() -> String {
                 let part = |which: &str| (get_real(it, sel(which)) * 255.0).round().clamp(0.0, 255.0) as u8;
                 one.push_str(&format!("--{name}:{};", themes::hex((part("redComponent\0"), part("greenComponent\0"), part("blueComponent\0")))));
             }
-            one.push('}');
+            // Of the terminal itself, for the colours of code.
+            let ink = &inks[usize::from(name.ends_with("DarkAqua"))];
+            one.push_str(&format!("--green:{};--blue:{};--cyan:{};", themes::hex(ink[2]), themes::hex(ink[4]), themes::hex(ink[6])));
+            one.put('}');
             out.push_str(&if when.is_empty() { one } else { format!("@media {when}{{{one}}}") });
-            out.push('\n');
+            out.put('\n');
         }
         send_id(looks, sel("setCurrentAppearance:\0"), before);
         objc_autoreleasePoolPop(pool);
@@ -404,7 +430,7 @@ fn once(request: &Request, device: &Device, asked: &Value, act: impl FnOnce() ->
             if all.len() >= MOST_DONE {
                 if let Some(at) = all.iter().position(|d| d.answer.is_some()) { all.remove(at); }
             }
-            all.push(Done { device: device.id.clone(), number: number.to_owned(), asked: what, answer: None });
+            all.put(Done { device: device.id.clone(), number: number.to_owned(), asked: what, answer: None });
             break;
         };
         if before.asked != what { return Err(error(409, "request_reused", "this request number was used for something else")); }
@@ -465,7 +491,7 @@ pub(super) fn asked_session(asked: &Value) -> Result<&str, Answer> { text(asked,
 /// The phone's own list: it knows which turns ended since this process began and weren't read on a phone.
 #[derive(Default, Drop)]
 struct Kept {
-    list: List, daemon: bool, more: BTreeMap<String, More>, has_looked: bool,
+    list: List, daemon: bool, more: Table<String, More>, has_looked: bool,
     /// The one that the person used last on the Mac, as they may want to go on with it here.
     last_on_mac: Option<String>,
     /// When that was, and the one that was opened last on a phone, with when.
@@ -536,7 +562,7 @@ fn last_on_mac(list: &Value) -> Option<(String, u64)> {
 /// The rows, with what [`More`] has.
 fn told(kept: &mut Kept) -> Value {
     // The program can say that it is done a moment before its hook says what its last words were.
-    for (id, it) in &mut kept.more {
+    for (id, it) in kept.more.iter_mut() {
         if it.said.is_none() && it.how.starts_with("done") && it.since.is_some_and(|at| history::now() < at.saturating_add(10_000)) {
             it.said = hook::facts(id).and_then(|it| begins(&it));
         }
@@ -544,7 +570,7 @@ fn told(kept: &mut Kept) -> Value {
     kept.list.set_order(order::now());
     tidy::put_off(&mut kept.list);
     // Beside a session the list is as on the Mac, and otherwise by who waits.
-    let places: Vec<String> = kept.list.ordered().into_iter().map(|(_, s)| s.id.clone()).collect();
+    let places: Vec<String> = kept.list.ordered().into_iter().map(|(_, s)| s.id.clone()).listed();
     let lead = meta::look(&kept.list);
     match rows(&kept.list) {
         Value::Array(all) => Value::Array(all.into_iter().map(|mut row| {
@@ -563,9 +589,9 @@ fn told(kept: &mut Kept) -> Value {
             });
             row["place"] = places.iter().position(|it| *it == id).map_or(Value::Null, |at| (at as u64).into());
             row["on_mac"] = (kept.last_on_mac.as_deref() == Some(id.as_str())).into();
-            if !row["lead"].is_null() { row["given"] = Value::Array(lead.given.iter().map(|id| id.as_str().into()).collect()); }
+            if !row["lead"].is_null() { row["given"] = Value::Array(lead.given.iter().map(|id| id.as_str().into()).listed()); }
             row
-        }).collect()),
+        }).listed()),
         other => other,
     }
 }
@@ -607,7 +633,7 @@ fn last_account() -> Option<String> {
 fn running_accounts() -> Vec<(String, String)> {
     let mut out = Vec::new();
     if let Some(kept) = KEPT.lock().as_ref() {
-        for it in kept.list.all() { if !list::over(it) && let Some(account) = quota::account_of(&it.program, it.account.as_deref()) { out.push((it.id.clone(), account)); } }
+        for it in kept.list.all() { if !list::over(it) && let Some(account) = quota::account_of(&it.program, it.account.as_deref()) { out.put((it.id.clone(), account)); } }
     }
     out
 }
@@ -623,14 +649,14 @@ fn gauges() -> Value {
     let now = sidebar::weigh(&load::Report { mac, ..load::Report::default() }, last.as_ref());
     let running = running_accounts();
     let told = |it: &quota::Meter| Value::object([
-        ("name", it.name.into()), ("program", account::title(it.program).into()), ("sessions", Value::Array(running.iter().filter(|one| quota::is_on(&one.1, &it.id)).map(|one| one.0.as_str().into()).collect())),
-        ("limits", Value::Array(it.views.into_iter().zip(quota::WINDOWS).filter(|it| it.0 != quota::View::Unknown).map(|(view, (name, _))| quota::as_value(view, name)).collect())),
+        ("name", it.name.into()), ("program", account::title(it.program).into()), ("sessions", Value::Array(running.iter().filter(|one| quota::is_on(&one.1, &it.id)).map(|one| one.0.as_str().into()).listed())),
+        ("limits", Value::Array(it.views.into_iter().zip(quota::WINDOWS).filter(|it| it.0 != quota::View::Unknown).map(|(view, (name, _))| quota::as_value(view, name)).listed())),
     ]);
-    let busy: Vec<String> = running.iter().map(|it| it.1.clone()).collect();
+    let busy: Vec<String> = running.iter().map(|it| it.1.clone()).listed();
     let (own, others) = sidebar::meters::split(&now.accounts, &busy, account.as_deref());
     let mac = &now.mac;
     let said = Value::object([
-        ("own", own.as_ref().map_or(Value::Null, |it| told(it))), ("others", Value::Array(others.iter().map(|it| told(&it.it)).collect())),
+        ("own", own.as_ref().map_or(Value::Null, |it| told(it))), ("others", Value::Array(others.iter().map(|it| told(&it.it)).listed())),
         ("cores", u64::from(mac.cores).into()), ("cpu", knows_cpu.then_some(u64::from(mac.cpu)).into()),
         ("memory", mac.memory.into()), ("memory_used", mac.memory_used.into()), ("disk", mac.disk.into()), ("disk_free", mac.disk_free.into()),
         ("short_cpu", mac.short_cpu.into()), ("short_memory", mac.short_memory.into()), ("short_disk", mac.short_disk.into()),
@@ -643,7 +669,7 @@ fn gauges() -> Value {
 fn rows(list: &List) -> Value {
     let lead = meta::look(list);
     let others = list.urgent().into_iter().map(|(need, session)| row(need, session, None));
-    Value::Array(lead.now.iter().map(|(need, session)| row(*need, session, Some(&lead.count))).chain(others).collect())
+    Value::Array(lead.now.iter().map(|(need, session)| row(*need, session, Some(&lead.count))).chain(others).listed())
 }
 
 /// `lead` is what the lead's own row says of the work it gave.
@@ -718,7 +744,7 @@ pub fn events(session: Option<&str>, has_list: bool, say: &mut dyn FnMut(&str) -
         let now = news();
         if now != told {
             lines.push_str(&now);
-            lines.push('\n');
+            lines.put('\n');
             told = now;
         }
         if has_list && measured.is_none_or(|it| it.elapsed() >= Duration::from_secs(1)) {
@@ -726,7 +752,7 @@ pub fn events(session: Option<&str>, has_list: bool, say: &mut dyn FnMut(&str) -
             let now = Value::object([("type", "gauges".into()), ("gauges", gauges())]).to_string();
             if now != gauged {
                 lines.push_str(&now);
-                lines.push('\n');
+                lines.put('\n');
                 gauged = now;
             }
         }
@@ -743,7 +769,7 @@ pub fn events(session: Option<&str>, has_list: bool, say: &mut dyn FnMut(&str) -
                 screen = now;
             }
         }
-        if lines.is_empty() && spoke.elapsed() >= Duration::from_secs(15) { lines.push('\n'); }
+        if lines.is_empty() && spoke.elapsed() >= Duration::from_secs(15) { lines.put('\n'); }
         // With nothing to say too: that is how one finds out that the phone has left.
         if !say(&lines) { return; }
         if !lines.is_empty() { spoke = Instant::now(); }
@@ -763,26 +789,26 @@ struct Marks {
     seen: Vec<Seen>,
     /// How often phones have typed into each session. It is part of a mark, so that one is good for a single key, even if
     /// the program is slow to show what that key did.
-    typed: BTreeMap<String, u64>,
+    typed: Table<String, u64>,
 }
 
-static MARKS: Mutex<Marks> = Mutex::new(Marks { seen: Vec::new(), typed: BTreeMap::new() });
+static MARKS: Mutex<Marks> = Mutex::new(Marks { seen: Vec::new(), typed: Table::new() });
 const MOST_SEEN: usize = 128;
 
 fn typed(session: &str) -> u64 { MARKS.lock().typed.get(session).copied().unwrap_or(0) }
 
 fn about_to_type(session: &str) {
     let mut marks = MARKS.lock();
-    marks.seen.retain(|s| s.session != session);
-    *marks.typed.entry(session.to_owned()).or_insert(0) += 1;
+    lists::keep(&mut marks.seen, |s| s.session != session);
+    *marks.typed.of(session.to_owned()) += 1;
 }
 
 fn remember(session: &str, typed: u64, screen: &str) -> String {
     let mark = format!("{:016x}-{typed}", hash(screen));
     let mut marks = MARKS.lock();
-    marks.seen.retain(|s| s.session != session || s.mark != mark);
+    lists::keep(&mut marks.seen, |s| s.session != session || s.mark != mark);
     if marks.seen.len() >= MOST_SEEN { marks.seen.remove(0); }
-    marks.seen.push(Seen { session: session.to_owned(), mark: mark.clone(), screen: screen.to_owned() });
+    marks.seen.put(Seen { session: session.to_owned(), mark: mark.clone(), screen: screen.to_owned() });
     mark
 }
 
@@ -810,7 +836,7 @@ fn skeleton(row: &str) -> String {
         let turns = matches!(c, '\u{2800}'..='\u{28ff}' | '·' | '*' | '✢' | '✳' | '✶' | '✻' | '✽' | '✺' | '✹' | '✸' | '✷' | '◐' | '◓' | '◑' | '◒');
         let c = if c.is_ascii_digit() { '0' } else if out.is_empty() && turns { '*' } else if c.is_whitespace() { ' ' } else { c };
         // `9s` becomes `10s`, and what is right of it moves.
-        if !(matches!(c, '0' | ' ') && out.ends_with(c)) { out.push(c); }
+        if !(matches!(c, '0' | ' ') && out.ends_with(c)) { out.put(c); }
     }
     out
 }
@@ -823,7 +849,7 @@ fn counted(before: &str, now: &str) -> Option<Vec<usize>> {
     for (at, (a, b)) in before.lines().zip(now.lines()).enumerate() {
         if a == b { continue; }
         if skeleton(a) != skeleton(b) { return None; }
-        rows.push(at);
+        rows.put(at);
     }
     Some(rows)
 }
@@ -834,10 +860,10 @@ fn counted(before: &str, now: &str) -> Option<Vec<usize>> {
 /// missed. But a clock on it would then refuse every answer. So a row may differ in its figures if it was seen to change that
 /// way by itself, twice, while we looked. Once isn't enough: `rm 1` that became `rm 2` is another question.
 #[derive(Drop)]
-struct Watch { wanted: String, last: Option<String>, ticks: BTreeMap<usize, u32>, off: u32 }
+struct Watch { wanted: String, last: Option<String>, ticks: Table<usize, u32>, off: u32 }
 
 impl Watch {
-    fn new(wanted: String) -> Watch { Watch { wanted, last: None, ticks: BTreeMap::new(), off: 0 } }
+    fn new(wanted: String) -> Watch { Watch { wanted, last: None, ticks: Table::new(), off: 0 } }
 
     fn counts(&self, row: usize) -> bool { self.ticks.get(&row).is_some_and(|n| *n >= 2) }
 
@@ -853,7 +879,7 @@ impl Watch {
         let moved = self.last.as_ref().map(|last| counted(last, now));
         self.last = Some(now.to_owned());
         if let Some(Some(rows)) = &moved {
-            for row in rows { *self.ticks.entry(*row).or_insert(0) += 1; }
+            for row in rows { *self.ticks.of(*row) += 1; }
         }
         let Some(differs) = counted(&self.wanted, now) else {
             self.off += 1;
@@ -1081,7 +1107,7 @@ fn steps(asked: &Value) -> Result<Vec<Stroke>, Answer> {
     let mut out = Vec::new();
     let mut length = 0;
     for step in all {
-        out.push(match (step.get("text"), step.get("key")) {
+        out.put(match (step.get("text"), step.get("key")) {
             (Some(Value::String(words)), None) => {
                 length += words.len();
                 // What a key does has to be asked for by its name, or this would be a way around the names.
@@ -1149,7 +1175,7 @@ fn click(asked: &Value) -> Result<Answer, Answer> {
     let (row, col, cols) = (number("row")?, number("col")?, number("cols")?);
     let mut seen: Vec<String> = Vec::new();
     for line in asked.get("seen").and_then(Value::as_array).filter(|all| all.len() < 1000).ok_or_else(|| bad("seen is needed"))? {
-        seen.push(line.as_str().ok_or_else(|| bad("seen has to be rows of text"))?.trim_end().to_owned());
+        seen.put(line.as_str().ok_or_else(|| bad("seen has to be rows of text"))?.trim_end().to_owned());
     }
     if row >= seen.len() as u64 || col >= cols { return Err(bad("there is no such cell")); }
     let mut client = connect()?;
@@ -1202,11 +1228,11 @@ impl Choices {
         let mut folders: Vec<String> = Vec::new();
         for folder in RECENT_FOLDERS.list() {
             if folders.len() == 20 { break; }
-            if folder.starts_with('/') && !folders.contains(&folder) && std::path::Path::new(&folder).is_dir() { folders.push(folder); }
+            if folder.starts_with('/') && !folders.contains(&folder) && std::path::Path::new(&folder).is_dir() { folders.put(folder); }
         }
         Choices {
             folders,
-            accounts: account::programs().into_iter().map(|it| account::of_program(it)).filter(|all| all.len() > 1).flatten().map(|a| a.id.clone()).collect(),
+            accounts: account::programs().into_iter().map(|it| account::of_program(it)).filter(|all| all.len() > 1).flatten().map(|a| a.id.clone()).listed(),
             // The first is what a page starts that says nothing of a program.
             programs: vec!["claude".to_owned(), "codex".to_owned(), SHELL.to_owned()],
         }
@@ -1217,16 +1243,16 @@ impl Choices {
 
     pub fn value(&self) -> Value {
         let named = |all: &Vec<String>| -> Value {
-            Value::Array(all.iter().enumerate().map(|(n, name)| Value::object([("n", n.into()), ("name", name.as_str().into())])).collect())
+            Value::Array(all.iter().enumerate().map(|(n, name)| Value::object([("n", n.into()), ("name", name.as_str().into())])).listed())
         };
         let folders = self.folders.iter().enumerate()
             .map(|(n, path)| Value::object([("n", n.into()), ("name", last_part(path).into()), ("path", path.as_str().into())]));
         Value::object([
             ("list", self.list().into()),
-            ("folders", Value::Array(folders.collect())),
+            ("folders", Value::Array(folders.listed())),
             ("accounts", Value::Array(self.accounts.iter().enumerate().map(|(n, id)| Value::object([
                 ("n", n.into()), ("name", account::shown(id).into()), ("program", account::program_of(id).into()), ("first", account::find(id).is_some_and(|it| account::is_default(&it)).into()),
-            ])).collect())),
+            ])).listed())),
             ("programs", named(&self.programs)),
             // Whether [`launch`] lets the program do all without asking. A phone is told, and can't change it.
             ("full_access", options::SESSION_FULL_ACCESS.is_on().into()),
@@ -1335,7 +1361,7 @@ fn close(asked: &Value) -> Result<Answer, Answer> {
 }
 
 /// What became of the first text of the sessions that a phone started.
-static FIRST: Mutex<BTreeMap<String, Value>> = Mutex::new(BTreeMap::new());
+static FIRST: Mutex<Table<String, Value>> = Mutex::new(Table::new());
 
 fn first_is(id: &str, what: Value) { FIRST.lock().insert(id.to_owned(), what); }
 fn first_of(id: &str) -> Value { FIRST.lock().get(id).cloned().unwrap_or(Value::Null) }
@@ -1369,7 +1395,7 @@ fn first(id: &str, words: &str) -> Result<Value, Answer> {
 /// Whether a pasted text can be seen: its beginning or its end, however the program breaks lines, or the note that agents show
 /// for a long one.
 fn shows(screen: &str, words: &str) -> bool {
-    let plain = |text: &str| -> Vec<char> { text.chars().filter(|c| !c.is_whitespace() && !matches!(c, '│' | '┃' | '|')).collect() };
+    let plain = |text: &str| -> Vec<char> { text.chars().filter(|c| !c.is_whitespace() && !matches!(c, '│' | '┃' | '|')).listed() };
     let (screen, words) = (plain(screen), plain(words));
     let few = words.len().min(12);
     let has = |part: &[char]| screen.windows(part.len().max(1)).any(|here| here == part);

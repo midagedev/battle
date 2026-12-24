@@ -1,0 +1,437 @@
+//! `POST /api/file`: a file that a session speaks of by its name, for the phone to show, and `GET /file/<ticket>/`, where the browser gets
+//! what it plays or draws by itself. How the name is found is `picture.rt`'s.
+//!
+//! A `<video>` and an `<iframe>` bring no token. So whoever has one gets a ticket for the one file that a person has pressed: it is
+//! random, has the open file and not its path, and is good for nothing once the viewer closes. No path is ever taken from an address,
+//! but for what lies beside a page.
+//!
+//! A page comes from an agent, or from whatever an agent has read, so it is as a stranger's: see [`policy`].
+//!
+//! A device that gets here can run commands as the person. That names which often hold secrets are refused is against accidents, such as
+//! a press on the wrong line in a train, and hides nothing from anybody.
+
+use crate::phone::api::{self, Answer};
+use crate::phone::devices::{self, Device};
+use crate::phone::http::{Reply, Request};
+use crate::phone::{guard, picture, unasked};
+use std::fs::File;
+use std::lang::rust::native::sync::{Arc, Mutex};
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+use tarae::json::Value;
+use tarae_vt::lists::Grow;
+
+/// So long after it was used last. The page asks for another one if the person goes on after that.
+const IDLE: Duration = Duration::from_secs(600);
+const MOST_TICKETS: usize = 8;
+/// Of a file that says by itself what it is, and enough of a text to tell it from anything else.
+const START: usize = 4096;
+/// What one answer has of a text.
+const MOST_PIECE: u64 = 256 << 10;
+/// How far a line is looked for.
+const MOST_LINES: u64 = 256 << 20;
+/// Files longer than this one hold a connection for as long as the browser likes, so there is an end to how many.
+const LONG: u64 = 4 << 20;
+const MOST_LONG: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+enum Kind { Picture, Video, Sound, Text, Html, Font, Pdf }
+
+/// As the browser gets it: with ways to begin in the middle, and its type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+struct What { kind: Kind, mime: &'static str }
+
+#[derive(Drop)]
+struct Ticket {
+    id: String,
+    /// Who it was given to. It ends when that device does.
+    device: String,
+    login: String,
+    file: File,
+    was: Mark,
+    what: What,
+    /// The real path of the folder that it is in, for what a page has beside it.
+    folder: String,
+}
+
+/// And when each was used last. The latest is at the end.
+static TICKETS: Mutex<Vec<(Instant, Arc<Ticket>)>> = Mutex::new(Vec::new());
+static LONG_ONES: AtomicUsize = AtomicUsize::new(0);
+
+/// Device, inode, size and time of the last change.
+type Mark = (u64, u64, u64, i64, i64);
+
+/// Of the open file itself, if it is one.
+#[inline(never)]
+fn mark(file: &File) -> Option<Mark> {
+    let about = file.metadata().ok().filter(|it| it.is_file())?;
+    Some((about.dev(), about.ino(), about.len(), about.mtime(), about.mtime_nsec()))
+}
+
+fn none() -> Answer { api::error(404, "no_file", "there is no file by that name") }
+fn not_shown() -> Answer { api::error(415, "not_shown", "this can't be shown") }
+fn secret() -> Answer { api::error(403, "secret", "files by this name often hold secrets") }
+fn gone() -> Answer { api::error(410, "gone", "it was closed, or the file has changed") }
+
+// ---- What a file is.
+
+/// How files begin that say what they are: from where, with what.
+const STARTS: [(usize, &[u8], Kind, &str); 26] = [
+    (4, b"ftypM4A ", Kind::Sound, "audio/mp4"), (4, b"ftypM4B ", Kind::Sound, "audio/mp4"), (4, b"ftypqt  ", Kind::Video, "video/quicktime"), (4, b"ftyp", Kind::Video, "video/mp4"),
+    (4, b"moov", Kind::Video, "video/quicktime"), (4, b"mdat", Kind::Video, "video/quicktime"), (4, b"wide", Kind::Video, "video/quicktime"), (0, b"\x1a\x45\xdf\xa3", Kind::Video, "video/webm"),
+    (0, b"ID3", Kind::Sound, "audio/mpeg"), (0, b"\xff\xfb", Kind::Sound, "audio/mpeg"), (0, b"\xff\xf3", Kind::Sound, "audio/mpeg"), (0, b"\xff\xf2", Kind::Sound, "audio/mpeg"), (0, b"\xff\xfa", Kind::Sound, "audio/mpeg"),
+    (0, b"\xff\xf1", Kind::Sound, "audio/aac"), (0, b"\xff\xf9", Kind::Sound, "audio/aac"), (8, b"WAVE", Kind::Sound, "audio/wav"), (8, b"AIFF", Kind::Sound, "audio/aiff"), (8, b"AIFC", Kind::Sound, "audio/aiff"),
+    (0, b"fLaC", Kind::Sound, "audio/flac"), (0, b"OggS", Kind::Sound, "audio/ogg"), (0, b"%PDF-", Kind::Pdf, "application/pdf"), (0, b"wOF2", Kind::Font, "font/woff2"), (0, b"wOFF", Kind::Font, "font/woff"),
+    (0, b"OTTO", Kind::Font, "font/otf"), (0, b"\0\x01\0\0\0", Kind::Font, "font/otf"), (0, b"true\0", Kind::Font, "font/otf"),
+];
+
+/// By its first bytes. Only of a text the name says more: whether it is a page.
+#[inline(never)]
+fn what(start: &[u8], name: &str) -> Option<What> {
+    if picture::is_one(start) { return Some(What { kind: Kind::Picture, mime: picture::mime(start) }); }
+    for (from, begins, kind, mime) in &STARTS {
+        // "WAVE" in the middle of a sentence is none.
+        if start.get(*from..).is_some_and(|it| it.starts_with(begins)) && (*from < 8 || start.starts_with(b"RIFF") || start.starts_with(b"FORM")) { return Some(What { kind: *kind, mime: *mime }); }
+    }
+    // A log may have a few bytes that are no text. An escape is one of a terminal's colours.
+    let odd = String::from_utf8_lossy(start).chars().filter(|c| *c == '\u{fffd}' || c.is_control() && !matches!(c, '\n' | '\r' | '\t' | '\u{1b}' | '\u{8}' | '\u{c}')).count();
+    if start.contains(&0) || odd > 1 + start.len() / 50 { return None; }
+    let (kind, mime) = match ending(name).as_str() {
+        "html" | "htm" => (Kind::Html, "text/html; charset=utf-8"),
+        "svg" => (Kind::Html, "image/svg+xml"),
+        "css" => (Kind::Text, "text/css; charset=utf-8"),
+        "js" | "mjs" => (Kind::Text, "text/javascript; charset=utf-8"),
+        _ => (Kind::Text, "text/plain; charset=utf-8"),
+    };
+    Some(What { kind, mime })
+}
+
+fn ending(name: &str) -> String { name.rsplit('/').next().and_then(|it| it.rsplit_once('.')).map(|(_, it)| it.to_ascii_lowercase()).unwrap_or_default() }
+
+#[inline(never)]
+fn start_of(file: &File) -> Option<Vec<u8>> {
+    let mut start = vec![0u8; START];
+    let some = file.read_at(&mut start, 0).ok()?;
+    start.truncate(some);
+    Some(start)
+}
+
+/// Names that are likely to hold secrets, by what usually does. It has no idea of what is in a file.
+#[inline(never)]
+fn is_secret(path: &str) -> bool {
+    // Anywhere in the path. A slash is where a name begins or ends.
+    const PARTS: [&str; 49] = ["/.ssh/", "/.aws/", "/.gnupg/", "/.kube/", "/.azure/", "/.gcloud/", "/.config/gcloud/", "/.password-store/", "/keychains/", "/cookies/",
+        "/.netrc/", "/.npmrc/", "/.pypirc/", "/.pgpass/", "/.git-credentials/", "/.htpasswd/", "/.envrc/", "/.claude.json/", "/auth.json/", "/oauth_creds.json/", "/hosts.yml/", "/login data/", "/logins.json/",
+        "/secrets.json/", "/.claude/settings", ".tfvars/", ".tfstate/", "/id_rsa", "/id_dsa", "/id_ecdsa", "/id_ed25519", ".pem/", ".key/", ".p8/", ".p12/", ".pfx/", ".ppk/", ".jks/", ".kdbx/", ".keychain/", ".keychain-db/",
+        // What browsers keep of a person, and battle of the phones that may come in.
+        "/application support/google/", "/application support/chromium/", "/application support/firefox/", "/application support/bravesoftware/", "/application support/microsoft edge/",
+        "/library/safari/", "/containers/com.apple.safari/", "/application support/battle/phone/"];
+    let path = format!("{}/", path.to_lowercase());
+    for it in &PARTS { if path.contains(*it) { return true; } }
+    let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    name == ".env" || name.starts_with(".env.") || name.trim_start_matches('.').starts_with("credentials") || name.starts_with("id_") && !name.contains('.')
+}
+
+fn holds_a_key(start: &[u8]) -> bool { start.starts_with(b"-----BEGIN ") && start.get(..64).unwrap_or(start).windows(11).any(|it| it == b"PRIVATE KEY") }
+
+#[derive(Drop)]
+struct Seen { file: File, was: Mark, what: What, real: String }
+
+/// What is at a path, if that is a file. The error is for one that isn't shown.
+fn look(path: &str) -> Result<Option<Seen>, Answer> {
+    if !path.starts_with('/') { return Ok(None); }
+    let Some(real) = std::fs::canonicalize(path).ok().and_then(|it| it.to_str().map(|it| it.to_owned())) else { return Ok(None) };
+    // By the name that was pressed too, as a link says what it is for.
+    if is_secret(path) || is_secret(&real) { return Err(secret()); }
+    let Some(file) = unasked::opened(&real) else { return Ok(None) };
+    let Some(was) = mark(&file) else { return Ok(None) };
+    let Some(start) = start_of(&file) else { return Ok(None) };
+    if holds_a_key(&start) { return Err(secret()); }
+    let what = what(&start, &real).ok_or_else(|| not_shown())?;
+    Ok(Some(Seen { file, was, what, real }))
+}
+
+// ---- What the page asks.
+
+#[derive(Drop)]
+pub enum Said { Answer(Answer), Piece { bytes: Vec<u8>, is_packed: bool, size: u64 } }
+
+/// One of three: `session` with `lines` or `url` as for a picture, for a ticket; `ticket` with `from` and `to`, for a piece of its text; and
+/// `ticket` with `close`.
+pub fn asked(asked: &Value, device: &Device) -> Result<Said, Answer> {
+    let Some(ticket) = api::text(asked, "ticket") else { return open(asked, device).map(|it| Said::Answer(it)) };
+    if api::flag(asked, "close")? {
+        find(ticket, Some(&device.id));
+        return Ok(Said::Answer(api::good(Value::object([]))));
+    }
+    let number = |key: &str| asked.get(key).and_then(|it| it.as_u64()).ok_or_else(|| api::bad("from and to are needed"));
+    let (from, to) = (number("from")?, number("to")?);
+    let it = find(ticket, None).filter(|it| it.device == device.id && matches!(it.what.kind, Kind::Text | Kind::Html)).ok_or_else(|| gone())?;
+    let now = mark(&it.file).ok_or_else(|| gone())?;
+    // What is written to grows, and what was there stays as it was. Anything else is another text.
+    if now != it.was && now.2 <= it.was.2 { return Err(gone()); }
+    let to = to.min(now.2);
+    if from > to || to - from > MOST_PIECE { return Err(api::bad("a piece has 256 KB at most")); }
+    let mut bytes = vec![0u8; (to - from) as usize];
+    let mut had = 0;
+    while had < bytes.len() {
+        match it.file.read_at(&mut bytes[had..], from + had as u64) { Ok(some @ 1..) => had += some, _ => break }
+    }
+    bytes.truncate(had);
+    let packed = packed(&bytes);
+    let is_packed = packed.is_some();
+    Ok(Said::Piece { bytes: packed.unwrap_or(bytes), is_packed, size: now.2 })
+}
+
+fn open(asked: &Value, device: &Device) -> Result<Answer, Answer> {
+    let mut found = None;
+    for (path, line) in picture::named(asked)? {
+        if let Some(it) = look(&path)? { found = Some((it, line)); break; }
+    }
+    let Some((it, line)) = found else { return Err(none()) };
+    let (folder, name) = it.real.rsplit_once('/').map(|(folder, name)| (folder.to_owned(), name.to_owned())).unwrap_or_default();
+    let is = match it.what.kind {
+        // The other way gives it, in a size for a phone.
+        Kind::Picture => return Ok(api::good(Value::object([("is", "picture".into())]))),
+        Kind::Font | Kind::Pdf => return Err(not_shown()),
+        Kind::Video => "video", Kind::Sound => "sound", Kind::Text => "text", Kind::Html => "html",
+    };
+    let mut said = Value::object([("is", is.into()), ("name", name.into()), ("size", it.was.2.into())]);
+    if let Some(line) = line.filter(|_| matches!(it.what.kind, Kind::Text | Kind::Html)) && let Some(at) = place(&it.file, line) {
+        said["line"] = (line as u64).into();
+        said["at"] = at.into();
+    }
+    let id = devices::hex(&devices::random::<16>().map_err(|_| api::error(500, "trouble", "no random bytes"))?);
+    said["ticket"] = id.as_str().into();
+    let ticket = Ticket { id, device: device.id.clone(), login: device.login.clone(), was: it.was, file: it.file, what: it.what, folder };
+    let mut all = TICKETS.lock();
+    if all.len() >= MOST_TICKETS { all.remove(0); }
+    all.put((Instant::now(), Arc::new(ticket)));
+    Ok(api::good(said))
+}
+
+/// Where a line begins, from 1 on.
+#[inline(never)]
+fn place(file: &File, line: usize) -> Option<u64> {
+    let (mut left, mut at, mut some) = (line.checked_sub(1)?, 0u64, vec![0u8; 1 << 16]);
+    while left > 0 && at < MOST_LINES {
+        let count = file.read_at(&mut some, at).ok().filter(|it| *it > 0)?;
+        for (n, byte) in some.iter().take(count).enumerate() {
+            if *byte == b'\n' { left -= 1; if left == 0 { return Some(at + n as u64 + 1); } }
+        }
+        at += count as u64;
+    }
+    if left == 0 { Some(at) } else { None }
+}
+
+/// The ticket, if it is still good, and it is in use now. Or it ends, if it is the one of the device `ends`.
+fn find(id: &str, ends: Option<&str>) -> Option<Arc<Ticket>> {
+    let mut all = TICKETS.lock();
+    while all.first().is_some_and(|it| it.0.elapsed() > IDLE) { all.remove(0); }
+    let at = all.iter().position(|it| it.1.id == id && ends.is_none_or(|device| it.1.device == device))?;
+    let (_, it) = all.remove(at);
+    if ends.is_none() { all.put((Instant::now(), it.clone())); }
+    Some(it)
+}
+
+type Compress = extern "C" fn(*mut u8, *mut u64, *const u8, u64, i32) -> i32;
+
+/// As `Content-Encoding: deflate` has it, by the Mac's own zlib, if that makes it smaller. Code goes in a third of its bytes, and a log in far less.
+fn packed(bytes: &[u8]) -> Option<Vec<u8>> {
+    unsafe extern "C" {
+        fn dlopen(path: *const u8, how: i32) -> *mut u8;
+        fn dlsym(library: *mut u8, name: *const u8) -> *mut u8;
+    }
+    if bytes.len() < 512 { return None; }
+    let mut out = vec![0u8; bytes.len()];
+    let mut size = out.len() as u64;
+    // SAFETY: both names end with a NUL, 1 is RTLD_LAZY, and the function has these arguments. It writes no more than `size` says, and
+    // fails if that isn't enough.
+    let good = unsafe {
+        let library = dlopen("/usr/lib/libz.1.dylib\0".as_ptr(), 1);
+        let found = if library.is_null() { library } else { dlsym(library, "compress2\0".as_ptr()) };
+        if found.is_null() { return None; }
+        let compress = *(&raw const found as *const Compress);
+        compress(out.as_mut_ptr(), &raw mut size, bytes.as_ptr(), bytes.len() as u64, 6) == 0
+    };
+    if !good { return None; }
+    out.truncate(size as usize);
+    Some(out)
+}
+
+// ---- What the browser gets by itself.
+
+/// What a page of an agent's may do, and it goes with every answer here, whatever that is. It has an origin of its own, which is nobody's:
+/// nothing of battle's is its to read, neither what is stored nor what is asked of the Mac. Its scripts run, as mockups need them, but
+/// nothing it needs may come from anywhere but itself and what lies beside it. That it can't go elsewhere either, with what it knows in
+/// the address, is for the page around it: `frame-src` in `api.rt`. What still gets out, and where, is in 133 of `docs/WHY.md`.
+fn policy(host: &str, here: &str) -> String {
+    format!("sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' data: blob: {here}; style-src 'unsafe-inline' data: blob: {here}; img-src data: blob: {here}; \
+        font-src data: blob: {here}; media-src data: blob: {here}; connect-src 'none'; worker-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; \
+        frame-ancestors https://{host}")
+}
+
+/// What no mockup needs, so that nobody is even asked.
+const PERMISSIONS: &str = "camera=(), microphone=(), geolocation=(), display-capture=(), fullscreen=(), payment=(), usb=(), serial=(), hid=(), bluetooth=(), clipboard-read=(), clipboard-write=()";
+
+#[inline(never)]
+fn refuse(reply: &mut Reply<'_>, answer: Answer) { let _ = reply.send(answer.status, answer.kind, &api::HEADERS, answer.body.as_bytes()); }
+
+/// `rest` is what comes after `/file/`: a ticket, a slash, and of what lies beside a page its name from there. `login` is who asks.
+pub fn serve(request: &Request, rest: &str, login: &str, reply: &mut Reply<'_>) {
+    let (id, name) = rest.split_once('/').unwrap_or((rest, ""));
+    let Some(ticket) = find(id, None).filter(|it| it.login == login && devices::is_live(&it.device)) else { return refuse(reply, gone()) };
+    // Only a page has something beside it.
+    let beside = if name.is_empty() || ticket.what.kind != Kind::Html { None } else { beside(&ticket.folder, name) };
+    let (file, what) = match &beside {
+        Some((file, what)) => (file, *what),
+        None if name.is_empty() => (&ticket.file, ticket.what),
+        None => return refuse(reply, none()),
+    };
+    let Some(is) = mark(file).filter(|it| beside.is_some() || *it == ticket.was) else { return refuse(reply, gone()) };
+    // How the browser means to use it. An older one doesn't say.
+    let to = request.header("sec-fetch-dest").unwrap_or("");
+    let is_page = what.mime.starts_with("text/html") || name.is_empty() && what.kind == Kind::Html;
+    let good = match what.kind {
+        Kind::Text if name.is_empty() => false,
+        _ if is_page => to == "iframe",
+        // A drawing beside a page may also be gone to.
+        Kind::Html => !matches!(to, "document" | "object" | "embed"),
+        _ => !matches!(to, "document" | "iframe" | "frame" | "object" | "embed"),
+    };
+    if !good { return refuse(reply, none()); }
+    let host = guard::config().host;
+    let here = format!("https://{host}/file/{id}/");
+    // Chrome from 152 on takes this for WebRTC too, which no other header holds, also in the frames that a page makes. Others don't know it.
+    let (policy, only) = (policy(&host, &here), format!("(\"{here}*\")"));
+    let mut headers = vec![("Content-Security-Policy", policy.as_str()), ("Connection-Allowlist", only.as_str()), ("Permissions-Policy", PERMISSIONS), ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer"), ("Cache-Control", "no-store"),
+        ("X-DNS-Prefetch-Control", "off"), ("Accept-Ranges", "bytes")];
+    // Not on what lies beside a page: to the browser that page is another site.
+    if beside.is_none() { headers.put(("Cross-Origin-Resource-Policy", "same-origin")); }
+    // A browser only takes a font from another origin that lets it. There is nothing to read in one.
+    if what.kind == Kind::Font { headers.put(("Access-Control-Allow-Origin", "null")); }
+    let tag = api::tag(format!("{} {} {} {}", is.1, is.2, is.3, is.4).as_bytes());
+    headers.put(("ETag", tag.as_str()));
+    let _ = send(request, reply, file, is.2, what.mime, &headers, &tag, &ticket);
+}
+
+fn beside(folder: &str, name: &str) -> Option<(File, What)> {
+    let file = unasked::beside(folder, name)?;
+    if is_secret(&format!("{folder}/{name}")) || mark(&file).is_none() { return None; }
+    let start = start_of(&file)?;
+    let what = what(&start, name).filter(|it| it.kind != Kind::Pdf && it.mime != "text/plain; charset=utf-8" && !holds_a_key(&start))?;
+    Some((file, what))
+}
+
+/// The one part of a file that is asked for: from where, and how much. `None` for all of it, also if that can't be understood or has
+/// several parts, and an error if the file has nothing there.
+fn range(text: &str, size: u64) -> Result<Option<(u64, u64)>, ()> {
+    let Some((first, last)) = text.strip_prefix("bytes=").and_then(|it| it.trim().split_once('-')) else { return Ok(None) };
+    let number = |text: &str| if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) { None } else { Some(text.parse::<u64>().unwrap_or(u64::MAX)) };
+    let (from, to) = match (number(first), number(last)) {
+        (Some(from), Some(to)) if from <= to => (from, to.saturating_add(1).min(size)),
+        (Some(from), None) if last.is_empty() => (from, size),
+        // The last so many.
+        (None, Some(count)) if first.is_empty() => (if count == 0 { size } else { size.saturating_sub(count) }, size),
+        _ => return Ok(None),
+    };
+    if from >= size { Err(()) } else { Ok(Some((from, to - from))) }
+}
+
+struct Long;
+impl Drop for Long { fn drop(&mut self) { LONG_ONES.fetch_sub(1, Ordering::AcqRel); } }
+
+/// The file or a part of it, a piece at a time: never more of it is in memory than that, however long it is.
+fn send(request: &Request, reply: &mut Reply<'_>, file: &File, size: u64, mime: &str, headers: &[(&str, &str)], tag: &str, ticket: &Ticket) -> std::io::Result<()> {
+    // Of what was a part of another version, the rest would be of no use.
+    let is_same = !request.has("if-range") || request.header("if-range") == Some(tag);
+    let part = request.header("range").filter(|_| is_same).map_or(Ok(None), |it| range(it, size));
+    let (mut status, from, mut length) = match part { Ok(None) => (200, 0, size), Ok(Some((from, length))) => (206, from, length), Err(()) => (416, 0, 0) };
+    let said = if length > 0 { format!("bytes {from}-{}/{size}", from + length - 1) } else { format!("bytes */{size}") };
+    let mut headers = headers.to_vec();
+    if status != 200 { headers.put(("Content-Range", said.as_str())); }
+    let mut _long = None;
+    if length > LONG {
+        // It is taken back when this ends.
+        _long = Some(Long);
+        if LONG_ONES.fetch_add(1, Ordering::AcqRel) >= MOST_LONG { (status, length) = (503, 0); }
+    }
+    reply.begin_long(status, mime, &headers, length)?;
+    if request.method == "HEAD" { return Ok(()); }
+    let (mut at, end, mut some, mut asked) = (from, from + length, vec![0u8; (length as usize).min(1 << 16)], Instant::now());
+    while at < end {
+        let most = (end - at).min(some.len() as u64) as usize;
+        let count = file.read_at(&mut some[..most], at)?;
+        // It has become shorter. The connection ends before what was said, so that the browser knows.
+        if count == 0 { return Ok(()); }
+        reply.piece(&some[..count])?;
+        at += count as u64;
+        if asked.elapsed() > Duration::from_secs(1) {
+            if find(&ticket.id, None).is_none() || !devices::is_live(&ticket.device) { return Ok(()); }
+            asked = Instant::now();
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_file_is() {
+        let kind = |start: &[u8], name: &str| what(start, name).map(|it| it.mime).unwrap_or("");
+        for (start, mime) in [(&b"\0\0\0\x18ftypisom"[..], "video/mp4"), (b"\0\0\0\x18ftypqt  ", "video/quicktime"), (b"\0\0\0\x18ftypM4A ", "audio/mp4"), (b"\x1a\x45\xdf\xa3....webm", "video/webm"), (b"ID3\x04", "audio/mpeg"),
+            (b"RIFF....WAVE", "audio/wav"), (b"%PDF-1.7", "application/pdf"), (b"\x89PNG\r\n\x1a\n", "image/png"), (b"wOF2", "font/woff2")] { assert_eq!(kind(start, "/a/page.html"), mime); }
+        // The name counts among texts only.
+        assert_eq!((kind(b"<p>", "/a/b.HTML"), kind(b"<!doctype html>", "/a/b.txt"), kind(b"<svg/>", "/a.html/b"), kind(b"", "/a/b.log")), ("text/html; charset=utf-8", "text/plain; charset=utf-8", "text/plain; charset=utf-8", "text/plain; charset=utf-8"));
+        assert_eq!((kind("한글 \u{1b}[1m".as_bytes(), "/a.log"), kind(b"a\0b", "/a.txt"), kind(&[1, 2, 3, 4, 5, 6], "/a.txt")), ("text/plain; charset=utf-8", "", ""));
+        // Cut in the middle of a letter, as the first bytes of a longer one are.
+        assert_eq!(kind(&"한".as_bytes()[..2], "/a.txt"), "text/plain; charset=utf-8");
+    }
+
+    #[test]
+    fn names_of_secrets() {
+        for it in ["/a/.env", "/a/.env.local", "/a/server.pem", "/a/x.KEY", "/h/.ssh/config", "/h/.ssh/id_ed25519.pub", "/a/id_rsa", "/a/id_work", "/h/.aws/config", "/h/.gnupg/a", "/h/.netrc", "/h/.npmrc", "/a/credentials", "/h/.claude/.credentials.json",
+            "/h/.codex/auth.json", "/h/.gemini/oauth_creds.json", "/h/.claude.json", "/h/.claude/settings.json", "/h/.claude/settings.local.json", "/a/prod.tfvars", "/a/terraform.tfstate", "/h/Library/Keychains/a", "/h/Library/Application Support/Google/Chrome/Default/History", "/h/Library/Safari/History.db", "/h/Library/Application Support/battle/phone/state"] { assert!(is_secret(it), "{it}"); }
+        for it in ["/a/env.rs", "/a/environment.md", "/a/id_map.rs", "/a/keys.rs", "/a/keyboard.key.md", "/h/.claude/CLAUDE.md", "/a/auth.rs", "/a/main.log"] { assert!(!is_secret(it), "{it}"); }
+        assert!(holds_a_key(b"-----BEGIN OPENSSH PRIVATE KEY-----\n") && !holds_a_key(b"-----BEGIN CERTIFICATE-----\n") && !holds_a_key(b"PRIVATE KEY"));
+    }
+
+    #[test]
+    fn parts_of_a_file() {
+        assert_eq!((range("bytes=0-1", 10), range("bytes=4-", 10), range("bytes=4-99", 10), range("bytes=-3", 10), range("bytes=-30", 10)), (Ok(Some((0, 2))), Ok(Some((4, 6))), Ok(Some((4, 6))), Ok(Some((7, 3))), Ok(Some((0, 10)))));
+        for no in ["bytes=10-", "bytes=99999999999999999999999-", "bytes=-0"] { assert_eq!(range(no, 10), Err(()), "{no}"); }
+        for whole in ["", "bytes", "bytes=", "bytes=-", "bytes=1", "bytes=3-2", "bytes=0-1,4-5", "bytes=+1-2", "items=0-1", "bytes=0 - 1"] { assert_eq!(range(whole, 10), Ok(None), "{whole}"); }
+        assert_eq!((range("bytes=0-", 0), range("bytes=-1", 0)), (Err(()), Err(())));
+    }
+
+    #[test]
+    fn a_line_and_what_is_beside() {
+        let dir = std::env::current_dir().unwrap().join("out").join(format!("file-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("page/in")).unwrap();
+        let at = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+        for (name, text) in [("page/a.txt", "one\ntwo\nthree"), ("page/in/a.css", "p {}"), ("above.css", "p {}"), ("page/a.key.css", "-----BEGIN PRIVATE KEY-----"), ("page/.env", "A=1")] { std::fs::write(at(name), text).unwrap(); }
+        std::os::unix::fs::symlink(at("above.css"), at("page/up.css")).unwrap();
+        std::os::unix::fs::symlink(at("page/in/a.css"), at("page/near.css")).unwrap();
+        std::os::unix::fs::symlink(at("page/.env"), at("page/plain.txt")).unwrap();
+        let file = File::open(at("page/a.txt")).unwrap();
+        assert_eq!((place(&file, 1), place(&file, 2), place(&file, 3), place(&file, 4), place(&file, 0)), (Some(0), Some(4), Some(8), None, None));
+        // Nothing by way of a link, wherever it leads.
+        let page = std::fs::canonicalize(at("page")).unwrap().to_str().unwrap().to_owned();
+        for (name, is) in [("in/a.css", true), ("near.css", false), ("up.css", false), ("../above.css", false), ("a.key.css", false), ("a.txt", false), (".env", false), ("in", false), ("no.css", false), ("/etc/hosts", false)] { assert_eq!(beside(&page, name).is_some(), is, "{name}"); }
+        let refused = |name: &str| look(&at(name)).err().map(|it| it.status).unwrap_or(0);
+        assert_eq!((refused("page/.env"), refused("page/plain.txt"), refused("page/a.key.css"), refused("page/a.txt")), (403, 403, 403, 0));
+        assert!(look(&at("page/in")).is_ok_and(|it| it.is_none()) && look("/dev/zero").is_ok_and(|it| it.is_none()) && look(&at("no")).is_ok_and(|it| it.is_none()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn made_smaller() {
+        let text = "the same line again\n".repeat(400);
+        let small = packed(text.as_bytes()).unwrap();
+        assert!(small.len() < text.len() / 10 && small[0] == 0x78);
+        assert!(packed(b"short").is_none() && packed(&(0..4096u32).map(|n| (n.wrapping_mul(2_654_435_761) >> 13) as u8).collect::<Vec<_>>()).is_none_or(|it| it.len() < 4096));
+    }
+}

@@ -1,5 +1,30 @@
 # Changes
 
+## 0.2.1 · 2026-12-24
+
+- **⌘-click a file's name, and it opens in its app**: now pictures, video, sound, PDF, web pages and documents too, which were only shown in the
+  Finder before. What could run, such as a script, still is. If there is no such file on this Mac, battle says so.
+- **Your phone opens more than pictures.** Press the name of a file in the terminal: a video or a sound plays, and a log, a text or source code opens at the line that came
+  with its name, however large the file is, with its end one press away. A web page is drawn, with its source beside it. It can't reach battle or your sessions, and what it needs has
+  to be in it or beside it. On an iPhone its scripts could send what is in the page itself to the internet: Safari has no way to prevent that. Files that often hold keys or passwords, such as `.env`, stay closed.
+- **Sending from your phone covers nothing any more.** The pen that you write with is a tick for a moment, once your text was seen to
+  arrive. If it didn't, or nobody knows, you still get words.
+- **Several fonts for the terminal**, in the order that you want: a Latin one, then one for Hangul, then one for symbols. Each letter is drawn by the
+  first font that has it, and what none of them has by the one that the Mac picks. In the settings, *Add fallback font…* is below the font, and arrows
+  change the order; in the file it is `font.name = Menlo, D2Coding, Symbols Nerd Font`. A font that is gone from the Mac is said at its
+  place, and the others go on. `font.korean` of before still works and looks the same. It is shown in the list, and the next change there
+  makes it a part of it.
+- **Go on with another account**: right-click a Claude session and pick the account. The same conversation opens with it in the same row, with
+  its folder, worktree, name and model, and waits for you. battle asks first if the session is at work or waits for your answer. If the other
+  account can't open it, the session is back with the one it had, and says why. The lead has it too, and keeps its role. Only you can do this:
+  battle never changes an account by itself, and agents can't.
+- **The lead's account in the settings** can be had at once: *Go on with this account now* stands below it while the lead runs with another.
+- **Closing the lead** says that its notes stay, and which key opens it again.
+- **The app is smaller**, 8.0 MB on disk instead of 9.4, and does the same: each piece of code is in it once.
+- Fixed: `battle attach` let go of the session in the middle of a paste over a kilobyte if the key that detaches was in the pasted text, and the rest
+  went to the shell that it was started from.
+- Fixed: programs in a session were told that this is battle 0.1.2, in `TERM_PROGRAM_VERSION`.
+
 ## 0.2.0 · 2026-12-24
 
 - **A new session gets a worktree of its own** in a git repository, with a branch named after the session. No need to think of a name. Turn it

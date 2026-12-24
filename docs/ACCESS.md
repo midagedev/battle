@@ -16,8 +16,9 @@ can only be told by somebody who works with it. Please say so in [issue 4](https
 | Back after a while | What you said and what is asked now, as one text | That it came up. It folds after 15 seconds |
 | The card under the pointer | Not there on purpose: the help of the row says the same | |
 | This Mac | Numbers, spikes and sessions, as texts and buttons. The graphs are buttons with the numbers of now | How a graph went. Texts say that they can be pressed, and nothing happens then |
-| Claude accounts, past sessions, handed between agents | Tables and buttons | |
-| Phones | State, address and code with their names | |
+| Past sessions, handed between agents | Tables and buttons | |
+| A file on the phone | Its name is the title of a dialog, with *Source*, *End* and *Close*. A video or a sound has the browser's own player. The numbers of lines are left out, and lines are read as the text that they are. What can be opened there is in `docs/ref/phone-api.md` | Names of texts and code in the terminal have no link: under the three dots the terminal can be shown as text, where they do |
+| Settings, with the tabs for accounts and phones | Tabs, fields and buttons with their names; of a phone its state, the address and the code | |
 | Menus | All, with what waits behind the name of a session | |
 
 ## Where the keys lead

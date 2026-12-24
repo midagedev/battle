@@ -1,0 +1,335 @@
+//! A conversation goes on with another account of the person's: its program ends, and once it is gone, the same conversation is
+//! opened by `claude --resume` in the same folder with the other account. Never are there two programs on one conversation.
+//!
+//! **Only the person's own choice begins this**, in the menu of the session's row or beside the lead's account in the settings. There is
+//! no command for it, and nothing here says when it would be of use: `docs/CLAUDE-TERMS.md`. The agent isn't told anything either. Its
+//! conversation is there and waits for the person.
+//!
+//! As in `finish.rt`, what is to be done is written down first, in `switching` beside the sessions, and whoever starts battle next goes
+//! on with what was broken off.
+
+use crate::list::Session;
+use crate::options::{self, META_ACCOUNT};
+use crate::words::tr;
+use crate::{account, daemon, finish, list, notify, restore, say, talk};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::DirBuilderExt;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+use tarae::client::Client;
+use tarae::json::{self, Value};
+use tarae_vt::lists::ToList;
+
+/// How long a program may take to end, as in `finish.rt`.
+const PATIENCE: Duration = Duration::from_secs(15);
+/// One that ends within this time has not opened the conversation. `claude` says that it can't within a second or two.
+const PROVES: Duration = Duration::from_secs(5);
+const LOOKS: Duration = Duration::from_millis(50);
+
+// ---- What is written down ----
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Job {
+    pub id: String,
+    /// Tells it from another one of the same number.
+    pub mark: String,
+    /// The accounts, by their ids.
+    pub from: String,
+    pub to: String,
+    /// It was at rest, so nobody was asked. If it has begun to work since, it stays as it is.
+    rested: bool,
+    is_lead: bool,
+    /// The session with the other account, once there is one: its id and its mark.
+    new: Option<(String, String)>,
+}
+
+fn folder() -> Result<String, String> {
+    let home = tarae::home::dir().map_err(|e| format!("tarae's folder: {e}"))?;
+    Ok(format!("{}/switching", home.to_str().ok_or("the folder's name isn't text")?))
+}
+
+impl Job {
+    fn path(&self) -> Result<String, String> { Ok(format!("{}/{}-{}.json", folder()?, self.id, self.mark)) }
+
+    fn write(&self) -> Result<(), String> {
+        let folder = folder()?;
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(&folder).map_err(|e| format!("{folder}: {e}"))?;
+        let body = Value::object([("id", self.id.as_str().into()), ("mark", self.mark.as_str().into()), ("from", self.from.as_str().into()), ("to", self.to.as_str().into()),
+            ("rested", self.rested.into()), ("is_lead", self.is_lead.into())]);
+        talk::write_private(&self.path()?, &format!("{body}\n"))
+    }
+
+    fn from_text(all: &str) -> Option<Job> {
+        let mut lines = all.lines();
+        let it = json::parse(lines.next()?).ok()?;
+        let text = |it: &Value, key: &str| it.get(key).and_then(Value::as_str).map(|it| it.to_owned());
+        let is = |key: &str| it.get(key).and_then(Value::as_bool).unwrap_or(false);
+        let new = lines.filter_map(|line| json::parse(line).ok()).last().and_then(|it| Some((text(&it, "id")?, text(&it, "mark")?)));
+        Some(Job { id: text(&it, "id")?, mark: text(&it, "mark")?, from: text(&it, "from")?, to: text(&it, "to")?, rested: is("rested"), is_lead: is("is_lead"), new })
+    }
+
+    fn read(path: &str) -> Option<Job> { Job::from_text(&fs::read_to_string(path).ok()?) }
+
+    /// Only one process does it at a time, and the lock ends with that process. `None` if another one has done it.
+    fn take(&self) -> Option<File> {
+        let path = self.path().ok()?;
+        let file = OpenOptions::new().append(true).open(path.as_str()).ok()?;
+        file.lock().ok()?;
+        fs::metadata(&path).is_ok().then_some(file)
+    }
+
+    /// The other one is there. At the end of the same file, as another file would have another lock.
+    fn note(&mut self, file: &mut File, id: &str) {
+        let Some(mark) = talk::mark(id) else { return };
+        if self.new.as_ref().is_some_and(|it| it.1 == mark) { return; }
+        let line = Value::object([("id", id.into()), ("mark", mark.as_str().into())]);
+        if let Err(why) = file.write_all(format!("{line}\n").as_bytes()) { eprintln!("battle: a session that changes accounts: {why}"); }
+        self.new = Some((id.to_owned(), mark));
+    }
+
+    fn done(&self) { if let Ok(path) = self.path() { let _ = fs::remove_file(path); } }
+
+    /// Whether it is about the session with this mark: the one that ends, or the one that takes its place.
+    pub fn is_about(&self, mark: &str) -> bool { self.mark == mark || self.new.as_ref().is_some_and(|it| it.1 == mark) }
+
+    /// The session that it is about now.
+    pub fn now(&self) -> &str { self.new.as_ref().map_or(self.id.as_str(), |it| it.0.as_str()) }
+
+    /// What its row says meanwhile.
+    pub fn words(&self) -> String { let name = account::shown(&self.to); say!(("Changing to “{name}”…", "‘{name}’ 계정으로 바꾸는 중…")) }
+}
+
+/// All that is written down, by any process.
+pub fn all() -> Vec<Job> {
+    let entries = folder().ok().and_then(|it| fs::read_dir(it).ok());
+    entries.map_or(Vec::new(), |all| all.filter_map(|it| Job::read(it.ok()?.path().to_str().filter(|it| it.ends_with(".json"))?)).listed())
+}
+
+/// Whether this session changes accounts now. If it is gone, it is so for a moment only.
+pub fn is_on(id: &str, mark: &str) -> bool { all().iter().any(|it| it.is_about(mark) && (it.id == id || it.now() == id)) }
+
+/// The sessions, with those that change accounts as ones that rest: that their program is gone is no end.
+pub fn calm(mut sessions: Vec<Session>) -> Vec<Session> {
+    let jobs = all();
+    for it in sessions.iter_mut() {
+        let Some(mark) = &it.mark else { continue };
+        // The new one says itself how it is, as long as it runs.
+        if jobs.iter().any(|job| job.mark == *mark || it.exited && job.is_about(mark)) { *it = list::calm(it); }
+    }
+    sessions
+}
+
+// ---- The list waits ----
+
+/// How many are between two sessions: the new one runs, and the app hasn't put it in the place of the old one.
+static BETWEEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Both would be in the list otherwise, and then one of them.
+pub struct Pause { is_told: bool }
+
+pub fn pause() -> Pause { BETWEEN.fetch_add(1, Ordering::AcqRel); Pause { is_told: false } }
+impl Pause {
+    /// It ends once the app has heard which one it is, and calls [`told`].
+    pub fn until_told(mut self) { self.is_told = true; }
+}
+impl std::ops::Drop for Pause { fn drop(&mut self) { if !self.is_told { told(); } } }
+pub fn told() { let _ = BETWEEN.fetch_update(Ordering::AcqRel, Ordering::Acquire, |it| it.checked_sub(1)); }
+pub fn is_between() -> bool { BETWEEN.load(Ordering::Acquire) > 0 }
+
+// ---- Doing it ----
+
+/// Why a session can't go on with an account.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub enum No {
+    /// Nobody is signed in there.
+    Login,
+    Other(String),
+}
+
+impl No {
+    fn words(&self, account: &str) -> String {
+        match self {
+            No::Login => { let name = account::shown(account); say!(("Nobody is signed in to “{name}”", "‘{name}’ 계정에 로그인되어 있지 않습니다")) }
+            No::Other(why) => why.clone(),
+        }
+    }
+}
+
+/// Whether an account is there and signed in, as far as battle knows without reading a login. That of the usual login can be where
+/// it isn't seen, and then `claude` asks. Not on the main thread.
+pub fn check(id: &str) -> Result<(), No> {
+    account::apply(id, Vec::new()).map_err(|why| No::Other(why))?;
+    if account::state(id) == account::Login::Missing { Err(No::Login) } else { Ok(()) }
+}
+
+/// Writes down that this session is to go on with that account. `rested`: it was at rest, and nobody was asked.
+pub fn begin(session: &Session, to: &str, rested: bool, is_lead: bool) -> Result<Job, String> {
+    let gone = || tr("There is no such session any more", "이제 없는 세션입니다").to_owned();
+    let mark = talk::mark(&session.id).filter(|it| session.mark.as_ref() == Some(it)).ok_or_else(|| gone())?;
+    if is_on(&session.id, &mark) { return Err(tr("It is changing accounts already", "이미 계정을 바꾸는 중입니다").to_owned()); }
+    let from = session.account.clone().unwrap_or_else(|| account::usual(&session.program));
+    let job = Job { id: session.id.clone(), mark, from, to: to.to_owned(), rested, is_lead, new: None };
+    job.write()?;
+    Ok(job)
+}
+
+/// It didn't work. The session with this id is what there is, and it says why.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Trouble { pub id: String, pub why: String }
+
+/// What the app hears meanwhile, on this thread.
+#[derive(Clone, Copy)]
+pub struct Ears {
+    /// The first one goes on as the second one.
+    pub became: fn(&str, &str),
+    /// This one's row says this.
+    pub says: fn(&str, &str),
+}
+
+/// Has the session go on with the other account. It takes seconds, so not on the main thread. Whatever goes wrong, the conversation is
+/// open with the account that it had, or among the past ones if not even that is possible.
+pub fn run(job: &Job, ears: Ears) -> Result<(), Trouble> {
+    // Somebody else is at it, or was.
+    let Some(mut file) = job.take() else { return Ok(()) };
+    // They may have come further.
+    let mut job = job.path().ok().and_then(|it| Job::read(&it)).unwrap_or_else(|| job.clone());
+    let done = work(&mut job, &mut file, ears);
+    job.done();
+    done
+}
+
+fn find(id: &str, mark: &str) -> Result<Option<Session>, String> {
+    Ok(daemon::list()?.into_iter().find(|it| it.id == id && it.mark.as_deref() == Some(mark)))
+}
+
+fn runs(id: &str, mark: &str) -> bool { find(id, mark).is_ok_and(|it| it.is_some_and(|it| !it.exited)) }
+
+fn work(job: &mut Job, file: &mut File, ears: Ears) -> Result<(), Trouble> {
+    // Battle was quit before all of the old one had gone along, and the new one runs.
+    let is_half = job.new.clone().is_some_and(|it| restore::has_record(&job.mark) && runs(&it.0, &it.1));
+    if job.new.is_none() || is_half {
+        let stays = |why: String| Trouble { id: job.id.clone(), why };
+        leave(job).map_err(|why| stays(why))?;
+        // The person has opened it again themselves meanwhile, or taken it away.
+        if !restore::has_record(&job.mark) { return Ok(()); }
+        let (mark, to) = (job.mark.clone(), job.to.clone());
+        match restore::go_on_as(&mark, &to, &mut |id| job.note(file, id)) {
+            Ok(id) => (ears.became)(&job.id, &id),
+            // It runs all the same, and only what comes after its start went wrong.
+            Err(why) => return Err(match job.new.clone().filter(|it| runs(&it.0, &it.1)) {
+                Some((id, _)) => { (ears.became)(&job.id, &id); Trouble { id, why } }
+                None => back(job, &job.id, &job.mark, &why, ears),
+            }),
+        }
+    }
+    let Some((id, mark)) = job.new.clone() else { return Ok(()) };
+    if let Some(why) = failed(&id, &mark) { return Err(back(job, &id, &mark, &why, ears)); }
+    // The next lead would go back to the other one.
+    if job.is_lead && runs(&id, &mark) { options::put(META_ACCOUNT.setting(), Some(job.to.clone())); }
+    Ok(())
+}
+
+/// Ends the program of the old one, once it is sure that the conversation can go on, and waits until it is gone. An error means that
+/// the session is as it was.
+fn leave(job: &Job) -> Result<(), String> {
+    let Some(it) = find(&job.id, &job.mark)?.filter(|it| !it.exited) else { return Ok(()) };
+    if job.rested && list::is_at_work(&it) { return Err(tr("It has begun to work, so its account is the same", "그 사이 일을 시작해서 계정을 바꾸지 않았습니다").to_owned()); }
+    // The person may have taken their time over the question.
+    check(&job.to).map_err(|no| no.words(&job.to))?;
+    restore::may_go_on(&job.mark, &job.to)?;
+    restore::end(&job.id)?;
+    let began = Instant::now();
+    // Its own file about the conversation goes with the program.
+    while find(&job.id, &job.mark)?.is_some_and(|it| !it.exited) || restore::is_open(&job.mark) {
+        if began.elapsed() > PATIENCE { return Err(tr("The account is the same: its program doesn't end", "계정을 바꾸지 못함: 프로그램이 끝나지 않습니다").to_owned()); }
+        std::thread::sleep(LOOKS);
+    }
+    Ok(())
+}
+
+/// Why the new one has ended at once, if it has and nobody wanted that.
+fn failed(id: &str, mark: &str) -> Option<String> {
+    let began = Instant::now();
+    while began.elapsed() < PROVES {
+        let it = match find(id, mark) { Ok(it) => it?, Err(_) => return None };
+        if it.exited {
+            let is_wanted = finish::all().iter().any(|it| it.mark == *mark) || restore::was_ended_by_person(mark);
+            return (!is_wanted).then(|| last_line(id).unwrap_or_else(|| tr("its program ended at once", "프로그램이 바로 끝났습니다").to_owned()));
+        }
+        std::thread::sleep(LOOKS * 2);
+    }
+    None
+}
+
+/// What a program that has ended wrote last.
+fn last_line(id: &str) -> Option<String> {
+    let mut client = Client::connect_existing().ok()?;
+    let read = client.call("read", Value::object([("session", id.into()), ("history", 0u64.into())])).ok()?.ok()?;
+    let line = read.get("text").and_then(Value::as_str)?.lines().rev().map(|it| notify::plain(it).trim().to_owned()).find(|it| !it.is_empty())?;
+    Some(format!("“{line}”"))
+}
+
+/// Opens it with the account that it had. `id` and `mark` are of what has ended.
+fn back(job: &Job, id: &str, mark: &str, why: &str, ears: Ears) -> Trouble {
+    let (from, to) = (account::shown(&job.from), account::shown(&job.to));
+    (ears.says)(id, &say!(("Going back to “{from}”…", "‘{from}’ 계정으로 되돌리는 중…")));
+    match restore::go_on_as(mark, &job.from, &mut |_| {}) {
+        Ok(new) => {
+            (ears.became)(id, &new);
+            Trouble { id: new, why: say!(("Back with “{from}”. “{to}” didn't open it: {why}", "‘{from}’ 계정으로 되돌림. ‘{to}’ 계정으로는 열리지 않음: {why}")) }
+        }
+        Err(other) => Trouble { id: id.to_owned(), why: say!(("Neither account opened it. It is among the past sessions: {why}; {other}", "두 계정 모두 열지 못했습니다. 지난 세션에 있습니다: {why}, {other}")) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(id: &str) -> Job { Job { id: id.to_owned(), mark: format!("1.{id}"), from: "기본".to_owned(), to: "회사".to_owned(), rested: true, is_lead: false, new: None } }
+
+    #[test]
+    fn a_change_of_accounts_is_written_down_until_it_is_done() {
+        let mut one = job("71");
+        one.write().unwrap();
+        assert!(all().contains(&one) && is_on("71", "1.71") && !is_on("71", "1.72") && !is_on("72", "1.71"));
+        let _file = one.take().unwrap();
+        one.done();
+        assert!(!is_on("71", "1.71") && job("71").take().is_none(), "somebody has done it");
+    }
+
+    #[test]
+    fn the_session_that_took_its_place_is_in_the_same_file() {
+        let text = "{\"id\":\"5\",\"mark\":\"1.5\",\"from\":\"a\",\"to\":\"b\",\"rested\":false,\"is_lead\":true}\n";
+        let old = Job::from_text(text).unwrap();
+        assert!(old.new.is_none() && old.is_lead && !old.rested && old.now() == "5" && old.is_about("1.5") && !old.is_about("1.9"));
+        let new = Job::from_text(&format!("{text}{{\"id\":\"9\",\"mark\":\"1.9\"}}\n")).unwrap();
+        assert!(new.now() == "9" && new.is_about("1.5") && new.is_about("1.9"));
+        // The Mac went off while it was written.
+        assert!(Job::from_text(&format!("{text}{{\"id\":\"9\",\"ma")).unwrap().new.is_none() && Job::from_text("").is_none());
+    }
+
+    #[test]
+    fn one_that_changes_accounts_is_as_one_that_rests() {
+        let one = job("73");
+        one.write().unwrap();
+        let session = |id: &str| Session { id: id.to_owned(), mark: Some(format!("1.{id}")), state: "blocked".to_owned(), blocked_kind: Some("question".to_owned()), exited: true, tasks: 2, ..Session::default() };
+        let all = calm(vec![session("73"), session("74")]);
+        one.done();
+        assert!(all[0].state == "idle" && !all[0].exited && all[0].tasks == 0 && all[0].blocked_kind.is_none());
+        assert!(all[1] == session("74"));
+    }
+
+    #[test]
+    fn the_list_waits_until_the_app_was_told() {
+        assert!(!is_between());
+        drop(pause());
+        assert!(!is_between(), "it didn't start");
+        pause().until_told();
+        assert!(is_between());
+        told();
+        told();
+        assert!(!is_between());
+    }
+}
