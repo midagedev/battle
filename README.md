@@ -117,7 +117,7 @@ minutes. This is one Mac on one day, and the apps don't all do the same: [docs/C
 measured, has more apps, and what speaks against battle. battle was measured there shortly before the release; the released one has
 142 MB in [our own test](docs/SIZE.md), which gives it more to hold.
 
-The app is 8.6 MB on disk and 3.6 MB to download. It is AppKit and CoreText, without a web view or a package. The terminal
+The app is 8.6 MB on disk and 3.4 MB to download. It is AppKit and CoreText, without a web view or a package. The terminal
 engine is [yeoul](https://github.com/midagedev/yeoul), and [tarae](https://github.com/midagedev/tarae) keeps the sessions.
 
 ## Install
