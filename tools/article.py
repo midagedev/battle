@@ -101,7 +101,7 @@ details ul{list-style:none;padding:0}details strong{display:inline-block;min-wid
 @media(min-width:760px){main{padding-top:104px}
 figure.wide{width:min(1080px,calc(100vw - 64px));margin:52px 0 52px 50%;transform:translateX(-50%)}figure.wide figcaption{text-align:center}
 figure.two{display:grid;grid-template-columns:1fr 1fr;gap:16px}figure.two .before{display:block}figure.two figcaption{grid-column:1/-1;margin-top:-4px}
-figure.rest,figure.back{max-width:500px}}
+figure.rest,figure.back,figure.close{max-width:500px}figure.close img{border:0}}
 """
 
 with open(source, encoding="utf-8") as file: text = file.read()

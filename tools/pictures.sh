@@ -38,6 +38,10 @@ app-20-crowd-focus-ko focus 0 0 600 1050
 app-4-back-narrow-ko back 560 1080 1280 1400
 E3
 done
+bash "$here/tools/drive.sh" close
+for look in light dark; do
+  python3 -c 'import sys; from PIL import Image; Image.open(sys.argv[1]).convert("RGBA").save(sys.argv[2], optimize=True)' "$here/out/pictures/close/close-working-card-$look.png" "$here/docs/pictures/attention/close-$look.png"
+done
 # What a link to the page shows, where links have pictures.
 python3 -c '
 import sys
