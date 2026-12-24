@@ -17,8 +17,8 @@
 |---|---|
 | 글자 | `font.name` 글꼴 · `font.korean` 한글 글꼴 · `font.size` · `font.weight` 굵기 · `font.leading` 줄 간격(%) · `font.tracking` 자간(pt) · `font.korean.width` 한글이 두 칸을 채우는 만큼 · `font.ligatures` 합자 |
 | 색과 테마 | `theme.mode` Mac을 따라·밝게·어둡게 · `theme.light` · `theme.dark` · `theme.contrast` · `theme.ask` 기다림의 색 |
-| 화면 | `language` 언어(system·en·ko) · `screen.pad` 여백(8) · `cursor.shape` · `cursor.blink` · `sidebar.width` 목록의 너비(280) · `sidebar.resting` 쉬는 세션을 맨 아래 한 줄로, 또는 저장소마다 · `sidebar.bars` 일한 양 막대 · `tiles.dim` 뒤의 타일을 가라앉히는 정도(0~0.6, 기본 0.35) · `tiles.motion` 뒤의 타일 흐름/멈춤 · `copy.tidy` 복사할 때 다듬기(기본 켬) · `screen.motion` 새로 기다릴 때의 움직임 |
-| 키보드 | `option.left` · `option.right` · `key.*` 단축키(겹치면 말한다). 타일은 `key.tiles`(⌘\) · `key.tiles.go`(`cmd+alt+arrow`) · `key.tiles.move`(`cmd+alt+shift+arrow`) · `key.tiles.undo`(⌥⌘Z)이고, `arrow`는 화살표 넷을 뜻한다. 집중은 `key.focus`(⇧⌘F) · `hints` ⌘를 누르고 있으면 단축키 보기(기본 켬) |
+| 화면 | `language` 언어(system·en·ko) · `screen.pad` 여백(8) · `cursor.shape` · `cursor.blink` · `sidebar.width` 목록의 너비(280) · `sidebar.resting` 쉬는 세션을 맨 아래 한 줄로, 또는 저장소마다 · `sidebar.bars` 일한 양 막대 · `copy.tidy` 복사할 때 다듬기(기본 켬) · `screen.motion` 새로 기다릴 때의 움직임 |
+| 키보드 | `option.left` · `option.right` · `key.*` 단축키(겹치면 말한다). `key.move`(`cmd+alt+shift+arrow`)는 목록에서 세션을 옮기고, `arrow`는 위아래 화살표를 뜻한다. 집중은 `key.focus`(⇧⌘F) · `hints` ⌘를 누르고 있으면 단축키 보기(기본 켬) |
 | 알림 | `notify.question` 물음 · `notify.done` 끝남 · `notify.bell` 벨 · `notify.badge` 배지 · `notify.phone.done` 폰에 끝남도(기본 끔) · `notify.phone.quiet` Mac 앞에서는 폰 조용히 |
 | 세션 | `worktree.folder` worktree 자리 · `worktree.disposable` 지워도 되는 폴더 · `session.limits` 내 상태줄과 함께 한도 보기(기본 끔. 직접 만든 상태줄이 없으면 꺼져 있어도 목록 맨 아래에 한도가 보인다) · `session.full-access` 풀 액세스(기본 끔. 켜면 새 세션·되살린 세션·폰·리드가 묻지 않고 돈다) |
 | 리소스 · 폰 · 리드 | `load.slow` · `phone.on` · `meta.model` · `meta.account` · `lead.wake`. 저절로 하는 것은 모두 기본이 꺼짐 |
@@ -54,6 +54,7 @@ battle config --unset font.leading
 battle config undo [번호]              마지막에 바꾼 묶음을. 그 뒤에 또 바뀐 것이 있으면 덮지 않고 말한다
 battle config log                      언제 누가(화면·CLI·세션 번호) 무엇을. 50묶음까지, settings.history에
 battle theme                           목록 · use <이름> · new <이름> [--from <이름>] · set <이름> background=#101f1a · check <이름>
+battle theme roll [dark|light [번호]]    아무도 만들지 않은 테마를 굴린다. 같은 번호는 늘 같은 테마다. 남기려면 battle theme new <이름> --from dice-dark
                                        show <이름> · import <파일> [이름]. 되돌리기는 battle config undo
 battle look out.png [--theme …] [font.size=14 …]      견본을 그림으로. 저장하지 않고 본다
 ```
@@ -78,7 +79,7 @@ battle look out.png [--theme …] [font.size=14 …]      견본을 그림으로
 
 ## 설정 화면
 
-`src/settings_view.rt`. ⌘,나 메뉴 battle → 설정…으로 터미널 자리에 열린다. 타일을 보고 있으면 맨 윗줄 아래를 모두 덮는다. esc나 ⌘,로 닫으면 보던 세션에 키보드가 돌아가고, 목록에서 세션을 고르거나 ⌘J로 가도 닫힌다.
+`src/settings_view.rt`. ⌘,나 메뉴 battle → 설정…으로 터미널 자리에 열린다. esc나 ⌘,로 닫으면 보던 세션에 키보드가 돌아가고, 목록에서 세션을 고르거나 ⌘J로 가도 닫힌다.
 열려 있는 동안 뒤의 프로그램은 아무것도 듣지 못한다.
 
 - **처음에는 자주 바꾸는 여덟만**: 글자 크기, 글꼴, 밝기, 밝을 때와 어두울 때의 테마, 언어, 물음과 끝남의 알림(`common()`). 그 아래에 풀 액세스, 계정과 폰의 창을 여는 단추, 나머지는 묶음마다 접혀 있고

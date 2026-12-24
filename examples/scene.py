@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The sessions of docs/film/first.html as programs in real terminals, for examples/scene.rt. No agent, no model, no network.
 
-scene.py plan [rows|back|crowd|tiles]...  what there is and when it changes, one to a line, with tabs
+scene.py plan [rows|back|crowd|ko]...  what there is and when it changes, one to a line, with tabs
 scene.py run NAME VARIANT...          the program of one session: it is as the film has it at the time that the file $SCENE_CLOCK
                                       says, and tells the terminal its state (OSC 7501)
 
@@ -69,33 +69,60 @@ MINUTES = [3, 8, 2, 0, 12, 5, 1, 6]
 RESTING = [("size chart", "shop"), ("gift cards", "shop"), ("tax rounding", "shop"), ("export to PDF", "notes"), ("dark icons", "notes"),
            ("tag colors", "notes"), ("pagination", "api"), ("key rotation", "api"), ("health check", "api")]
 WEEK = 7 * 24 * 60
+KOREAN = {
+    "checkout flow": "결제 흐름", "search ranking": "검색 순위", "image uploads": "이미지 올리기", "sync resume": "동기화 이어 하기",
+    "offline mode": "오프라인", "rate limiter": "요청 제한", "release notes": "릴리스 노트", "flaky login test": "가끔 깨지는 시험",
+    "size chart": "치수표", "gift cards": "기프트 카드", "tax rounding": "세금 반올림", "export to PDF": "PDF로 내보내기", "dark icons": "어두운 아이콘",
+    "tag colors": "태그 색", "pagination": "쪽 나누기", "key rotation": "키 교체", "health check": "상태 점검",
+    "Drop the legacy coupon column?": "예전 쿠폰 열을 지울까요?", "Yes, and keep a backup": "네, 백업은 남기고", "Yes": "네", "No": "아니요",
+    "Keep the originals too?": "원본도 남길까요?", "Keep both": "둘 다", "Only the resized": "줄인 것만",
+    "Run load test against staging?": "스테이징에 부하 시험을 돌릴까요?", "Rank by stock as well?": "재고도 순위에 넣을까요?",
+    "How long may a note stay offline?": "노트를 며칠까지 오프라인에 둘까요?",
+    "Why do some clients see 429 at night?": "밤에 429를 받는 고객이 있어요. 왜죠?", "One client can starve the others": "고객 하나가 한도를 다 써요. 키마다 따로 나눠 주세요",
+    "The nightly import uses up the shared bucket by": "밤마다 도는 가져오기가 00:03이면 함께 쓰는 한도를", "00:03, and everyone else waits for the refill.": "다 써서, 나머지가 모두 기다립니다.",
+    "One bucket for all. Giving each key its own.": "한도가 하나뿐이네요. 키마다 따로 줍니다.", "Running it.": "돌립니다.",
+    "Resume a sync that was cut off": "끊긴 동기화를 이어서 하게 해 주세요", "The offset is saved after the batch, so a": "위치를 묶음 뒤에 저장해서, 죽으면",
+    "crash sends it twice. Saving both at once.": "두 번 보냅니다. 한 번에 저장합니다.",
+}
 SELECT = [(0, 3), (2.4, 2), (4.6, 5), (11.2, 0)]
-TILES = [(0, 1), (7.0, 0), (15.2, 1)]
-KEYS = [(2.4, "j"), (3.2, "2"), (4.6, "j"), (5.4, "1"), (7.0, "\\"), (11.2, "j"), (12.2, "1"), (15.2, "\\")]
+KEYS = [(2.4, "j"), (3.2, "2"), (4.6, "j"), (5.4, "1"), (11.2, "j"), (12.2, "1")]
 
 
 def film(words):
-    """The sessions, what is chosen, the mode and the keys, as the film has them with `?back`, `?crowd` and `?crowd&tiles=1`, or as
-    `rows.html` has them."""
+    """The sessions, what is chosen and the keys, as the film has them with `?back` and `?crowd`, or as
+    `rows.html` has them. With `ko` the people and the agents write Korean."""
+    out = moments(words)
+    if "ko" in words:
+        for it in FILM:
+            ask = it.get("ask")
+            if ask: it["ask"] = ask[:3] + [KOREAN.get(ask[3], ask[3]), [KOREAN.get(one, one) for one in ask[4]], ask[5]]
+            for part in ("old", "said", "live", "after"):
+                if part in it: it[part] = [line[:1] + KOREAN.get(line[1:], line[1:]) for line in it[part]]
+            it["name"] = KOREAN[it["name"]]
+        RESTING[:] = [(KOREAN[name], repo) for name, repo in RESTING]
+    return out
+
+
+def moments(words):
     if "rows" in words:
         for at, times in ((0, (4.2, 7.2)), (2, (1, 8.6)), (5, (2.6, 5.6))): FILM[at]["ask"][:2] = times
         del FILM[6]["done"]
-        return [(0, 3)], [(0, 0)], []
+        return [(0, 3)], []
     if "crowd" in words:
         asks = {1: "Rank by stock as well?", 4: "How long may a note stay offline?"}
         for at, since in ((0, 3.2), (1, 1.2), (2, 5.2), (4, .4), (5, 2.2)):
             old = FILM[at].get("ask") or [0, 0, "question", asks.get(at), ["Yes", "No"], 0]
             FILM[at]["ask"] = [since, 99] + old[2:5] + [0]
-        return [(0, 3)], [(0, int("tiles" in words))], []
+        return [(0, 3)], []
     if "back" in words:
         FILM[5]["ask"][:2] = [-9, 7]
         for at in (0, 2): del FILM[at]["ask"]
-        return [(0, 3), (1.8, 5)], [(0, 0)], [(1.8, "j"), (7, "1")]
-    return SELECT, TILES, KEYS
+        return [(0, 3), (1.8, 5)], [(1.8, "j"), (7, "1")]
+    return SELECT, KEYS
 
 
 def plan(words):
-    chosen, tiles, keys = film(words)
+    chosen, keys = film(words)
     say = lambda *it: print(*it, sep="\t")
     for it, ago, branch in zip(FILM, MINUTES, BRANCHES):
         asks = "ask" in it and it["ask"][0] < 0
@@ -105,7 +132,6 @@ def plan(words):
     changes = {t for it in FILM for t in it.get("ask", [])[:2] + [it.get("done", 0)] if 0 < t < 99}
     for t in sorted(changes): say("change", t)
     for t, at in chosen: say("select", t, FILM[at]["name"])
-    for t, on in tiles: say("tiles", t, on)
     for t, key in keys: say("key", t, key)
 
 
@@ -121,8 +147,8 @@ def record(it):
     def did(ago, id, name, given, result):
         row("assistant", ago, message={"id": id, "content": [{"type": "tool_use", "id": id, "name": name, "input": given}]})
         row("user", ago, message={"content": [{"type": "tool_result", "tool_use_id": id, "content": "", "is_error": False}]}, toolUseResult=result)
-    if it["name"] == "rate limiter":
-        row("user", 38, message={"content": "One client can starve the others. Give each key its own bucket."}, origin={"kind": "human"}, promptSource="typed")
+    if it is FILM[5]:
+        row("user", 38, message={"content": it["said"][0][1:]}, origin={"kind": "human"}, promptSource="typed")
         did(31, "t1", "Edit", {"file_path": "gate/limit.go"}, {"structuredPatch": [{"lines": ["+x"] * 52 + ["-x"] * 20}]})
         did(12, "t2", "Bash", {"command": "go test ./gate"}, {"stdout": "24 passed"})
     for back, digit in enumerate(reversed(it["bars"]), 1):
@@ -160,7 +186,7 @@ class Session:
         elif ask and t >= ask[0]:
             out.append("")
             typed(out, it.get("after", []), (self.answered if plays else ask[1]) + .1, 46, t)
-        if not waits: typed(out, it.get("live", []), .2 + len(self.name) % 5 * .35, 17 if self.name == "sync resume" else 11, t)
+        if not waits: typed(out, it.get("live", []), .2 + len(self.name) % 5 * .35, 17 if self.it is FILM[3] else 11, t)
         return out
 
     def state(self, t, plays):

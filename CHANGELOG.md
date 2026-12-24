@@ -1,5 +1,22 @@
 # Changes
 
+## 0.1.2 · 2026-12-24
+
+- **An introduction, to be tried and not read.** The first time battle opens, a practice session has a question for you, the lead takes a
+  request, you pick a theme, and your first session starts. Esc skips it. *Introduction…* in the battle menu shows it at any time, and your
+  own sessions go on behind it.
+- **The tiles are gone.** battle shows the list and one session. Six terminals that move side by side ask for more attention than it
+  wants to take. ⌘\, the shortcuts for tiles, their settings and `battle tiles` went with them. The shortcut that moves a session in the
+  list stays, ⇧⌥⌘ with an arrow, and is called `key.move` now, no longer `key.tiles.move`.
+- **Roll a theme.** The last of the themes, in the settings and in the menu View → Theme, is a die: each press makes one that nobody has
+  made, and words are easy to read on all of them. `battle theme roll` does it too, and says the number that gives the same one again.
+- **The lead** knows what to do when you ask it to tidy up, to go on with what was left, or to have some work done with another account.
+- **Output that comes in large pieces**, as from `cat` with a large file, is on the screen in half the time, with less work for
+  the Mac. What a program writes line by line comes as fast as before: there the program and macOS are the limit.
+- **The app is smaller**: 8.6 MB on the disk, from 9.3. The phone's page is a third of what it was to load.
+- Fixed: a program that wrote a hundred megabytes or more with many colours could get so far ahead that a part was missing above the
+  screen. It now waits for the screen a little instead. This holds for sessions that are started from now on.
+
 ## 0.1.1 · 2026-12-24
 
 - **The phone opens a session where you left off reading**, if more has come since than fits on the screen: the first line you haven't

@@ -1,0 +1,363 @@
+//! The introduction, in the whole app and in the background: when it comes, that each page can be tried by hand and by the keyboard
+//! alone, and that nothing real hears of it. `tools/drive.sh first`, and `first pictures DIR` puts pictures of all pages into DIR.
+//! No agent is started: what "Open Claude" would start is only looked at.
+#![dialect(Rust)]
+use battle::drive::{self, CMD, Driver, SHIFT};
+use battle::history;
+use battle::mac::objc::*;
+use battle::options::{FIRST_SEEN, FONT_SIZE, LANGUAGE, NOTIFY_QUESTION, SESSION_FULL_ACCESS, THEME_DARK, THEME_LIGHT, THEME_MODE, WINDOW_PLACE};
+use battle::start::Request;
+use battle::theme::{self, State};
+use battle::{app, daemon, first, frame, notify, sidebar, themes};
+use std::os::darwin::process::Command;
+use std::process::ExitCode;
+use std::lang::rust::native::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+static BAD: AtomicBool = AtomicBool::new(false);
+static NOTICES: AtomicUsize = AtomicUsize::new(0);
+static ASKED: Mutex<Option<Request>> = Mutex::new(None);
+
+unsafe extern "C" {
+    #[link_name = "objc_msgSend"]
+    fn new_mouse(to: Id, sel: Sel, kind: usize, at: Point, flags: usize, time: f64, window: isize, context: Id,
+        number: isize, clicks: isize, pressure: f32) -> Id;
+    fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
+}
+
+fn main() -> ExitCode { drive::main(body) }
+
+fn check(what: &str, good: bool) {
+    println!("{} {what}", if good { "ok    " } else { "WRONG " });
+    if !good { BAD.store(true, Ordering::Relaxed); }
+}
+
+fn wakes() -> u64 {
+    let mut info = [0u64; 40];
+    // SAFETY: `rusage_info_v4` is 296 bytes, and the wakes are the fourth and the fifth number behind the 16 bytes of its name.
+    unsafe { assert_eq!(proc_pid_rusage(std::process::id() as i32, 4, info.as_mut_ptr()), 0); }
+    info[4] + info[5]
+}
+
+/// The app as it starts, without what `Driver::open` does so that others don't see the page.
+fn launch() -> Driver {
+    let (app, window) = app::open(true);
+    // SAFETY: the main thread.
+    unsafe { send(app, sel("finishLaunching\0")); }
+    Driver { app, window }
+}
+
+fn click(on: &Driver, at: Point) {
+    for kind in [1, 2] {
+        // SAFETY: an event of our own for our own window.
+        unsafe {
+            let event = new_mouse(class("NSEvent\0"), sel("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:\0"),
+                kind, at, 0, 0.0, get_int(on.window, sel("windowNumber\0")), NIL, 0, 1, 1.0);
+            send_id(on.app, sel("sendEvent:\0"), event);
+        }
+    }
+}
+fn click_row(on: &Driver, id: &str) -> bool {
+    let Some(at) = sidebar::area_of(id) else { return false };
+    click(on, Point { x: 60.0, y: at.origin.y + at.size.h / 2.0 });
+    true
+}
+fn press(name: &str) -> bool {
+    let Some(it) = first::control(name) else { println!("       no control {name}"); return false };
+    // SAFETY: a button of the page.
+    unsafe { send_id(it, sel("performClick:\0"), NIL); }
+    true
+}
+/// Where a control is, in the window's own view.
+fn frame_of(name: &str) -> Rect {
+    let Some(it) = first::control(name) else { return Rect::default() };
+    // SAFETY: a control in the window.
+    unsafe { convert_rect(it, sel("convertRect:toView:\0"), get_rect(it, sel("bounds\0")), NIL) }
+}
+/// A click on one of AppKit's buttons, which waits for the end of it by itself.
+fn push(on: &Driver, at: Point) {
+    // SAFETY: events of our own for our own window, in our own app's queue.
+    unsafe {
+        let event = |kind: usize| new_mouse(class("NSEvent\0"), sel("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:\0"),
+            kind, at, 0, 0.0, get_int(on.window, sel("windowNumber\0")), NIL, 0, 1, 1.0);
+        send_id_flag(on.app, sel("postEvent:atStart:\0"), event(2), false);
+        send_id(on.app, sel("sendEvent:\0"), event(1));
+    }
+}
+fn is_there(name: &str) -> bool { first::control(name).is_some() }
+fn calls() -> Vec<String> { sidebar::looks().into_iter().filter(|it| it.1 == State::Call).map(|it| it.0).collect() }
+fn ids() -> Vec<String> { sidebar::looks().into_iter().map(|it| it.0).collect() }
+fn state_of(id: &str) -> Option<State> { sidebar::looks().into_iter().find(|it| it.0 == id).map(|it| it.1) }
+fn wait_seen(on: &Driver, seconds: f64, done: impl Fn() -> bool + Drop) -> bool {
+    // Another window may lie over this one, which would have it wait.
+    on.until(seconds, || { first::visible(true); done() })
+}
+fn real() -> usize { daemon::list().map_or(99, |all| all.len()) }
+
+/// This program again, with settings of its own, and whether the page came there.
+fn comes_in(word: &str, settings: &str) -> Option<bool> {
+    let done = Command::new(std::env::current_exe().ok()?.to_str()?).arg(word).env("BATTLE_HOME", settings).output().ok()?;
+    match String::from_utf8_lossy(&done.stdout).lines().last() { Some("came") => Some(true), Some("stayed away") => Some(false), _ => None }
+}
+
+fn body(given: &[String]) -> bool {
+    match given.first().map(|it| it.as_str()) {
+        Some("again") => again(),
+        Some("placed") => { WINDOW_PLACE.set("100 100 900 600 0 0 1920 1080 "); again() }
+        Some("pictures") => pictures(given.get(1).map_or(".", |it| it.as_str())),
+        _ => tries(),
+    }
+    !BAD.load(Ordering::Relaxed)
+}
+
+fn again() {
+    let on = launch();
+    on.until(4.0, || first::is_open());
+    println!("{}", if first::is_open() { "came" } else { "stayed away" });
+}
+
+fn tries() {
+    let home = std::env::var("BATTLE_HOME").unwrap_or_default();
+    notify::deliver_with(|_| { NOTICES.fetch_add(1, Ordering::Relaxed); });
+    LANGUAGE.set("en");
+    let on = launch();
+    check("it comes when battle is opened for the first time", on.until(8.0, || first::is_open()) && first::at() == 1);
+    check("no second time", comes_in("again", &home) == Some(false));
+    check("not with the settings of an earlier version", comes_in("placed", &format!("{home}-old")) == Some(false));
+
+    // 1. By the key, a click, and the numbers.
+    check("nothing calls at first", calls().is_empty() && ids().len() == 5);
+    check("then one does", wait_seen(&on, 4.0, || !calls().is_empty()) && calls().len() == 1);
+    check("no answers before the person is there", !is_there("choice 0"));
+    on.command("j", 38);
+    on.wait(0.2);
+    check("the key goes there, and nothing is yellow", is_there("choice 2") && calls().is_empty());
+    on.key("2", 19, 0);
+    on.wait(0.2);
+    check("a number answers", !is_there("choice 0") && is_there("main") && state_of("practice-1") == Some(State::Working));
+    on.key("\r", 36, 0);
+    on.wait(0.2);
+    check("Return goes on", first::at() == 2);
+    press("before");
+    check("and it can be done again", first::at() == 1 && wait_seen(&on, 4.0, || calls().len() == 1));
+    let is_clicked = click_row(&on, "practice-1");
+    on.wait(0.2);
+    check("a click on the row goes there", is_clicked && is_there("choice 0"));
+    press("choice 0");
+    check("a click answers", is_there("main") && calls().is_empty());
+    check("the daemon has no session and nothing was told", real() == 0 && NOTICES.load(Ordering::Relaxed) == 0);
+    check("a practice session has no menu", { sidebar::edit("practice-2"); first::is_open() });
+
+    // 2.
+    press("main");
+    check("the lead is above the others", ids().first().is_some_and(|it| it == "practice-lead") && is_there("next") && !is_there("main"));
+    let before = ids().len();
+    on.key("1", 18, 0);
+    check("the lead asks before it closes any", wait_seen(&on, 6.0, || !first::is_waiting() && is_there("choice 1")) && ids().len() == before && state_of("practice-8") == Some(State::Working));
+    on.key("1", 18, 0);
+    check("a yes closes two", wait_seen(&on, 6.0, || is_there("main")) && ids().len() == before - 2);
+    check("the other request is still there", is_there("choice 0") && !is_there("choice 1"));
+    click_row(&on, "practice-4");
+    on.wait(0.1);
+    // Command and Shift: the menu's own key for the lead.
+    let is_back = { let menu = battle::menu::at_rest(battle::menu::Kind::Go); menu.iter().flatten().any(|it| it.action == "leadAndBack:\0") };
+    // SAFETY: the app's own delegate.
+    unsafe { send_id(send(on.app, sel("delegate\0")), sel("leadAndBack:\0"), NIL); }
+    check("the key for the lead goes back to it", is_back && is_there("choice 0"));
+    press("choice 0");
+    check("a session with the other account comes", wait_seen(&on, 6.0, || is_there("main")) && ids().iter().any(|it| it == "practice-10") && ids().len() == before - 1);
+    check("still nothing real", real() == 0 && NOTICES.load(Ordering::Relaxed) == 0);
+
+    // 3.
+    press("main");
+    // SAFETY: the window's own view.
+    let content = unsafe { send(on.window, sel("contentView\0")) };
+    for dark in [true, false, true] {
+        let last = themes::choices(dark).into_iter().last().map(|it| it.name).unwrap_or_default();
+        press(&format!("theme {last}"));
+        on.wait(0.3);
+        let now = if dark { THEME_DARK.get() } else { THEME_LIGHT.get() };
+        check(&format!("a {} theme is worn at once", if dark { "dark" } else { "light" }), now.as_deref() == Some(&last) && theme::in_dark(content) == dark);
+    }
+    let before = THEME_DARK.get();
+    let place = frame_of("die");
+    press("die");
+    on.wait(0.3);
+    let one = themes::cast(true).map(|it| it.source);
+    check("the die changes the theme of the brightness that is worn", THEME_DARK.get() != before && theme::in_dark(content));
+    press("die");
+    on.wait(0.3);
+    check("each press makes another, and it stays where it is", themes::cast(true).map(|it| it.source) != one && frame_of("die") == place);
+
+    // Every place of the grid is a theme's, up to the corners.
+    let tiles: Vec<String> = [false, true].into_iter().flat_map(|dark| themes::choices(dark)).map(|it| format!("theme {}", it.name)).chain(["die".to_owned()]).collect();
+    let corners = |name: &str| {
+        let at = frame_of(name);
+        let (left, right, low, high) = (at.origin.x + 1.0, at.origin.x + at.size.w - 1.0, at.origin.y + 1.0, at.origin.y + at.size.h - 1.0);
+        [(left, low), (right, low), (left, high), (right, high)].map(|(x, y)| Point { x, y })
+    };
+    let hits = |name: &str, at: Point| {
+        // SAFETY: a question to our window's view, whose own coordinates these are.
+        first::control(name) == Some(unsafe { send_point(content, sel("hitTest:\0"), at) })
+    };
+    check(&format!("all corners of {} tiles can be pressed", tiles.len()), tiles.iter().all(|name| corners(name).into_iter().all(|at| hits(name, at))));
+    let (a, b) = (frame_of(&tiles[0]), frame_of(&tiles[1]));
+    check("nothing lies between two", a.origin.x + a.size.w == b.origin.x && a.size.w >= 120.0);
+    let mut good = true;
+    for (n, name) in tiles.iter().take(4).enumerate() {
+        push(&on, corners(name)[n]);
+        on.wait(0.1);
+        let worn = if theme::in_dark(content) { THEME_DARK.get() } else { THEME_LIGHT.get() };
+        good &= worn.is_some_and(|it| *name == format!("theme {it}"));
+    }
+    check("a click in a corner puts it on", good);
+    let has_keys = |name: &str| {
+        // SAFETY: our window.
+        first::control(name) == Some(unsafe { send(on.window, sel("firstResponder\0")) })
+    };
+    for (key, code, to) in [("\u{f703}", 124, 4), ("\u{f702}", 123, 3), ("\u{f700}", 126, 3), ("\u{f702}", 123, 2)] {
+        on.key(key, code, 0);
+        on.wait(0.1);
+        check(&format!("an arrow goes to {}", tiles[to]), has_keys(&tiles[to]) && THEME_DARK.get().is_some_and(|it| tiles[to] == format!("theme {it}")));
+    }
+    let last = themes::cast(true).map(|it| it.source);
+    for _ in 0..8 { on.key("\u{f703}", 124, 0); }
+    check("an arrow goes to the die and doesn't roll it", has_keys("die") && themes::cast(true).map(|it| it.source) == last);
+    let slider = first::control("size").unwrap();
+    // SAFETY: the page's slider, moved as by a hand.
+    unsafe { send_real(slider, sel("setDoubleValue:\0"), 16.0); send_ids_to(slider); }
+    check("the size of the text", FONT_SIZE.get() == 16.0);
+
+    // 4. What can't be started, what would be, and skipping.
+    press("main");
+    check("the practice sessions are gone", first::at() == 4 && ids().is_empty());
+    check("full access is off", !SESSION_FULL_ACCESS.is_on());
+    press("notify");
+    check("the notice can be turned off", !NOTIFY_QUESTION.is_on());
+    press("notify");
+    press("main");
+    on.wait(0.5);
+    check("without a folder nothing starts", first::is_open() && real() == 0);
+    press("skip");
+    on.wait(0.3);
+    check("it closes, and the theme stays", !first::is_open() && !SESSION_FULL_ACCESS.is_on() && FIRST_SEEN.get().is_some() && FONT_SIZE.get() == 16.0);
+    let is_ours = { let terminal = frame::terminal();
+        // SAFETY: our window.
+        unsafe { send(on.window, sel("firstResponder\0")) == terminal } };
+    check("the terminal has the keyboard", is_ours);
+
+    // With real sessions, by the menu.
+    let one = drive::session(&["/bin/sh", "-c", "printf ready; exec cat"], "real one");
+    let two = drive::session(&["/bin/sh", "-c", "printf ready; exec cat"], "real two");
+    check("not where there are sessions", comes_in("again", &format!("{home}-new")) == Some(false));
+    on.until(5.0, || ids().len() == 2);
+    app::show(&two);
+    on.wait(1.0);
+    let before = ids();
+    let quiet = { let from = wakes(); on.wait(3.0); wakes() - from };
+    // SAFETY: the app's own delegate, as from the menu.
+    let introduce = || unsafe { send_id(send(on.app, sel("delegate\0")), sel("openFirst:\0"), NIL); };
+    introduce();
+    on.wait(0.3);
+    check("the menu opens it, and the list is the one to practise with", first::at() == 1 && ids().iter().all(|it| it.starts_with("practice-")));
+    let three = drive::session(&["/bin/sh", "-c", "printf ready; exec cat"], "real three");
+    on.wait(1.0);
+    check("a real change stays out of it", ids().iter().all(|it| it.starts_with("practice-")));
+    on.key("\u{1b}", 53, 0);
+    on.wait(0.5);
+    let title = {
+        // SAFETY: our window.
+        unsafe { text_of(send(on.window, sel("title\0"))) } };
+    check("Escape closes it, and everything is as before", !first::is_open() && title == "real two" && ids().len() == before.len() + 1 && ids().contains(&one) && ids().contains(&three));
+    check("nothing goes on after that", !first::is_waiting());
+    let after = { let from = wakes(); on.wait(3.0); wakes() - from };
+    println!("       wakes in 3 s: {quiet} before, {after} after");
+    introduce();
+    app::show(&one);
+    check("going to a real session closes it", !first::is_open());
+
+    // What it would start, for a folder that is there.
+    let _ = std::fs::create_dir_all(format!("{home}/work"));
+    first::open(frame::terminal(), first::Hooks { changed: |_| {}, started: |it| *ASKED.lock() = Some(it), list: || {} });
+    while first::at() < 4 { press(if is_there("next") { "next" } else { "main" }); }
+    let write = |text: &str| {
+        let field = first::control("folder").unwrap();
+        // SAFETY: the page's field, which tells of what is written.
+        unsafe {
+            send_id(on.window, sel("makeFirstResponder:\0"), field);
+            let editor = send(field, sel("currentEditor\0"));
+            send_id(editor, sel("selectAll:\0"), NIL);
+            send_id(editor, sel("insertText:\0"), string(text));
+        }
+    };
+    write(&format!("{home}/nowhere"));
+    on.key("\r", 36, 0);
+    on.wait(0.6);
+    check("a folder that isn't there starts nothing", first::is_open() && ASKED.lock().is_none());
+    write(&format!("{home}/work"));
+    on.key("\r", 36, 0);
+    on.until(2.0, || !first::is_open());
+    let asked = ASKED.lock().clone();
+    check("Claude would start there, with nothing more", asked.is_some_and(|it| it.argv.len() == 1 && it.argv[0] == "claude" && it.cwd == format!("{home}/work") && it.full_access.is_none() && it.branch.is_none()));
+    let _ = (history::now(), CMD, SHIFT, THEME_MODE.get());
+}
+
+/// Has a control do what it does when a hand moves it.
+unsafe fn send_ids_to(control: Id) {
+    // SAFETY: a control with a target.
+    unsafe { send_id(send(control, sel("target\0")), sel("battleSize:\0"), control); }
+}
+
+fn pictures(out: &str) {
+    let _ = std::fs::create_dir_all(out);
+    LANGUAGE.set("ko");
+    let on = launch();
+    on.until(8.0, || first::is_open());
+    let picture = |name: &str| { on.wait(0.7); drive::looks(on.frame(), &format!("{out}/{name}")); };
+    let introduce = || unsafe { send_id(send(on.app, sel("delegate\0")), sel("openFirst:\0"), NIL); };
+    for (language, w, h) in [("ko", 1100.0, 720.0), ("en", 1100.0, 720.0), ("ko", 600.0, 400.0), ("en", 600.0, 400.0)] {
+        LANGUAGE.set(language);
+        on.resize(w, h);
+        first::close();
+        on.wait(0.3);
+        introduce();
+        let name = |page: &str| format!("{page}-{language}{}", if w < 1000.0 { "-narrow" } else { "" });
+        wait_seen(&on, 4.0, || calls().len() == 1);
+        if w > 1000.0 { picture(&name("1a-calls")); }
+        app::show("practice-1");
+        picture(&name("1b-asks"));
+        first::choose(2);
+        if w > 1000.0 { picture(&name("1c-said")); }
+        press("main");
+        picture(&name("2a-lead"));
+        first::choose(0);
+        wait_seen(&on, 6.0, || !first::is_waiting());
+        if w > 1000.0 { picture(&name("2b-close")); }
+        first::choose(0);
+        wait_seen(&on, 6.0, || !first::is_waiting());
+        first::choose(0);
+        wait_seen(&on, 6.0, || !first::is_waiting());
+        picture(&name("2c-moved"));
+        press("main");
+        picture(&name("3-looks"));
+        if w > 1000.0 {
+            for it in ["theme indigo", "theme mist", "die"] {
+                press(it);
+                on.wait(0.4);
+                let image = drive::image_of(on.frame(), 1.0);
+                drive::save(image, &format!("{out}/{}.png", name(&format!("3-{}", it.trim_start_matches("theme ")))));
+                // SAFETY: made above.
+                unsafe { send(image, sel("release\0")); }
+            }
+            on.key("\u{f702}", 123, 0);
+            on.wait(0.3);
+            on.picture(&format!("{out}/{}.png", name("3-by-keys")));
+            press("theme ink");
+            press("theme paper");
+            THEME_MODE.reset();
+            on.wait(0.3);
+        }
+        press("main");
+        picture(&name("4-start"));
+    }
+}

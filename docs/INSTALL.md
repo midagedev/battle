@@ -133,4 +133,5 @@ macOS 27.2에서, 임시 폴더에 설치한 `BACKGROUND=1` 묶음으로 했다.
 ```bash
 mkdir -p out/battle.iconset && python3 -I resources/icon.py out/battle.iconset
 iconutil -c icns out/battle.iconset -o resources/battle.icns
+python3 -I resources/pack-icon.py resources/battle.icns    # 점은 그대로, 크기는 291 → 163KB
 ```

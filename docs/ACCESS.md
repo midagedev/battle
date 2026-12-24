@@ -10,7 +10,6 @@ can only be told by somebody who works with it. Please say so in [issue 4](https
 |---|---|---|
 | The list | Each row is a button: name, state, since when, what it asks, branch, account. Pressing goes there, "Move Up" and "Move Down" are actions, the help has the folder and the shortcut | |
 | The terminal | An area of text with the name of its session: the rows on screen, by line, word and character, the cursor and what is selected | New output isn't announced: an agent draws its rows again several times in a second. What is above the screen, until one scrolls there |
-| Tiles | Each strip and each name at the top is a button with the words of the row in the list, and pressing goes there. The terminals as above | How many fit, and what the Mac uses, at the top |
 | A session that begins to wait | "checkout, Needs permission", once, while battle is in front, also when one types in another session. From three at once only how many. Elsewhere the notification of the Mac says it | That one has finished, on purpose: the row says so |
 | New session (⌘N) | Fields, boxes and buttons with their names | |
 | Find (⌘K) | The field; each row is a button, and the one that is chosen is said | |

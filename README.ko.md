@@ -15,7 +15,7 @@
 brew install --cask midagedev/tap/battle
 ```
 
-**[Mac용 내려받기](https://github.com/midagedev/battle/releases/download/v0.1.1/battle-0.1.1-arm64.dmg)** · Apple silicon, macOS 15 이상 · [English](README.md)
+**[Mac용 내려받기](https://github.com/midagedev/battle/releases/download/v0.1.2/battle-0.1.2-arm64.dmg)** · Apple silicon, macOS 15 이상 · [English](README.md)
 
 ### Orca를 쓰고 있다면, Orca 세션에 이렇게 말하세요
 
@@ -42,7 +42,7 @@ battle이 없으면 먼저 설치해 줘. 그다음 Orca에 열려 있는 것을
 - **창을 닫아도, 앱을 꺼도, 새 판으로 바꿔도** 에이전트는 계속 돕니다.
 - **폰에서 답합니다.** 같은 터미널을, 내 Tailscale 안에서 엽니다.
 - **쓰던 에이전트 그대로.** Claude Code, Codex, 터미널에서 도는 무엇이든 제 화면으로 돕니다.
-- **작고 조용합니다.** 9.3MB. 웹뷰도, 텔레메트리도, 계정도 없습니다.
+- **작고 조용합니다.** 8.6MB. 웹뷰도, 텔레메트리도, 계정도 없습니다.
 
 ## 산만한 사람에게 맞춰
 
@@ -75,15 +75,6 @@ battle이 없으면 먼저 설치해 줘. 그다음 Orca에 열려 있는 것을
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/back-dark.png">
   <img alt="터미널 아래에 내가 한 말, 고친 파일, 실패한 시험, 성공한 시험, 지금 묻는 말." src="docs/pictures/back-light.png">
-</picture>
-
-## 나란히
-
-<kbd>⌘&#92;</kbd>로 목록과 타일을 오갑니다. 터미널을 여섯까지 놓고, 나머지는 위에 한 줄로 서며 기다리는 것이 앞에 옵니다.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/tiles-dark.png">
-  <img alt="나란히 놓인 터미널 여섯. 글자를 받는 것이 밝고, 방금 물은 것의 제목이 노랗다." src="docs/pictures/tiles-light.png">
 </picture>
 
 ## 폰에서
@@ -121,9 +112,9 @@ battle이 없으면 먼저 설치해 줘. 그다음 Orca에 열려 있는 것을
 
 세션 안에서 도는 것은 뺀 값이고, 에이전트는 혼자서도 수백 MB를 씁니다. Orca는 5분 동안 가만히 두면 681MB로 내려갑니다. Mac 한 대에서 하루
 잰 값이고, 앱마다 하는 일이 다릅니다. 잰 방법과 다른 앱들, battle에 불리한 점은 [docs/COMPARE.md](docs/COMPARE.md)에 있습니다. 거기의
-battle은 릴리스 조금 전의 판이고, 릴리스한 판은 담은 것이 더 많은 [자체 시험](docs/SIZE.md)에서 146MB입니다.
+battle은 릴리스 조금 전의 판이고, 릴리스한 판은 담은 것이 더 많은 [자체 시험](docs/SIZE.md)에서 142MB입니다.
 
-앱은 디스크에서 9.3MB, 내려받을 때 3.6MB입니다. AppKit과 CoreText로 그리고, 웹뷰도 외부 패키지도 없습니다. 터미널 엔진은
+앱은 디스크에서 8.6MB, 내려받을 때 3.6MB입니다. AppKit과 CoreText로 그리고, 웹뷰도 외부 패키지도 없습니다. 터미널 엔진은
 [여울](https://github.com/midagedev/yeoul), 세션을 쥐는 것은 [타래](https://github.com/midagedev/tarae)입니다.
 
 ## 설치
@@ -132,7 +123,7 @@ battle은 릴리스 조금 전의 판이고, 릴리스한 판은 담은 것이 �
 brew install --cask midagedev/tap/battle
 ```
 
-[디스크 이미지를 받아](<https://github.com/midagedev/battle/releases/download/v0.1.1/battle-0.1.1-arm64.dmg>) battle을 응용 프로그램 폴더로 끌어 옮긴 뒤 거기서 열어도 됩니다. 서명하고 Apple의 공증을 거친 앱입니다.
+[디스크 이미지를 받아](<https://github.com/midagedev/battle/releases/download/v0.1.2/battle-0.1.2-arm64.dmg>) battle을 응용 프로그램 폴더로 끌어 옮긴 뒤 거기서 열어도 됩니다. 서명하고 Apple의 공증을 거친 앱입니다.
 [직접 빌드](CONTRIBUTING.md#build)할 수도 있습니다.
 
 Apple silicon Mac과 macOS 15 이상이 필요합니다. **지금까지 써 본 것은 macOS 27뿐입니다.** Claude Code는
@@ -142,6 +133,8 @@ Apple silicon Mac과 macOS 15 이상이 필요합니다. **지금까지 써 본 
 [새 판으로 바꾸기와 지우기](docs/INSTALL.md)에 남는 파일이 모두 적혀 있습니다.
 
 ## 처음 5분
+
+처음 켜면 연습용 세션으로 한 번 해 보는 짧은 안내가 나옵니다. esc로 건너뛰고, battle 메뉴의 *처음 안내…* 로 다시 볼 수 있습니다. 그다음에는:
 
 1. battle을 열고 <kbd>⌘N</kbd>. 일의 이름을 적고 Return. 어느 폴더에서 무엇으로 어떤 권한으로 시작하는지는 아래 두 줄에 있고,
    **바꾸기…** 나 <kbd>↓</kbd>를 누르면 모두 고칠 수 있습니다.

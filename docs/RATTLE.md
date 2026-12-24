@@ -48,6 +48,9 @@ C 호출 규칙은 `rattle/compiler/backend/abi/ffi/README.md`가 정본이다.
   - 다른 crate는 물려받지 않는다. `src/main.rt`와 `examples/*.rt`는 저마다 맨 위(`//!` 다음)에 적는다. 없으면 앱의 타입에 `==`도 안 된다.
   - `std::sync`의 `lock()`은 `Result`를 주게 된다. `.unwrap()`을 붙이지 말고 `use std::lang::rust::native::sync::{Arc, Mutex}`로 쓴다.
   - 검사하지 않는 것: `const`·`static`의 식, `vec::at`처럼 `requires`가 있는 함수.
+- 최적화 빌드는 작은 함수를 부르는 자리마다 베낀다. 수백 곳에서 부르면 `#[inline(never)]`를 붙이고 크기를 잰다(`docs/SIZE.md`의 "줄인 것").
+- `include!`와 `include_bytes!`는 없다. 바이트는 빌드가 소스로 만든다(`tools/pack.py`).
+- 끝을 기다리지 않는 스레드는 `crate::thread::aside`로 띄운다. `std::thread::spawn`은 클로저마다 1.5KB다.
 - **패닉은 어디서 나든 프로세스 전체를 끝낸다**(status 132). 되감지 않고 `Drop`도 돌지 않으며 잡을 수 없다. 다른 스레드, AppKit이 부른
   함수, 잠금을 쥔 때가 다 같다. 앱이 끝나도 세션은 데몬과 keeper가 쥐고 있다. 그러니 파일·화면·네트워크에서 온 수는 패닉하지 않게 센다:
   시각과 개수는 `saturating_*`, 다시 적어 둘 번호는 `checked_add`와 오류, 자리는 `get`. 망가진 파일 하나가 켤 때마다 앱을 끝내면 안 된다.
@@ -86,7 +89,7 @@ C 호출 규칙은 `rattle/compiler/backend/abi/ffi/README.md`가 정본이다.
 
 - 앱이 뒤에 있으면 합성 `mouseDown:`이 직접 만든 뷰에 가지 않는다. 뷰가 `acceptsFirstMouse:`에 YES를 주면 간다.
 - 창의 맨 위 28pt(제목 막대 자리)에서는 AppKit의 틀이 가진 "한 번 누름" 인식기가 `mouseDown:`을 붙들고, 짧게 누르면 삼킨다. 0.5초 넘게 누르거나 끌 때만 뷰에 온다. 거기서
-  누를 것이 있으면 그 뷰에 `NSClickGestureRecognizer`를 따로 단다(`src/tiles.rt`의 `head_clicked`). `NSButton`은 제 것이 있어 괜찮다.
+  누를 것이 있으면 그 뷰에 `NSClickGestureRecognizer`를 따로 단다. `NSButton`은 제 것이 있어 괜찮다.
 - 편집 중인 `NSTextField`를 품은 뷰를 숨기면 AppKit이 `controlTextDidEndEditing:`을 부른다. 편집을 먼저 닫는다.
 - CTLine의 색은 `CTForegroundColor`에 `CGColor`로 준다. 뒤집힌 뷰에서는 텍스트 행렬 `{1,0,0,-1,x,y}`로 자리를 잡는다.
 - SF Symbol을 `configurationWithHierarchicalColor:`로 칠하면 채운 모양이 흐려진다. 투명 레이어에 그린 뒤 SourceIn으로 칠한다.

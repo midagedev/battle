@@ -100,6 +100,8 @@ compile yeoul "$yeoul/src/lib.rs"
 compile tarae_ring "$tarae/crates/tarae-ring/src/lib.rs"
 compile tarae_vt "$tarae/crates/tarae-vt/src/lib.rs" --env "tarae_vt/CARGO_PKG_VERSION=$v"
 compile tarae "$tarae/crates/tarae/src/lib.rs" --feature tarae/rattle --env "tarae/CARGO_PKG_VERSION=$v"
+# The phone's page, compressed: as it is, it would be a quarter of a megabyte.
+/usr/bin/python3 -I "$here/tools/pack.py" src/phone/web.rt src/phone/web/{index.html,{app,link,picture,push,sw,term,thumbs}.js,app.css}
 compile battle "$here/src/lib.rt" ${tests[@]+"${tests[@]}"}
 [ -z "${TEST:-}" ] || rattle test-list --tests "${last[@]}" --output "$work/tests.txt" src/lib.rt
 # As in what bundle.sh writes into Info.plist, for `battle --version`.

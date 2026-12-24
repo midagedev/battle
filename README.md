@@ -15,7 +15,7 @@ one needs you.
 brew install --cask midagedev/tap/battle
 ```
 
-**[Download for Mac](https://github.com/midagedev/battle/releases/download/v0.1.1/battle-0.1.1-arm64.dmg)** · Apple silicon, macOS 15 or newer · [한국어](README.ko.md)
+**[Download for Mac](https://github.com/midagedev/battle/releases/download/v0.1.2/battle-0.1.2-arm64.dmg)** · Apple silicon, macOS 15 or newer · [한국어](README.ko.md)
 
 ### Using Orca? Say this to a session there
 
@@ -42,7 +42,7 @@ battle keeps track of that for you.
 - **Close the window, quit the app, update it.** The agents go on.
 - **Answer from your phone**, in the same terminal, over your own Tailscale network.
 - **Your agents, as they are.** Claude Code, Codex, or anything else that runs in a terminal, with its own interface.
-- **Small and private.** 9.3 MB, no web view, no telemetry, no account.
+- **Small and private.** 8.6 MB, no web view, no telemetry, no account.
 
 ## Made for minds that wander
 
@@ -75,15 +75,6 @@ read from what Claude Code and Codex record on this Mac, without a model; other 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/back-dark.png">
   <img alt="Under the terminal: “You, 42m ago: One client can starve the others…”, then a changed file, a test that failed, one that worked, and the question that is open now." src="docs/pictures/back-light.png">
-</picture>
-
-## Side by side
-
-<kbd>⌘&#92;</kbd> changes between the list and tiles, up to six terminals. The others stand in a row above, those that wait first.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/tiles-dark.png">
-  <img alt="Six terminals side by side. The one with the keys is brighter, and the title of one that has just asked is yellow." src="docs/pictures/tiles-light.png">
 </picture>
 
 ## On your phone
@@ -124,9 +115,9 @@ Memory with ten sessions open, all processes of the app added up, 30 seconds aft
 What runs in the sessions isn't counted, and an agent takes hundreds of megabytes by itself. Orca goes down to 681 MB when it is left alone for five
 minutes. This is one Mac on one day, and the apps don't all do the same: [docs/COMPARE.md](docs/COMPARE.md) says how it was
 measured, has more apps, and what speaks against battle. battle was measured there shortly before the release; the released one has
-146 MB in [our own test](docs/SIZE.md), which gives it more to hold.
+142 MB in [our own test](docs/SIZE.md), which gives it more to hold.
 
-The app is 9.3 MB on disk and 3.6 MB to download. It is AppKit and CoreText, without a web view or a package. The terminal
+The app is 8.6 MB on disk and 3.6 MB to download. It is AppKit and CoreText, without a web view or a package. The terminal
 engine is [yeoul](https://github.com/midagedev/yeoul), and [tarae](https://github.com/midagedev/tarae) keeps the sessions.
 
 ## Install
@@ -135,7 +126,7 @@ engine is [yeoul](https://github.com/midagedev/yeoul), and [tarae](https://githu
 brew install --cask midagedev/tap/battle
 ```
 
-Or [download the disk image](https://github.com/midagedev/battle/releases/download/v0.1.1/battle-0.1.1-arm64.dmg) and drag battle to Applications before you open it there. It is signed, and notarized
+Or [download the disk image](https://github.com/midagedev/battle/releases/download/v0.1.2/battle-0.1.2-arm64.dmg) and drag battle to Applications before you open it there. It is signed, and notarized
 by Apple. You can also [build it](CONTRIBUTING.md#build).
 
 Needs a Mac with Apple silicon and macOS 15 or newer. **It has only been used on macOS 27.** For Claude Code, install
@@ -145,6 +136,9 @@ Worktrees need `git` (`xcode-select --install`).
 [How to update and to remove it](docs/INSTALL.md), with every file that it leaves.
 
 ## The first five minutes
+
+The first time, a short introduction lets you try it with practice sessions. Esc skips it, and *Introduction…* in the battle menu
+brings it back. Then:
 
 1. Open battle and press <kbd>⌘N</kbd>. Type a name for the task and press Return. The two lines below say in which folder, with which
    program and with what permissions it starts; **Change…** or <kbd>↓</kbd> opens all of it.
