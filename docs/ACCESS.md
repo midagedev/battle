@@ -3,7 +3,7 @@
 What VoiceOver finds in battle. **Nobody has listened to it yet.** `tools/drive.sh voice OUT` makes up some sessions and asks for every
 element of every window with the calls that VoiceOver makes itself (`AXUIElement…`, here of a process to itself, for which nothing has to
 be allowed). It writes down what each is, is called and says, in English and Korean, as `OUT/voice-*.txt`, and fails if something that
-can be pressed has no name or can't be found. How it sounds, in which order one comes by things and whether it is too much to hear
+can be pressed has no name or can't be found. The screen has to be unlocked, as macOS answers none of these calls while it is locked. How it sounds, in which order one comes by things and whether it is too much to hear
 can only be told by somebody who works with it. Please say so in [issue 4](https://github.com/midagedev/battle/issues/4).
 
 | Where | What is read | What isn't |

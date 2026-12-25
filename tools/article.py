@@ -115,6 +115,7 @@ page = f"""<!doctype html>
 <meta property="og:image" content="{SITE}card.png"><meta property="og:image:width" content="1200"><meta property="og:image:height" content="630">
 <meta name="twitter:card" content="summary_large_image"><meta property="og:site_name" content="battle"><meta property="og:locale" content="ko_KR"><link rel="icon" href="/icon.png">
 <script type="application/ld+json">{json.dumps({"@context": "https://schema.org", "@type": "Article", "headline": title, "inLanguage": "ko", "url": SITE, "image": SITE + "card.png", "author": {"@type": "Person", "name": "midagedev", "url": "https://github.com/midagedev"}, "isPartOf": {"@type": "WebSite", "name": "battle", "url": "https://battle.midagedev.com/"}}, ensure_ascii=False)}</script>
+<script type="module" src="https://static.cloudflareinsights.com/beacon.min.js" data-cf-beacon='{{"token": "27877b3e6db142c3aaf9a6e613544e0f"}}'></script>
 <style>{STYLE}</style></head><body><main>
 {body(text)}
 <p><a href="/ko.html">battle은 어떤 앱인가</a></p>

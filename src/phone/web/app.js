@@ -174,11 +174,13 @@ function givenOf(s) {
   return [t(`${all.length} given`, `맡긴 일 ${all.length}`), done && t(`${done} done`, `끝남 ${done}`), waiting && t(`${waiting} waiting`, `기다림 ${waiting}`),
     bad && t(`${bad} failed`, `실패 ${bad}`)].filter(Boolean).join(" · ");
 }
-/// The second line: what it asks, or how its last words begin, or else where it works.
+/// The second line, as on the Mac: what it asks, why it failed, or else the last words in it, also once they were seen. Where it works
+/// only as long as nothing was said.
 function underOf(s) {
   if ((waits(s) || s.need === "later") && s.message) return one(s.message);
-  if (news(s) && s.said) return one(s.said.replace(/\*\*|`/g, ""));
+  if (s.state === "error" && s.message && one(s.message)) return one(s.message);
   if (leads(s)) return givenOf(s);
+  if (s.last) return s.last;
   return [s.branch || s.folder, s.account && accountOf(s.account), s.program !== "claude" && s.program].filter(Boolean).join(" · ");
 }
 
@@ -280,7 +282,7 @@ async function connect() {
   try {
     const now = (await ask("GET", "/api/sessions" + (hasList() ? "?list=1" : ""), null, 6000)).body;
     if (round !== link.round) return;
-    if (now.gauges) { gauges = now.gauges; drawGauges(); }
+    if (now.gauges) { gauges = now.gauges; drawGauges(); drawHead(); }
     take(now.sessions);
     look();
   } catch (error) {
@@ -298,7 +300,7 @@ function told(it) {
     take(it.sessions);
     if (away) look();
   }
-  else if (it.type === "gauges") { gauges = it.gauges; drawGauges(); }
+  else if (it.type === "gauges") { gauges = it.gauges; drawGauges(); drawHead(); }
   else if (it.type === "down") lost(it.error);
   else if (it.type === "screen" && open && it.session === open.id) {
     heard();
@@ -348,6 +350,8 @@ addEventListener("offline", () => { if (store.get("token")) { lost(); connect();
 let places = null, unfolded = false, starts = { busy: false, note: "" };
 const rowOf = new Map();
 const rests = s => !waits(s) && !news(s) && (s.need !== "working" || over(s));
+/// Only what rests for a day is folded away, or what has ended: a turn that ended a moment ago is what one most likely goes on with.
+const sleeps = s => rests(s) && s.need !== "later" && (s.old || over(s));
 
 function arrange() {
   places = null;
@@ -363,25 +367,39 @@ const isHeld = () => $("list").matches(":hover") && hasMouse.matches || Date.now
 const isStale = () => places.some(p => p.id && !p.lead && !sessions.some(s => s.id === p.id)) || sessions.some(s => !leads(s) && !places.some(p => p.id === s.id || p.fold && p.fold.includes(s.id)));
 
 function place() {
-  const others = sessions.filter(s => !leads(s)), lead = sessions.find(leads);
-  if (both.matches) others.sort((a, b) => a.place - b.place);
-  const urgent = both.matches ? [] : others.filter(s => waits(s) || news(s)), calm = others.filter(s => !urgent.includes(s));
-  // What was in use on the Mac until just now is what one most likely comes to go on with.
-  const last = both.matches ? -1 : calm.findIndex(s => s.on_mac && !over(s)), here = last < 0 ? null : calm.splice(last, 1)[0];
-  // With hardly any that rest there is nothing to fold away.
-  const resting = calm.filter(rests), folds = resting.length > 2 || resting.length > 0 && resting.length < others.length;
+  if (!both.matches) return placeOnPhone();
+  const calm = sessions.filter(s => !leads(s)).sort((a, b) => a.place - b.place), lead = sessions.find(leads);
+  const resting = calm.filter(sleeps);
   const all = [{ lead: true }];
   if (lead) all[0].id = lead.id;
-  for (const s of urgent) all.push({ id: s.id });
-  if (here) all.push({ title: t("Last used on the Mac", "Mac에서 쓰던 것") }, { id: here.id });
   const roots = new Map();
-  for (const s of calm) if (!folds || !rests(s)) roots.set(s.root, [...roots.get(s.root) || [], s]);
+  for (const s of calm) if (!sleeps(s)) roots.set(s.root, [...roots.get(s.root) || [], s]);
   const names = [...roots.values()].map(([s]) => s.repo);
   for (const [root, inside] of roots) {
     const name = inside[0].repo || root;
     all.push({ title: names.filter(n => n === name).length > 1 ? root : name, root }, ...inside.map(s => ({ id: s.id })));
   }
-  if (folds) all.push({ fold: resting.map(s => s.id) });
+  if (resting.length) all.push({ fold: resting.map(s => s.id) });
+  return all;
+}
+
+/// When it was last spoken with, there or here.
+const usedAt = s => Math.max(s.used || 0, s.since || 0);
+/// On a phone one comes to answer, to read what is new, or to go on with what one was at, and not to watch over projects. So those are
+/// its parts, and the last one goes by time.
+function placeOnPhone() {
+  // The lead has a place of its own below, and comes up here only with a question.
+  const all = [], rest = inTurn().filter(s => !leads(s) || waits(s));
+  const take = f => { const some = rest.filter(f); for (const s of some) rest.splice(rest.indexOf(s), 1); return some; };
+  const first = calling() || rest.find(waits);
+  if (first) all.push({ id: first.id, card: true });
+  all.push(...take(waits).filter(s => s !== first).map(s => ({ id: s.id })));
+  const fresh = take(news), old = take(sleeps);
+  if (fresh.length) all.push({ title: t("New answers", "새 답") }, ...fresh.map(s => ({ id: s.id })));
+  if (rest.length) all.push({ title: t("Go on with", "이어서") }, ...rest.sort((a, b) => usedAt(b) - usedAt(a) || b.on_mac - a.on_mac).map(s => ({ id: s.id })));
+  if (old.length) all.push({ fold: old.map(s => s.id) });
+  // The way to one, for who has none.
+  if (!sessions.some(s => leads(s) && !over(s))) all.push({ lead: true });
   return all;
 }
 
@@ -390,17 +408,17 @@ function row(key, go) {
   if (it) return it;
   it = make("button", "row");
   const top = make("span");
-  top.append(make("span", "name"), make("span", "how"));
+  top.append(make("span", "name"), make("span", "of"), make("span", "how"));
   it.append(make("i"), top, make("span", "under"));
   it.type = "button";
   if (go) it.addEventListener("click", go);
   if (go) rowOf.set(key, it);
   return it;
 }
-function fill(it, look, name, how, under) {
+function fill(it, look, name, how, under, of = "") {
   it.className = "row " + look;
-  const [top, below] = it.querySelectorAll(":scope > span"), [a, b] = top.children;
-  for (const [place, text] of [[a, name], [b, how], [below, under]]) if (place.textContent !== text) place.textContent = text;
+  const [top, below] = it.querySelectorAll(":scope > span"), [a, o, b] = top.children;
+  for (const [place, text] of [[a, name], [o, of], [b, how], [below, under]]) if (place.textContent !== text) place.textContent = text;
   return it;
 }
 function lookOf(s, call) {
@@ -408,26 +426,30 @@ function lookOf(s, call) {
   return kind + (open && open.id === s.id && both.matches ? " here" : "");
 }
 
+/// Without the projects as parts of the list, each says beside its name whose it is.
+const projectOf = s => both.matches || leads(s) ? "" : s.repo || "";
+
 function drawRow(id, call) {
   const s = sessions.find(s => s.id === id), it = row(id, () => go("#/s/" + encodeURIComponent(id)));
   it.disabled = !s;
   if (!s) { it.classList.add("gone"); return it; }
-  return fill(it, lookOf(s, call), nameOf(s), howOf(s), underOf(s));
+  return fill(it, lookOf(s, call), nameOf(s), howOf(s), underOf(s), projectOf(s));
 }
 
 function drawList() {
   drawHead();
   if (!sessions) return;
+  drawLead();
   if (!places || both.matches && isStale() && !isHeld()) places = place();
   const lead = sessions.find(leads), known = new Set(places.flatMap(p => p.fold || (p.id ? [p.id] : []))), call = calling();
-  if (lead) places[0].id = lead.id;
-  for (const s of sessions) if (!known.has(s.id) && !leads(s)) places.push({ id: s.id });
+  if (lead && both.matches) places[0].id = lead.id;
+  for (const s of sessions) if (!known.has(s.id) && (!leads(s) || !both.matches && waits(s))) places.push({ id: s.id });
   const all = [];
   for (const p of places) {
     if (p.title) all.push(headOf(p));
     else if (p.fold) {
       // Who isn't at rest any more comes out of it, and to its place at the next arranging.
-      const inside = p.fold.map(id => sessions.find(s => s.id === id)).filter(Boolean), shows = s => !rests(s) || both.matches && open && open.id === s.id;
+      const inside = p.fold.map(id => sessions.find(s => s.id === id)).filter(Boolean), shows = s => !sleeps(s) || both.matches && open && open.id === s.id;
       const stay = inside.filter(s => !shows(s)), out = inside.filter(shows);
       all.push(...out.map(s => drawRow(s.id, call)));
       if (!stay.length) continue;
@@ -436,13 +458,111 @@ function drawList() {
       it.setAttribute("aria-expanded", unfolded);
       all.push(it);
       if (unfolded) all.push(...stay.map(s => drawRow(s.id, call)));
-    } else if (p.lead && (!lead || over(lead))) all.push(startRow());
+    } else if (p.card && waits(sessions.find(s => s.id === p.id) || {})) all.push(drawCard(sessions.find(s => s.id === p.id), call));
+    else if (p.lead && (!lead || over(lead))) all.push(startRow());
+
     else all.push(drawRow(p.id, call));
   }
   if (sessions.every(leads)) all.push(make("p", "quiet nothing", t("No sessions yet. Start one here, or on the Mac.", "아직 세션이 없습니다. 여기나 Mac에서 시작하세요.")));
   const rows = $("rows"), old = [...rows.children];
   // Rows that stay are the same ones, so that a strip moves out from where it was.
   if (old.length !== all.length || old.some((it, n) => it !== all[n] && !(it.tagName === "H2" && all[n].tagName === "H2" && it.textContent === all[n].textContent && it.dataset.root === all[n].dataset.root))) rows.replaceChildren(...all);
+}
+
+// ---- On a phone, the question that calls, answered where it stands
+
+/// Buttons are only there if all that is asked is on the card: a command or a change that is cut short would be allowed unread. The
+/// mark is that of the screen which these words came from, so an answer to another one is not pressed.
+let card = null;
+/// So many lines of a program fit well above the answers.
+const CARD = 10;
+
+function drawCard(s, call) {
+  const asks = askOf(s);
+  if (!card || card.id !== s.id) card = { id: s.id, box: make("div", "card"), asks: "", mark: null, since: 0, busy: false, note: "" };
+  const it = card;
+  if (it.asks !== asks && !it.busy) { Object.assign(it, { asks, mark: null, all: null, words: [], chosen: null, note: "" }); readCard(it); }
+  it.box.classList.toggle("call", !!call && call.id === s.id);
+  const is = JSON.stringify([nameOf(s), projectOf(s), howOf(s), s.message, it.words, it.all, it.busy, it.chosen, it.note, link.live, !it.mark]);
+  if (it.is === is) return it.box;
+  it.is = is;
+  const top = make("div", "top"), go_ = make("button", "open", it.all ? t("See the session", "세션 보기") : t("Open and answer", "열어서 답하기"));
+  top.append(make("strong", "name", nameOf(s)), make("span", "of", projectOf(s)), make("span", "how", howOf(s)));
+  go_.type = "button";
+  go_.addEventListener("click", () => go("#/s/" + encodeURIComponent(s.id)));
+  const all = [top, make("p", "asked", s.message ? one(s.message) : t("It waits for an answer.", "답을 기다립니다."))];
+  if (it.words.length) all.push(make("pre", "", it.words.join("\n")));
+  for (const o of it.all || []) {
+    const b = make("button", "option" + (o.at ? " at" : "") + (it.chosen === o.key ? " chosen" : ""), o.free ? t("Answer in your own words", "직접 써서 답하기") : o.text);
+    b.type = "button";
+    b.disabled = it.busy || !it.mark || !link.live;
+    if (o.more) b.append(make("small", "", o.more));
+    b.addEventListener("click", () => o.free ? go("#/s/" + encodeURIComponent(s.id)) : answerCard(it, o.key));
+    all.push(b);
+  }
+  if (it.note) { const p = make("p", "said", it.note); p.setAttribute("role", "status"); all.push(p); }
+  it.box.replaceChildren(...all, go_);
+  return it.box;
+}
+
+/// What stands between the line above a question and its answers, without what the card says already. None if that is too much for a
+/// card, or if nobody can say where it begins.
+function askedAbove(lines, from, message) {
+  let top = from - 1;
+  while (top >= 0 && !/^\s*[╭┌]?[─━═]{8,}/u.test(lines[top])) top--;
+  if (top < 0) return null;
+  const plain = text => text.replace(/[\s│┃]+/gu, " ").trim(), said = plain(message || "");
+  // The names of the parts of a question, and lines of it that are in the message.
+  const all = lines.slice(top + 1, from).map(text => text.replace(/^\s*[│┃]/u, "").replace(/[│┃]\s*$/u, "").trimEnd()).filter(text => text.trim() && !/^\s*[☐☒✔←]/u.test(text) && !(said && said.includes(plain(text))));
+  if (all.length > CARD) return null;
+  const from_ = Math.min(...all.map(text => text.search(/\S/)));
+  return all.map(text => text.slice(from_));
+}
+
+function showCard(it, said) {
+  const lines = linesOf(said), found = optionsOf(lines), s = sessions && sessions.find(s => s.id === it.id);
+  const words = found && askedAbove(lines, found.from, s && s.message), whole = words && !found.all.some(o => o.is !== null);
+  const key = JSON.stringify([words, found && found.all]);
+  if (key !== it.key) { it.key = key; it.since = Date.now(); }
+  Object.assign(it, { mark: whole ? said.mark : null, all: whole ? found.all : null, words: whole ? words : [] });
+}
+async function readCard(it) {
+  try {
+    const { body } = await ask("GET", `/api/read?session=${encodeURIComponent(it.id)}&history=0&glance=1`);
+    if (it === card && !it.busy) { showCard(it, body); drawList(); }
+  } catch { /* the way to the session is there */ }
+}
+
+async function answerCard(it, key) {
+  // As in a session: nobody reads and answers that fast.
+  if (it.busy || !it.mark || Date.now() - it.since < 400) return;
+  Object.assign(it, { busy: true, chosen: key, note: "" });
+  drawList();
+  let after = null, good = false;
+  try {
+    const said = (await ask("POST", "/api/answer", { request: newName(), session: it.id, key, mark: it.mark }, 20000)).body;
+    after = said.screen;
+    good = true;
+    if (!said.changed) it.note = t("Pressed, but the screen is the same.", "눌렀지만 화면이 그대로입니다.");
+  } catch (error) {
+    after = error.body.screen;
+    it.note = error.body.error === "changed" ? CHANGED
+      : unsure(error) ? t("No answer from the Mac. Open the session to see whether it was pressed.", "답을 받지 못했습니다. 눌렸는지 세션을 열어 확인하세요.") : t("Not pressed. ", "누르지 못했습니다. ") + why(error);
+  }
+  // A mark is good for one answer, and the program needs a moment to go on: until then the answer stands there as chosen.
+  it.mark = null;
+  drawList();
+  if (good) await new Promise(done => setTimeout(done, 1200));
+  it.busy = false;
+  it.chosen = null;
+  if (it !== card) return;
+  const s = sessions && sessions.find(s => s.id === it.id);
+  if (s && waits(s)) {
+    it.asks = askOf(s);
+    if (after && !good) showCard(it, after); else await readCard(it);
+    drawList();
+  // The next one comes up only now, and after that nothing moves again.
+  } else if (document.body.dataset.at === "list" && !both.matches) arrange();
 }
 
 /// The name of a project, and as on the Mac a plus for a new session in its folder.
@@ -591,20 +711,42 @@ function drawGauges() {
 }
 
 function drawHead() {
-  const n = sessions ? sessions.filter(s => !leads(s) && !over(s)).length : 0, waiting = sessions ? sessions.filter(waits).length : 0;
-  $("count").textContent = sessions ? t(n === 1 ? "1 session" : `${n} sessions`, `세션 ${n}`) : "battle";
-  $("waiting").textContent = waiting ? t(`${waiting} waiting`, `기다림 ${waiting}`) : "";
-  say($("line"), link.live ? MAC : `${MAC} · ${wayOff()}`);
+  const running = sessions ? sessions.filter(s => !leads(s) && !over(s)) : [], n = running.length, waiting = sessions ? sessions.filter(waits).length : 0;
+  if (both.matches || !n) {
+    $("count").textContent = sessions ? t(n === 1 ? "1 session" : `${n} sessions`, `세션 ${n}`) : "battle";
+    $("waiting").textContent = waiting ? t(`${waiting} waiting`, `기다림 ${waiting}`) : "";
+  } else {
+    // On a phone one comes to see whether there is something to do, and that is the first thing it says.
+    $("count").textContent = waiting ? "" : t("Nothing to answer", "답할 것 없음");
+    $("waiting").textContent = waiting ? t(`${waiting} to answer`, `답할 것 ${waiting}`) : "";
+  }
+  const works = running.filter(s => s.need === "working").length, own = gauges && gauges.own;
+  const more = both.matches || !link.live ? [] : [works && t(`${works} working`, `일하는 중 ${works}`), ...(own ? own.limits.map(windowOf).filter(it => it.much).map(it => `${it.what} ${it.much}`) : [])];
+  say($("line"), [MAC, ...more, !link.live && wayOff()].filter(Boolean).join(" · "));
   const s = open && current();
   document.title = (waiting && link.live ? `(${waiting}) ` : "") + (s ? nameOf(s) + " · " : "") + MAC;
   const to = !link.live ? null : following(), act = $("go");
-  act.hidden = link.live && !to;
+  // On a phone the list begins with these, unless it came while somebody looked.
+  act.hidden = link.live && (!to || !both.matches && (!waits(to) || !!card && card.id === to.id && !!card.box.isConnected));
   act.textContent = !link.live ? t("Try again", "다시 연결") : !to ? "" : waits(to) ? t("Answer ", "답하기 · ") + nameOf(to) : t("Read ", "읽기 · ") + nameOf(to);
   for (const it of [$("list-new"), $("list-shell"), ...document.querySelectorAll("#rows .plus")]) it.disabled = !link.live;
   drawHere();
 }
 $("go").addEventListener("click", () => { if (link.live) goNext(); else back(); });
 function goNext() { const to = following(); if (to) go("#/s/" + encodeURIComponent(to.id)); }
+
+/// On a phone the lead is the one to talk to, as it hands the work on to the others: so it is always at the thumb, with how what it gave
+/// is, and its last words.
+function drawLead() {
+  const box = $("lead"), s = sessions && sessions.find(it => leads(it) && !over(it));
+  box.hidden = both.matches || !s;
+  if (box.hidden) return;
+  const [top, under] = box.children;
+  box.className = waits(s) ? "asks_" : news(s) ? "news" : "";
+  const words = [nameOf(s), (s.given || []).length ? givenOf(s) : "", howOf(s), s.message && (waits(s) || s.state === "error") ? one(s.message) : s.last || t("Tell it what is to be done, and it hands it on", "할 일을 말하면 나눠 맡깁니다")];
+  [...top.children, under].forEach((it, n) => { if (it.textContent !== words[n]) it.textContent = words[n]; });
+}
+$("lead").addEventListener("click", () => { const s = sessions && sessions.find(it => leads(it) && !over(it)); if (s) go("#/s/" + encodeURIComponent(s.id)); });
 
 /// The way to the lead while none runs. Pressed twice it is still one: the Mac starts no second.
 function startRow() {
@@ -784,17 +926,19 @@ function optionsOf(lines) {
   return { all, from: all[0].n, lines: [...lines.slice(0, all[0].n), ...rest.filter(l => !HELP.test(l))] };
 }
 
+const unclocked = text => text.replace(/(^|[^\p{L}\p{N}.\/\-_:])(?:\d{1,3}(?::[0-5]\d){1,2}|\d{1,3}s)(?![\p{L}\p{N}:])/gmu, "$1\0");
 /// Puts a screen on the page. The mark always belongs to what the person sees.
 function show(v, said) {
   if (v !== open) return;
   let lines = linesOf(said);
   if (said.cols) { cols = said.cols; fits(); }
   const id = lines.join("\n");
-  if (id !== v.whole) {
+  // A clock on it goes on with each second, and is no other question. The Mac looks at how far it went.
+  if (unclocked(id) !== unclocked(v.whole || "") || v.whole === null) {
     v.before = v.since;
     v.since = Date.now();
-    v.whole = id;
   }
+  v.whole = id;
   const s = current(), found = (s ? waits(s) : said.state === "blocked") ? optionsOf(lines) : null;
   v.options = found && found.all;
   const isTerm = drawsTerm() || drawsChat();
@@ -891,6 +1035,9 @@ battleWords.begin({
 battleChat.begin({
   pane: drawsPane,
   works: () => { const s = current(); return !!s && s.need === "working" && !over(s); },
+  // Numbers are given again, so it is the same session only with the same name.
+  hasSession: (id, who) => !!sessions && sessions.some(s => s.id === id && (!who || nameOf(s) === who || s.label === who)),
+  session: id => go("#/s/" + encodeURIComponent(id)),
   ask: async (id, from) => (await ask("GET", "/api/chat?" + new URLSearchParams({ session: id, ...from }), null, 20000)).body,
   agents: async (id, calls) => (await ask("GET", "/api/chat/agents?" + new URLSearchParams({ session: id, calls: calls.join() }), null, 20000)).body.agents,
   file: (path, text) => links.isPicture(path) ? pictureLink(path, text) : fileLink(path, text),
@@ -1439,7 +1586,7 @@ function drawPad(asked, off) {
     glimpse.firstChild.src = newest.url;
     glimpse.setAttribute("aria-label", t("Picture ", "그림 ") + newest.name);
   }
-  const begun = one(draft.value);
+  const has = open ? picsOf(open).length : 0, begun = [has ? t(has > 1 ? `${has} pictures` : "A picture", `사진 ${has}장`) : "", one(draft.value)].filter(Boolean).join(" · ");
   pen.lastChild.textContent = begun.slice(0, 40) || (pen.classList.contains("arrived") ? t("Sent", "보냄") : t("Write", "쓰기"));
   pen.classList.toggle("has", !!begun);
   pen.setAttribute("aria-label", begun ? t("Go on writing: ", "이어 쓰기: ") + begun.slice(0, 80) : t("Write", "글 쓰기"));
@@ -1780,7 +1927,8 @@ function drawFoot() {
   $("keys").textContent = free ? "✕" : "⋯";
   $("keys").setAttribute("aria-label", free ? t("Back to the answers", "고르는 답으로") : t("More keys", "다른 키"));
   draft.placeholder = free ? t("Your answer", "답") : t("Write to it", "보낼 글");
-  $("send").disabled = busy || !link.live || !draft.value.trim() || free && !v.mark;
+  $("send").disabled = busy || !link.live || !(draft.value.trim() || picsOf(v).length) || free && !v.mark;
+  drawPics(v, !gone && (!asked || !!free) && !straight && !pad.panel);
   $("send").lastChild.textContent = v.sending ? t("Sending", "보내는 중") : t("Send", "보내기");
   draft.readOnly = v.sending;
   $("write-photo").disabled = v.sending || !link.live || adding;
@@ -1850,10 +1998,10 @@ async function send() {
   composing = false;
   if (!v || v !== open) return;
   if (v.free) {
-    const text = draft.value;
+    const text = withPics(v, draft.value);
     if (text.trim() && await press(v.free, text)) { v.free = null; setDraft(v, ""); }
     drawFoot();
-  } else await deliver(v, draft.value, false);
+  } else await deliver(v, withPics(v, draft.value), false);
   // Whoever types goes on typing.
   if (v === open && hasMouse.matches && !$("write").hidden) draft.focus(); else foldAway();
 }
@@ -1911,7 +2059,7 @@ async function deliver(v, text, force) {
       store.drop("sent." + v.id);
       if (error.body.error === "unknown") note(v, { text: t("Nobody knows whether it arrived. Look at the screen; it is not sent again by itself.", "갔는지 알 수 없습니다. 화면을 확인하세요. 저절로 다시 보내지 않습니다."), bad: true, ...clear });
       else if (error.body.error === "draft_present") {
-        note(v, { text: t("Not sent: something half-written seems to be in the session's own field.", "세션의 입력 칸에 쓰다 만 글이 있는 듯해 보내지 않았습니다."), draft: true, act: t("Send anyway", "그래도 보내기"), run: () => deliver(v, draft.value, true) });
+        note(v, { text: t("Not sent: something half-written seems to be in the session's own field.", "세션의 입력 칸에 쓰다 만 글이 있는 듯해 보내지 않았습니다."), draft: true, act: t("Send anyway", "그래도 보내기"), run: () => deliver(v, withPics(v, draft.value), true) });
       } else note(v, { text: t("Not sent. ", "보내지 못했습니다. ") + why(error), bad: true });
     }
   }
@@ -1948,12 +2096,47 @@ function first(v, said) {
 }
 
 function setDraft(v, text) {
-  if (text) store.set("draft." + v.id, text); else store.drop("draft." + v.id);
+  if (text) store.set("draft." + v.id, text); else for (const key of ["draft.", "pics."]) store.drop(key + v.id);
   if (v === open) { draft.value = text; fit(draft); drawFoot(); }
 }
 
-// ---- A picture from this device. It goes to the Mac, and its path to where one writes, as when a file is dropped on the terminal
-// there. Nothing is sent to the session by that.
+// ---- A picture from this device. It goes to the Mac, and stands above the field. The session gets its path before the words, once they
+// are sent, as when a file is dropped on the terminal there.
+
+/// The paths, as they are typed.
+function picsOf(v) { try { return JSON.parse(store.get("pics." + v.id)) || []; } catch { return []; } }
+function setPics(v, all) {
+  if (all.length) store.set("pics." + v.id, JSON.stringify(all)); else store.drop("pics." + v.id);
+  if (v === open) drawFoot();
+}
+const withPics = (v, text) => [...picsOf(v), text].filter(it => it.trim()).join(" ");
+function drawPics(v, isShown) {
+  const box = $("pics"), all = isShown ? picsOf(v) : [], id = v.id + "\n" + all.join("\n");
+  box.hidden = !all.length;
+  for (const it of box.querySelectorAll(".out")) it.disabled = v.sending;
+  if (box.shown === id) return;
+  box.shown = id;
+  // One that is there already isn't fetched again.
+  const had = new Map([...box.children].map(it => [it.path, it]));
+  box.replaceChildren(...all.map((path, n) => {
+    if (had.has(path)) return had.get(path);
+    const it = make("div"), look = make("button", "see"), img = make("img"), out = make("button", "out"), name = path.replace(/\\(.)/g, "$1");
+    it.path = path;
+    look.type = out.type = "button";
+    look.setAttribute("aria-label", t("See the picture ", "사진 보기 ") + (n + 1));
+    out.setAttribute("aria-label", t("Take the picture out ", "사진 빼기 ") + (n + 1));
+    out.append(make("span", "", "✕"));
+    img.alt = "";
+    look.append(img);
+    const get = pictureOf(v.id, name);
+    get.then(async bytes => { img.src = URL.createObjectURL(bytes); await img.decode(); URL.revokeObjectURL(img.src); }).catch(() => look.append(t("Picture", "사진")));
+    look.addEventListener("click", () => picture({ file: get, name: t("Picture", "사진") }));
+    out.addEventListener("click", () => { if (!v.sending) setPics(v, picsOf(v).filter(it => it !== path)); });
+    it.append(look, out);
+    return it;
+  }));
+  box.scrollLeft = box.scrollWidth;
+}
 
 const file = $("photo-file");
 const MOST_FILE = 32 << 20;
@@ -2060,17 +2243,15 @@ async function addPhoto(from, it) {
   put(here(), path);
 }
 
-/// Puts a path where one writes: where the caret was, or directly into the program if one types there.
+/// Puts it above what one writes, or directly into the program if one types there.
 function put(v, path) {
   if (v === open && straight && !question()) { flush(); push(v, [{ text: path + " " }]); return; }
-  const isHere = v === open, text = isHere ? draft.value : store.get("draft." + v.id) || "";
-  const [from, to] = isHere ? [draft.selectionStart, draft.selectionEnd] : [text.length, text.length];
-  const before = text.slice(0, from), begun = before + (/\S$/.test(before) ? " " : "") + path + " ";
-  setDraft(v, begun + text.slice(to).replace(/^ /, ""));
-  if (isHere) draft.setSelectionRange(begun.length, begun.length);
-  const isSeen = isHere && !$("write").hidden;
-  const done = { text: t("The picture is on the Mac, and its path is in your text. Nothing was sent yet.", "사진을 Mac에 두고 경로를 쓰는 글에 넣었습니다. 아직 보내지 않았습니다."),
-    ...isSeen ? {} : { act: t("Go on writing", "이어 쓰기"), run: () => { note(v, null); goWrite(); } } };
+  setPics(v, [...picsOf(v), path]);
+  if (v === open && !$("write").hidden) {
+    $("aloud").textContent = t("The picture is added.", "사진을 넣었습니다.");
+    return setTimeout(() => { $("aloud").textContent = ""; }, 1400);
+  }
+  const done = { text: t("The picture is added. Nothing was sent yet.", "사진을 넣었습니다. 아직 보내지 않았습니다."), act: t("Go on writing", "이어 쓰기"), run: () => { note(v, null); goWrite(); } };
   note(v, done);
   setTimeout(() => { if (v.note === done) note(v, null); }, 8000);
 }
@@ -2288,7 +2469,7 @@ async function closeIt(v) {
     if (v === open) drawHere();
     return;
   }
-  for (const key of ["draft.", "sent.", "first."]) store.drop(key + v.id);
+  for (const key of ["draft.", "pics.", "sent.", "first."]) store.drop(key + v.id);
   if (sessions) sessions = sessions.filter(s => s.id !== v.id);
   const words = worktree ? t("Closed. Its worktree is still there. You can remove it on the Mac.", "닫았습니다. worktree는 남았습니다. Mac에서 지울 수 있습니다.") : "";
   if (v === open) { left = words; go("#/"); }
@@ -2315,7 +2496,7 @@ function out(why) {
   clearTimeout(looking);
   Object.assign(link, { live: false, seen: 0, wait: 1000, why: "" });
   straight = false;
-  sessions = choices = unsureRun = unsureShell = places = open = gauges = null;
+  sessions = choices = unsureRun = unsureShell = places = open = gauges = card = null;
   wish = {};
   seen = {};
   views.clear();
@@ -2644,34 +2825,51 @@ if (navigator.serviceWorker) navigator.serviceWorker.addEventListener("message",
 
 // ---- The keyboard: iOS lays it over the page, and moves the page up until the field that has the caret is above it.
 //
-// The page stays as high as it is, and the field where one writes is at its end. So it is iOS that keeps that field above the keyboard,
-// whatever `visualViewport` says: that tells late, or with the height from before (WebKit 254861, 218983, 265578). Its figures only
-// say how much of the page is out of sight, for what is read, and for forms, whose buttons are below their fields.
+// Two things can fail: iOS doesn't move the page, or its figures come late or never (WebKit 254861, 218983, 265578). So the field is
+// lifted by whichever is more, what iOS moved or what the figures say is covered, and is hidden only if both are wrong at once. For
+// that, nothing here takes back what iOS moved while somebody writes. `examples/keyboard.js` runs all of `lift`, and every order of
+// what iOS may do. The figures also say how much is out of sight above, for what is read.
 
-let roomWas = "", fingers = 0;
+/// `all` is the page's height and `high` what is seen of it, `top` how far the page has been moved up. `under` is what is covered still.
+function lift(all, high, top, scale, writes) {
+  // Magnified, less of the page is seen, but no more of it is covered. Without a field there is no keyboard, whatever is said.
+  const covered = all - high * scale, up = Math.max(0, top), is = writes && covered > 120;
+  return { is, over: is && scale === 1 ? Math.min(covered, up) : 0, under: writes ? Math.max(0, covered - up) : 0, strays: !writes && covered <= 120 && scale === 1 };
+}
+// iOS takes up to 0.4 s to move the page, and its figures may change without a word. So once it has been quiet for this long they are
+// read again, once, and what is covered then the end of the page makes room for.
+const QUIET = 600;
+let roomWas = "", fingers = 0, stands = 0, quiet = 0;
 const writesNow = () => !!document.activeElement && document.activeElement.matches("input, textarea");
-function room() {
+function room(last) {
   const seen = window.visualViewport;
   if (!seen) return;
-  // Magnified, less of the page is seen, but no more of it is covered. Without a field there is no keyboard, whatever is said.
-  const scale = seen.scale > 1.01 ? seen.scale : 1, all = document.documentElement.clientHeight, covered = all - seen.height * scale, is = covered > 120 && writesNow();
-  const over = is && scale === 1 ? Math.min(covered, Math.max(0, seen.offsetTop)) : 0, now = Math.round(over) + " " + Math.round(is ? covered - over : 0);
+  const { is, over, under, strays } = lift(document.documentElement.clientHeight, seen.height, seen.offsetTop, seen.scale > 1.01 ? seen.scale : 1, writesNow());
   // iOS may leave the page moved up when its keyboard went while another app was in front (WebKit 297779). It is put right, but not
   // under a finger: iOS takes back a press or a drag when the page moves by itself.
-  if (covered <= 120 && scale === 1 && !fingers && (scrollY || seen.offsetTop)) scrollTo(0, 0);
-  if (now === roomWas) return;
-  roomWas = now;
-  const [above, below] = now.split(" ");
-  document.documentElement.style.setProperty("--over", above + "px");
-  document.documentElement.style.setProperty("--under", below + "px");
-  document.body.classList.toggle("typing", is);
-  if (open && stuck) toEnd();
+  if (strays && !fingers && (scrollY || seen.offsetTop)) scrollTo(0, 0);
+  const above = Math.round(over), below = Math.ceil(under), it = above + " " + below + " " + is;
+  if (it !== roomWas) {
+    roomWas = it;
+    document.documentElement.style.setProperty("--over", above + "px");
+    document.documentElement.style.setProperty("--under", below + "px");
+    document.body.classList.toggle("typing", is);
+    if (open && stuck) toEnd();
+  }
+  if (below < stands || last === true && below > stands) {
+    stands = below;
+    document.documentElement.style.setProperty("--stands", below + "px");
+    if (open && stuck) toEnd();
+  }
+  if (last === true) return;
+  clearTimeout(quiet);
+  if (writesNow()) quiet = setTimeout(room, QUIET, true);
 }
 if (window.visualViewport) {
-  for (const event of ["resize", "scroll"]) visualViewport.addEventListener(event, room);
-  // The next field has the focus only after the one before has lost it.
-  for (const event of ["focusin", "focusout", "visibilitychange"]) document.addEventListener(event, () => setTimeout(room, 0));
-  addEventListener("pageshow", room);
+  for (const event of ["resize", "scroll"]) visualViewport.addEventListener(event, () => room());
+  // The next field has the focus only after the one before has lost it. A letter is a chance to see what iOS didn't tell.
+  for (const event of ["focusin", "focusout", "visibilitychange", "input"]) document.addEventListener(event, () => setTimeout(room, 0));
+  addEventListener("pageshow", () => room());
   for (const event of ["touchstart", "touchend", "touchcancel"]) addEventListener(event, ({ touches }) => { fingers = touches.length; if (!fingers) setTimeout(room, 50); }, { passive: true, capture: true });
 }
 

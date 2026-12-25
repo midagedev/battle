@@ -1,5 +1,20 @@
 # Changes
 
+## 0.3.3 · 2026-12-25
+
+- **Your phone opens with what calls you.** The question that waits longest is a card, and you answer it there; if it is too long to be seen whole on the card, you open it first. Below it are the others that wait, new
+  answers with their last words, and what you used last. The lead, while it runs, stays at the bottom, above the buttons. On a tablet the list is as it was.
+- **Letters between sessions are in the conversation**, on your Mac and on your phone: from whom or to whom, and what they say. A turn that a letter began stands under it. On your phone, press its head to go
+  to the other session.
+- **The list on your phone says what the one on your Mac says**: the last words of each session, also once you have seen them, and for one that works what you told it. And a session
+  is folded away as *Resting* only after a day without anything, not as soon as its turn is over.
+- **A picture you add on your phone is a picture.** It stands above the field where you write, to be looked at or taken out, and no path is in your text. In the conversation, on the phone and in the window, what you sent is
+  shown as the picture instead of its path, also in what you sent before.
+- Fixed: a permission that counts down (*Claude Code will automatically block this request in 1:49*) often couldn't be answered from your phone, as the screen was another one with each second. Now it is answered at
+  once. A question that differs in anything but its clock still isn't.
+- Fixed: the field where you write on an iPhone could be left under the keyboard, if iOS told the page late, or not at all, how much its keyboard covers. Now either is enough: that iOS moves
+  the page, or that it says how high the keyboard is.
+
 ## 0.3.2 · 2026-12-25
 
 - **Choose what the terminal does while you read back.** It stays below the conversation, or it goes down with it and leaves the conversation all of the room, until you are

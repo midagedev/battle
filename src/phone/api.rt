@@ -10,7 +10,7 @@ use crate::phone::guard::{self, Config, Refusal};
 use crate::phone::http::{Reply, Request};
 use crate::phone::{chat, names, engine, file, icon, picture, push, screen, web};
 use crate::theme::{self, Role};
-use crate::{account, clipboard, daemon, finish, focus, history, hook, launch, load, meta, most, notify, options, order, quota, sidebar, start, themes, tidy};
+use crate::{account, clipboard, daemon, finish, focus, history, hook, last, launch, load, meta, most, notify, options, order, quota, sidebar, start, themes, tidy};
 use crate::later::Until;
 use crate::options::RECENT_FOLDERS;
 use crate::say;
@@ -535,11 +535,13 @@ struct More {
     /// Since when it is so, in milliseconds since 1970; none if nobody saw it begin.
     since: Option<u64>,
     place: Place,
-    /// How the last words of its last turn begin, if that is over.
-    said: Option<String>,
+    /// The last words in it, as the list on the Mac has them.
+    last: Option<String>,
+    /// When somebody last used its terminal, in milliseconds since 1970.
+    used: u64,
 }
 
-fn learn(s: &Session, before: Option<&More>, has_looked: bool) -> More {
+fn learn(s: &Session, before: Option<&More>, has_looked: bool, used: u64) -> More {
     // Another question is another wait.
     let how = format!("{} {} {}", s.state, s.exited, if s.state == "blocked" { s.message.as_deref().unwrap_or("") } else { "" });
     let seen = match before {
@@ -550,13 +552,14 @@ fn learn(s: &Session, before: Option<&More>, has_looked: bool) -> More {
     let facts = hook::facts(&s.id);
     let is_so = |over: bool| match s.state.as_str() { "working" => !over, "done" | "idle" => over, _ => false };
     let told = facts.as_ref().filter(|it| it.since > 0 && is_so(it.is_over)).map(|it| it.since);
-    More { how, since: told.or(seen), place: list::place(&s.cwd), said: facts.and_then(|it| begins(&it)) }
+    More { how, since: told.or(seen), place: list::place(&s.cwd), last: last::of(&s.id), used }
 }
 
-/// The first line with something in it.
-fn begins(facts: &hook::Facts) -> Option<String> {
-    if !facts.is_over { return None; }
-    facts.said.lines().map(|line| notify::plain(line.trim_start_matches(['#', '*', '-', '>', ' ', '`']))).find(|line| !line.trim().is_empty())
+/// Nothing has happened in it for a day, and nobody was there: the list folds it away then, as on the Mac. What nobody knows the time of
+/// stays in sight.
+fn is_old(it: &More, now: u64) -> bool {
+    let last = it.since.unwrap_or(0).max(it.used);
+    last > 0 && now >= last.saturating_add(list::DAY)
 }
 
 static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
@@ -567,15 +570,17 @@ fn sessions_now() -> Result<Value, Answer> {
     let kept = kept.get_or_insert_with(|| Kept::default());
     let all = connect().and_then(|mut client| {
         let all = finish::without(daemon::list_from(&mut client).map_err(|_| no_daemon())?);
-        let last = last_on_mac(&daemon::sessions(&mut client).unwrap_or(Value::Null));
+        let raw = daemon::sessions(&mut client).unwrap_or(Value::Null);
+        let last = last_on_mac(&raw);
         kept.used_on_mac = last.as_ref().map_or(0, |it| it.1);
         kept.last_on_mac = last.map(|it| it.0);
-        Ok(all)
+        Ok((all, raw))
     });
     kept.daemon = all.is_ok();
     kept.list.set_lead(meta::id());
-    let all = all?;
-    kept.more = all.iter().map(|s| (s.id.clone(), learn(s, kept.more.get(&s.id), kept.has_looked))).collect();
+    let (all, raw) = all?;
+    let used = |id: &str| raw.as_array().and_then(|all| all.iter().find(|it| text(it, "id") == Some(id))?["used"].as_u64()).unwrap_or(0);
+    kept.more = all.iter().map(|s| (s.id.clone(), learn(s, kept.more.get(&s.id), kept.has_looked, used(&s.id)))).collect();
     kept.has_looked = true;
     kept.list.update(all);
     Ok(told(kept))
@@ -590,11 +595,10 @@ fn last_on_mac(list: &Value) -> Option<(String, u64)> {
 
 /// The rows, with what [`More`] has.
 fn told(kept: &mut Kept) -> Value {
-    // The program can say that it is done a moment before its hook says what its last words were.
+    // The program can say how it is a moment before its hook says what the words were.
+    let now = history::now();
     for (id, it) in kept.more.iter_mut() {
-        if it.said.is_none() && it.how.starts_with("done") && it.since.is_some_and(|at| history::now() < at.saturating_add(10_000)) {
-            it.said = hook::facts(id).and_then(|it| begins(&it));
-        }
+        if it.since.is_some_and(|at| now < at.saturating_add(10_000)) { it.last = last::of(id); }
     }
     kept.list.set_order(order::now());
     tidy::put_off(&mut kept.list);
@@ -609,7 +613,10 @@ fn told(kept: &mut Kept) -> Value {
                 row["branch"] = it.place.branch.as_ref().into();
                 row["root"] = it.place.root.as_str().into();
                 row["repo"] = list::base(&it.place.root).into();
-                row["said"] = it.said.as_ref().into();
+                row["last"] = it.last.as_ref().into();
+                row["old"] = is_old(it, now).into();
+                // By fives of minutes: every other figure is a line to each phone.
+                row["used"] = (it.used.div_ceil(300_000) * 300_000).into();
             }
             // When it will be called for again: a time, or the name of the session that has to be done first.
             row["later"] = kept.list.later().iter().find(|it| it.id == id).map_or(Value::Null, |it| match &it.until {
@@ -811,7 +818,7 @@ pub fn events(session: Option<&str>, has_list: bool, say: &mut dyn FnMut(&str) -
 
 /// A screen that a phone was given.
 #[derive(Drop)]
-struct Seen { session: String, mark: String, screen: String }
+struct Seen { session: String, mark: String, screen: String, at: Instant }
 
 #[derive(Drop)]
 struct Marks {
@@ -838,14 +845,15 @@ fn remember(session: &str, typed: u64, screen: &str) -> String {
     let mut marks = MARKS.lock();
     lists::keep(&mut marks.seen, |s| s.session != session || s.mark != mark);
     if marks.seen.len() >= MOST_SEEN { marks.seen.remove(0); }
-    marks.seen.put(Seen { session: session.to_owned(), mark: mark.clone(), screen: screen.to_owned() });
+    marks.seen.put(Seen { session: session.to_owned(), mark: mark.clone(), screen: screen.to_owned(), at: Instant::now() });
     mark
 }
 
-fn remembered(session: &str, mark: &str) -> Option<String> {
+/// The screen by its mark, and when it was so.
+fn remembered(session: &str, mark: &str) -> Option<(String, Instant)> {
     let typed = typed(session);
     if !mark.ends_with(&format!("-{typed}")) { return None; }
-    MARKS.lock().seen.iter().find(|s| s.session == session && s.mark == mark).map(|s| s.screen.clone())
+    MARKS.lock().seen.iter().find(|s| s.session == session && s.mark == mark).map(|s| (s.screen.clone(), s.at))
 }
 
 fn read_lines(client: &mut Client, id: &str, history: u64) -> Result<Value, Answer> {
@@ -884,11 +892,35 @@ fn counted(before: &str, now: &str) -> Option<Vec<usize>> {
     Some(rows)
 }
 
+/// A row without the times in it, `1:49`, `1:02:03` or `9s`, and those in seconds.
+fn times(row: &str) -> (String, Vec<u64>) {
+    let (mut out, mut all, mut word) = (String::new(), Vec::new(), String::new());
+    for c in row.chars().chain(std::iter::once('\n')) {
+        if c.is_ascii_digit() || c == ':' || c == 's' && word.ends_with(|it: char| it.is_ascii_digit()) && !word.contains('s') || c.is_alphanumeric() && !word.is_empty() { word.put(c); continue; }
+        let parts = word.trim_end_matches('s').split(':').map(|it| it.parse::<u64>().ok().filter(|_| it.len() <= 3)).collect::<Option<Vec<u64>>>();
+        let is_after_word = out.ends_with(|it: char| it.is_alphanumeric() || matches!(it, '.' | '/' | '-' | '_' | ':'));
+        match parts.filter(|it| !is_after_word && (it.len() == 1) == word.ends_with('s') && (1..=3).contains(&it.len()) && it.iter().skip(1).all(|it| *it < 60)) {
+            Some(parts) => { all.put(parts.iter().fold(0, |sum, it| sum * 60 + it)); out.put('\u{0}'); }
+            None => out.push_str(&word),
+        }
+        word.clear();
+        if c != '\n' { out.put(c); }
+    }
+    (out, all)
+}
+
+/// Whether two rows are the same but for a clock that went on by just the time that has passed, up or down.
+fn went_on(before: &str, now: &str, passed: f64) -> bool {
+    let ((a, was), (b, is)) = (times(before), times(now));
+    a == b && !was.is_empty() && was.iter().zip(&is).all(|(was, is)| was == is || (was.abs_diff(*is) as f64 - passed).abs() <= 1.5)
+}
+
 /// Whether a session still shows what the person saw, looked at one sample after the other.
 ///
 /// All of the screen counts: which part of it is the question isn't tarae's to know, and a guess would let through what it
 /// missed. But a clock on it would then refuse every answer. So a row may differ in its figures if it was seen to change that
-/// way by itself, twice, while we looked. Once isn't enough: `rm 1` that became `rm 2` is another question.
+/// way by itself, twice, while we looked. Once isn't enough: `rm 1` that became `rm 2` is another question. A time that went on by
+/// as much as has passed since the person saw it needs no such look: Claude Code counts down to when it answers by itself.
 #[derive(Drop)]
 struct Watch { wanted: String, last: Option<String>, ticks: Table<usize, u32>, off: u32 }
 
@@ -905,7 +937,7 @@ impl Watch {
     }
 
     /// `None` as long as it can't be said yet.
-    fn look(&mut self, now: &str) -> Option<bool> {
+    fn look(&mut self, now: &str, passed: f64) -> Option<bool> {
         let moved = self.last.as_ref().map(|last| counted(last, now));
         self.last = Some(now.to_owned());
         if let Some(Some(rows)) = &moved {
@@ -917,10 +949,14 @@ impl Watch {
             return if self.off >= 3 { Some(false) } else { None };
         };
         self.off = 0;
+        let clocks: Vec<usize> = differs.iter().copied().filter(|row| went_on(self.wanted.lines().nth(*row).unwrap_or(""), now.lines().nth(*row).unwrap_or(""), passed)).collect();
         let known = |rows: &Vec<usize>| rows.iter().all(|row| self.counts(*row));
         // The same twice in a row, so that nothing is being drawn right now.
         let still = matches!(&moved, Some(Some(rows)) if known(rows));
-        if still && known(&differs) { Some(true) } else { None }
+        if !still || !differs.iter().all(|row| clocks.contains(row) || self.counts(*row)) { return None; }
+        // Its next step is no answer to the key.
+        for row in clocks { *self.ticks.of(row) += 2; }
+        Some(true)
     }
 }
 
@@ -928,19 +964,26 @@ const BETWEEN_LOOKS: Duration = Duration::from_millis(30);
 
 /// Looks until it is sure that the screen still is the wanted one, or gives up with `None`. The last look was the last thing
 /// asked on this connection, so a key can follow at once.
-fn still_shows(client: &mut Client, id: &str, wanted: String) -> Result<Option<Watch>, Answer> {
+fn still_shows(client: &mut Client, id: &str, (wanted, seen): (String, Instant)) -> Result<Option<Watch>, Answer> {
     let started = Instant::now();
     let mut watch = Watch::new(wanted);
     loop {
         let now = read_lines(client, id, 0)?;
-        if let Some(verdict) = watch.look(on_screen(&now)) { return Ok(if verdict { Some(watch) } else { None }); }
+        if let Some(verdict) = watch.look(on_screen(&now), seen.elapsed().as_secs_f64()) { return Ok(if verdict { Some(watch) } else { None }); }
         if started.elapsed() > Duration::from_millis(2500) { return Ok(None); }
         std::thread::sleep(BETWEEN_LOOKS);
     }
 }
 
 /// The screen for a phone, with a mark to answer it by. At a question, or if `settle`, not one that is half drawn.
+/// The same as [`glance`], and the person has been there by that.
 fn page(client: &mut Client, id: &str, history: u64, settle: bool) -> Result<Value, Answer> {
+    let got = glance(client, id, history, settle)?;
+    looked(id);
+    Ok(got)
+}
+
+fn glance(client: &mut Client, id: &str, history: u64, settle: bool) -> Result<Value, Answer> {
     let typed = typed(id);
     let settle = settle || state(&about(client, id)?) == "blocked";
     let mut got = read_lines(client, id, history)?;
@@ -954,7 +997,6 @@ fn page(client: &mut Client, id: &str, history: u64, settle: bool) -> Result<Val
     let it = about(client, id)?;
     let status = &it["status"];
     let mark = remember(id, typed, on_screen(&got));
-    looked(id);
     for (key, value) in [
         ("session", Value::from(id)),
         ("state", (&status["state"]).into()),
@@ -974,7 +1016,9 @@ fn read(request: &Request) -> Result<Answer, Answer> {
         None | Some("") => 0,
         Some(number) => number.parse::<u64>().map_err(|_| bad("history has to be a number"))?.min(MOST_HISTORY),
     };
-    page(&mut connect()?, id, history, false).map(|page| good(page))
+    // The list has a question on a card, and that is no visit: it would lose its turn by it.
+    let read = if request.param("glance").is_some() { glance } else { page };
+    read(&mut connect()?, id, history, false).map(|page| good(page))
 }
 
 // ---- Typing.
@@ -1068,7 +1112,7 @@ fn press(asked: &Value) -> Result<Answer, Answer> {
         // To stop a program that is at work. A question that came up meanwhile is not what the person meant.
         None => {
             let mut watch = Watch::new(String::new());
-            watch.look(on_screen(&read_lines(&mut client, id, 0)?));
+            watch.look(on_screen(&read_lines(&mut client, id, 0)?), 0.0);
             if state(&about(&mut client, id)?) == "blocked" { None } else { Some(watch) }
         }
     };
@@ -1234,7 +1278,7 @@ fn is_still_there(client: &mut Client, id: &str, seen: &[String], row: usize, co
         if skeleton(on_screen(&now).lines().nth(row).unwrap_or("")) != skeleton(wanted) { continue; }
         // Asked after the look, so that a question that has just come up isn't missed.
         if state(&about(client, id)?) != "blocked" { return Ok(true); }
-        return Ok(still_shows(client, id, seen.iter().map(|line| format!("{line}\n")).collect())?.is_some());
+        return Ok(still_shows(client, id, (seen.iter().map(|line| format!("{line}\n")).collect::<String>(), Instant::now()))?.is_some());
     }
     Ok(false)
 }
@@ -1454,6 +1498,14 @@ mod tests {
     }
 
     #[test]
+    fn a_session_is_old_after_a_day_without_anybody() {
+        let is = |since, used| is_old(&More { since, used, ..More::default() }, 10 * list::DAY);
+        assert!(is(Some(9 * list::DAY), 0) && is(None, 9 * list::DAY) && !is(Some(9 * list::DAY + 1), 0));
+        // Somebody was there since, or nobody knows.
+        assert!(!is(Some(1), 9 * list::DAY + 1) && !is(None, 0));
+    }
+
+    #[test]
     fn nobody_gets_past_the_gate_unknown() {
         let config = Config { host: "mac.example".to_owned() };
         for path in ["/", "/app.js", "/app.css", "/theme.css", "/manifest.webmanifest", "/home.webmanifest", "/api/pair", "/api/home", "/api/handover", "/api/sessions", "/api/events", "/api/read",
@@ -1520,7 +1572,7 @@ b"), None);
 
     fn verdict(wanted: &str, looks: &[&str]) -> Option<bool> {
         let mut watch = Watch::new(wanted.to_owned());
-        looks.iter().find_map(|now| watch.look(now))
+        looks.iter().find_map(|now| watch.look(now, 0.0))
     }
 
     #[test]
@@ -1546,6 +1598,21 @@ b"), None);
 4s", "rm 2?
 5s", "rm 2?
 5s"]), None);
+    }
+
+    #[test]
+    fn a_clock_that_went_on_as_time_did_is_the_same_screen() {
+        let after = |passed: f64, wanted: &str, now: &str| { let mut watch = Watch::new(wanted.to_owned()); (0..60).find_map(|_| watch.look(now, passed)) };
+        let asks = |time: &str, what: &str| format!("{what}\n⚠ Claude Code will automatically block this request in {time},\nto avoid holding up an unattended session\n❯ 1. Yes\n  2. No");
+        assert_eq!(after(3.2, &asks("1:49", "ls"), &asks("1:46", "ls")), Some(true));
+        assert_eq!(after(61.0, &asks("2:00", "ls"), &asks("0:59", "ls")), Some(true));
+        assert_eq!(after(4.0, &asks("59s", "ls"), &asks("55s", "ls")), Some(true));
+        assert_eq!(after(4.0, "✻ Working (1:02:03)", "✻ Working (1:02:07)"), Some(true));
+        // Another question under the same clock, a clock that is another one, and figures that are none.
+        assert_eq!(after(3.0, &asks("1:49", "rm 1"), &asks("1:46", "rm 4")), None);
+        assert_eq!(after(3.0, &asks("1:49", "rm a"), &asks("1:46", "rm b")), Some(false));
+        assert_eq!(after(3.0, &asks("0:20", "ls"), &asks("2:00", "ls")), None);
+        for (a, b) in [("rm 1?", "rm 4?"), ("cp a:1 b?", "cp a:4 b?"), ("kill 1001?", "kill 1004?"), ("rm v1:49?", "rm v1:52?"), ("rm x-1s?", "rm x-4s?"), ("open a.host:20?", "open a.host:23?")] { assert_eq!(after(3.0, a, b), None, "{a}"); }
     }
 
     #[test]
@@ -1582,10 +1649,10 @@ b"), None);
     #[test]
     fn a_mark_is_good_for_one_key() {
         let mark = remember("t1", typed("t1"), "question");
-        assert_eq!(remembered("t1", &mark), Some("question".to_owned()));
-        assert_eq!(remembered("t2", &mark), None);
+        assert_eq!(remembered("t1", &mark).map(|it| it.0), Some("question".to_owned()));
+        assert!(remembered("t2", &mark).is_none());
         about_to_type("t1");
-        assert_eq!(remembered("t1", &mark), None);
+        assert!(remembered("t1", &mark).is_none());
         assert_ne!(remember("t1", typed("t1"), "question"), mark);
     }
 

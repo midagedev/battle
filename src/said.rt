@@ -3,6 +3,8 @@
 //! Nothing here knows of AppKit or of the disk.
 
 use crate::phone::chat::Part;
+use crate::post::Post;
+use crate::talk::Kind;
 use crate::quota;
 use crate::say;
 use crate::words::tr;
@@ -15,12 +17,17 @@ pub type Seen = (u64, usize, Option<(u32, u32)>);
 #[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
 pub struct Text { pub at: u64, pub line: u64, pub text: String, pub pictures: Vec<Seen> }
 
+/// A letter to or from another session. `before` counts the texts of the agent that came before it in its turn.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Letter { pub at: u64, pub line: u64, pub before: usize, pub post: Post }
+
 /// What the person said, and all that came of it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
 pub struct Turn {
     /// None where the page begins in the middle of one.
     pub me: Option<Text>,
     pub its: Vec<Text>,
+    pub letters: Vec<Letter>,
     pub ran: usize,
     pub edited: Vec<String>,
     /// The call by which work was handed over, and its name.
@@ -32,7 +39,9 @@ pub struct Turn {
 
 impl Turn {
     /// By which it is known again.
-    pub fn id(&self) -> u64 { self.me.as_ref().or(self.its.first()).map_or(0, |it| it.line) }
+    pub fn id(&self) -> u64 { self.me.as_ref().map(|it| it.line).or(self.woke().map(|it| it.line)).or(self.its.first().map(|it| it.line)).unwrap_or(0) }
+    /// The letter that it began with.
+    fn woke(&self) -> Option<&Letter> { self.letters.first().filter(|it| it.post.wakes && it.before == 0) }
     fn tokens(&self) -> u64 { self.used.iter().fold(0, |all: u64, it| all.saturating_add(it.1)) }
     /// The clock of the agent leaves out when it only waited.
     fn time(&self) -> u64 {
@@ -51,6 +60,12 @@ pub(crate) fn turns(parts: &[Part]) -> Vec<Turn> {
             continue;
         }
         if let Part::Saw { is_me: true, line, n, sides } = it { sent.put((*line, *n, *sides)); continue; }
+        if let Part::Letter { at, line, post } = it {
+            // A letter begins a turn as the person's words do, but not a second one that came with it.
+            if all.is_empty() || post.wakes && all.last().is_some_and(|it| it.me.is_some() || !it.its.is_empty() || it.ran > 0 || it.letters.iter().any(|it| !it.post.wakes)) { all.put(Turn::default()); }
+            if let Some(now) = all.last_mut() { now.letters.put(Letter { at: *at, line: *line, before: now.its.len(), post: post.clone() }); }
+            continue;
+        }
         // A picture in the person's name that no words of theirs followed was shown to the agent by its own tool.
         if matches!(it, Part::Ran | Part::Edited(_) | Part::Said { .. }) { seen.append(&mut sent); }
         if all.is_empty() { all.put(Turn::default()); }
@@ -64,6 +79,7 @@ pub(crate) fn turns(parts: &[Part]) -> Vec<Turn> {
             Part::Took(time) => now.took = now.took.saturating_add(*time),
             Part::Handed { call, name } => now.agents.put((call.clone(), name.clone())),
             Part::Ran => now.ran += 1,
+            Part::Letter { .. } => {}
             Part::Edited(path) => now.edited.put(path.clone()),
             Part::Saw { line, n, sides, .. } => seen.put((*line, *n, *sides)),
         }
@@ -97,6 +113,8 @@ pub enum Block {
     Fold(Run),
     /// A row of what a word in [`Block::About`] opened.
     Row(Vec<Run>),
+    /// A letter: whose it is and when it came, and its words. `more` leads to the rest of long ones, and back.
+    Letter { is_mine: bool, head: String, time: String, words: Vec<Run>, more: String },
     /// The last few, and how many there are before those.
     Pictures { is_me: bool, all: Vec<Seen>, more: usize },
 }
@@ -177,6 +195,8 @@ pub fn page(turn: &Turn, is_last: bool, goes_on: bool, about: &About) -> Vec<Blo
         let (text, is_cut) = if about.opened.whole.contains(&me.line) { (me.text.clone(), false) } else { cut(&me.text) };
         if !me.text.is_empty() { out.put(Block::Said { text, more: if is_cut { Press::Whole(me.line).text() } else { String::new() } }); }
     }
+    let letters = |out: &mut Vec<Block>, before: usize, woke: bool| for it in turn.letters.iter().filter(|it| it.before == before && (it.post.wakes && before == 0) == woke) { out.put(Block::Place(it.line)); out.put(letter(it, about)); };
+    letters(&mut out, 0, true);
     let is_open = is_last != about.opened.between.contains(&id);
     let line = summary(turn, is_open, goes_on && is_last, about);
     if !line.is_empty() { out.put(Block::About(line)); }
@@ -187,6 +207,7 @@ pub fn page(turn: &Turn, is_last: bool, goes_on: bool, about: &About) -> Vec<Blo
     }
     if about.opened.agents.contains(&id) { out.put_all(turn.agents.iter().map(|it| Block::Row(helper(it, about)))); }
     for (n, it) in turn.its.iter().enumerate() {
+        letters(&mut out, n, false);
         let is_answer = n + 1 == turn.its.len();
         if !is_answer && !is_open { continue; }
         out.put(Block::Place(it.line));
@@ -198,7 +219,35 @@ pub fn page(turn: &Turn, is_last: bool, goes_on: bool, about: &About) -> Vec<Blo
             out.put(Block::Fold(Run { text: bare(first), link: Press::Whole(it.line).text(), ..Run::default() }));
         }
     }
+    letters(&mut out, turn.its.len(), false);
     out
+}
+
+/// Of a letter: so many lines, or letters.
+const LINES_OF_LETTER: usize = 4;
+const LETTERS_OF_LETTER: usize = 280;
+
+fn letter(it: &Letter, about: &About) -> Block {
+    let (post, is_whole) = (&it.post, about.opened.whole.contains(&it.line));
+    let text = post.text.trim();
+    let mut end = text.char_indices().nth(LETTERS_OF_LETTER).map_or(text.len(), |it| it.0);
+    if let Some(at) = text.match_indices('\n').nth(LINES_OF_LETTER - 1) { end = end.min(at.0); }
+    let is_long = text.len() - end > 60;
+    let text = if text.is_empty() { tr("Its text is not kept any more", "글은 더 이상 남아 있지 않습니다").to_owned() } else if is_whole || !is_long { text.to_owned() } else { format!("{}…", text[..end].trim_end().replace("\n\n", "\n")) };
+    Block::Letter { is_mine: post.is_mine, head: whose(post), time: quota::clock(it.at / 1000, about.now), words: inline(&text, about.known), more: if is_long { Press::Whole(it.line).text() } else { String::new() } }
+}
+
+fn whose(post: &Post) -> String {
+    let id = &post.id;
+    let who = if !post.who.is_empty() { post.who.clone() } else if id.is_empty() { tr("somebody outside", "세션 밖").to_owned() } else { say!(("session {id}", "세션 {id}")) };
+    match (post.is_mine, post.kind) {
+        (false, Kind::Ask) => say!(("Question from {who}", "{who}의 물음")),
+        (false, Kind::Reply) => say!(("Answer from {who}", "{who}의 답")),
+        (false, _) => say!(("Letter from {who}", "{who}의 편지")),
+        (true, Kind::Ask) => say!(("Question to {who}", "{who}에게 물음")),
+        (true, Kind::Reply) => say!(("Answer to {who}", "{who}에게 답함")),
+        (true, _) => say!(("Letter to {who}", "{who}에게 보낸 편지")),
+    }
 }
 
 /// The first of a long text, and whether that isn't all.
@@ -470,6 +519,18 @@ mod tests {
         assert!((turn.tokens(), turn.time(), turn.ran, turn.edited.len()) == (35, 4000, 1, 1));
         // The clock of an agent that waited for a person says too much.
         assert!(Turn { took: 60_000, ..turn.clone() }.time() == 10_000);
+    }
+
+    #[test]
+    fn said_letters_stand_where_they_came() {
+        let letter = |number: u64, wakes: bool| Part::Letter { at: number, line: number, post: Post { number, kind: Kind::Tell, is_mine: false, wakes, id: "3".to_owned(), who: "Lead".to_owned(), text: "a line of a letter\n".repeat(9) } };
+        let said = |is_me: bool, line: u64| Part::Said { is_me, at: line, line, text: "words".to_owned() };
+        let all = turns(&[said(true, 1), Part::Ran, letter(2, false), said(false, 3), letter(4, true), letter(5, true), said(false, 6), letter(7, false)]);
+        assert_eq!(all.iter().map(|it| (it.id(), it.its.len(), it.letters.iter().map(|it| (it.post.number, it.before)).collect::<Vec<_>>())).collect::<Vec<_>>(), [(1, 1, vec![(2, 0)]), (4, 1, vec![(4, 0), (5, 0), (7, 1)])]);
+        let opened = Opened { whole: vec![4], ..Opened::default() };
+        let blocks = page(&all[1], true, false, &About { opened: &opened, helpers: &[], now: 0, known: &|_| None });
+        let short = blocks.iter().filter_map(|it| match it { Block::Letter { words, .. } => Some(flat(words).lines().count().to_string()), Block::About(_) => Some("about".to_owned()), Block::Words(_) => Some("words".to_owned()), _ => None }).collect::<Vec<String>>();
+        assert_eq!(short, ["9", "4", "about", "words", "4"]);
     }
 
     #[test]

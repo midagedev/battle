@@ -73,7 +73,7 @@ compile() { # compile NAME ROOT [OPTION]...
   # Not again if neither the crate, what is below it, nor the compiler has changed.
   local key
   key=$({ printf '%s\n' "${front[@]}" "$root" "$opt"; stat -f '%m %z' "$home/bin/rattle"
-    find "$(dirname "$root")" -type f \( -name '*.rt' -o -name '*.rs' -o -path '*/web/*' \) -print0 | sort -z | xargs -0 shasum
+    find "$(dirname "$root")" -type f \( -name '*.rt' -o -name '*.rs' -o -name '*.js' -o -path '*/web/*' \) -print0 | sort -z | xargs -0 shasum
     for it in "${below[@]}" ${exports[@]+"${exports[@]}"}; do case $it in ("$work"/*) shasum "$it" ;; esac; done; } | shasum)
   local listed=
   # The names of the tests take the compiler as long as the interface does.

@@ -9,7 +9,7 @@ const battleChat = (() => {
   const kept = new Map();
   /// `fresh` counts what came while the person read further up.
   let fresh = 0;
-  const blank = (id, agent = "", name = "", main = null) => ({ id, agent, name, main, file: "", begin: 0, end: 0, said: [], ran: 0, edited: [], used: [], agents: [], pictures: [] });
+  const blank = (id, agent = "", name = "", main = null) => ({ id, agent, name, main, file: "", begin: 0, end: 0, said: [], ran: 0, edited: [], used: [], agents: [], letters: [], pictures: [] });
   let hooks = null, at = null, stuck = true, timer = 0, late = 0;
 
   /// What is near is told by how long ago it was, and what is further away by its time, with its day if that isn't today.
@@ -102,7 +102,9 @@ const battleChat = (() => {
   // ---- One text of either. Of an agent's turn only the last one stands there whole when the page comes: the others are one press away.
   // One that comes while somebody looks stays as it is, so that nothing folds under their eyes.
 
-  const isLast = (all, n) => !all[n + 1] || all[n + 1].me;
+  /// A turn begins with what the person said, or with a letter that woke the agent.
+  const begins = it => it.me || it.letters.some(it => it.wakes);
+  const isLast = (all, n) => !all[n + 1] || begins(all[n + 1]);
   function draw(it, isWhole) {
     const row = element("div", it.me ? "me" : "it"), about = element("p", "small");
     about.append(it.time = when(it.at));
@@ -136,9 +138,43 @@ const battleChat = (() => {
   const row = (it, isWhole) => it.row = draw(it, isWhole);
   function turns() {
     const v = at, all = [];
-    for (const it of v.said) { if (it.me || !all.length) all.push({ me: it.me ? it : null, its: [] }); if (!it.me) all[all.length - 1].its.push(it); }
+    for (const it of v.said) { if (begins(it) || !all.length) all.push({ me: it.me ? it : null, its: [] }); if (!it.me) all[all.length - 1].its.push(it); }
     const shown = all.findLast(it => it.its.length);
     for (const turn of all) if (turn.its.length) work(v, turn, turn === shown, turn === all[all.length - 1]);
+    for (const it of v.said) if (it.letters.length) {
+      const before = it.row.previousSibling, first = before && before.className === "work" ? before : it.row, its = posted(it, it.letters);
+      if (first.previousSibling !== its) first.before(its);
+    }
+    if (v.letters.length) { const its = posted(v, v.letters); if (list.lastChild !== its) list.append(its); } else if (v.posted) v.posted.remove();
+  }
+
+  // ---- Letters between sessions stand where they came, also when the texts around them are folded.
+
+  function posted(of, letters) {
+    const box = of.posted ||= element("div", "posted"), now = letters.map(it => (it.mine ? "m" : "") + it.number).join(" ");
+    if (box.its !== now) { box.its = now; box.replaceChildren(...letters.map(letter)); }
+    return box;
+  }
+  function whose({ mine, kind, id, who }) {
+    const it = who || (id ? t("session ", "세션 ") + id : t("somebody outside", "세션 밖"));
+    if (mine) return kind === "question" ? t("Question to " + it, it + "에게 물음") : kind === "answer" ? t("Answer to " + it, it + "에게 답함") : t("Letter to " + it, it + "에게 보낸 편지");
+    return kind === "question" ? t("Question from " + it, it + "의 물음") : kind === "answer" ? t("Answer from " + it, it + "의 답") : t("Letter from " + it, it + "의 편지");
+  }
+  function letter(it) {
+    // Its row is made anew when it moves from the end to the text after it.
+    if (it.row) return it.row;
+    const row = it.row = element("div", it.mine ? "letter sent" : "letter"), goes = !!it.id && hooks.hasSession(it.id, it.who), head = goes ? button("head", "", () => hooks.session(it.id)) : element("p", "head");
+    const mark = document.createElementNS("http://www.w3.org/2000/svg", "svg"), path = document.createElementNS(mark.namespaceURI, "path");
+    mark.setAttribute("viewBox", "0 0 20 20"); mark.setAttribute("aria-hidden", "true");
+    path.setAttribute("d", "M2.5 5.5a1 1 0 0 1 1-1h13a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-13a1 1 0 0 1-1-1zM3 5.5l7 5.5 7-5.5");
+    mark.append(path);
+    head.append(mark, element("b", "", whose(it)), when(it.at));
+    const words = element("div", "text"), text = it.text.trim(), isLong = text.length > 280 || text.split("\n").length > 5;
+    const show = open => { row.classList.toggle("long", !open); words.replaceChildren(open || !isLong ? battleWords.make(text, { id: at.id, root: box }) : text.replace(/[*`#]/g, "").replace(/\n\s*\n/g, "\n").slice(0, 400)); };
+    if (text) show(!isLong); else words.textContent = t("Its text is not kept any more", "글은 더 이상 남아 있지 않습니다");
+    row.append(head, words);
+    if (isLong) { const more = button("more", t("Show all", "모두 보기"), () => { const open = row.classList.contains("long"); show(open); more.textContent = open ? t("Show less", "줄이기") : t("Show all", "모두 보기"); }); row.append(more); }
+    return row;
   }
   function work(v, { me, its }, isNow, isLast) {
     // It belongs to what the person said. The first page can begin after that.
@@ -246,7 +282,7 @@ const battleChat = (() => {
   }
   function take(v, page) {
     if (!page.next || v.file !== page.file) {
-      Object.assign(v, { file: page.file, begin: page.begin, end: page.end, said: page.said, ran: page.ran, edited: page.edited, pictures: page.pictures || [], used: page.used, agents: page.agents });
+      Object.assign(v, { file: page.file, begin: page.begin, end: page.end, said: page.said, ran: page.ran, edited: page.edited, pictures: page.pictures || [], used: page.used, agents: page.agents, letters: page.letters });
       after(page);
       if (v === at) fill();
       return;
@@ -256,17 +292,17 @@ const battleChat = (() => {
     after(page, v.said[v.said.length - 1]);
     if (page.said.length) {
       page.said[0].ran += v.ran;
-      for (const name of ["edited", "used", "agents"]) page.said[0][name].unshift(...v[name]);
+      for (const name of ["edited", "used", "agents", "letters"]) page.said[0][name].unshift(...v[name]);
       // What the agent looked at belongs to its next words, also when the person said something meanwhile.
       const its = page.said.find(it => !it.me);
       if (its) its.pictures = [...v.pictures, ...its.pictures];
-      Object.assign(v, { ran: page.ran, edited: page.edited, used: page.used, agents: page.agents, pictures: its ? page.pictures : [...v.pictures, ...page.pictures] });
+      Object.assign(v, { ran: page.ran, edited: page.edited, used: page.used, agents: page.agents, letters: page.letters, pictures: its ? page.pictures : [...v.pictures, ...page.pictures] });
       v.said.push(...page.said);
       if (v === at) {
         list.append(...page.said.map(it => row(it, true)));
         if (!stuck) fresh += page.said.length;
       }
-    } else { v.ran += page.ran; for (const name of ["edited", "used", "agents"]) v[name].push(...page[name]); v.pictures.push(...page.pictures); }
+    } else { v.ran += page.ran; for (const name of ["edited", "used", "agents", "letters"]) v[name].push(...page[name]); v.pictures.push(...page.pictures); }
     if (v === at) tail();
   }
 
@@ -307,7 +343,7 @@ const battleChat = (() => {
       const page = await hooks.ask(v.id, { ...own(v), file: v.file, before: v.begin, ...to === undefined ? {} : { to } });
       await rests();
       if (v === at && page.file === v.file && page.begin < v.begin) {
-        if (v.said.length) { v.said[0].ran += page.ran; for (const name of ["edited", "used", "agents"]) v.said[0][name].unshift(...page[name]); const its = v.said.find(it => !it.me); if (its) its.pictures = [...page.pictures, ...its.pictures]; }
+        if (v.said.length) { v.said[0].ran += page.ran; for (const name of ["edited", "used", "agents", "letters"]) v.said[0][name].unshift(...page[name]); const its = v.said.find(it => !it.me); if (its) its.pictures = [...page.pictures, ...its.pictures]; }
         after(page);
         // What stood there without its beginning may have it now, and stays open or shut as it was.
         const loose = v.loose, open = page.said.findLast(it => it.me);

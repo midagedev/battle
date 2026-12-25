@@ -29,8 +29,8 @@ fi
 # resources/THIRD_PARTY.txt is left out: it has other projects' notices word for word, with their authors' addresses.
 
 # Addresses a commit is allowed to carry: the bot address of the co-author trailer never reaches a file, and
-# the licence's holder is a handle, not a mailbox.
-allow='noreply@anthropic\.com|midagedev@gmail\.com|user@example\.(com|org)|/home/user/|/Users/me/'
+# the licence's holder is a handle, not a mailbox. The long number is that of the site's visit counter, which every page shows.
+allow='noreply@anthropic\.com|midagedev@gmail\.com|user@example\.(com|org)|/home/user/|/Users/me/|27877b3e6db142c3aaf9a6e613544e0f'
 
 # Matches in `text`, with the allowed ones removed. grep exits 1 for "none" and 2 for "could not"; only the
 # first is an answer, so the second fails the scan instead of reading as clean.

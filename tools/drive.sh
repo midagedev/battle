@@ -48,7 +48,9 @@ if [ "${1:-}" = --affected ]; then
   affected "$@"
   exit
 fi
-name=$1
+# The same drive more than once at a time needs a program and a home for each: AS=2 tools/drive.sh phone_page new
+source=$1
+name=$1${AS:+-$AS}
 shift
 # Short, as the path of a socket has to stay under 104 bytes, and different for each checkout and program.
 TARAE_HOME=/tmp/ba-$(printf %s "$here/$name" | shasum | cut -c1-6)
@@ -57,7 +59,7 @@ unset TARAE_SESSION
 export TARAE_HOME BATTLE_HOME=$TARAE_HOME/settings BATTLE_DRIVEN=1
 # Of a whole run only one goes on at a time, so there they share what was compiled, and the library is compiled once and not 70 times.
 together=${BATTLE_TURN:+drives}
-MAIN=$here/examples/$name.rt WORK=$here/out/build-${together:-$name} bash "$here/tools/build.sh" "$here/out/$name"
+MAIN=$here/examples/$source.rt WORK=$here/out/build-${together:-$name} bash "$here/tools/build.sh" "$here/out/$name"
 finish() {
   for it in "$TARAE_HOME"/sessions/*/; do
     [ -d "$it" ] && "$here/out/$name" kill "$(basename "$it")" > /dev/null 2>&1

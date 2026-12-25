@@ -3,7 +3,7 @@
 site.py [FOLDER]   makes the web site out of docs/site into out/site: index.html in English and ko.html in Korean.
 
 page.html has both languages beside each other, [[English||한국어]], so that neither is forgotten. The pictures are those of the README.
-Nothing is fetched from elsewhere. The download is always that of the latest release, so a new one changes nothing here. The branch gh-pages has what is served."""
+Nothing is fetched from elsewhere but Cloudflare's script that counts visits. The download is always that of the latest release, so a new one changes nothing here. The branch gh-pages has what is served."""
 import hashlib, html, json, pathlib, re, shutil, subprocess, sys
 
 here = pathlib.Path(__file__).resolve().parent.parent
@@ -11,6 +11,7 @@ site, pictures = here / "docs/site", here / "docs/pictures"
 out = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else here / "out/site"
 repo = "https://github.com/midagedev/battle"
 values = {"base": "https://battle.midagedev.com/", "repo": repo, "dmg": f"{repo}/releases/latest/download/battle-arm64.dmg",
+          "count": """<script type="module" src="https://static.cloudflareinsights.com/beacon.min.js" data-cf-beacon='{"token": "27877b3e6db142c3aaf9a6e613544e0f"}'></script>""",
           "css": (site / "site.css").read_text(), "js": (site / "site.js").read_text()}
 
 def in_language(text, n):
