@@ -41,130 +41,24 @@ const battleChat = (() => {
   const short = n => n < 1000 ? String(n) : n < 1e6 ? (n < 1e5 ? (n / 1000).toFixed(1).replace(/\.0$/, "") : Math.round(n / 1000)) + "k" : (n / 1e6).toFixed(1).replace(/\.0$/, "") + "M";
   const bare = text => text.replace(/\s+/g, " ").trim();
 
-  // ---- What an agent writes has marks for headings, lists, tables and code. All of it goes on the page as text.
-
-  const INLINE = /`([^`\n]+)`|\*\*(.+?)\*\*|!?\[([^\]\n]*)\]\((?:<([^>\n]+)>|((?:[^()\s]|\([^()\s]*\))+))(?:\s+"[^"\n]*")?\)/g;
-  /// In code nearly anything may be the name of a file, as the Mac is asked whether there is one.
-  const NAME = /^(?=.*[.\/])[\p{L}\p{N}_.@+~\/ -]{2,200}(:\d+(-\d+)?)?$/u;
-  /// Where a link goes that has no scheme is a file on the Mac, by the rules of whoever wrote it: with `%20`, and the line as `#L12`.
-  function link(to, text) {
-    if (/^[a-z][a-z0-9+.-]+:/i.test(to) && !/^[\w.-]+\.\w+:\d+(:\d+)?$/.test(to)) return hooks.link(to, text || to);
-    if (to.startsWith("#")) return text;
-    let path = to;
-    try { path = decodeURIComponent(to); } catch { /* it is meant as it is */ }
-    path = path.replace(/#L?(\d+)(?:[-:]?[LC]?\d+)*$/, ":$1").replace(/(:\d+){2,}$/, it => it.match(/:\d+/)[0]);
-    return hooks.file(path, text || path);
-  }
-  function inline(text) {
-    const all = [];
-    let from = 0;
-    for (const it of text.matchAll(INLINE)) {
-      all.push(...hooks.linked(text.slice(from, it.index)));
-      if (it[1]) { const code = element("code"); code.append(...(NAME.test(it[1]) ? [hooks.file(it[1].replace(/(:\d+)-\d+$/, "$1"), it[1])] : hooks.linked(it[1]))); all.push(code); }
-      else if (it[2]) { const strong = element("b"); strong.append(...inline(it[2])); all.push(strong); }
-      else all.push(link(it[4] || it[5], it[3]));
-      from = it.index + it[0].length;
-    }
-    all.push(...hooks.linked(text.slice(from)));
-    return all;
-  }
-  const cells = line => line.trim().replace(/^\||\|$/g, "").split(/(?<!\\)\|/).map(it => it.trim());
-  function words(text) {
-    const out = document.createDocumentFragment(), lines = text.split("\n");
-    let block = null;
-    const add = (tag, name, words) => { const it = element(tag, name); it.append(...inline(words)); out.append(it); return it; };
-    for (let n = 0; n < lines.length; n++) {
-      const line = lines[n], fence = /^\s*(```+|~~~+)/.exec(line);
-      if (fence) {
-        const code = [];
-        while (++n < lines.length && !lines[n].trim().startsWith(fence[1])) code.push(lines[n]);
-        const box = element("div", "code"), copy = element("button", "", t("Copy", "복사")), said = code.join("\n");
-        copy.type = "button";
-        copy.addEventListener("click", async () => {
-          let good = true;
-          try { await navigator.clipboard.writeText(said); } catch { good = false; }
-          copy.textContent = good ? t("Copied", "복사함") : t("Not allowed", "막혔습니다");
-          setTimeout(() => { copy.textContent = t("Copy", "복사"); }, 1500);
-        });
-        box.append(element("pre", "", said), copy);
-        out.append(box);
-        block = null;
-        continue;
-      }
-      if (!line.trim()) { block = null; continue; }
-      if (line.trim().startsWith("|") && /^[\s|:-]+$/.test(lines[n + 1] || "") && lines[n + 1].includes("-")) {
-        const wide = element("div", "wide"), table = element("table"), head = element("tr");
-        for (const it of cells(line)) { const cell = element("th"); cell.append(...inline(it)); head.append(cell); }
-        table.append(head);
-        for (n += 2; n < lines.length && lines[n].trim().startsWith("|"); n++) {
-          const row = element("tr");
-          for (const it of cells(lines[n])) { const cell = element("td"); cell.append(...inline(it)); row.append(cell); }
-          table.append(row);
-        }
-        n--;
-        wide.append(table);
-        out.append(wide);
-        block = null;
-        continue;
-      }
-      const head = /^#{1,6}\s+(.*)$/.exec(line), item = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/.exec(line);
-      if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) { out.append(element("hr")); block = null; }
-      else if (head) { add("p", "head", head[1]); block = null; }
-      else if (item) {
-        const it = add("p", "item", item[3]);
-        it.prepend(element("span", "mark", /\d/.test(item[2]) ? item[2] : "•"));
-        if (item[1].length > 1) it.classList.add("in");
-        block = it;
-      }
-      else if (block) block.append(" ", ...inline(line.trim().replace(/^>\s?/, "")));
-      else block = add("p", /^\s*>/.test(line) ? "quiet" : "", line.trim().replace(/^>\s?/, ""));
-    }
-    return check(out);
-  }
-
-  // ---- Which names are files. They look like the words around them until the Mac says that a press would open something. The letters stay
-  // the same, so nothing moves.
-
-  const files = new Map();
-  let queue = [], asking = false;
-  function check(all) {
-    const v = at;
-    for (const it of all.querySelectorAll("a[data-name]")) { it.classList.add("maybe"); queue.push([v, it]); }
-    if (!asking) names();
-    return all;
-  }
-  async function names() {
-    asking = true;
-    // What is drawn in one go is asked in one.
-    await null;
-    while (queue.length) {
-      const v = queue[0][0], some = queue.filter(it => it[0] === v), id = it => v.id + " " + it, now = Date.now();
-      queue = queue.filter(it => it[0] !== v);
-      // One that wasn't there may have been made since.
-      const isKnown = name => { const it = files.get(id(name)); return it && now - it.at < (it.is ? 300000 : 5000); };
-      const all = [...new Set(some.map(it => it[1].dataset.name))].filter(it => !isKnown(it));
-      try {
-        for (let n = 0; n < all.length; n += 64) {
-          const part = all.slice(n, n + 64), said = await hooks.files(v.id, part);
-          part.forEach((name, k) => files.set(id(name), { at: now, is: said[k] }));
-        }
-      } catch { /* a press says what is the matter */ }
-      if (files.size > 2000) files.clear();
-      for (const [, it] of some) {
-        const known = files.get(id(it.dataset.name));
-        if (known && known.is === null) it.replaceWith(...it.childNodes);
-        else if (known && known.is) it.replaceWith(hooks.file(known.is, it.textContent));
-        else it.classList.toggle("maybe", !/^[~\/]/.test(it.dataset.name));
-      }
-    }
-    asking = false;
-  }
-
   // ---- Pictures, out of the record: what the person sent, and what the agent looked at. A place has its size before the picture is there,
   // so that nothing moves, and it asks for its picture when it comes near.
 
   const SHOWN = 4, KEPT = 60, small = new Map(), wanted = new WeakMap();
   const near = new IntersectionObserver(all => { for (const it of all) if (it.isIntersecting) { near.unobserve(it.target); wanted.get(it.target)?.(); } }, { root: box, rootMargin: "400px 0px" });
+  /// Two in a row, of an odd number the first alone. They are equally high, so each is as wide as its shape says, and none is cut. How
+  /// high that may be is the style's. A shape beyond these would leave too little of it.
+  const shape = ([, , w, h]) => w && h ? Math.min(6, Math.max(.2, w / h)) : 4 / 3;
+  function rows(all) {
+    const out = [];
+    for (let n = 0; n < all.length;) { const to = n + (n || all.length % 2 === 0 ? 2 : 1); out.push(all.slice(n, to)); n = to; }
+    return out.map(its => {
+      const row = element("div", "");
+      row.style.setProperty("--wide", its.reduce((sum, it) => sum + shape(it), 0));
+      row.style.setProperty("--own", Math.max(72, ...its.map(it => it[3] || 1e4)) + "px");
+      return row;
+    });
+  }
   async function look1(v, [line, n]) {
     const id = [v.id, v.file, line, n].join();
     if (!small.has(id)) {
@@ -174,20 +68,24 @@ const battleChat = (() => {
     }
     return small.get(id);
   }
-  async function large(v, all, n) {
-    const next = by => { if (all[n + by]) large(v, all, n + by); };
-    await hooks.show(hooks.picture(v.id, { ...own(v), file: v.file, line: all[n][0], n: all[n][1] }), t("Picture ", "그림 ") + (n + 1) + " / " + all.length, all.length > 1 ? next : null);
+  function large(v, all, n) {
+    const get = (n, whole) => hooks.picture(v.id, { ...own(v), file: v.file, line: all[n][0], n: all[n][1], ...whole });
+    hooks.among(all.map((_, n) => (next, isTurn) => hooks.show({ file: get(n), whole: () => get(n, { whole: 1 }), name: t("Picture ", "그림 ") + (n + 1) + " / " + all.length, next, isTurn })), n);
   }
   function pictures(it) {
     const v = at, all = it.pictures || [], strip = element("div", "pictures");
     // Of many the last ones, as they are what it came to.
     const from = Math.max(0, all.length - SHOWN);
-    all.slice(from).forEach((one, k) => {
+    const shown = all.slice(from), lines = rows(shown);
+    strip.append(...lines);
+    shown.forEach((one, k) => {
       const tile = element("button", ""), img = element("img");
       tile.type = "button";
       tile.setAttribute("aria-label", t("Picture ", "그림 ") + (from + k + 1) + " / " + all.length);
       img.alt = "";
       tile.append(img);
+      tile.style.aspectRatio = shape(one);
+      tile.style.flexGrow = 100 * shape(one);  // Less than 1 of it would leave room.
       if (!k && from) tile.append(element("span", "", "+" + from));
       const get = async () => {
         tile.classList.remove("failed");
@@ -196,7 +94,7 @@ const battleChat = (() => {
       wanted.set(tile, get);
       near.observe(tile);
       tile.addEventListener("click", () => tile.classList.contains("failed") ? get() : large(v, all, from + k));
-      strip.append(tile);
+      lines[(k + shown.length % 2) >> 1].append(tile);
     });
     return strip;
   }
@@ -217,7 +115,7 @@ const battleChat = (() => {
       row.append(about);
       return row;
     }
-    const whole = () => { const all = element("div", "words"); if (it.pictures && it.pictures.length) all.append(pictures(it)); all.append(words(it.text)); return all; };
+    const whole = () => { const all = element("div", "words"); if (it.pictures && it.pictures.length) all.append(pictures(it)); all.append(battleWords.make(it.text, { id: at.id, root: box })); return all; };
     const folded = element("button", "first");
     folded.type = "button";
     folded.append(element("span", "", bare(it.text.replace(/[*`#]|^\s*[-|]+/gm, "")).slice(0, 300)));
@@ -474,7 +372,12 @@ const battleChat = (() => {
     if (seen < 300 && !stuck) earlier();
     arrows();
   }, { passive: true });
-  const grows = new ResizeObserver(() => { if (stuck && at) toEnd(); });
+  /// The terminal goes down with the conversation that one reads back, or stays below it. Either way both are as long as they are, so nothing
+  /// moves when that is changed. The line above the terminal has to know how high that is.
+  const docks = () => box.classList.contains("docks");
+  function dock(is) { box.classList.toggle("docks", is); beside(); }
+  const beside = () => bar.style.setProperty("--docked", (docks() && !finds ? Math.floor(now.getBoundingClientRect().height) : 0) + "px");
+  const grows = new ResizeObserver(() => { beside(); if (stuck && at) toEnd(); });
   grows.observe(box);
   grows.observe(list);
   grows.observe(now);
@@ -544,6 +447,7 @@ const battleChat = (() => {
     finds = { asked: "", hits: [], begin: null, n: -1, turn: 0, is: "" };
     history.pushState({ ...at.agent ? { agent: at.agent } : {}, find: true }, "");
     document.body.classList.add("finds");
+    beside();
     stuck = false;
     field.value = "";
     arrows();
@@ -556,6 +460,7 @@ const battleChat = (() => {
     finds = null;
     clearTimeout(types);
     document.body.classList.remove("finds");
+    beside();
     hits.hidden = true;
     hits.replaceChildren();
     if (window.CSS && CSS.highlights) CSS.highlights.delete("found");
@@ -664,7 +569,11 @@ const battleChat = (() => {
       hooks = all;
       const much = +store.get("part"), it = $("term");
       if (much > 0) { it.classList.add("parted"); it.style.setProperty("--part", much); }
+      dock(store.get("dock") === "1");
     },
+    /// By the person's hand, and it stays so on this phone.
+    dock(is) { store.set("dock", is ? "1" : "0"); dock(is); arrows(); },
+    get docks() { return docks(); },
     /// The session that is on the page as a conversation, or none.
     show(id) {
       if ((at && at.id) === (id || null) || !at && !id) return;

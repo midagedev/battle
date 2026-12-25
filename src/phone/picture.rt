@@ -43,6 +43,9 @@ const MOST_RECEIVED: isize = 50_000_000;
 /// more than so many bytes, half of it has to do.
 const SMALL: isize = 480;
 const SMALL_BYTES: usize = 96 << 10;
+/// Of one in the conversation, which is as wide as that: enough for a phone, and for the column on a Mac.
+const WIDE: isize = 1280;
+const WIDE_BYTES: usize = 480 << 10;
 /// Names at once.
 const MOST_NAMES: usize = 16;
 
@@ -72,9 +75,9 @@ unsafe extern "C" {
     fn CGContextDrawImage(context: Id, area: Rect, image: Id);
 }
 
-/// What a picture is sent as, and its bytes.
+/// What a picture is sent as, and its bytes. `is_less`: there is more to it than that.
 #[derive(Drop)]
-pub struct Picture { pub kind: &'static str, pub bytes: Vec<u8> }
+pub struct Picture { pub kind: &'static str, pub bytes: Vec<u8>, pub is_less: bool }
 
 /// One at a time, as each can take a lot of memory for a moment.
 static ONE: Mutex<()> = Mutex::new(());
@@ -82,13 +85,15 @@ static ONE: Mutex<()> = Mutex::new(());
 fn none() -> Answer { api::error(404, "no_picture", "there is no picture by that name") }
 
 /// `session`, and either `url`, a `file://` address, or `lines`: up to 8 of `{"before", "after"}`, the text on both sides of
-/// where it was pressed. The first one that names a picture counts. `small`: nobody has pressed it.
+/// where it was pressed. The first one that names a picture counts. `small`: nobody has pressed it. `whole`: to be kept, so it is the
+/// file as it is.
 pub fn find(asked: &Value) -> Result<Picture, Answer> {
     if api::flag(asked, "small")? {
         let (lines, cwd) = said(asked)?;
         return unasked(&lines, &cwd, &Bounds::of(&cwd)).and_then(|(file, _)| whole(file, true)).ok_or_else(|| none());
     }
-    named(asked)?.iter().find_map(|(path, _)| load(path)).ok_or_else(|| none())
+    let is_kept = api::flag(asked, "whole")?;
+    named(asked)?.iter().find_map(|(path, _)| load(path, is_kept)).ok_or_else(|| none())
 }
 
 /// The lines around a press, and the folder of the session.
@@ -212,12 +217,17 @@ fn is_this_mac(host: &str) -> bool {
 }
 
 /// The picture in a file, or nothing for everything else.
-fn load(path: &str) -> Option<Picture> {
+fn load(path: &str, is_kept: bool) -> Option<Picture> {
     if !path.starts_with('/') { return None; }
     // Where the links lead. What is looked at from here on is the open file, so nothing can take its place; and a pipe with
     // nobody at its other end doesn't hold this up.
     let real = std::fs::canonicalize(path).ok()?;
-    whole(super::unasked::opened(real.to_str()?)?, false)
+    let file = super::unasked::opened(real.to_str()?)?;
+    if !is_kept { return whole(file, false); }
+    begun(&file)?;
+    let mut bytes = Vec::new();
+    file.take(MOST_BYTES).read_to_end(&mut bytes).ok()?;
+    as_it_is(bytes)
 }
 
 /// What a file is, if it begins as a picture does.
@@ -239,20 +249,45 @@ fn whole(file: File, small: bool) -> Option<Picture> {
     // SAFETY: the pool of this thread, and what is made in between stays in between.
     unsafe {
         let pool = objc_autoreleasePoolPush();
-        let it = fit(bytes, true, small);
+        let it = fit(bytes, true, small.then_some((SMALL, SMALL_BYTES)));
         objc_autoreleasePoolPop(pool);
         it
     }
 }
 
-/// One that was in a conversation, in its bytes.
+/// How wide and how high the picture is that begins with these bytes, as it was held. Nothing of it is drawn for that.
+pub(super) fn sides(start: &[u8]) -> Option<(u32, u32)> {
+    // SAFETY: as in `whole`, and the source is released.
+    let it = unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let it = opened(start).map(|it| { CFRelease(it.source); if it.orientation > 4 { (it.height, it.width) } else { (it.width, it.height) } });
+        objc_autoreleasePoolPop(pool);
+        it
+    }?;
+    Some((u32::try_from(it.0).ok()?, u32::try_from(it.1).ok()?)).filter(|it| it.0 > 0 && it.1 > 0)
+}
+
+/// All of it, if the system can read it as a picture.
+pub(super) fn as_it_is(bytes: Vec<u8>) -> Option<Picture> {
+    kind_of(&bytes)?;
+    // SAFETY: as in `whole`, and the source is released.
+    let is_picture = unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let it = opened(&bytes).map(|it| { CFRelease(it.source); it.width > 0 && it.height > 0 });
+        objc_autoreleasePoolPop(pool);
+        it
+    };
+    if is_picture == Some(true) { Some(Picture { kind: mime(&bytes), bytes, is_less: false }) } else { None }
+}
+
+/// One that was in a conversation, in its bytes. `small`: as it stands there.
 pub(super) fn inside(bytes: Vec<u8>, small: bool) -> Option<Picture> {
     kind_of(&bytes)?;
     let _one = ONE.lock();
     // SAFETY: as in `whole`.
     unsafe {
         let pool = objc_autoreleasePoolPush();
-        let it = fit(bytes, true, small);
+        let it = fit(bytes, true, small.then_some((WIDE, WIDE_BYTES)));
         objc_autoreleasePoolPop(pool);
         it
     }
@@ -266,7 +301,7 @@ pub fn of(kind: Kind, width: u32, height: u32, bytes: Vec<u8>) -> Option<Picture
     unsafe {
         let pool = objc_autoreleasePoolPush();
         let it = match kind {
-            Kind::File => fit(bytes, false, false),
+            Kind::File => fit(bytes, false, None),
             Kind::Rgb => pixels(&bytes, width as usize, height as usize, 3),
             Kind::Rgba => pixels(&bytes, width as usize, height as usize, 4),
         };
@@ -372,19 +407,19 @@ unsafe fn opened(bytes: &[u8]) -> Option<Opened> {
 ///
 /// # Safety
 /// There is a pool around it.
-unsafe fn fit(bytes: Vec<u8>, turned: bool, small: bool) -> Option<Picture> {
+unsafe fn fit(bytes: Vec<u8>, turned: bool, small: Option<(isize, usize)>) -> Option<Picture> {
     // SAFETY: the pool is there, and the source is released on every way out.
     unsafe {
         let Opened { source, kind, width, height, orientation } = opened(&bytes)?;
         // A browser would turn it.
         let stays = turned || orientation <= 1;
         let can = width > 0 && height > 0 && width.checked_mul(height).is_some_and(|all| all <= MOST_PIXELS);
-        if can && stays && !small && !kind.is_empty() && width.max(height) <= LONGEST && bytes.len() <= AS_IT_IS {
+        if can && stays && small.is_none() && !kind.is_empty() && width.max(height) <= LONGEST && bytes.len() <= AS_IT_IS {
             CFRelease(source);
-            return Some(Picture { kind, bytes });
+            return Some(Picture { kind, bytes, is_less: false });
         }
         drop(bytes);
-        let it = if !can { None } else if small { little(source) } else { smaller(source, turned) };
+        let it = if !can { None } else if let Some(most) = small { little(source, most) } else { smaller(source, turned) };
         CFRelease(source);
         it
     }
@@ -407,12 +442,12 @@ unsafe fn smaller(source: Id, turned: bool) -> Option<Picture> {
 
 /// # Safety
 /// As for `smaller`.
-unsafe fn little(source: Id) -> Option<Picture> {
+unsafe fn little(source: Id, (side, most): (isize, usize)) -> Option<Picture> {
     // SAFETY: as in `fit`. The context is of 8 bits for each of 4 channels, the last of them alpha, and has the memory of its rows
     // for as long as it is there.
     unsafe {
         let mut last = None;
-        for longest in [SMALL, SMALL / 2] {
+        for longest in [side, side / 2] {
             let image = sized(source, true, longest);
             if image.is_null() { return None; }
             let (width, height) = (CGImageGetWidth(image), CGImageGetHeight(image));
@@ -429,7 +464,7 @@ unsafe fn little(source: Id) -> Option<Picture> {
             if image.is_null() { return None; }
             last = written(image, is_solid, LONGEST);
             CFRelease(image);
-            if last.as_ref().is_none_or(|it| it.bytes.len() <= SMALL_BYTES) { break; }
+            if last.as_ref().is_none_or(|it| it.bytes.len() <= most) { break; }
         }
         last
     }
@@ -479,7 +514,7 @@ unsafe fn written(image: Id, as_jpeg: bool, longest: isize) -> Option<Picture> {
             CFRelease(to);
         }
         CFRelease(out);
-        if bytes.is_empty() { None } else { Some(Picture { kind, bytes }) }
+        if bytes.is_empty() { None } else { Some(Picture { kind, bytes, is_less: true }) }
     }
 }
 
@@ -541,7 +576,7 @@ mod tests {
         told.extend_from_slice(b"\xff\xfe\x00\x0csecretsign");
         told.extend_from_slice(&photo.bytes[2..]);
         let kept = received(&told).unwrap();
-        assert!(kept.kind == "image/jpeg" && !has(&kept, b"secretsign") && has(&Picture { kind: "", bytes: told }, b"secretsign"));
+        assert!(kept.kind == "image/jpeg" && !has(&kept, b"secretsign") && has(&Picture { kind: "", bytes: told, is_less: false }, b"secretsign"));
         // Too long becomes shorter.
         let long = wide(6144);
         assert_eq!(side(&received(&long).unwrap(), 16), LONGEST_KEPT as u32);
@@ -609,6 +644,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let at = |name: &str| dir.join(name).to_str().unwrap().to_owned();
         std::fs::write(at("icon.png"), crate::phone::icon::ICON).unwrap();
+        // Kept or only shown, the rules are the same.
+        let load = |path: &str| { let (shown, kept) = (super::load(path, false), super::load(path, true)); assert_eq!(shown.is_some(), kept.is_some(), "{path}"); shown };
         let good = load(&at("icon.png")).unwrap();
         assert_eq!((good.kind, good.bytes.as_slice()), ("image/png", &crate::phone::icon::ICON[..]));
         // By another name it is one too, and by the name of one a text is none.
@@ -622,6 +659,11 @@ mod tests {
         std::os::unix::fs::symlink(at("icon.png"), at("good.png")).unwrap();
         assert!(load(&at("link.png")).is_none() && load(&at("good.png")).is_some());
         assert!(load(&at("nothing.png")).is_none() && load(dir.to_str().unwrap()).is_none() && load("/dev/zero").is_none() && load("icon.png").is_none());
+        // A large one is shown smaller, and kept as it is.
+        let large = wide(6144);
+        std::fs::write(at("large"), &large).unwrap();
+        assert!(super::load(&at("large"), false).is_some_and(|it| it.is_less && it.bytes != large));
+        assert!(super::load(&at("large"), true).is_some_and(|it| !it.is_less && it.bytes == large));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

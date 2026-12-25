@@ -82,7 +82,7 @@ battle이 없으면 먼저 설치해 줘. 그다음 Orca에 열려 있는 것을
 ## 대화로 읽고 터미널에 쓰기
 
 <kbd>⇧⌘C</kbd>를 누르면 터미널 위에 대화가 나옵니다. 내가 한 말과 답, 걸린 시간, 그 안의 그림과 파일이 있습니다. 아래의 터미널은 늘 쓰던 그대로입니다. 둘 사이의 경계는
-끌어서 옮기고, <kbd>⌘F</kbd>로 오래전에 한 말도 찾습니다. 폰에서는 세션이 처음부터 이렇게 열립니다.
+끌어서 옮기고, 지난 대화를 읽을 때 터미널이 제자리에 있을지 함께 내려갈지는 보기 메뉴에서 고릅니다. <kbd>⌘F</kbd>로 오래전에 한 말도 찾습니다. 폰에서는 세션이 처음부터 이렇게 열립니다.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/chat-dark.png">
@@ -218,8 +218,8 @@ battle이 세션의 계정을 저절로 바꾸는 일은 없습니다. 직접 �
 
 없습니다. 텔레메트리도, 오류 보고도, 계정도, 새 판 확인도 없습니다.
 
-**하나만 예외이고, 직접 켜야 합니다.** iPhone에서 알림을 허락하면, 세션이 기다릴 때 battle이 Apple의 서버로 푸시를 보냅니다.
-내용은 없습니다. 에이전트와 `git`과 `tailscale`은 다른 프로그램이라, 늘 하던 대로 통신합니다. `agy usage`도 그렇습니다. `agy`가 있으면 battle이 쓴
+**예외가 둘이고, 직접 켜야 합니다.** iPhone에서 알림을 허락하면, 세션이 기다릴 때 battle이 Apple의 서버로 푸시를 보냅니다.
+내용은 없습니다. 폰에서 다이어그램의 "그리기"를 누르면 폰이 cdn.jsdelivr.net에서 Mermaid를 한 번 받습니다. 다이어그램은 폰을 떠나지 않습니다. 에이전트와 `git`과 `tailscale`은 다른 프로그램이라, 늘 하던 대로 통신합니다. `agy usage`도 그렇습니다. `agy`가 있으면 battle이 쓴
 양을 보이려고 그 명령을 부르고, `agy`가 Google에 묻습니다. 사용량이나 계정을 볼 때와 `agy` 세션이 한 차례를 끝냈을 때, 많아야 5분에 한 번입니다.
 
 새 판은 GitHub에서 이 저장소의 릴리스를 구독하면 압니다(*Watch → Custom → Releases*). `brew upgrade --cask battle`도 됩니다.
@@ -232,6 +232,11 @@ battle이 세션의 계정을 저절로 바꾸는 일은 없습니다. 직접 �
 - Claude Code가 아닌 에이전트도 돌지만, 무엇을 하는지는 덜 압니다.
 - 앱은 영어와 한국어로 나옵니다. 문서는 대부분 한국어뿐입니다.
 - VoiceOver로 일해 본 사람이 아직 없습니다. [아는 것](docs/ACCESS.md).
+
+## 문의와 문제 알리기
+
+GitHub의 [버그 알리기](https://github.com/midagedev/battle/issues/new?template=bug.yml)와 [바라는 것 적기](https://github.com/midagedev/battle/issues/new?template=wish.yml), 메일 [midagedev@gmail.com](mailto:midagedev@gmail.com), X의 [@midagedev](https://x.com/midagedev)로 알려 주세요.
+앱의 도움말 메뉴에도 모두 있습니다.
 
 ## 함께 쓰면 좋은 것
 

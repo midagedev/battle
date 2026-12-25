@@ -1,5 +1,24 @@
 # Changes
 
+## 0.3.2 · 2026-12-25
+
+- **Choose what the terminal does while you read back.** It stays below the conversation, or it goes down with it and leaves the conversation all of the room, until you are
+  back at the end, write, or the agent asks something. Until now the first was the way of the Mac and the second that of the phone, and that is how each starts. On your Mac it is in the View menu and
+  in the settings (`chat.terminal`), on your phone behind the *⋯* beside the keys.
+- **A Markdown file on your phone is drawn**: headings, lists, tables, the pictures beside it, and links to other files, from which the way back leads to where you were.
+  *Source* shows it as it is written.
+- **Diagrams in Mermaid are drawn too**, in files and in the conversation. battle doesn't bring what draws them: at your first press on *Draw* the phone loads it from
+  cdn.jsdelivr.net, about 1 MB, and keeps it. It runs shut off from battle and from the network, so a diagram never leaves your phone. Press one to make it large.
+- Code in the conversation on your phone has its colours.
+- **From one picture or file to the next on your phone**: those that were named together have *‹ 2 / 5 ›* below. And a picture has *Save*, as a video does: all of it, also
+  when a smaller one is shown.
+- **Pictures in a conversation are large, and none is cut**: on your phone as wide as the words and up to half as high as the screen, two in a row if there are several. On your Mac
+  they are larger too. And the conversation has a ground of its own, a small step from that of the terminal.
+- **A session that something else on your Mac ended says so.** *Cut off* in the list and a notice, also if it was at rest, and *Open Again* in the menu of its row goes on with the
+  same conversation. Until now it looked like one that you had ended, and was offered again only at the next start of battle.
+- **Tell us what is wrong or missing**: the new Help menu has the GitHub forms for a problem and for a wish, an email and @midagedev on X. battle only opens the page or your mail app, with its version filled in.
+- Claude Code is told to end only what it started, as a `pkill -f` of one agent can end the others.
+
 ## 0.3.1 · 2026-12-25
 
 - **Save a video or a sound to your phone**: *Save* above it. On an iPhone it opens the sheet that has *Save Video*, for Photos; elsewhere, and for more than

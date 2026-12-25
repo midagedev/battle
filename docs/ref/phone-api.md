@@ -4,7 +4,7 @@
 
 ## 모두에 해당하는 것
 
-- `/`, `/app.js`, `/link.js`, `/picture.js`, `/file.js`, `/thumbs.js`, `/term.js`, `/view.js`, `/yeoul.wasm`, `/app.css`, `/theme.css`, `/push.js`, `/sw.js`, `/icon.png`, `/manifest.webmanifest`, `/home.webmanifest`와 `POST /api/pair`, `POST /api/home`을 뺀 모든 요청에 `Authorization: Bearer <토큰>`이 필요하다. `GET /file/<표>/`은 토큰 대신 표를 본다.
+- `/`, `/app.js`, `/link.js`, `/picture.js`, `/file.js`, `/words.js`, `/drawing.js`, `/drawing`, `/thumbs.js`, `/term.js`, `/view.js`, `/yeoul.wasm`, `/app.css`, `/theme.css`, `/push.js`, `/sw.js`, `/icon.png`, `/manifest.webmanifest`, `/home.webmanifest`와 `POST /api/pair`, `POST /api/home`을 뺀 모든 요청에 `Authorization: Bearer <토큰>`이 필요하다. `GET /file/<표>/`은 토큰 대신 표를 본다.
 - POST의 본문은 JSON 객체 하나다(`/api/upload`만 그림의 바이트 그대로다). 답도 JSON이고(`/api/events`는 줄마다 JSON, `GET /api/screen`은 바이트) `Cache-Control: no-store`가 붙는다.
 - **오류의 답은 언제나 `{"error": 코드, "message": 영어 문장}`이다.** `message`는 고치는 사람이 보라고 있다. 사람에게는 페이지가 `error`를 보고 제 말로(영어·한국어) 말한다.
   `not_started`와 `not_closed`만 `message`를 그대로 보인다. Mac이 말한 까닭이기 때문이다.
@@ -350,7 +350,7 @@ sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' 'unsafe-ev
 
 ## 페이지 파일
 
-`/`, `/app.js`, `/link.js`, `/picture.js`, `/file.js`, `/thumbs.js`, `/term.js`, `/app.css`, `/push.js`, `/sw.js`, `/icon.png`, `/manifest.webmanifest`, `/home.webmanifest`. `/theme.css`는 Mac의 두 테마(밝음·어두움)에서 그때 만든 색이다.
+`/`, `/app.js`, `/link.js`, `/picture.js`, `/file.js`, `/words.js`, `/drawing.js`, `/drawing`, `/thumbs.js`, `/term.js`, `/app.css`, `/push.js`, `/sw.js`, `/icon.png`, `/manifest.webmanifest`, `/home.webmanifest`. `/theme.css`는 Mac의 두 테마(밝음·어두움)에서 그때 만든 색이다.
 `/view.js`와 `/yeoul.wasm`은 여울을 묶은 것이다(`src/phone/engine.rt`, `tools/phone-web.sh`가 만든다). gzip으로만 나가고 `ETag`가 맞으면 304다. 비밀이 없어 토큰 없이 준다.
 주소의 `#/s/<id>`는 그 세션, `#/next`는 기다리는 것 가운데 맨 앞이다(알림을 누르면 여기로 온다). CSP가 이렇게 붙는다. 인라인 스크립트와 `style=""` 속성은 막힌다(CSSOM은 된다). `'wasm-unsafe-eval'`은 wasm을 돌리는 것만 풀고 글을 스크립트로 돌리는 것은 여전히 막는다.
 

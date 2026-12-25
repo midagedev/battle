@@ -3,13 +3,14 @@
 a phone first. The Markdown is the only text: change it there. Only what that file uses of Markdown is known here."""
 import base64
 import html
+import json
 import os
 import re
 import sys
 
 here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 source = f"{here}/docs/ref/attention.md"
-SITE = "https://midagedev.github.io/battle/attention/"  # the branch gh-pages has this file as attention/index.html, and card.png beside it
+SITE = "https://battle.midagedev.com/attention/"  # the branch gh-pages has this file as attention/index.html, and card.png beside it
 WEB = "https://github.com/midagedev/battle/blob/main/docs/"
 
 
@@ -112,9 +113,11 @@ page = f"""<!doctype html>
 <link rel="canonical" href="{SITE}"><meta property="og:type" content="article"><meta property="og:url" content="{SITE}">
 <meta property="og:title" content="{html.escape(title)}"><meta property="og:description" content="주의와 끼어듦, ADHD 연구를 읽고 battle의 화면을 정한 이야기">
 <meta property="og:image" content="{SITE}card.png"><meta property="og:image:width" content="1200"><meta property="og:image:height" content="630">
-<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:card" content="summary_large_image"><meta property="og:site_name" content="battle"><meta property="og:locale" content="ko_KR"><link rel="icon" href="/icon.png">
+<script type="application/ld+json">{json.dumps({"@context": "https://schema.org", "@type": "Article", "headline": title, "inLanguage": "ko", "url": SITE, "image": SITE + "card.png", "author": {"@type": "Person", "name": "midagedev", "url": "https://github.com/midagedev"}, "isPartOf": {"@type": "WebSite", "name": "battle", "url": "https://battle.midagedev.com/"}}, ensure_ascii=False)}</script>
 <style>{STYLE}</style></head><body><main>
 {body(text)}
+<p><a href="/ko.html">battle은 어떤 앱인가</a></p>
 </main></body></html>
 """
 out = sys.argv[1] if len(sys.argv) > 1 else f"{here}/out/attention.html"

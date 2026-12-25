@@ -82,7 +82,8 @@ the agent answered. Then it folds away. It is read from what Claude Code and Cod
 ## Read the conversation, write in the terminal
 
 <kbd>⇧⌘C</kbd> puts the conversation above the terminal: what you said, what was answered, how long it took, and the pictures and files in it. The
-terminal below is the agent's own, as ever. Drag the edge between them, and <kbd>⌘F</kbd> finds what was said, however long ago. On your phone each session opens like this.
+terminal below is the agent's own, as ever. Drag the edge between them, choose in the View menu whether the terminal stays
+or goes down while you read back, and <kbd>⌘F</kbd> finds what was said, however long ago. On your phone each session opens like this.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/chat-dark.png">
@@ -227,8 +228,9 @@ mistake, or a text that it reads and obeys, takes effect at once.
 
 Nothing. There is no telemetry, no crash report, no account and no check for updates.
 
-**One exception, which you turn on:** if you allow notifications on an iPhone, battle sends a push through Apple's server
-when a session waits. It has no content. The agents, `git` and `tailscale` are programs of their own, and talk to whom they
+**Two exceptions, which you turn on.** If you allow notifications on an iPhone, battle sends a push through Apple's server
+when a session waits. It has no content. And if you press *Draw* on a diagram on your phone, the
+phone loads Mermaid from cdn.jsdelivr.net, once. The diagram stays on the phone. The agents, `git` and `tailscale` are programs of their own, and talk to whom they
 always do. That includes `agy usage`: if you have `agy`, battle runs that command to show what you have used, and `agy` asks Google. It
 happens when you look at the usage or the accounts, or when a session of `agy` ends a turn, and at most once in five minutes.
 
@@ -242,6 +244,11 @@ For new versions, watch this repository's releases on GitHub (*Watch → Custom 
 - Agents other than Claude Code run, but battle knows less of what they are doing.
 - The app speaks English and Korean. Most of the documents are in Korean only.
 - Nobody has worked with it in VoiceOver yet. [What is known](docs/ACCESS.md).
+
+## Questions and problems
+
+[Report a problem](https://github.com/midagedev/battle/issues/new?template=bug.yml) or [suggest something](https://github.com/midagedev/battle/issues/new?template=wish.yml) on GitHub, write to [midagedev@gmail.com](mailto:midagedev@gmail.com), or find [@midagedev](https://x.com/midagedev) on X.
+The Help menu of the app has all of them.
 
 ## Goes well with
 

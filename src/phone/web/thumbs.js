@@ -378,5 +378,12 @@ const battleThumbs = (() => {
     files.clear();
   }
 
-  return { begin(it) { on = it; }, show, follow, soon, forget, get all() { return all; }, get newest() { return newest; }, get kept() { return files; }, isFree };
+  /// All that are named in view, also those that have no place for a small one.
+  function among() {
+    const out = [];
+    for (const { id, name, lines } of on.view() ? names(on.seen()) : []) if (marks.get(id) && !out.some(one => one.name === name)) out.push({ name, lines });
+    return out;
+  }
+
+  return { among, begin(it) { on = it; }, show, follow, soon, forget, get all() { return all; }, get newest() { return newest; }, get kept() { return files; }, isFree };
 })();

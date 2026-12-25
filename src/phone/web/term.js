@@ -802,10 +802,10 @@ const battleTerm = (() => {
   // ---- Pictures beside their names.
 
   /// Should the browser not take that file, a press on a name still shows its picture.
-  const small = (() => { try { return battleThumbs; } catch { return { begin() {}, show() {}, follow() {}, soon() {}, forget() {} }; } })();
+  const small = (() => { try { return battleThumbs; } catch { return { begin() {}, show() {}, follow() {}, soon() {}, forget() {}, among: () => [] }; } })();
   small.begin({
     view: () => view, headers, held: () => fingers > 0 || gliding,
-    open: it => on.picture(it), newest: it => on.newest(it),
+    open: it => on.picture({ ...it, all: small.among() }), newest: it => on.newest(it),
     /// Rows above and below those of the terminal that are drawn too.
     beyond: () => reading ? beyond : [0, 0],
     seen: () => inView(),
@@ -861,7 +861,7 @@ const battleTerm = (() => {
     const drawn = view.pictureAt(event.clientX, event.clientY);
     if (drawn) return on.picture({ file: drawn.file, name: "" });
     const named = nameAt(event.clientX, event.clientY);
-    if (named) return on.picture(named);
+    if (named) return on.picture({ ...named, all: small.among() });
     let it = view.linkAt(event.clientX, event.clientY);
     const file = it && it.marked ? null : fileAt(event.clientX, event.clientY, view.cellAt(event.clientX, event.clientY).row);
     if (file) return on.link({ uri: file.name, text: file.name, marked: false, file: true, lines: file.lines });

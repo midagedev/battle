@@ -17,7 +17,8 @@ for look in light dark; do
   bash "$here/tools/drive.sh" film "$at/hover-$look" 0 1.5 size=790x600 area=0,0,660,462 scale=2 fps=10 list=272 calm open=offline over-export@0.4 "$(sed s/dark/calm/ <<< $look)"
   mv "$at/hover-$look/00014.png" "$at/hover-$look.png"
 done
-# Those of docs/ref/attention.md, in Korean. Each is cut to what the text is about, so that it can be read on a phone.
+# Those of docs/ref/attention.md, in Korean, and the crowded list of the web site in both languages. Each is cut to what the text is about, so that it can be read on a phone.
+bash "$here/tools/drive.sh" scene "$at" 20 crowd
 bash "$here/tools/drive.sh" scene "$at" 20 crowd ko
 bash "$here/tools/drive.sh" scene "$at" 20 crowd focus ko
 bash "$here/tools/drive.sh" scene "$at" 4 back found narrow ko
@@ -33,6 +34,8 @@ Image.open(sys.argv[1]).convert("RGB").crop(box).quantize(256, method=Image.Quan
   done << 'E3'
 app-20-crowd-ko calls-wide 0 0 2240 1400
 app-20-crowd-ko calls 0 170 600 1050
+app-20-crowd-ko ../calls-ko 0 170 600 1050
+app-20-crowd ../calls-en 0 170 600 1050
 app-20-crowd-ko calls-top 0 0 600 1050
 app-20-crowd-ko rest 0 740 600 1140
 app-20-crowd-focus-ko focus 0 0 600 1050

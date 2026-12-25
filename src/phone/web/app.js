@@ -157,6 +157,7 @@ function howOf(s) {
   let word = "";
   if (waits(s)) word = been(s) ? t("Seen", "봄") : t(...kinds[s.blocked_kind] || ["Waiting", "기다림"]);
   else if (s.state === "lost") word = t("Lost", "잃음");
+  else if (s.is_cut) word = t("Cut off", "끊김");
   else if (over(s)) word = t("Ended", "종료");
   else if (news(s)) word = s.state === "error" ? t("Failed", "실패") : s.state === "quiet" ? t("No output", "출력 없음") : t("Done", "끝");
   return [word, age(s.since)].filter(Boolean).join(" ");
@@ -860,9 +861,36 @@ glass.begin({
   },
   copied(good) { if (open) { const it = { text: good ? t("Copied.", "복사했습니다.") : t("This browser doesn't let it be copied.", "이 브라우저가 복사를 막았습니다."), bad: !good }, v = open; note(v, it); setTimeout(() => { if (v.note === it) note(v, null); }, 2500); } },
 });
+const shutNote = id => () => { drawNote(null, $(id)); if (open && open.note && open.note.acts) note(open, null); };
+battleFile.begin({ session: () => open && open.id, shut: shutNote("file-note") });
+battlePicture.begin({ shut: shutNote("picture-note"), turned: () => battleFile.leave(), say: text => { if (open) note(open, text && { text, bad: true }); } });
+/// Files that were named together, each as what opens it: `(next, isTurn) => …`. This opens one of them, and it knows its way to the others.
+function among(all, n) {
+  const next = n => all.length < 2 ? null : { n, of: all.length, go: by => { if (all[n + by]) all[n + by](next(n + by), true); } };
+  all[n](next(n), false);
+}
+/// A name was pressed. With it are the others in the same words, or in the same list, each once.
+function openNamed(it, its) {
+  const name = it => (it.dataset.name || it.dataset.picture).replace(/(:\d+)+$/, ""), all = [];
+  for (const one of its) if (one === it || one.goes && !one.classList.contains("maybe") && ![it, ...all].some(had => name(had) === name(one))) all.push(one);
+  among(all.map(it => it.goes), all.indexOf(it));
+}
+/// A picture on the Mac by its path.
+async function pictureOf(id, path) {
+  const token = store.get("token"), answer = await fetch("/api/picture", { method: "POST", cache: "no-store", credentials: "omit", redirect: "error", signal: AbortSignal.timeout(30000),
+    headers: { "Authorization": "Bearer " + token, "Content-Type": "application/json" }, body: JSON.stringify({ session: id, lines: [{ before: '"', after: path + '"' }] }) });
+  if (answer.status === 401) forgotten(token);
+  if (!answer.ok) throw new Error("status " + answer.status);
+  return answer.blob();
+}
+battleWords.begin({
+  linked, link: linkTo, file: (path, text) => links.isPicture(path) ? pictureLink(path, text) : fileLink(path, text), picture: pictureOf, show: (bytes, name) => picture({ file: bytes, name }), press: openNamed,
+  open: (path, name, next, isTurn) => picture({ lines: [{ before: '"', after: path + '"' }], name, next, isTurn }),
+  files: async (id, names) => (await ask("POST", "/api/files", { session: id, names }, 20000)).body.files,
+});
 battleChat.begin({
   pane: drawsPane,
-  linked, link: linkTo, works: () => { const s = current(); return !!s && s.need === "working" && !over(s); },
+  works: () => { const s = current(); return !!s && s.need === "working" && !over(s); },
   ask: async (id, from) => (await ask("GET", "/api/chat?" + new URLSearchParams({ session: id, ...from }), null, 20000)).body,
   agents: async (id, calls) => (await ask("GET", "/api/chat/agents?" + new URLSearchParams({ session: id, calls: calls.join() }), null, 20000)).body.agents,
   file: (path, text) => links.isPicture(path) ? pictureLink(path, text) : fileLink(path, text),
@@ -870,13 +898,13 @@ battleChat.begin({
     const token = store.get("token"), answer = await fetch("/api/chat/picture?" + new URLSearchParams({ session: id, ...from }), { cache: "no-store", credentials: "omit", redirect: "error", signal: AbortSignal.timeout(30000), headers: { "Authorization": "Bearer " + token } });
     if (answer.status === 401) forgotten(token);
     if (!answer.ok) throw new Error("status " + answer.status);
-    return answer.blob();
+    return pictureIn(answer);
   },
+  among,
   find: async (id, from) => (await ask("GET", "/api/chat/find?" + new URLSearchParams({ session: id, ...from }), null, 30000)).body,
-  files: async (id, names) => (await ask("POST", "/api/files", { session: id, names }, 20000)).body.files,
   /// Without what every path here begins with.
   short: path => { const bare = it => it.replace(/^\/private(?=\/(tmp|var)\/)/, ""), s = current(), its = s ? [s.cwd, s.root].filter(Boolean).map(bare).find(it => bare(path).startsWith(it + "/")) : ""; path = bare(path); return its ? path.slice(its.length + 1) : path.replace(/^\/Users\/[^/]+/, "~"); },
-  show: (file, name, beside) => picture({ file, name, beside }),
+  show: picture,
   none(id) { if (open && open.id === id) { open.noChat = true; open.lines = []; drawFoot(); look(); } },
 });
 $("swap").addEventListener("click", () => {
@@ -895,6 +923,7 @@ $("as-mac").addEventListener("click", () => { glass.toggle(); closePad(); drawFo
 for (const [id, step] of [["smaller", -1], ["larger", 1]]) $(id).addEventListener("click", () => glass.letterSize(step));
 // Safari on an iPhone zooms the page with two fingers whatever the page says, but for this.
 for (const kind of ["gesturestart", "gesturechange"]) document.addEventListener(kind, event => event.preventDefault(), { passive: false });
+$("as-dock").addEventListener("click", () => { battleChat.dock(!battleChat.docks); closePad(); drawFoot(); });
 $("as-text").addEventListener("click", () => {
   const was = drawsTerm();
   asText = was;
@@ -909,47 +938,55 @@ $("as-text").addEventListener("click", () => {
 
 /// What was pressed in the terminal or in the words of it. A page or a mail opens here. What is only on the Mac is said to be so: no
 /// press on a phone opens anything there.
-function follow({ uri, text, file, lines, more }) {
+function follow({ uri, text, file, lines, more, next, isTurn }) {
   const v = open, to = file ? { is: "mac" } : links.judge(uri), short = it => it.length > 200 ? it.slice(0, 160) + "…" + it.slice(-30) : it;
   if (!v) return;
   const copy = [t("Copy", "복사"), async () => { let good = true; try { await navigator.clipboard.writeText(uri); } catch { good = false; } note(v, { text: good ? t("Copied.", "복사했습니다.") : t("This browser doesn't let it be copied.", "이 브라우저가 복사를 막았습니다."), bad: !good }); }];
   const close = [CLOSE, () => note(v, null)], go = (href, words) => [words, () => { links.go(href); note(v, null); }];
-  if (to.is === "mac" && links.isPicture(uri)) return picture({ url: uri, name: text });
-  if (file || /^file:/i.test(uri)) return openFile(file ? { lines: lines || [{ before: '"', after: uri + '"' }] } : { url: uri }, uri, () => note(v, { text: t("This is on the Mac: ", "Mac에 있는 것입니다: ") + short(uri), acts: [copy, close] }));
+  if (to.is === "mac" && links.isPicture(uri)) return picture({ url: uri, name: text, next, isTurn });
+  if (file || /^file:/i.test(uri)) return openFile(file ? { lines: lines || [{ before: '"', after: uri + '"' }] } : { url: uri }, uri, () => note(v, { text: t("This is on the Mac: ", "Mac에 있는 것입니다: ") + short(uri), acts: [copy, close] }), next, isTurn);
   if (to.is === "mac") note(v, { text: t("This is on the Mac: ", "Mac에 있는 것입니다: ") + short(uri), acts: [copy, close] });
   else if (to.is !== "open") note(v, { text: t("Not an address that opens here: ", "여기서 열지 않는 주소입니다: ") + short(uri), acts: [copy, close] });
   else if (more && links.judge(more).is === "open") note(v, { text: t("The address may go on in the next line: ", "주소가 다음 줄로 이어지는 듯합니다: ") + short(more), acts: [go(more, t("Open it all", "이어서 열기")), go(to.href, t("Only the first line", "첫 줄만 열기")), close] });
   else if (links.isPlain(text, to)) links.go(to.href);
   else note(v, { text: t("It goes to ", "가는 곳: ") + short(to.href), acts: [go(to.href, t("Open", "열기")), copy, close] });
 }
+/// Its bytes, and whether the Mac has more of them.
+async function pictureIn(answer) { const it = await answer.blob(); it.isLess = answer.headers.get("Picture-Is-Less") === "1"; return it; }
 /// A picture that the session shows or speaks of. `file` is a promise of its bytes; `lines` and `url` are for the Mac to find it by.
-async function picture({ file, lines, url, name, beside }) {
+/// `whole` gets a `file` as it is, `all` are those in view of which it is one, and the rest is as in picture.js.
+async function picture({ file, whole, lines, url, name, all, next, isTurn }) {
+  const n = all ? all.findIndex(it => it.name === name) : -1;
+  if (n >= 0) return among(all.map(it => (next, isTurn) => picture({ ...it, next, isTurn })), n);
   const v = open, token = store.get("token");
   if (!v) return;
   const wait = setTimeout(() => { if (v === open) note(v, { text: t("Getting the picture…", "그림을 가져오는 중…") }); }, 400);
   const say = (text, acts) => note(v, { text, bad: true, acts: [...acts, [t("Close", "닫기"), () => note(v, null)]] });
   try {
+    const get = whole => fetch("/api/picture", { method: "POST", cache: "no-store", credentials: "omit", redirect: "error", signal: AbortSignal.timeout(30000),
+        headers: { "Authorization": "Bearer " + token, "Content-Type": "application/json" }, body: JSON.stringify({ session: v.id, ...url ? { url } : { lines }, ...whole }) });
     let bytes;
     if (file) bytes = await file;
     else {
-      const answer = await fetch("/api/picture", { method: "POST", cache: "no-store", credentials: "omit", redirect: "error", signal: AbortSignal.timeout(30000),
-        headers: { "Authorization": "Bearer " + token, "Content-Type": "application/json" }, body: JSON.stringify(url ? { session: v.id, url } : { session: v.id, lines }) });
+      const answer = await get();
       if (answer.status === 401) return forgotten(token);
       if (answer.status === 404) {
         const copy = [t("Copy the name", "이름 복사"), async () => { try { await navigator.clipboard.writeText(name); note(v, null); } catch { /* it stays there to be read */ } }];
         return say(t("No picture by this name on the Mac: ", "Mac에서 이 그림을 찾지 못했습니다: ") + name, [copy]);
       }
       if (!answer.ok) throw new Error("status " + answer.status);
-      bytes = await answer.blob();
+      bytes = await pictureIn(answer);
+      whole = async () => { const answer = await get({ whole: true }); if (!answer.ok) throw new Error("status " + answer.status); return answer.blob(); };
     }
-    if (v !== open) return;
+    // Whoever has closed the one before wants no other.
+    if (v !== open || isTurn && !battlePicture.state && !battleFile.state) return;
     note(v, null);
-    battlePicture.show(bytes, name || t("A picture in the terminal", "터미널의 그림"), beside);
+    await battlePicture.show(bytes, name || t("A picture in the terminal", "터미널의 그림"), { next, whole: bytes.isLess ? whole : null, isTurn });
   } catch { say(t("The picture didn't come. Press it again.", "그림을 가져오지 못했습니다. 다시 눌러 보세요."), []); }
   finally { clearTimeout(wait); }
 }
 /// Any other file. `where` is for the Mac to find it by, and `only` says of one that can't be shown what was always said.
-async function openFile(where, name, only) {
+async function openFile(where, name, only, next, isTurn) {
   const v = open, token = store.get("token");
   if (!v) return;
   const post = async (body, keepalive) => {
@@ -964,9 +1001,11 @@ async function openFile(where, name, only) {
   const say = (text, bad = true) => note(v, { text, bad, acts: [[CLOSE, () => note(v, null)]] });
   try {
     const about = await ask();
-    if (v !== open) { if (about.ticket) post({ ticket: about.ticket, close: true }).catch(() => {}); return; }
+    if (v !== open || isTurn && !battlePicture.state && !battleFile.state) { if (about.ticket) post({ ticket: about.ticket, close: true }).catch(() => {}); return; }
     note(v, null);
-    if (about.is === "picture") picture({ ...where, name }); else battleFile.show(about, post, ask);
+    if (about.is === "picture") return picture({ ...where, name, next, isTurn });
+    if (isTurn) battlePicture.hide();
+    battleFile.show(about, post, ask, next, isTurn);
   } catch (error) {
     if (v !== open) return;
     if (error.message === "not_shown") only();
@@ -976,18 +1015,19 @@ async function openFile(where, name, only) {
   } finally { clearTimeout(wait); }
 }
 function fileLink(name, text) {
-  const it = pictureLink(name, text, () => follow({ uri: name, text, file: true }));
+  const it = pictureLink(name, text, (next, isTurn) => follow({ uri: name, text, file: true, next, isTurn }));
   it.className = "file";
   it.dataset.name = name;
   return it;
 }
 /// A name of a picture in the words of the terminal. In quotes, as it may have spaces.
-function pictureLink(name, text, go = () => picture({ lines: [{ before: '"', after: name + '"' }], name })) {
+function pictureLink(name, text, go = (next, isTurn) => picture({ lines: [{ before: '"', after: name + '"' }], name, next, isTurn })) {
   const it = make("a", "", text);
   it.dataset.name = name;
   it.tabIndex = 0;
   it.setAttribute("role", "button");
-  const act = event => { event.preventDefault(); go(); };
+  it.goes = go;
+  const act = event => { event.preventDefault(); const its = it.closest(".words, .panel, #text"); openNamed(it, its ? [...its.querySelectorAll("a[data-name]")] : [it]); };
   it.addEventListener("click", act);
   it.addEventListener("keydown", event => { if (event.key === "Enter") act(event); });
   return it;
@@ -1641,10 +1681,10 @@ function fit(it) { it.style.height = "auto"; it.style.height = it.scrollHeight +
 
 const CLOSE = t("Close", "닫기");
 /// `keep`: it is still there when one comes back to the session, as nobody knows yet whether a text arrived.
-function note(v, it) { v.note = it; if (v === open) drawFoot(); }
+/// Over a file it stands below that.
+function note(v, it) { v.note = it; if (v !== open) return; if (battlePicture.state) drawNote(it, $("picture-note")); else if (battleFile.state) drawNote(it, $("file-note")); drawFoot(); }
 
-function drawNote(it) {
-  const box = $("note");
+function drawNote(it, box = $("note")) {
   if (box.shown === it) return;
   box.shown = it;
   say(box, it && it.text, it && it.bad);
@@ -1730,6 +1770,8 @@ function drawFoot() {
   $("as-mac").textContent = glass.isOwn() ? t("Show at the Mac's size", "Mac 크기로 보기") : t("Fit to this screen", "이 화면 폭으로 보기");
   $("as-text").hidden = gone || !glass.can() || isChat;
   $("as-text").textContent = isTerm ? t("Show as text", "글로 보기") : t("Show the terminal", "터미널로 보기");
+  $("as-dock").hidden = !drawsPane();
+  $("as-dock").textContent = battleChat.docks ? t("Let the terminal go down with it", "읽을 때 터미널도 내리기") : t("Keep the terminal below", "터미널을 아래에 두기");
   $("wide").hidden = isTerm || isChat || $("wide").classList.contains("needless") && !wants;
 
   const wasHidden = $("write").hidden;

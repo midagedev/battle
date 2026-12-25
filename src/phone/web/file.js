@@ -3,54 +3,90 @@
 // a picture goes: by its button, by a pull down, or by the way back. A text comes in pieces, as far as one reads.
 
 const battleFile = (() => {
-  const $ = id => document.getElementById(id), box = $("file"), body = $("file-is"), other = $("file-other"), end = $("file-end"), save = $("file-save");
+  const $ = id => document.getElementById(id), box = $("file"), body = $("file-is"), other = $("file-other"), end = $("file-end"), save = $("file-save"), beside = battleBeside($("file-beside"));
   /// About twenty screens of a phone, and a third of it on the way. Of the pieces that are out of sight this many keep their words.
   const PIECE = 64 << 10, KEPT = 4;
   const element = (tag, name, text) => { const it = document.createElement(tag); if (name) it.className = name; if (text !== undefined) it.textContent = text; return it; };
-  let at = null;
+  let at = null, hooks = { shut() {} };
+  /// Files that lead to one another, by their steps of the way back: from the second the way back leads to the first, to where one was.
+  const trail = new Map();
+  let steps = 0, opening = 0;
 
   // ---- In and out.
 
   /// `about` is what the Mac says of the file, `post` asks it for more, and `again` for another ticket.
-  function show(about, post, again) {
+  /// `next` leads to those beside it. `isTurn`: it takes the place of the one that was looked at, also on the way back.
+  function show(about, post, again, next, isTurn) {
+    if (isTurn) leave(); else hide();
+    const step = ++steps;
+    trail.set(step, { post, again, next, top: 0 });
+    history[isTurn ? "replaceState" : "pushState"]({ picture: true, file: step }, "");
+    open(step, about);
+  }
+  /// Away, and not to come back to. Below a picture is one that one comes back to.
+  function leave() {
+    const step = at && history.state && history.state.file === at.step && at.step;
     hide();
-    at = { about, post, again, pieces: [] };
+    if (step) trail.delete(step);
+  }
+  function open(step, about, was) {
+    const { post, again, next } = trail.get(step);
+    beside(next);
+    at = { about, post, again, step, pieces: [] };
     $("file-name").textContent = about.name;
-    other.hidden = about.is !== "html";
+    other.hidden = about.is !== "html" && !isMarked(about);
     end.hidden = true;
     save.hidden = about.is !== "video" && about.is !== "sound";
     saves("");
     box.hidden = false;
-    history.pushState({ picture: true }, "");
     if (document.activeElement) document.activeElement.blur();
-    if (about.is === "text" || about.line) text(); else if (about.is === "html") page(); else plays();
+    if (isMarked(about) && (was ? !was.isSource : !about.line)) marked(was && was.top);
+    else if (about.is === "text" || about.line) text(); else if (about.is === "html") page(); else plays();
+  }
+  /// To one that is still on the way back.
+  async function back(step) {
+    const it = trail.get(step), mine = ++opening;
+    body.replaceChildren();
+    box.hidden = false;
+    try { const about = await it.again(); if (mine === opening && !at) open(step, about, it); } catch { if (mine === opening && !at) close(); }
   }
   function empty() {
     if (at.watch) at.watch.disconnect();
     for (const it of body.querySelectorAll("video, audio")) { it.pause(); it.removeAttribute("src"); it.load(); }
     body.replaceChildren();
-    if (window.Highlight) for (const name of ["note", "text", "number", "word", "line"]) CSS.highlights.delete("file-" + name);
+    for (const it of at.pieces) battleWords.unpaint(it.painted);
+    if (window.Highlight) CSS.highlights.delete("file-line");
     at.pieces = [];
     at.turn = {};
   }
   function hide() {
+    opening++;
+    box.hidden = true;
     if (!at) return;
+    if (trail.has(at.step)) Object.assign(trail.get(at.step), { top: body.scrollTop, isSource: body.className !== "marked" });
     empty();
+    hooks.shut();
     if (at.stop) at.stop.abort();
     at.post({ ticket: at.about.ticket, close: true }, true).catch(() => {});
     at = null;
-    box.hidden = true;
   }
   function close() {
     const mine = !!(history.state && history.state.picture);
     hide();
+    trail.clear();
     // A page may have gone somewhere within itself, and each of its steps is one of the way back.
     if (mine) history.back();
     let left = 8;
     const further = () => { if (!at && left-- && history.state && history.state.picture) { history.back(); setTimeout(further, 60); } };
     setTimeout(further, 150);
   }
-  addEventListener("popstate", hide);
+  addEventListener("popstate", ({ state }) => {
+    const step = state && state.file;
+    // What was over it has gone.
+    if (at && step === at.step) return;
+    hide();
+    if (trail.has(step)) back(step);
+  });
   addEventListener("pagehide", event => { if (!event.persisted) hide(); });
   addEventListener("keydown", event => { if (event.key === "Escape" && at) { event.stopImmediatePropagation(); close(); } }, true);
   $("file-close").addEventListener("click", close);
@@ -136,12 +172,8 @@ const battleFile = (() => {
       // A ticket of its own: that of the player ends with the viewer, and a long one is still on its way then.
       const about = await mine.again(), from = "/file/" + about.ticket + "/";
       if (at !== mine) return;
-      if (!("standalone" in navigator && navigator.maxTouchPoints > 0 && navigator.canShare && navigator.canShare({ files: [new File([""], about.name, { type: "video/mp4" })] })) || about.size > HELD) {
-        const link = element("a");
-        Object.assign(link, { href: from + "?save", download: about.name });
-        document.body.append(link);
-        link.click();
-        link.remove();
+      if (!battleSheet(about.name, "video/mp4") || about.size > HELD) {
+        battleLoad(from + "?save", about.name);
         return;
       }
       const answer = await fetch(from, { cache: "no-store", credentials: "omit", redirect: "error", signal: stop.signal });
@@ -180,10 +212,35 @@ const battleFile = (() => {
     other.textContent = t("Source", "소스");
   }
   other.addEventListener("click", () => {
-    const isPage = body.className === "page";
+    const isDrawn = body.className === "page" || body.className === "marked";
     empty();
-    if (isPage) text(); else page();
+    if (isDrawn) text(); else if (at.about.is === "html") page(); else marked();
   });
+
+  // ---- A text with marks, drawn as a conversation is. It comes whole, so a very long one is shown as it is written.
+
+  const LONGEST = 512 << 10;
+  const isMarked = about => about.is === "text" && /^(md|markdown|mdown)$/.test(ending(about.name)) && about.size > 0 && about.size <= LONGEST;
+  function marked(top) {
+    at.turn = {};
+    body.className = "marked";
+    other.textContent = t("Source", "소스");
+    end.hidden = true;
+    get(async () => {
+      let all = "", from = 0;
+      while (from < at.about.size) {
+        const some = await read(from, Math.min(from + (256 << 10), at.about.size), false, true);
+        if (!some) return;
+        if (some.to === from) break;
+        all += some.text;
+        from = some.to;
+      }
+      const it = element("div", "words");
+      it.append(battleWords.make(all.replace(/^\ufeff/, ""), { id: hooks.session(), root: body, isFile: true, folder: at.about.folder }));
+      body.append(it);
+      body.scrollTop = top || 0;
+    });
+  }
 
   // ---- Text. Each piece ends with a line. One far out of sight gives its words back and keeps its height, so nothing moves and a log of
   // any length takes no more than a short one.
@@ -191,16 +248,6 @@ const battleFile = (() => {
   const ending = name => (/\.([a-z0-9]+)$/i.exec(name) || ["", name])[1].toLowerCase();
   /// These are read and not written by the column, so their lines are broken. What else there is has numbers.
   const PROSE = /^(txt|text|md|markdown|mdx|rst|adoc|log|csv|tsv|srt|vtt|out|err|jsonl)$/;
-  const HASH = /^(py|sh|bash|zsh|fish|rb|pl|r|toml|ya?ml|conf|cfg|ini|nix|cmake|tf|makefile|dockerfile|gitignore)$/, DASH = /^(sql|lua|hs)$/, MARKS = /^(html?|svg|xml|plist|vue|svelte)$/;
-  const WORDS = "abstract|and|as|async|await|break|case|catch|class|const|continue|def|default|defer|delete|do|elif|else|end|enum|except|export|extends|extern|false|final|finally|fn|for|from|func|function|" +
-    "go|guard|if|impl|implements|import|in|include|interface|is|lambda|let|loop|match|mod|module|move|mut|new|nil|none|not|null|or|package|pass|private|protected|protocol|pub|public|raise|ref|return|select|self|" +
-    "static|struct|super|switch|then|this|throw|trait|true|try|type|typedef|typeof|union|unsafe|use|using|val|var|void|where|while|with|yield";
-  function grammar(kind) {
-    const note = HASH.test(kind) ? "#.*" : DASH.test(kind) ? "--.*|/\\*[^]*?\\*/" : MARKS.test(kind) ? "<!--[^]*?-->" : "//.*|/\\*[^]*?\\*/";
-    // An apostrophe in Rust also begins a lifetime.
-    const quoted = /^r[st]$/.test(kind) ? "'(?:\\\\[^']{1,9}|[^'\\\\\\n])'" : "'(?:\\\\.|[^'\\\\\\n])*'|`(?:\\\\.|[^`\\\\])*`";
-    return new RegExp(`(${note})|("(?:\\\\.|[^"\\\\\\n])*"|${quoted})|\\b(\\d[\\w.]*)|\\b(${WORDS})\\b`, "g" + (DASH.test(kind) ? "i" : ""));
-  }
   const ESCAPES = /\x1b(?:\[[0-?]*[ -\/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-Z\\^_])/g;
   const lines = text => { let n = 0; for (let i = text.indexOf("\n"); i >= 0; i = text.indexOf("\n", i + 1)) n++; return n; };
 
@@ -237,35 +284,15 @@ const battleFile = (() => {
     piece.box.append(words);
     piece.box.style.height = "";
     piece.words = words.firstChild;
-    if (!isLong) colour(piece, clean);
-  }
-  /// The browser paints ranges, so that no word needs an element. One that can't has plain text.
-  function colour(piece, text) {
-    if (!window.Highlight || !at.grammar || !piece.words) return;
-    const words = piece.words, all = text.matchAll(at.grammar);
-    piece.ranges = [];
-    // A few at a time, as Safari takes long over many, and a finger waits for it.
-    const some = () => {
-      if (piece.words !== words || !at) return;
-      for (let n = 0; n < 500; n++) {
-        const { value: it, done } = all.next();
-        if (done) return;
-        const name = "file-" + (it[1] ? "note" : it[2] ? "text" : it[3] ? "number" : "word");
-        const range = new StaticRange({ startContainer: piece.words, startOffset: it.index, endContainer: piece.words, endOffset: it.index + it[0].length });
-        if (!CSS.highlights.has(name)) CSS.highlights.set(name, new Highlight());
-        CSS.highlights.get(name).add(range);
-        piece.ranges.push([name, range]);
-      }
-      setTimeout(some, 16);
-    };
-    some();
+    battleWords.unpaint(piece.painted);
+    piece.painted = isLong ? null : battleWords.paint(piece.words, at.grammar);
   }
   function drop(piece) {
     piece.box.style.height = piece.box.offsetHeight + "px";
     piece.box.replaceChildren();
     piece.words = null;
-    for (const [name, range] of piece.ranges || []) CSS.highlights.get(name)?.delete(range);
-    piece.ranges = null;
+    battleWords.unpaint(piece.painted);
+    piece.painted = null;
   }
   function add({ from, to, text }, line, before) {
     const piece = { from, to, line, box: element("div", "piece"), near: true };
@@ -292,7 +319,7 @@ const battleFile = (() => {
   }
   async function anew() {
     const mine = at;
-    try { const about = await mine.again(); if (at !== mine) return; mine.about = about; empty(); text(); } catch { if (at === mine) said(t("It isn't there any more.", "이제 없습니다.")); }
+    try { const about = await mine.again(); if (at !== mine) return; mine.about = about; const isDrawn = body.className === "marked"; empty(); if (isDrawn) marked(); else text(); } catch { if (at === mine) said(t("It isn't there any more.", "이제 없습니다.")); }
   }
   async function down() {
     const last = at.pieces[at.pieces.length - 1];
@@ -314,7 +341,7 @@ const battleFile = (() => {
     const { about } = at, kind = ending(about.name), turn = at.turn = {};
     at.isEnd = !!isEnd;
     body.className = PROSE.test(kind) ? "text wraps" : "text";
-    at.grammar = PROSE.test(kind) ? null : grammar(kind);
+    at.grammar = PROSE.test(kind) ? null : battleWords.grammar(kind);
     other.textContent = t("Page", "화면");
     at.watch = new IntersectionObserver(all => {
       if (!at || at.turn !== turn) return;
@@ -363,5 +390,5 @@ const battleFile = (() => {
   }
   end.addEventListener("click", () => { const isEnd = !at.isEnd; at.about.line = 0; empty(); text(isEnd); });
 
-  return { show, hide, close, get state() { return at && { ...at.about, pieces: at.pieces.length, full: at.pieces.filter(it => it.words).length }; } };
+  return { begin(all) { hooks = all; }, show, hide, leave, close, get state() { return at && { ...at.about, pieces: at.pieces.length, full: at.pieces.filter(it => it.words).length }; } };
 })();
