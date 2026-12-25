@@ -66,7 +66,8 @@ window.everyKeyboard = async (most, open, first = [], rule = null) => {
   watch.observe(document.documentElement, { attributes: true, attributeFilter: ["style"] });
   const begin = () => { finger(0); does.blur(); up = false; told = 0; top = 0; moved = false; say("resize"); wait(1000); timers.clear(); watch.takeRecords(); };
   // How much of the field is below what the keyboard leaves. The page itself isn't moved here, so what iOS moved is taken off.
-  const hidden = () => (looks++, foot.getBoundingClientRect().bottom - top - (tall - HIGH));
+  // Where it slides to counts.
+  const hidden = () => (looks++, foot.getAnimations().forEach(it => it.finish()), foot.getBoundingClientRect().bottom - top - (tall - HIGH));
   const look = order => {
     if (!up || !writesNow()) return;
     // iOS has done its part and says nothing true: nobody may have undone it.

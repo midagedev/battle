@@ -214,7 +214,7 @@ sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' 'unsafe-ev
 
 폰의 사진 하나를 Mac에 둔다. 본문은 파일의 바이트 그대로다(JSON도 폼도 아니다) → 200 `{"path": "/Users/…/battle/paste/battle-1798038523411-22745-0.jpg"}`.
 
-- **세션에는 아무것도 가지 않는다.** `path`는 셸에서 치는 꼴이고(띄어쓰기 앞에 `\`), 페이지가 쓰는 칸에 넣는다. 바로 치는 중이면 `/api/keys`로 친다.
+- **세션에는 아무것도 가지 않는다.** `path`는 셸에서 치는 꼴이고(띄어쓰기 앞에 `\`), 페이지가 쓰는 칸에 넣는다. 바로 치는 중이거나 키 줄의 단추로 골랐으면 `/api/keys`의 `paste`로 넣는다.
 - 그림인지는 첫 바이트와 ImageIO가 함께 정한다. 파일 이름이나 `Content-Type`은 보지 않는다. PNG, JPEG, HEIC, GIF, WebP이고 5천만 픽셀까지다. 아니면 400 `not_a_picture`.
 - **온 바이트는 두지 않고 언제나 다시 그린다.** 그래서 찍은 곳 같은 사진 속 기록과 뒤에 붙은 것이 남지 않고, 바로 서 있고, 움직이던 것은 멈춘다. 긴 변은 3,072까지다. JPEG와 HEIC는 JPEG로, 나머지는 PNG로 둔다(비치지 않는 PNG가 4MB를 넘으면 JPEG).
 - 본문이 1MB를 넘으면 머리만 보고 먼저 들일지 정한다. 들일 수 없으면 본문을 받기 전에 413이다. 1MB까지는 다른 요청처럼 401·403이다. 받는 데 180초까지 기다린다.
@@ -276,6 +276,8 @@ sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' 'unsafe-ev
 그 사이 질문이 떠 있으면(`blocked`) 누르지 않고 409 `changed`를 준다.
 
 ## `POST /api/keys`
+
+걸음은 셋이다: `{"text"}`, `{"key", "times"}`, 그리고 `{"paste", "marked"}`. `paste`는 한 덩이로 간다. `marked`가 참이면 붙여넣기의 표(`ESC[200~`)로 감싼다. 프로그램이 그 표를 청했는지는 화면을 가진 폰이 안다. 제어 문자는 받지 않는다.
 
 `{"request": "…", "session": "3", "do": [{"text": "안녕"}, {"key": "down", "times": 4}, {"key": "enter"}]}`
 

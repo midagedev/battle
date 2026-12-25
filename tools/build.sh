@@ -101,7 +101,7 @@ compile() { # compile NAME ROOT [OPTION]...
 }
 version() { sed -n 's/^version = "\(.*\)"/\1/p' "$1" | sed -n 1p; }
 # With the commit, so that an app can tell another daemon from its own.
-v=$(version "$tarae/Cargo.toml")+$(git -C "$tarae" rev-parse --short HEAD 2> /dev/null || echo unknown)
+v=$(version "$tarae/crates/tarae/Cargo.toml")+$(git -C "$tarae" rev-parse --short HEAD 2> /dev/null || echo unknown)
 compile yeoul "$yeoul/src/lib.rs"
 compile tarae_ring "$tarae/crates/tarae-ring/src/lib.rs"
 compile tarae_vt "$tarae/crates/tarae-vt/src/lib.rs" --env "tarae_vt/CARGO_PKG_VERSION=$v"

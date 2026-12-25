@@ -1,5 +1,17 @@
 # Changes
 
+## 0.3.4 · 2026-12-25
+
+- **The list on your phone says in words what works and what has stopped**: *Working 12m* or *3m ago*, and those that work have a part of their own. Until now it was the same figure for both, in another shade. Under the name of one that works is what it is at, such
+  as *Run the tests* or *Editing upload.ts*, and at its right the bars of the last sixteen minutes, as on your Mac. If nothing has moved for eleven minutes, it says so.
+- **What you can press in that list looks like it**: the rows of each part stand on a face of their own.
+- **On your phone you type into the terminal itself**: press the pen, or next to the cursor. A Korean syllable is at the cursor while you make it, `/` and `@` open their lists, and there is no field in between. Put
+  the keyboard away to end it. The terminal goes up together with the keyboard. For a longer text there is *Write several lines*
+  behind the dots, and beside it you choose which of the two the pen opens: on a slow connection the field is quicker. In the conversation, you write in the field as before.
+- **A picture that you add from the row of keys goes to the agent as on your Mac**, as a paste and not as letters.
+- **After you add a picture you are still where you typed.** iOS puts its keyboard away to ask which picture; press anywhere, and it is back.
+- Fixed: the top of the app on an iPhone's Home Screen, with the name of the session, was blurred by iOS 26.
+
 ## 0.3.3 · 2026-12-25
 
 - **Your phone opens with what calls you.** The question that waits longest is a card, and you answer it there; if it is too long to be seen whole on the card, you open it first. Below it are the others that wait, new

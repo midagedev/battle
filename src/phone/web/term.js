@@ -1000,6 +1000,11 @@ const battleTerm = (() => {
     edge(row) { if (at && at.edge !== row) { at.edge = row; at.top = null; place(); } },
     /// To its last lines, as it is only to be looked at below a conversation.
     toEnd() { if (at && view && at.shown) toEnd(); },
+    /// What the keyboard of the phone is still making, where the program will write it. `sent` stays until the program has drawn it.
+    compose(text, sent) { if (view) view.compose(text, sent); },
+    /// How far down the row of the cursor is on the page.
+    cursorAt: () => at && view && at.shown ? layout() ?? view.screen.getBoundingClientRect().top + view.info.frame.cursor.row * view.cell.height : 0,
+    marksPastes: () => !!(at && view && at.shown && view.info.modes.bracketedPaste),
     /// Whether these are the words on it, but for what counts by itself.
     agrees(text) { return !!at && at.shown && letters(view.engine.copy([0, 0], [view.rows - 1, view.cols - 1], false)) === letters(text); },
     /// For tests.

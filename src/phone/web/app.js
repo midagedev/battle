@@ -131,6 +131,9 @@ function why(error) {
 const over = s => s.exited || s.state === "exited" || s.state === "lost";
 const waits = s => s.need === "answer";
 const news = s => s.need === "look";
+/// What each has done lately, for the list: bars, and since how many minutes nothing moves. The Mac says it only to who has the list.
+let work = new Map();
+const works = s => s.need === "working" && !over(s);
 /// Only the lead's row has this.
 const leads = s => typeof s.lead === "string";
 const nameOf = s => leads(s) ? t("Lead", "리드") : s.label || s.program || t("No name", "이름 없음");
@@ -160,6 +163,10 @@ function howOf(s) {
   else if (s.is_cut) word = t("Cut off", "끊김");
   else if (over(s)) word = t("Ended", "종료");
   else if (news(s)) word = s.state === "error" ? t("Failed", "실패") : s.state === "quiet" ? t("No output", "출력 없음") : t("Done", "끝");
+  else if (works(s) && work.get(s.id)?.still) { const m = work.get(s.id).still, h = Math.floor(m / 60); return m < 100 ? t(`nothing for ${m}m`, `${m}분째 그대로`) : t(`nothing for ${h}h`, `${h}시간째 그대로`); }
+  else if (works(s)) return [t("Working", "일하는 중"), Date.now() - s.since >= 60000 && s.since ? age(s.since) : ""].filter(Boolean).join(" ");
+  // With "ago" it can't be read as the time that something has gone on for.
+  else return Date.now() - s.since < 24 * 3600000 && Date.now() - s.since >= 60000 ? t(`${age(s.since)} ago`, `${age(s.since)} 전`) : age(s.since);
   return [word, age(s.since)].filter(Boolean).join(" ");
 }
 
@@ -176,11 +183,16 @@ function givenOf(s) {
 }
 /// The second line, as on the Mac: what it asks, why it failed, or else the last words in it, also once they were seen. Where it works
 /// only as long as nothing was said.
+/// What it is at says that it works; its last words would read as if it had ended.
+function stepOf(s) {
+  const at = works(s) && work.get(s.id);
+  return at && (at.does || at.edits && t(`Editing ${at.edits}`, `${at.edits} 고치는 중`)) || "";
+}
 function underOf(s) {
   if ((waits(s) || s.need === "later") && s.message) return one(s.message);
   if (s.state === "error" && s.message && one(s.message)) return one(s.message);
   if (leads(s)) return givenOf(s);
-  if (s.last) return s.last;
+  if (stepOf(s) || s.last) return stepOf(s) || s.last;
   return [s.branch || s.folder, s.account && accountOf(s.account), s.program !== "claude" && s.program].filter(Boolean).join(" · ");
 }
 
@@ -300,6 +312,7 @@ function told(it) {
     take(it.sessions);
     if (away) look();
   }
+  else if (it.type === "work") { work = new Map(it.work.map(one => [one.id, one])); drawList(); }
   else if (it.type === "gauges") { gauges = it.gauges; drawGauges(); drawHead(); }
   else if (it.type === "down") lost(it.error);
   else if (it.type === "screen" && open && it.session === open.id) {
@@ -396,6 +409,8 @@ function placeOnPhone() {
   all.push(...take(waits).filter(s => s !== first).map(s => ({ id: s.id })));
   const fresh = take(news), old = take(sleeps);
   if (fresh.length) all.push({ title: t("New answers", "새 답") }, ...fresh.map(s => ({ id: s.id })));
+  const busy = take(works).sort((a, b) => usedAt(b) - usedAt(a));
+  if (busy.length) all.push({ title: t("Working", "일하는 중") }, ...busy.map(s => ({ id: s.id })));
   if (rest.length) all.push({ title: t("Go on with", "이어서") }, ...rest.sort((a, b) => usedAt(b) - usedAt(a) || b.on_mac - a.on_mac).map(s => ({ id: s.id })));
   if (old.length) all.push({ fold: old.map(s => s.id) });
   // The way to one, for who has none.
@@ -413,10 +428,11 @@ function row(key, go) {
   it.type = "button";
   if (go) it.addEventListener("click", go);
   if (go) rowOf.set(key, it);
+  if (!/^\d/.test(key)) it.dataset.alone = "";
   return it;
 }
 function fill(it, look, name, how, under, of = "") {
-  it.className = "row " + look;
+  it.className = "row " + look + (it.bars ? " moves" : "");
   const [top, below] = it.querySelectorAll(":scope > span"), [a, o, b] = top.children;
   for (const [place, text] of [[a, name], [o, of], [b, how], [below, under]]) if (place.textContent !== text) place.textContent = text;
   return it;
@@ -433,7 +449,24 @@ function drawRow(id, call) {
   const s = sessions.find(s => s.id === id), it = row(id, () => go("#/s/" + encodeURIComponent(id)));
   it.disabled = !s;
   if (!s) { it.classList.add("gone"); return it; }
-  return fill(it, lookOf(s, call), nameOf(s), howOf(s), underOf(s), projectOf(s));
+  fill(it, lookOf(s, call), nameOf(s), howOf(s), underOf(s), projectOf(s));
+  drawBars(it, s);
+  return it;
+}
+/// As on the Mac: the last sixteen minutes, two in each, high as it is within this session. They stand at the same place in all rows. What
+/// was before its first work stays empty, and while it works the part that runs now is brighter.
+function drawBars(it, s) {
+  const has = (works(s) || rests(s)) && !over(s) && work.get(s.id)?.bars, first = has ? has.findIndex(high => high > 0) : -1;
+  const is = first < 0 ? "" : has.join() + works(s);
+  if ((it.bars || "") === is) return;
+  it.bars = is;
+  it.querySelector("svg.bars")?.remove();
+  it.classList.toggle("moves", !!is);
+  if (!is) return;
+  const part = (from, to) => has.slice(from, to).map((high, n) => n + from < first ? "" : `M${(n + from) * 4} 14v-${Math.max(1, high * 14 / 8)}h3V14z`).join("");
+  const svg = drawn("svg", { class: "bars", viewBox: "0 0 31 14", "aria-hidden": "true" });
+  svg.append(drawn("path", { d: part(0, 7) }), drawn("path", { d: part(7, 8), class: works(s) ? "now" : "" }));
+  it.append(svg);
 }
 
 function drawList() {
@@ -742,9 +775,11 @@ function drawLead() {
   box.hidden = both.matches || !s;
   if (box.hidden) return;
   const [top, under] = box.children;
-  box.className = waits(s) ? "asks_" : news(s) ? "news" : "";
-  const words = [nameOf(s), (s.given || []).length ? givenOf(s) : "", howOf(s), s.message && (waits(s) || s.state === "error") ? one(s.message) : s.last || t("Tell it what is to be done, and it hands it on", "할 일을 말하면 나눠 맡깁니다")];
+  box.className = (waits(s) ? "asks_" : news(s) ? "news" : "") + (box.bars ? " moves" : "");
+  const words = [nameOf(s), (s.given || []).length ? givenOf(s) : "", howOf(s), s.message && (waits(s) || s.state === "error") ? one(s.message) : stepOf(s) || s.last || t("Tell it what is to be done, and it hands it on", "할 일을 말하면 나눠 맡깁니다")];
   [...top.children, under].forEach((it, n) => { if (it.textContent !== words[n]) it.textContent = words[n]; });
+  box.bars = box.querySelector("svg.bars") ? box.bars : "";
+  drawBars(box, s);
 }
 $("lead").addEventListener("click", () => { const s = sessions && sessions.find(it => leads(it) && !over(it)); if (s) go("#/s/" + encodeURIComponent(s.id)); });
 
@@ -966,7 +1001,7 @@ let asText = store.get("text") === "1";
 let reading = false;
 const drawBare = () => document.body.classList.toggle("bare", reading && folds() && !drawsChat() && !open.note && !question() && !pad.panel && !writing && !straight);
 const glass = (() => {
-  try { return battleTerm; } catch { return { begin() {}, show() {}, used() {}, edge() {}, toEnd() {}, toggle() {}, letterSize() {}, agrees: () => true, can: () => false, isOver: () => false, lends: () => false, isOwn: () => false }; }
+  try { return battleTerm; } catch { return { begin() {}, show() {}, used() {}, edge() {}, toEnd() {}, compose() {}, cursorAt: () => 0, marksPastes: () => false, toggle() {}, letterSize() {}, agrees: () => true, can: () => false, isOver: () => false, lends: () => false, isOwn: () => false }; }
 })();
 const links = (() => {
   try { return battleLink; } catch { return { find: () => [], judge: () => ({ is: "no" }), go() {}, isPlain: () => false, isFile: () => false, isPicture: () => false, pictures: () => [], files: () => [] }; }
@@ -994,7 +1029,7 @@ function uses() { glass.used(); battleChat.used(); }
 glass.begin({
   newest: it => { newest = it; if (open) drawFoot(); },
   token: () => store.get("token"), forgotten: () => forgotten(store.get("token")), change: () => { if (open) { drawFoot(); if (!drawsTerm() && !open.lines.length) look(); } },
-  glides: () => battleChat.glides(), link: follow, picture, live: () => link.live, asks: () => { const s = current(); return !!s && waits(s); }, write: goWrite, tint, reading: is => { reading = is; if (open) drawBare(); },
+  glides: () => battleChat.glides(), link: follow, picture, live: () => link.live, asks: () => { const s = current(); return !!s && waits(s); }, write: goType, tint, reading: is => { reading = is; if (open) drawBare(); },
   failed(id) {
     const v = open;
     if (!v || v.id !== id) return;
@@ -1373,6 +1408,23 @@ function write(key) { open.free = key; drawFoot(); draft.focus(); }
 
 /// Whether the field for the next request has the place of the keys. It is so for as long as somebody writes or something is sent.
 let writing = false;
+/// To write is to type into the terminal, where one sees what the program makes of it. The field is for a request of several lines, for
+/// one that was begun there, and for where there is no terminal to type into.
+const direct = () => folds() && (drawsTerm() || drawsPane()) && !question() && link.live;
+/// The person would rather write in the field also there: on a slow connection one sees a letter in the terminal late.
+let inField = store.get("in-field") === "1";
+function goType() { if (straight && direct()) recall(); else if (inField || !direct()) goWrite(); else goStraight(); }
+/// Some phones put the keyboard away and leave the field as it is.
+function recall() {
+  resumes = null;
+  clearing = true;
+  hold.blur();
+  isTold = false;
+  hold.focus();
+  clearing = false;
+  room();
+  drawFoot();
+}
 /// A phone brings its keyboard only in the click itself.
 function goWrite() {
   if (!open || question() || $("row").hidden && $("write").hidden) return;
@@ -1540,7 +1592,7 @@ const dots = onPress(button("key sign", "⋯"), () => {
 /// The way to the field. What was begun there stands on it.
 const pen = button("key pen", "");
 pen.append(make("b", "", "✎\ufe0e"), make("span"));
-pen.addEventListener("click", goWrite);
+pen.addEventListener("click", () => { if (open && (draft.value.trim() || picsOf(open).length)) goWrite(); else goType(); });
 // The first two places are for writing, at a question for what moves between its parts, and for Tab and Ctrl when typing directly.
 // Nothing else changes its place.
 const usual = [keyButton("tab"), modifierButton("ctrl")], asking = [keyButton("left"), keyButton("right")];
@@ -1554,7 +1606,12 @@ photo.append($("write-photo").firstElementChild.cloneNode(true));
 $("row").append(glimpse, pen, ...usual, ...asking, photo, ...["esc", "up", "down", "enter"].map(keyButton), dots);
 // It opens a keyboard, which a phone allows only in the click itself.
 const directly = button("key long", "");
-directly.addEventListener("click", () => { if (straight) endStraight(); else goStraight(); });
+directly.addEventListener("click", () => { if (direct() && (straight || !inField)) goWrite(); else if (straight) endStraight(); else goStraight(); });
+$("in-field").addEventListener("click", () => {
+  inField = !inField;
+  if (inField) store.set("in-field", "1"); else store.drop("in-field");
+  drawFoot();
+});
 $("rest").append(...["left", "right", "home", "end", "pgup", "pgdn", "backspace"].map(keyButton), ...MODIFIERS.map(modifierButton), keyButton("tab"), directly);
 
 const letterButtons = [];
@@ -1578,7 +1635,7 @@ for (const row of ["qwertyuiop", "asdfghjkl", "zxcvbnm"]) {
 
 function drawPad(asked, off) {
   const letters = pad.panel === "letters", names = pad.panel === "names", which = program();
-  pen.hidden = asked || straight || !folds();
+  pen.hidden = asked || straight && !resumes || !folds();
   for (const it of usual) it.hidden = asked || !pen.hidden;
   glimpse.hidden = pen.hidden || !newest;
   $("row").classList.toggle("glimpse", !glimpse.hidden);
@@ -1620,8 +1677,10 @@ function drawPad(asked, off) {
         return it;
       }));
     }
-    directly.textContent = straight ? t("End typing", "바로 치기 끝") : t("Type directly", "바로 치기");
+    directly.textContent = direct() && (straight || !inField) ? t("Write several lines", "여러 줄로 쓰기") : straight ? t("End typing", "바로 치기 끝") : t("Type directly", "바로 치기");
     directly.disabled = asked || off;
+    $("in-field").hidden = !folds() || !drawsTerm() && !drawsPane();
+    $("in-field").textContent = inField ? t("Always type directly", "늘 바로 치기") : t("Always write several lines", "늘 여러 줄로 쓰기");
   }
   if (letters) {
     const [on, rest] = $("hint").children, id = which + MODIFIERS.map(it => pad[it]);
@@ -1643,11 +1702,12 @@ function drawPad(asked, off) {
 function push(v, steps, held) {
   if (!steps.length) return;
   if (!link.live) return halt(v, t("Not connected, so it didn't go.", "연결이 끊겨 보내지 못했습니다."), steps);
-  if (steps.some(step => step.text)) uses();
+  if (steps.some(step => step.text || step.paste)) uses();
   const queue = v.queue;
-  for (const { text, key } of steps) {
+  for (const { text, key, paste, marked } of steps) {
     const last = queue[queue.length - 1];
-    if (text) for (const piece of text.match(/[^]{1,1000}/gu)) {
+    if (paste) queue.push({ paste, marked });
+    else if (text) for (const piece of text.match(/[^]{1,1000}/gu)) {
       const last = queue[queue.length - 1];
       if (last && last.text && last.text.length + piece.length <= 1000) last.text += piece; else queue.push({ text: piece });
     } else if (last && last.key === key && REPEATS.includes(key) && last.held === !!held && last.times < 50) last.times++;
@@ -1664,7 +1724,7 @@ async function pump(v) {
   while (v.queue.length) {
     const some = v.queue.splice(0, 16);
     try {
-      const steps = some.map(step => step.text ? { text: step.text } : { key: step.key, times: step.times });
+      const steps = some.map(step => step.paste ? { paste: step.paste, marked: step.marked } : step.text ? { text: step.text } : { key: step.key, times: step.times });
       const { done, stopped } = (await ask("POST", "/api/keys", { request: newName(), session: v.id, do: steps }, 15000)).body;
       heard();
       if (stopped) halt(v, stopped === "blocked" ? ASKS : why({ status: 409, body: { error: stopped } }), some.slice(done));
@@ -1680,7 +1740,7 @@ const ASKS = t("It asks something, so what you typed stopped there.", "물음이
 
 /// Nothing more goes by itself. What was written and hasn't gone is not lost: it is in the field for the next request.
 function halt(v, text, unsent) {
-  let rest = [...unsent, ...v.queue].map(step => step.text || (step.key === "enter" ? "\n" : "")).join("");
+  let rest = [...unsent, ...v.queue].map(step => step.paste || step.text || (step.key === "enter" ? "\n" : "")).join("");
   v.queue = [];
   if (v === open && straight) { rest += fresh(went, hold.value); leaveStraight(); }
   if (v === open) closePad();
@@ -1730,36 +1790,42 @@ function settle(isMaking) {
   if (!straight || clearing || !open) return;
   const now = typed(went, hold.value, false);
   went = now.went;
+  const echo = held && !now.held.startsWith(held) ? now.steps.map(step => step.text || "").join("") : "";
   // While a syllable is in the making the field is the keyboard's. Also when none is held it may be about to write again what it
   // has just deleted. After a space or a Latin letter it has nothing to look back at.
   if (!isMaking && !UNSURE.test(hold.value)) hold.value = went = "";
-  drawHeld();
+  drawHeld(echo);
   push(open, now.steps);
 }
 /// All of it goes, as a key comes next.
 function flush() {
   if (!straight || !open) return;
   const { steps } = typed(went, hold.value, true), v = open;
-  emptyHold();
+  emptyHold(held);
   push(v, steps);
 }
 /// Leaving the field is the only way to make a keyboard let go of a syllable. It is back at once, so the keyboard stays.
-function emptyHold() {
+function emptyHold(sent) {
   clearing = true;
-  const held = making && document.activeElement === hold;
-  if (held) hold.blur();
+  const has = making && document.activeElement === hold;
+  if (has) hold.blur();
   hold.value = went = "";
-  if (held) hold.focus();
+  if (has) hold.focus();
   clearing = making = false;
-  drawHeld();
+  drawHeld(sent);
 }
-function drawHeld() {
-  const [before, held] = $("held").children, rest = fresh(went, hold.value);
-  before.textContent = rest ? hold.value.slice(0, -rest.length) : hold.value;
-  held.textContent = rest;
-  $("held").scrollLeft = hold.scrollLeft;
+/// The syllable that isn't sent yet, at the cursor of the terminal. `sent` was there and has gone, and stays until the program shows it.
+let held = "";
+function drawHeld(sent = "") {
+  held = fresh(went, hold.value);
+  glass.compose(held, sent);
+  $("held").hidden = !held || drawsTerm() || drawsPane();
+  $("held").textContent = held;
 }
-hold.addEventListener("scroll", () => { $("held").scrollLeft = hold.scrollLeft; });
+/// A keyboard that is put away has ended it, as there is nothing else to be seen of it. While a picture is chosen it only waits.
+hold.addEventListener("blur", () => setTimeout(() => {
+  if (straight && !clearing && document.activeElement !== hold && !choosing) endStraight();
+}));
 
 function goStraight() {
   if (!open || question() || !link.live) return;
@@ -1770,18 +1836,25 @@ function goStraight() {
   stuck = true;
   emptyHold();
   note(open, null);
+  isTold = false;
   hold.focus();
+  glass.toEnd();
+  room();
   look();
 }
-function leaveStraight() { straight = false; closePad(); emptyHold(); hold.blur(); }
+function leaveStraight() {
+  resumes = null;
+  straight = false;
+  closePad();
+  emptyHold();
+  hold.blur();
+}
 function endStraight() { flush(); leaveStraight(); drawFoot(); }
-$("straight-end").addEventListener("click", endStraight);
 
 hold.addEventListener("compositionstart", () => { making = true; });
 // Some say that it is over before the last of it is in the field, so the field isn't touched yet.
 hold.addEventListener("compositionend", () => { if (clearing) return; making = false; settle(true); });
 hold.addEventListener("input", event => settle(event.isComposing));
-hold.addEventListener("click", () => { if (pad.panel) { closePad(); drawFoot(); } });
 /// More than a line is for the other field, from which it goes as one piece.
 hold.addEventListener("paste", event => {
   if (pastes(event)) return;
@@ -1815,7 +1888,7 @@ hold.addEventListener("keyup", () => { if (open) open.queue = open.queue.filter(
 let byFinger = false;
 addEventListener("pointerdown", event => { byFinger = event.pointerType === "touch"; }, { capture: true, passive: true });
 $("session").addEventListener("mousedown", event => {
-  if (event.target.closest("#foot button") || straight && byFinger && !event.target.closest("textarea")) event.preventDefault();
+  if (event.target.closest("#foot button") || straight && (byFinger || event.target.closest("#term")) && !event.target.closest("textarea")) event.preventDefault();
 });
 
 
@@ -1955,7 +2028,7 @@ $("keys").addEventListener("click", () => {
 /// With the keyboard gone the keys are back. What was written is on the pen.
 draft.addEventListener("blur", () => setTimeout(foldAway, 0));
 function foldAway() {
-  if (!writing || !open || wanted || pasting || open.sending || document.activeElement === draft) return;
+  if (!writing || !open || wanted || pasting || choosing || open.sending || document.activeElement === draft) return;
   writing = false;
   drawFoot();
 }
@@ -2141,15 +2214,40 @@ function drawPics(v, isShown) {
 const file = $("photo-file");
 const MOST_FILE = 32 << 20;
 /// For which session one is being chosen, and whether one is on its way.
-let photoFor = null, adding = false;
+let photoFor = null, adding = false, choosing = false, wroteIn = null;
+/// The field in which somebody goes on writing, but without a keyboard: iOS puts it away to ask for a picture, and brings none back
+/// unless a finger asks for it. So any press in the session does.
+let resumes = null;
+$("session").addEventListener("click", event => {
+  if (!resumes || event.target.closest("button, a, input")) return;
+  const to = resumes;
+  resumes = null;
+  if (to === hold) { if (straight) recall(); } else if (!$("write").hidden) { clearing = true; to.blur(); to.focus(); clearing = false; }
+}, true);
 /// The phone asks where from: its camera, its pictures or its files. It does so only in the click itself.
-function choosePhoto() {
+function choosePhoto(event) {
   if (!open || !link.live || adding) return;
   photoFor = open;
+  // From the row of keys it goes to the program, as what one types there does; from the field it is a part of what is written in it.
+  open.takes = event.currentTarget === photo && direct() && (straight || !inField) && !draft.value.trim() && !picsOf(open).length;
+  choosing = true;
+  wroteIn = [hold, draft].find(it => it === document.activeElement) || null;
   file.value = "";
   file.click();
 }
 for (const it of [photo, $("write-photo")]) it.addEventListener("click", choosePhoto);
+/// The phone doesn't say that nothing was chosen everywhere: the next press on the page does.
+for (const it of ["change", "cancel"]) file.addEventListener(it, () => {
+  // Who was writing goes on.
+  if (choosing && wroteIn && open === photoFor) {
+    wroteIn.focus();
+    if (!document.body.classList.contains("typing")) resumes = wroteIn;
+  }
+  choosing = false;
+  foldAway();
+  drawFoot();
+});
+addEventListener("pointerdown", () => { choosing = false; }, { capture: true, passive: true });
 file.addEventListener("change", () => { if (file.files[0] && photoFor) addPhoto(photoFor, file.files[0]); });
 /// Whether a picture was pasted. Text that comes with one is what was meant.
 function pastes(event) {
@@ -2245,7 +2343,10 @@ async function addPhoto(from, it) {
 
 /// Puts it above what one writes, or directly into the program if one types there.
 function put(v, path) {
-  if (v === open && straight && !question()) { flush(); push(v, [{ text: path + " " }]); return; }
+  // As a paste, which an agent takes for the picture itself. The space is outside of it, or it would be a part of the name.
+  const takes = v.takes;
+  v.takes = false;
+  if (v === open && (straight || takes) && !question()) { flush(); push(v, [{ paste: path, marked: glass.marksPastes() }, { text: " " }]); return; }
   setPics(v, [...picsOf(v), path]);
   if (v === open && !$("write").hidden) {
     $("aloud").textContent = t("The picture is added.", "사진을 넣었습니다.");
@@ -2840,26 +2941,62 @@ function lift(all, high, top, scale, writes) {
 // read again, once, and what is covered then the end of the page makes room for.
 const QUIET = 600;
 let roomWas = "", fingers = 0, stands = 0, quiet = 0;
+// Typing directly is another matter: iOS moves nothing for a field that isn't seen, so nobody is waited for. The end of the page goes up
+// with the keyboard, by the height that it had the last time, until iOS says how high it is now. If it says nothing for `QUIET`, there is
+// none on the screen, as with one of its own, and the height is forgotten.
+let isTold = false, sliding = 0;
+const lastHeight = () => "keyboard." + document.documentElement.clientWidth;
+/// Lets what `change` moves slide there, in the time and the way of the keyboard of iOS. It is laid out once, and only drawn elsewhere
+/// until then. Animations of a script show the end of it for a frame first in WebKit, so this is a transition.
+function slide(change) {
+  const term = $("term"), all = [$("foot"), term], at = () => [all[0].getBoundingClientRect().top, glass.cursorAt()], was = at();
+  const rest = () => {
+    clearTimeout(sliding);
+    document.body.classList.remove("slides");
+    for (const it of all) it.style.transition = it.style.transform = "";
+    for (const name of ["--up", "--down"]) term.style.removeProperty(name);
+  };
+  rest();
+  for (const it of all) it.style.transition = "none";
+  change();
+  const now = at(), [foot, rows] = was.map((from, n) => Math.round(from - now[n]));
+  document.body.classList.add("slides");
+  // The rows that are in sight only on the way.
+  term.style.setProperty("--up", Math.max(0, rows) + "px");
+  term.style.setProperty("--down", Math.max(0, foot - rows) + "px");
+  all[0].style.transform = `translateY(${foot}px)`;
+  all[1].style.transform = `translateY(${rows}px)`;
+  at();
+  for (const it of all) { it.style.transition = "transform .25s cubic-bezier(.38, .7, .125, 1)"; it.style.transform = ""; }
+  sliding = setTimeout(rest, 300);
+}
 const writesNow = () => !!document.activeElement && document.activeElement.matches("input, textarea");
 function room(last) {
   const seen = window.visualViewport;
   if (!seen) return;
-  const { is, over, under, strays } = lift(document.documentElement.clientHeight, seen.height, seen.offsetTop, seen.scale > 1.01 ? seen.scale : 1, writesNow());
+  let { is, over, under, strays } = lift(document.documentElement.clientHeight, seen.height, seen.offsetTop, seen.scale > 1.01 ? seen.scale : 1, writesNow());
+  const types = straight && document.activeElement === hold;
+  if (types) {
+    const up = Math.max(0, seen.offsetTop), high = +store.get(lastHeight()) || 0, said = Math.round(under + up);
+    if (is) { isTold = true; if (resumes) { resumes = null; drawFoot(); } if (said !== high) store.set(lastHeight(), said); }
+    else if (last === true && !isTold) { isTold = true; store.drop(lastHeight()); }
+    else if (!isTold && !pad.panel) { under = Math.max(under, high - up); is = under > 120; }
+  }
   // iOS may leave the page moved up when its keyboard went while another app was in front (WebKit 297779). It is put right, but not
   // under a finger: iOS takes back a press or a drag when the page moves by itself.
   if (strays && !fingers && (scrollY || seen.offsetTop)) scrollTo(0, 0);
   const above = Math.round(over), below = Math.ceil(under), it = above + " " + below + " " + is;
-  if (it !== roomWas) {
+  const to = types || last === true || below < stands ? below : stands;
+  if (it !== roomWas || to !== stands) {
+    const change = () => {
+      for (const [name, high] of [["--over", above], ["--under", below], ["--stands", to]]) document.documentElement.style.setProperty(name, high + "px");
+      document.body.classList.toggle("typing", is);
+      if (open && stuck) toEnd();
+    };
+    const slides = to !== stands && open && !$("term").hidden && (types || !writesNow());
     roomWas = it;
-    document.documentElement.style.setProperty("--over", above + "px");
-    document.documentElement.style.setProperty("--under", below + "px");
-    document.body.classList.toggle("typing", is);
-    if (open && stuck) toEnd();
-  }
-  if (below < stands || last === true && below > stands) {
-    stands = below;
-    document.documentElement.style.setProperty("--stands", below + "px");
-    if (open && stuck) toEnd();
+    stands = to;
+    if (slides) slide(change); else change();
   }
   if (last === true) return;
   clearTimeout(quiet);
@@ -2877,7 +3014,7 @@ if (window.visualViewport) {
 function tint() {
   const it = getComputedStyle($("session")), at = document.body.dataset.at === "session" && !both.matches;
   const color = at && it.getPropertyValue("--back").trim() || it.getPropertyValue(at ? "--page" : "--ground").trim();
-  document.querySelector("meta[name=theme-color]").content = document.documentElement.style.background = color;
+  document.querySelector("meta[name=theme-color]").content = document.documentElement.style.background = $("edge").style.backgroundColor = color;
 }
 tint();
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", tint);
