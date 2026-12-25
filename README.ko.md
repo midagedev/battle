@@ -15,7 +15,7 @@
 brew install --cask midagedev/tap/battle
 ```
 
-**[Mac용 내려받기](https://github.com/midagedev/battle/releases/download/v0.3.1/battle-0.3.1-arm64.dmg)** · Apple silicon, macOS 15 이상 · [English](README.md)
+**[Mac용 내려받기](https://github.com/midagedev/battle/releases/latest/download/battle-arm64.dmg)** · Apple silicon, macOS 15 이상 · [battle.midagedev.com](https://battle.midagedev.com/ko.html) · [English](README.md)
 
 ### Orca를 쓰고 있다면, Orca 세션에 이렇게 말하세요
 
@@ -153,7 +153,7 @@ battle은 릴리스 조금 전의 판이고, 릴리스한 판은 담은 것이 �
 brew install --cask midagedev/tap/battle
 ```
 
-[디스크 이미지를 받아](<https://github.com/midagedev/battle/releases/download/v0.3.1/battle-0.3.1-arm64.dmg>) battle을 응용 프로그램 폴더로 끌어 옮긴 뒤 거기서 열어도 됩니다. 서명하고 Apple의 공증을 거친 앱입니다.
+[디스크 이미지를 받아](<https://github.com/midagedev/battle/releases/latest/download/battle-arm64.dmg>) battle을 응용 프로그램 폴더로 끌어 옮긴 뒤 거기서 열어도 됩니다. 서명하고 Apple의 공증을 거친 앱입니다.
 [직접 빌드](CONTRIBUTING.md#build)할 수도 있습니다.
 
 Apple silicon Mac과 macOS 15 이상이 필요합니다. **지금까지 써 본 것은 macOS 27뿐입니다.** Claude Code는

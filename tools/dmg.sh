@@ -30,4 +30,7 @@ spctl --assess --type execute --verbose=2 "$at/battle.app"
 diff -r "$app" "$at/battle.app"
 [ "$(readlink "$at/Applications")" = /Applications ] || stop "no Applications in it"
 (cd "$out" && shasum -a 256 "$(basename "$dmg")" | tee "$(basename "$dmg").sha256")
+# The site and the README load the latest release by this name, so every release has to have it.
+cp "$dmg" "$out/battle-arm64.dmg"
+echo "ok      battle-arm64.dmg is the same, and goes into the release too: https://github.com/midagedev/battle/releases/latest/download/battle-arm64.dmg"
 ls -l "$dmg" | awk '{ printf "%.1f MB to load\n", $5 / 1e6 }'
