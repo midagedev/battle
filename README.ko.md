@@ -144,7 +144,7 @@ git 저장소에서는 세션마다 worktree가 따로 생기니 금방 쌓입�
 잰 값이고, 앱마다 하는 일이 다릅니다. 잰 방법과 다른 앱들, battle에 불리한 점은 [docs/COMPARE.md](docs/COMPARE.md)에 있습니다. 거기의
 battle은 릴리스 조금 전의 판이고, 릴리스한 판은 담은 것이 더 많은 [자체 시험](docs/SIZE.md)에서 128MB입니다.
 
-앱은 디스크에서 8.6MB, 내려받을 때 3.4MB입니다. AppKit과 CoreText로 그리고, 웹뷰도 외부 패키지도 없습니다. 터미널 엔진은
+앱은 디스크에서 8.7MB, 내려받을 때 3.4MB입니다. AppKit과 CoreText로 그리고, 웹뷰도 외부 패키지도 없습니다. 터미널 엔진은
 [여울](https://github.com/midagedev/yeoul), 세션을 쥐는 것은 [타래](https://github.com/midagedev/tarae)입니다.
 
 ## 설치
