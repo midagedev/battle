@@ -1,5 +1,10 @@
 # Changes
 
+## 0.3.1 · 2026-12-25
+
+- **Save a video or a sound to your phone**: *Save* above it. On an iPhone it opens the sheet that has *Save Video*, for Photos; elsewhere, and for more than
+  200 MB, the browser downloads it.
+
 ## 0.3.0 · 2026-12-25
 
 - **A session on your phone is a conversation**: what you said and what the agent answered, from the record that the agent keeps on your Mac, and

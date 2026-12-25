@@ -15,7 +15,7 @@ one needs you.
 brew install --cask midagedev/tap/battle
 ```
 
-**[Download for Mac](https://github.com/midagedev/battle/releases/download/v0.3.0/battle-0.3.0-arm64.dmg)** · Apple silicon, macOS 15 or newer · [한국어](README.ko.md)
+**[Download for Mac](https://github.com/midagedev/battle/releases/download/v0.3.1/battle-0.3.1-arm64.dmg)** · Apple silicon, macOS 15 or newer · [한국어](README.ko.md)
 
 ### Using Orca? Say this to a session there
 
@@ -158,7 +158,7 @@ engine is [yeoul](https://github.com/midagedev/yeoul), and [tarae](https://githu
 brew install --cask midagedev/tap/battle
 ```
 
-Or [download the disk image](https://github.com/midagedev/battle/releases/download/v0.3.0/battle-0.3.0-arm64.dmg) and drag
+Or [download the disk image](https://github.com/midagedev/battle/releases/download/v0.3.1/battle-0.3.1-arm64.dmg) and drag
 battle to Applications before you open it there. It is signed, and notarized by Apple. You can also [build it](CONTRIBUTING.md#build).
 
 Needs a Mac with Apple silicon and macOS 15 or newer. **It has only been used on macOS 27.** For Claude Code, install

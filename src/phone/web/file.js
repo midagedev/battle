@@ -3,7 +3,7 @@
 // a picture goes: by its button, by a pull down, or by the way back. A text comes in pieces, as far as one reads.
 
 const battleFile = (() => {
-  const $ = id => document.getElementById(id), box = $("file"), body = $("file-is"), other = $("file-other"), end = $("file-end");
+  const $ = id => document.getElementById(id), box = $("file"), body = $("file-is"), other = $("file-other"), end = $("file-end"), save = $("file-save");
   /// About twenty screens of a phone, and a third of it on the way. Of the pieces that are out of sight this many keep their words.
   const PIECE = 64 << 10, KEPT = 4;
   const element = (tag, name, text) => { const it = document.createElement(tag); if (name) it.className = name; if (text !== undefined) it.textContent = text; return it; };
@@ -18,6 +18,8 @@ const battleFile = (() => {
     $("file-name").textContent = about.name;
     other.hidden = about.is !== "html";
     end.hidden = true;
+    save.hidden = about.is !== "video" && about.is !== "sound";
+    saves("");
     box.hidden = false;
     history.pushState({ picture: true }, "");
     if (document.activeElement) document.activeElement.blur();
@@ -34,6 +36,7 @@ const battleFile = (() => {
   function hide() {
     if (!at) return;
     empty();
+    if (at.stop) at.stop.abort();
     at.post({ ticket: at.about.ticket, close: true }, true).catch(() => {});
     at = null;
     box.hidden = true;
@@ -102,6 +105,65 @@ const battleFile = (() => {
     body.className = "plays";
     body.append(it);
   }
+
+  // ---- To keep it on the phone. On an iPhone only the sheet that shares a file leads to Photos, and it takes the whole file from here.
+  // Elsewhere, and if it is too long to be held by a page, the browser loads it by itself.
+
+  const HELD = 200 << 20, STEP = 8 << 20;
+  function saves(text, isReady) { save.textContent = text || t("Save", "저장"); save.classList.toggle("ready", !!isReady); }
+  /// Nothing may be waited for before `share`: it only opens for a finger that was there just now.
+  function share(mine) {
+    navigator.share({ files: [mine.kept] }).then(() => { if (at === mine) saves(""); }, error => {
+      if (at !== mine) return;
+      // To put the sheet away is no mistake.
+      if (error.name === "AbortError") { mine.isTold = false; saves(""); }
+      else if (error.name === "NotAllowedError" && !mine.isTold) { mine.isTold = true; saves(t("Save now", "지금 저장"), true); }
+      else unsaved();
+    });
+  }
+  function unsaved() {
+    saves("");
+    for (const it of body.querySelectorAll(".unsaved")) it.remove();
+    said(t("It couldn't be saved.", "저장하지 못했습니다.")).classList.add("unsaved");
+  }
+  save.addEventListener("click", async () => {
+    const mine = at;
+    if (!mine || mine.stop) return;
+    for (const it of body.querySelectorAll(".unsaved")) it.remove();
+    if (mine.kept) { share(mine); return; }
+    const stop = mine.stop = new AbortController();
+    try {
+      // A ticket of its own: that of the player ends with the viewer, and a long one is still on its way then.
+      const about = await mine.again(), from = "/file/" + about.ticket + "/";
+      if (at !== mine) return;
+      if (!("standalone" in navigator && navigator.maxTouchPoints > 0 && navigator.canShare && navigator.canShare({ files: [new File([""], about.name, { type: "video/mp4" })] })) || about.size > HELD) {
+        const link = element("a");
+        Object.assign(link, { href: from + "?save", download: about.name });
+        document.body.append(link);
+        link.click();
+        link.remove();
+        return;
+      }
+      const answer = await fetch(from, { cache: "no-store", credentials: "omit", redirect: "error", signal: stop.signal });
+      if (!answer.ok) throw new Error("status " + answer.status);
+      const parts = [], reader = answer.body.getReader();
+      let some = [], held = 0, came = 0;
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (value) { some.push(value); held += value.length; came += value.length; }
+        // The browser keeps a blob where it likes, and an array in the page's memory.
+        if (done || held > STEP) { parts.push(new Blob(some)); some = []; held = 0; }
+        if (done) break;
+        if (at === mine) saves(Math.floor(came / about.size * 100) + "%");
+      }
+      if (at !== mine) return;
+      if (came !== about.size) throw new Error("short");
+      mine.post({ ticket: about.ticket, close: true }).catch(() => {});
+      mine.kept = new File(parts, about.name, { type: answer.headers.get("Content-Type") || "" });
+      share(mine);
+    } catch { if (at === mine) unsaved(); }
+    finally { mine.stop = null; }
+  });
 
   // ---- A page of an agent's. It has an origin of its own, and whatever it does stays in there: `policy` in file.rt.
 
