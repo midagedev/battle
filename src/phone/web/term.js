@@ -1000,6 +1000,8 @@ const battleTerm = (() => {
     edge(row) { if (at && at.edge !== row) { at.edge = row; at.top = null; place(); } },
     /// To its last lines, as it is only to be looked at below a conversation.
     toEnd() { if (at && view && at.shown) toEnd(); },
+    /// Whether there is anything on it yet.
+    isWritten: () => !!at && !!view && at.shown && !!letters(view.engine.copy([0, 0], [view.rows - 1, view.cols - 1], false)),
     /// What the keyboard of the phone is still making, where the program will write it. `sent` stays until the program has drawn it.
     compose(text, sent) { if (view) view.compose(text, sent); },
     /// How far down the row of the cursor is on the page.

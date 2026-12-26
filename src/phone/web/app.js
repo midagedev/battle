@@ -454,19 +454,29 @@ function drawRow(id, call) {
   return it;
 }
 /// As on the Mac: the last sixteen minutes, two in each, high as it is within this session. They stand at the same place in all rows. What
-/// was before its first work stays empty, and while it works the part that runs now is brighter.
+/// was before its first work stays empty. While it works the part that runs now is brighter and goes up and down a little, unless nothing
+/// has moved for so long that the row says so. It is an element of its own, as nothing is painted then, only moved.
 function drawBars(it, s) {
   const has = (works(s) || rests(s)) && !over(s) && work.get(s.id)?.bars, first = has ? has.findIndex(high => high > 0) : -1;
-  const is = first < 0 ? "" : has.join() + works(s);
+  const now = works(s), beats = now && !work.get(s.id)?.still, is = first < 0 ? "" : has.join() + now + beats;
   if ((it.bars || "") === is) return;
   it.bars = is;
-  it.querySelector("svg.bars")?.remove();
+  it.querySelector(".bars")?.remove();
   it.classList.toggle("moves", !!is);
   if (!is) return;
-  const part = (from, to) => has.slice(from, to).map((high, n) => n + from < first ? "" : `M${(n + from) * 4} 14v-${Math.max(1, high * 14 / 8)}h3V14z`).join("");
-  const svg = drawn("svg", { class: "bars", viewBox: "0 0 31 14", "aria-hidden": "true" });
-  svg.append(drawn("path", { d: part(0, 7) }), drawn("path", { d: part(7, 8), class: works(s) ? "now" : "" }));
-  it.append(svg);
+  const highs = has.map(high => Math.max(1, high * 14 / 8)), svg = drawn("svg", { viewBox: "0 0 31 14" }), bars = make("em", "bars");
+  svg.append(drawn("path", { d: highs.slice(0, now ? 7 : 8).map((high, n) => n < first ? "" : `M${n * 4} 14v-${high}h3V14z`).join("") }));
+  bars.setAttribute("aria-hidden", "true");
+  bars.append(svg);
+  if (now) {
+    const it = make("b", beats ? "now beats" : "now"), high = highs[7];
+    it.style.height = high + "px";
+    // Three up, or down where there is no room. All of them go together, also one that was just drawn anew.
+    it.style.setProperty("--to", (high > 11 ? high - 3 : high + 3) / high);
+    it.style.animationDelay = -(Date.now() % 1800) + "ms";
+    bars.append(it);
+  }
+  it.append(bars);
 }
 
 function drawList() {
@@ -778,7 +788,7 @@ function drawLead() {
   box.className = (waits(s) ? "asks_" : news(s) ? "news" : "") + (box.bars ? " moves" : "");
   const words = [nameOf(s), (s.given || []).length ? givenOf(s) : "", howOf(s), s.message && (waits(s) || s.state === "error") ? one(s.message) : stepOf(s) || s.last || t("Tell it what is to be done, and it hands it on", "할 일을 말하면 나눠 맡깁니다")];
   [...top.children, under].forEach((it, n) => { if (it.textContent !== words[n]) it.textContent = words[n]; });
-  box.bars = box.querySelector("svg.bars") ? box.bars : "";
+  box.bars = box.querySelector(".bars") ? box.bars : "";
   drawBars(box, s);
 }
 $("lead").addEventListener("click", () => { const s = sessions && sessions.find(it => leads(it) && !over(it)); if (s) go("#/s/" + encodeURIComponent(s.id)); });
@@ -820,6 +830,8 @@ function view(id) {
 const current = () => open && sessions && sessions.find(s => s.id === open.id);
 
 function drawAbout() {
+  // While it says goodbye it still has its name.
+  if (open && open === faceOf && $("session").classList.contains("closes") && !current()) return;
   if (!open) return;
   const s = current(), strip = $("strip");
   strip.className = !s ? "" : waits(s) ? "ask" : failed(s) ? "fail" : "";
@@ -1001,7 +1013,7 @@ let asText = store.get("text") === "1";
 let reading = false;
 const drawBare = () => document.body.classList.toggle("bare", reading && folds() && !drawsChat() && !open.note && !question() && !pad.panel && !writing && !straight);
 const glass = (() => {
-  try { return battleTerm; } catch { return { begin() {}, show() {}, used() {}, edge() {}, toEnd() {}, compose() {}, cursorAt: () => 0, marksPastes: () => false, toggle() {}, letterSize() {}, agrees: () => true, can: () => false, isOver: () => false, lends: () => false, isOwn: () => false }; }
+  try { return battleTerm; } catch { return { begin() {}, show() {}, used() {}, edge() {}, toEnd() {}, compose() {}, cursorAt: () => 0, marksPastes: () => false, isWritten: () => false, toggle() {}, letterSize() {}, agrees: () => true, can: () => false, isOver: () => false, lends: () => false, isOwn: () => false }; }
 })();
 const links = (() => {
   try { return battleLink; } catch { return { find: () => [], judge: () => ({ is: "no" }), go() {}, isPlain: () => false, isFile: () => false, isPicture: () => false, pictures: () => [], files: () => [] }; }
@@ -1593,17 +1605,28 @@ const dots = onPress(button("key sign", "⋯"), () => {
 const pen = button("key pen", "");
 pen.append(make("b", "", "✎\ufe0e"), make("span"));
 pen.addEventListener("click", () => { if (open && (draft.value.trim() || picsOf(open).length)) goWrite(); else goType(); });
-// The first two places are for writing, at a question for what moves between its parts, and for Tab and Ctrl when typing directly.
-// Nothing else changes its place.
-const usual = [keyButton("tab"), modifierButton("ctrl")], asking = [keyButton("left"), keyButton("right")];
 /// It has a part of the pen's place, so that no other key moves when it comes.
 const glimpse = button("thumb", "");
 glimpse.append(make("img"));
 glimpse.firstChild.alt = "";
 glimpse.addEventListener("click", () => { if (newest) newest.open(); });
-const photo = button("key photo", "", t("Add a picture", "사진 넣기"));
-photo.append($("write-photo").firstElementChild.cloneNode(true));
-$("row").append(glimpse, pen, ...usual, ...asking, photo, ...["esc", "up", "down", "enter"].map(keyButton), dots);
+function pictureButton(key, from, label) {
+  const it = button("key photo", "", label);
+  it.dataset.key = key;
+  it.append($(from).firstElementChild.cloneNode(true));
+  return it;
+}
+const photo = pictureButton("photo", "write-photo", t("Add a picture", "사진 넣기")), paster = pictureButton("paste", "write-paste", t("Paste", "붙여넣기"));
+// Eight places. First what battle does, in the order that it has beside the field, and then the keys of a keyboard: never one among
+// the others. The dots, the picture, up and down don't move. The rest is what one can't do otherwise just then:
+//   the keyboard is up       ⋯ photo paste | Esc  ←   ↑ ↓  →       it has an Enter of its own, and no arrows
+//   it isn't                 ⋯ photo ✎ ✎   | Esc      ↑ ↓ Enter
+//   there is a question      ⋯ | Tab  ←  →   Esc      ↑ ↓ Enter
+//   a wide screen            ⋯ photo | Tab Ctrl Esc   ↑ ↓ Enter    the field is there too
+const ROW = { typing: [paster, keyButton("left"), keyButton("right")], asking: ["tab", "left", "right"].map(keyButton), wide: [keyButton("tab"), modifierButton("ctrl")] };
+const enterKey = keyButton("enter");
+dots.classList.add("more");
+$("row").append(dots, photo, paster, pen, glimpse, ...ROW.asking, ...ROW.wide, keyButton("esc"), ROW.typing[1], keyButton("up"), keyButton("down"), ROW.typing[2], enterKey);
 // It opens a keyboard, which a phone allows only in the click itself.
 const directly = button("key long", "");
 directly.addEventListener("click", () => { if (direct() && (straight || !inField)) goWrite(); else if (straight) endStraight(); else goStraight(); });
@@ -1636,7 +1659,11 @@ for (const row of ["qwertyuiop", "asdfghjkl", "zxcvbnm"]) {
 function drawPad(asked, off) {
   const letters = pad.panel === "letters", names = pad.panel === "names", which = program();
   pen.hidden = asked || straight && !resumes || !folds();
-  for (const it of usual) it.hidden = asked || !pen.hidden;
+  const now = asked ? "asking" : !pen.hidden ? "" : straight ? "typing" : "wide";
+  for (const it in ROW) for (const key of ROW[it]) key.hidden = it !== now;
+  photo.hidden = asked;
+  enterKey.hidden = now === "typing";
+  paster.disabled = off || adding || pasting;
   glimpse.hidden = pen.hidden || !newest;
   $("row").classList.toggle("glimpse", !glimpse.hidden);
   if (!glimpse.hidden && glimpse.firstChild.src !== newest.url) {
@@ -1647,9 +1674,7 @@ function drawPad(asked, off) {
   pen.lastChild.textContent = begun.slice(0, 40) || (pen.classList.contains("arrived") ? t("Sent", "보냄") : t("Write", "쓰기"));
   pen.classList.toggle("has", !!begun);
   pen.setAttribute("aria-label", begun ? t("Go on writing: ", "이어 쓰기: ") + begun.slice(0, 80) : t("Write", "글 쓰기"));
-  for (const it of asking) it.hidden = !asked;
-  // It keeps its place, or the keys after it would move when a question comes.
-  photo.disabled = asked || off || adding;
+  photo.disabled = off || adding;
   for (const it of $("row").children) it.setAttribute("aria-disabled", off);
   dots.textContent = names ? "✕" : "⋯";
   dots.classList.toggle("lit", names);
@@ -1855,13 +1880,13 @@ hold.addEventListener("compositionstart", () => { making = true; });
 // Some say that it is over before the last of it is in the field, so the field isn't touched yet.
 hold.addEventListener("compositionend", () => { if (clearing) return; making = false; settle(true); });
 hold.addEventListener("input", event => settle(event.isComposing));
-/// More than a line is for the other field, from which it goes as one piece.
+/// More than a line goes in one piece: between marks, or from the other field.
 hold.addEventListener("paste", event => {
   if (pastes(event)) return;
   const text = event.clipboardData ? event.clipboardData.getData("text/plain").replace(/\r\n?/g, "\n") : "";
   if (text.length <= 500 && !text.includes("\n")) return;
   event.preventDefault();
-  asOnePiece(open, text);
+  typeIn(open, text);
 });
 function asOnePiece(v, text) {
   endStraight();
@@ -2287,7 +2312,7 @@ async function paste() {
   else if (refused.name !== "NotAllowedError") none(t("It couldn't be read. Hold a finger on the field to paste.", "읽지 못했습니다. 쓰는 칸을 길게 눌러 붙여넣으세요."));
   foldAway();
 }
-for (const id of ["paste", "write-paste"]) $(id).addEventListener("click", paste);
+for (const it of [paster, $("paste"), $("write-paste")]) it.addEventListener("click", paste);
 /// A copied photo comes as a PNG, many times as large as the photo was. The Mac would make it smaller too, but only once it is there.
 async function lighter(it) {
   if (it.size < 6 << 20) return it;
@@ -2303,9 +2328,12 @@ async function lighter(it) {
 function typeIn(v, text) {
   if (v !== open) return setDraft(v, (store.get("draft." + v.id) || "") + text);
   if (straight && !question()) {
-    if (text.length > 500 || text.includes("\n")) return asOnePiece(v, text);
+    // Between marks a program takes it as one text, whatever is in it, and sends nothing. Elsewhere each new line would be Enter.
+    const all = text.replace(/[^\P{Cc}\n\t]/gu, ""), marked = glass.marksPastes() && new Blob([all]).size <= 60000;
+    if (!all) return;
+    if (!marked && (all.length > 500 || /[\n\t]/.test(all))) return asOnePiece(v, all);
     flush();
-    return push(v, [{ text }]);
+    return push(v, [marked ? { paste: all, marked } : { text: all }]);
   }
   const [from, to] = [draft.selectionStart, draft.selectionEnd], at = from + text.length;
   setDraft(v, draft.value.slice(0, from) + text + draft.value.slice(to));
@@ -2467,6 +2495,7 @@ async function start() {
     const { id } = (await ask("POST", "/api/run", { request, ...body }, 40000)).body;
     if (text) store.set("first." + id, text);
     if (!shell) store.drop("draft.new");
+    if (!shell) born = id;
     if (location.hash === "#/new") location.replace("#/s/" + encodeURIComponent(id));
   } catch (error) {
     const said = error.body.error;
@@ -2553,18 +2582,89 @@ $("close").addEventListener("click", () => {
 $("close-no").addEventListener("click", () => { closes = 0; drawHere(); });
 $("close-yes").addEventListener("click", () => { if (closes && Date.now() - closes > 400) closeIt(open); });
 
+/// What one sees of a session while its program begins or ends. It says that something is over only once it is.
+const face = $("face"), calm = matchMedia("(prefers-reduced-motion: reduce)");
+/// A phone that is to move less is obeyed, until somebody says that here it may. Only there is something to choose.
+const moves = () => !calm.matches || store.get("moves") === "1";
+function drawMoves() {
+  document.documentElement.classList.toggle("moves", moves());
+  $("moves").hidden = !calm.matches;
+  $("moves").textContent = moves() ? t("Move less, as this device is set", "움직임 줄이기 (이 기기의 설정대로)") : t("Show movement here (this device is set to reduce it)", "움직임 켜기 (이 기기는 ‘동작 줄이기’입니다)");
+}
+$("moves").addEventListener("click", () => { if (moves()) store.drop("moves"); else store.set("moves", "1"); drawMoves(); });
+calm.addEventListener("change", drawMoves);
+drawMoves();
+let faceOf = null, faceSince = 0, skip = null, begins = 0, born = null;
+function showFace(v, name, words) {
+  hideFace();
+  faceOf = v;
+  faceSince = Date.now();
+  face.className = "";
+  say(face.children[1], name);
+  say(face.lastChild, words);
+  face.hidden = false;
+}
+function hideFace() { faceOf = null; face.hidden = true; $("session").classList.remove("closes", "gone"); clearInterval(begins); if (skip) skip(); }
+face.addEventListener("click", () => { if (skip) skip(); });
+function sayBye(v, s) {
+  if (straight) leaveStraight(); else draft.blur();
+  closePad();
+  $("about").setAttribute("aria-expanded", "false");
+  showFace(v, s ? nameOf(s) : "", t("Closing", "닫는 중"));
+  // What stood there stays until it has gone, also if the program ends sooner and there is no terminal any more.
+  $("session").classList.toggle("had", !$("term").hidden && !battleChat.isIn);
+  $("session").classList.add("closes");
+}
+async function saidBye(v, s) {
+  if (v !== faceOf || !moves() || document.hidden) return;
+  // Not before they are there.
+  await new Promise(done => setTimeout(done, faceSince + 850 - Date.now()));
+  if (v !== faceOf) return;
+  // From where each of them is just then.
+  for (const it of face.firstChild.children) it.style.setProperty("--y", getComputedStyle(it).translate.split(" ")[1] || "0px");
+  face.className = "done";
+  say(face.children[1], s && NAMES[s.program.split("/").pop()] ? t("Well done", "수고했어요") : t("Closed", "닫았습니다"));
+  say(face.lastChild, s && s.program === "claude" ? t("The conversation is on the Mac, under Past Sessions.", "대화는 Mac의 ‘지난 세션’에 남습니다.") : "");
+  // Who has seen it often enough presses, and is in the list.
+  await new Promise(done => { skip = done; setTimeout(done, 1350); });
+  if (v !== faceOf) return;
+  $("session").classList.add("gone");
+  await new Promise(done => setTimeout(done, 200));
+}
+/// A new one, until its program has drawn anything, asks something, or something else has to be read. Nobody waits longer for this than
+/// the half second in which it comes.
+function sayHello(v) {
+  showFace(v, t("New session", "새 세션"), t("Starting", "여는 중"));
+  const done = () => {
+    if (v !== faceOf || face.className) return;
+    clearInterval(begins);
+    face.className = "opens";
+    setTimeout(() => { if (v === faceOf && face.className) hideFace(); }, moves() ? 380 : 0);
+  };
+  skip = done;
+  begins = setInterval(() => {
+    const s = current(), since = Date.now() - faceSince;
+    if (s) say(face.children[1], nameOf(s));
+    if (since > 8000 || !link.live || question() || v.note && !v.note.first || s && over(s) || since > (moves() ? 700 : 0) && (glass.isWritten() || !drawsTerm() && !drawsPane() && v.lines.length)) done();
+  }, 100);
+}
+
 /// The Mac waits up to 15 seconds for the program to end. It is asked once: after silence the list says what became of it.
 async function closeIt(v) {
   if (!v || v.closing || !link.live) return;
+  const s = current();
   v.closing = true;
   closes = 0;
+  skip = null;
   if (v.note) note(v, null);
-  if (v === open) { drawHere(); drawFoot(); }
+  if (v === open) { sayBye(v, s); drawHere(); drawFoot(); }
   let worktree = false, failed = null;
   try { worktree = (await ask("POST", "/api/close", { request: newName(), session: v.id }, 30000)).body.worktree; }
   // Gone already is what was wanted.
   catch (error) { if (error.body.error !== "no_such_session") failed = error; }
+  if (!failed) await saidBye(v, s);
   v.closing = false;
+  if (faceOf === v) hideFace();
   if (failed) {
     note(v, { text: unsure(failed) ? t("No answer. Look at the list to see whether it closed.", "답을 받지 못했습니다. 닫혔는지 목록을 확인하세요.") : t("Not closed. ", "닫지 못했습니다. ") + why(failed), bad: true, keep: true });
     if (v === open) drawHere();
@@ -2573,7 +2673,7 @@ async function closeIt(v) {
   for (const key of ["draft.", "pics.", "sent.", "first."]) store.drop(key + v.id);
   if (sessions) sessions = sessions.filter(s => s.id !== v.id);
   const words = worktree ? t("Closed. Its worktree is still there. You can remove it on the Mac.", "닫았습니다. worktree는 남았습니다. Mac에서 지울 수 있습니다.") : "";
-  if (v === open) { left = words; go("#/"); }
+  if (v === open) { left = words; go("#/", "ends"); }
   else { if (document.body.dataset.at === "list") say($("left"), words); arrange(); }
 }
 
@@ -2810,7 +2910,16 @@ async function takeOver() {
 
 // ---- Which screen
 
-function go(hash) { if (location.hash !== hash) location.hash = hash; }
+let goes = 0;
+function go(hash, how) {
+  if (location.hash === hash) return;
+  if (!both.matches) {
+    document.body.dataset.goes = how || (hash === "#/" ? "out" : "in");
+    clearTimeout(goes);
+    goes = setTimeout(() => { delete document.body.dataset.goes; }, 420);
+  }
+  location.hash = hash;
+}
 
 function route() {
   // A notice was pressed: it says nothing of what waits, so that is found out here.
@@ -2828,6 +2937,7 @@ function route() {
   writing = false;
   $("about").setAttribute("aria-expanded", "false");
   closes = 0;
+  if (faceOf && faceOf.id !== id) hideFace();
   say($("left"), which === "list" ? left : "");
   left = "";
   if (open && open.note && !open.note.keep && open.id !== id) open.note = null;
@@ -2852,6 +2962,8 @@ function route() {
     drawAbout();
     drawFoot();
     fit(draft);
+    if (born === id) sayHello(v);
+    born = null;
     look();
   } else draft.blur();
   tint();

@@ -9,7 +9,9 @@ const battleChat = (() => {
   const kept = new Map();
   /// `fresh` counts what came while the person read further up.
   let fresh = 0;
-  const blank = (id, agent = "", name = "", main = null) => ({ id, agent, name, main, file: "", begin: 0, end: 0, said: [], ran: 0, edited: [], used: [], agents: [], letters: [], pictures: [] });
+  const blank = (id, agent = "", name = "", main = null) => ({ id, agent, name, main, file: "", begin: 0, end: 0, said: [], ran: 0, edited: [], used: [], agents: [], letters: [], pictures: [], gave: [] });
+  const sent = element("div", "words");
+  list.after(sent);
   let hooks = null, at = null, stuck = true, timer = 0, late = 0;
 
   /// What is near is told by how long ago it was, and what is further away by its time, with its day if that isn't today.
@@ -99,6 +101,17 @@ const battleChat = (() => {
     return strip;
   }
 
+  /// Files that the agent sent: a press opens one, and from there a finger goes to the next.
+  function files(all) {
+    const out = element("div", "gave");
+    for (const [path, size] of all) {
+      const it = hooks.file(path, "");
+      it.append(element("span", "", path.split("/").pop()), element("small", "", size >= 1e6 ? (size / 1e6).toFixed(1) + " MB" : Math.max(1, Math.round(size / 1000)) + " KB"));
+      out.append(it);
+    }
+    return out;
+  }
+
   // ---- One text of either. Of an agent's turn only the last one stands there whole when the page comes: the others are one press away.
   // One that comes while somebody looks stays as it is, so that nothing folds under their eyes.
 
@@ -117,7 +130,7 @@ const battleChat = (() => {
       row.append(about);
       return row;
     }
-    const whole = () => { const all = element("div", "words"); if (it.pictures && it.pictures.length) all.append(pictures(it)); all.append(battleWords.make(it.text, { id: at.id, root: box })); return all; };
+    const whole = () => { const all = element("div", "words"); if (it.pictures && it.pictures.length) all.append(pictures(it)); if (it.gave && it.gave.length) all.append(files(it.gave)); all.append(battleWords.make(it.text, { id: at.id, root: box })); return all; };
     const folded = element("button", "first");
     folded.type = "button";
     folded.append(element("span", "", bare(it.text.replace(/[*`#]|^\s*[-|]+/gm, "")).slice(0, 300)));
@@ -268,6 +281,9 @@ const battleChat = (() => {
   function tail() {
     if (!at) return;
     now.hidden = !!at.agent || !hooks.pane() && !hooks.works();
+    // What it sent and has said nothing after.
+    sent.hidden = !at.gave.length;
+    sent.replaceChildren(...at.gave.length ? [files(at.gave)] : []);
     turns();
     if (stuck) toEnd();
     arrows();
@@ -282,7 +298,7 @@ const battleChat = (() => {
   }
   function take(v, page) {
     if (!page.next || v.file !== page.file) {
-      Object.assign(v, { file: page.file, begin: page.begin, end: page.end, said: page.said, ran: page.ran, edited: page.edited, pictures: page.pictures || [], used: page.used, agents: page.agents, letters: page.letters });
+      Object.assign(v, { file: page.file, begin: page.begin, end: page.end, said: page.said, ran: page.ran, edited: page.edited, pictures: page.pictures || [], gave: page.gave || [], used: page.used, agents: page.agents, letters: page.letters });
       after(page);
       if (v === at) fill();
       return;
@@ -295,14 +311,14 @@ const battleChat = (() => {
       for (const name of ["edited", "used", "agents", "letters"]) page.said[0][name].unshift(...v[name]);
       // What the agent looked at belongs to its next words, also when the person said something meanwhile.
       const its = page.said.find(it => !it.me);
-      if (its) its.pictures = [...v.pictures, ...its.pictures];
-      Object.assign(v, { ran: page.ran, edited: page.edited, used: page.used, agents: page.agents, letters: page.letters, pictures: its ? page.pictures : [...v.pictures, ...page.pictures] });
+      if (its) { its.pictures = [...v.pictures, ...its.pictures]; its.gave = [...v.gave, ...its.gave]; }
+      Object.assign(v, { ran: page.ran, edited: page.edited, used: page.used, agents: page.agents, letters: page.letters, pictures: its ? page.pictures : [...v.pictures, ...page.pictures], gave: its ? page.gave : [...v.gave, ...page.gave] });
       v.said.push(...page.said);
       if (v === at) {
         list.append(...page.said.map(it => row(it, true)));
         if (!stuck) fresh += page.said.length;
       }
-    } else { v.ran += page.ran; for (const name of ["edited", "used", "agents", "letters"]) v[name].push(...page[name]); v.pictures.push(...page.pictures); }
+    } else { v.ran += page.ran; for (const name of ["edited", "used", "agents", "letters"]) v[name].push(...page[name]); v.pictures.push(...page.pictures); v.gave.push(...page.gave); }
     if (v === at) tail();
   }
 
@@ -343,7 +359,7 @@ const battleChat = (() => {
       const page = await hooks.ask(v.id, { ...own(v), file: v.file, before: v.begin, ...to === undefined ? {} : { to } });
       await rests();
       if (v === at && page.file === v.file && page.begin < v.begin) {
-        if (v.said.length) { v.said[0].ran += page.ran; for (const name of ["edited", "used", "agents", "letters"]) v.said[0][name].unshift(...page[name]); const its = v.said.find(it => !it.me); if (its) its.pictures = [...page.pictures, ...its.pictures]; }
+        if (v.said.length) { v.said[0].ran += page.ran; for (const name of ["edited", "used", "agents", "letters"]) v.said[0][name].unshift(...page[name]); const its = v.said.find(it => !it.me); if (its) { its.pictures = [...page.pictures, ...its.pictures]; its.gave = [...page.gave, ...its.gave]; } }
         after(page);
         // What stood there without its beginning may have it now, and stays open or shut as it was.
         const loose = v.loose, open = page.said.findLast(it => it.me);

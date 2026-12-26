@@ -1,5 +1,17 @@
 # Changes
 
+## 0.3.5 · 2026-12-26
+
+- **The row of keys on your phone has what you need just then.** While you type into the terminal: a picture and *Paste* side by side, and all four arrows, as the keyboard has an Enter of its own and no arrows. Without the keyboard: a picture, the pen and Enter. At a question: Tab, left and right. What battle does is at the left, and the keys of a keyboard are at the right.
+- **What you paste there goes to the agent as one paste**, also many lines, and nothing is sent until you press Enter.
+- **Closing a session on your phone says goodbye.** What was there steps back, the three bars of the icon drop in while its program ends, and they sit down once it has; until now the screen changed piece by piece and then jumped. A press skips it. They are also there while a new session starts, and going between the list and a session is a short move and no longer a cut. If your phone is set to reduce motion, all of it stands still, and at the end of the list you can turn it on for battle alone.
+- **In the list on your phone the last bar of a session at work goes up and down a little.** It stands still when nothing has happened for eleven minutes.
+- **Files that Claude Code sends you are in the conversation**, on your phone and on your Mac: a song, a page or a text is one press away, and a picture is there itself.
+
+### Fixed
+
+- A file named in the terminal or the conversation wasn't found when the agent had gone into another folder than the one its session began in.
+
 ## 0.3.4 · 2026-12-25
 
 - **The list on your phone says in words what works and what has stopped**: *Working 12m* or *3m ago*, and those that work have a part of their own. Until now it was the same figure for both, in another shade. Under the name of one that works is what it is at, such
