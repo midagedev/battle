@@ -15,7 +15,7 @@ shows you one thing to answer at a time.
 brew install --cask midagedev/tap/battle
 ```
 
-**[Download for Mac](https://github.com/midagedev/battle/releases/latest/download/battle-arm64.dmg)** · Apple silicon, macOS 15 or newer · **[Windows 11 beta](https://github.com/midagedev/battle/releases/latest/download/battle-windows-x64.zip)**, x64 ([if Windows holds it back](https://github.com/midagedev/battle/blob/main/docs/INSTALL.md#on-windows)) · [battle.midagedev.com](https://battle.midagedev.com) · [한국어](README.ko.md)
+**[Download for Mac](https://github.com/midagedev/battle/releases/latest/download/battle-arm64.dmg)** · Apple silicon, macOS 15 or newer · **[Windows 11 beta](https://apps.microsoft.com/detail/9PHC78HS7F56)**, x64, in the Microsoft Store ([or a zip](https://github.com/midagedev/battle/blob/main/docs/INSTALL.md#on-windows)) · [battle.midagedev.com](https://battle.midagedev.com) · [한국어](README.ko.md)
 
 One person makes battle. If you like it, a ☆ star at the top of this page helps others find it.
 

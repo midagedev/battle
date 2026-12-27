@@ -47,7 +47,7 @@
 
   // Only who has taken battle is asked for a star, and right there.
   const thank = from => { from.closest("header, section").querySelector(".thanks").hidden = false; };
-  for (const it of document.querySelectorAll("a[href$='.dmg']")) it.addEventListener("click", () => thank(it));
+  for (const it of document.querySelectorAll("a[href$='.dmg'], a[href*='apps.microsoft.com']")) it.addEventListener("click", () => thank(it));
   // Windows holds back what it doesn't know, and hides the way on: so that is said at the click, before it happens.
   for (const it of document.querySelectorAll("a[href$='windows-x64.zip']")) it.addEventListener("click", () => {
     const says = it.closest("header, section").querySelector(".opens");

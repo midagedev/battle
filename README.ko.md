@@ -15,7 +15,7 @@
 brew install --cask midagedev/tap/battle
 ```
 
-**[Mac용 내려받기](https://github.com/midagedev/battle/releases/latest/download/battle-arm64.dmg)** · Apple silicon, macOS 15 이상 · **[Windows 11 베타](https://github.com/midagedev/battle/releases/latest/download/battle-windows-x64.zip)**, x64 ([Windows가 막으면](https://github.com/midagedev/battle/blob/main/docs/INSTALL.md#windows에서)) · [battle.midagedev.com](https://battle.midagedev.com/ko.html) · [English](README.md)
+**[Mac용 내려받기](https://github.com/midagedev/battle/releases/latest/download/battle-arm64.dmg)** · Apple silicon, macOS 15 이상 · **[Windows 11 베타](https://apps.microsoft.com/detail/9PHC78HS7F56)**, x64, Microsoft Store ([zip으로 받기](https://github.com/midagedev/battle/blob/main/docs/INSTALL.md#windows에서)) · [battle.midagedev.com](https://battle.midagedev.com/ko.html) · [English](README.md)
 
 battle은 한 사람이 만듭니다. 마음에 들면 이 페이지 위쪽의 ☆ Star를 눌러 주세요. 다른 사람이 찾기 쉬워집니다.
 

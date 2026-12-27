@@ -42,10 +42,12 @@ item and nothing in LaunchAgents.
 
 ## On Windows
 
-A beta, for Windows 11 on an x64 PC. [battle-windows-x64.zip](https://github.com/midagedev/battle/releases/latest/download/battle-windows-x64.zip) has one program in it, and nothing gets installed.
+A beta, for Windows 11 on an x64 PC. The easiest is the [Microsoft Store](https://apps.microsoft.com/detail/9PHC78HS7F56): it installs battle, and Windows holds nothing back.
+
+Without the Store, [battle-windows-x64.zip](https://github.com/midagedev/battle/releases/latest/download/battle-windows-x64.zip) has one program in it, and nothing gets installed.
 
 1. Unzip it (right-click, *Extract All…*) and put `battle.exe` into a folder of your own, such as `C:\Users\you\Apps\battle`.
-2. Open it. Windows doesn't know it yet, as battle isn't signed there, so most likely it says **Windows protected your PC**, and the
+2. Open it. Windows doesn't know it yet, as the program in the zip isn't signed, so most likely it says **Windows protected your PC**, and the
    only button is *Don't run*. Click the words **More info**, and then the button **Run anyway**. It asks once for each version.
 3. If the browser holds the file back because it isn't commonly downloaded, choose to keep it in the list of downloads.
 
@@ -86,10 +88,12 @@ macOS가 적어 둔 것과 권한. 더한 계정은 먼저 그 계정의 세션�
 
 ## Windows에서
 
-베타입니다. x64 PC의 Windows 11에서 됩니다. [battle-windows-x64.zip](https://github.com/midagedev/battle/releases/latest/download/battle-windows-x64.zip) 안에 프로그램 하나가 들어 있고, 설치 과정은 없습니다.
+베타입니다. x64 PC의 Windows 11에서 됩니다. [Microsoft Store](https://apps.microsoft.com/detail/9PHC78HS7F56)에서 받는 것이 가장 쉽습니다. 설치까지 되고, Windows가 막지 않습니다.
+
+스토어를 쓰지 않으면 [battle-windows-x64.zip](https://github.com/midagedev/battle/releases/latest/download/battle-windows-x64.zip) 안에 프로그램 하나가 들어 있고, 설치 과정은 없습니다.
 
 1. 압축을 풀고(오른쪽 단추, *압축 풀기*) `battle.exe`를 내 폴더(예: `C:\Users\나\Apps\battle`)에 넣습니다.
-2. 엽니다. Windows용 battle에는 아직 서명이 없어서 **Windows의 PC 보호**라는 창이 뜰 수 있고, 단추는 *실행 안 함* 하나만 보입니다.
+2. 엽니다. zip 안의 프로그램에는 서명이 없어서 **Windows의 PC 보호**라는 창이 뜰 수 있고, 단추는 *실행 안 함* 하나만 보입니다.
    글 끝의 **추가 정보**를 누르면 **실행** 단추가 나옵니다. 판마다 한 번 묻습니다.
 3. 브라우저가 흔히 받지 않는 파일이라며 붙잡으면, 다운로드 목록에서 그 파일을 유지하도록 고릅니다.
 

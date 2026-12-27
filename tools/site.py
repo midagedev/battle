@@ -11,6 +11,7 @@ site, pictures = here / "docs/site", here / "docs/pictures"
 out = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else here / "out/site"
 repo = "https://github.com/midagedev/battle"
 values = {"base": "https://battle.midagedev.com/", "repo": repo, "dmg": f"{repo}/releases/latest/download/battle-arm64.dmg", "zip": f"{repo}/releases/latest/download/battle-windows-x64.zip",
+          "store": "https://apps.microsoft.com/detail/9PHC78HS7F56",
           "count": """<script type="module" src="https://static.cloudflareinsights.com/beacon.min.js" data-cf-beacon='{"token": "27877b3e6db142c3aaf9a6e613544e0f"}'></script>""",
           "css": (site / "site.css").read_text(), "js": (site / "site.js").read_text()}
 
