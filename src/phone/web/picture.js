@@ -24,6 +24,29 @@ const battleBeside = box => {
     after.disabled = it.n + 1 === it.of;
   };
 };
+/// The two buttons to speak of what one looks at. `it`: `{ path, copy, speak }`, of which `path` is a promise of the path on the Mac and
+/// `speak` puts it into what one writes, or none. The Mac may only have the path once it is asked for, and a browser copies nothing but
+/// in the press itself, so it gets the promise.
+const battleSpeak = box => {
+  const ko = /^ko(-|$)/i.test(navigator.language || ""), words = ko ? ["주소 복사", "이걸로 말하기"] : ["Copy path", "Talk about it"];
+  let its = null, turn = 0;
+  const [copy, speak] = words.map(text => { const it = document.createElement("button"); it.type = "button"; it.textContent = text; box.append(it); return it; });
+  copy.setAttribute("aria-live", "polite");
+  copy.addEventListener("click", async () => {
+    const mine = ++turn, path = Promise.resolve(its.path());
+    let isIn = true;
+    path.catch(() => {});
+    try {
+      if (window.ClipboardItem && navigator.clipboard.write) await navigator.clipboard.write([new ClipboardItem({ "text/plain": path.then(it => new Blob([it], { type: "text/plain" })) })]);
+      else await navigator.clipboard.writeText(await path);
+    } catch { try { await navigator.clipboard.writeText(await path); } catch { isIn = false; } }
+    if (mine !== turn) return;
+    copy.textContent = isIn ? ko ? "복사했습니다" : "Copied" : ko ? "복사하지 못했습니다" : "Not copied";
+    setTimeout(() => { if (mine === turn) copy.textContent = words[0]; }, 1800);
+  });
+  speak.addEventListener("click", () => its && its.speak());
+  return it => { its = it; turn++; copy.textContent = words[0]; box.hidden = !it; };
+};
 /// Only on an iPhone or iPad: there the sheet that shares a file is the way to Photos. Elsewhere the browser saves it by itself.
 const battleSheet = (name, type) => "standalone" in navigator && navigator.maxTouchPoints > 0 && !!navigator.canShare && navigator.canShare({ files: [new File([""], name, { type })] });
 const battleLoad = (href, name) => {
@@ -35,7 +58,7 @@ const battleLoad = (href, name) => {
 };
 
 const battlePicture = (() => {
-  const $ = id => document.getElementById(id), box = $("picture"), it = $("picture-is"), save = $("picture-save"), beside = battleBeside($("picture-beside"));
+  const $ = id => document.getElementById(id), box = $("picture"), it = $("picture-is"), save = $("picture-save"), beside = battleBeside($("picture-beside")), speaks = battleSpeak($("picture-speak"));
   /// `size` 1 fits it to the page. `x` and `y` are the picture's corner.
   let at = null, url = "", shown = 0, hooks = { shut() {}, say() {}, turned() {} };
   const down = new Map();
@@ -66,8 +89,8 @@ const battlePicture = (() => {
     at.size = size;
   }
 
-  /// `next` leads to those beside it. `whole` gets all of it, if this is less. `isTurn`: it takes the place of what was looked at.
-  async function show(bytes, name, { next, whole, isTurn } = {}) {
+  /// `next` leads to those beside it, and `speak` is as in `battleSpeak`. `whole` gets all of it, if this is less. `isTurn`: it takes the place of what was looked at.
+  async function show(bytes, name, { next, whole, isTurn, speak } = {}) {
     const mine = ++shown, address = URL.createObjectURL(bytes);
     it.src = address;
     try { await it.decode(); } catch { URL.revokeObjectURL(address); throw new Error("not a picture"); }
@@ -77,6 +100,7 @@ const battlePicture = (() => {
     it.alt = name;
     turn = next || null;
     beside(turn);
+    speaks(speak || null);
     at = { bytes, whole, width: it.naturalWidth, height: it.naturalHeight, fit: 1, size: 1, x: 0, y: 0 };
     if (box.hidden) {
       box.hidden = false;

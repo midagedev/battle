@@ -3,11 +3,11 @@
 // a picture goes: by its button, by a pull down, or by the way back. A text comes in pieces, as far as one reads.
 
 const battleFile = (() => {
-  const $ = id => document.getElementById(id), box = $("file"), body = $("file-is"), other = $("file-other"), end = $("file-end"), save = $("file-save"), beside = battleBeside($("file-beside"));
+  const $ = id => document.getElementById(id), box = $("file"), body = $("file-is"), other = $("file-other"), end = $("file-end"), save = $("file-save"), beside = battleBeside($("file-beside")), speaks = battleSpeak($("file-speak"));
   /// About twenty screens of a phone, and a third of it on the way. Of the pieces that are out of sight this many keep their words.
   const PIECE = 64 << 10, KEPT = 4;
   const element = (tag, name, text) => { const it = document.createElement(tag); if (name) it.className = name; if (text !== undefined) it.textContent = text; return it; };
-  let at = null, hooks = { shut() {} };
+  let at = null, hooks = { shut() {}, speak() {} };
   /// Files that lead to one another, by their steps of the way back: from the second the way back leads to the first, to where one was.
   const trail = new Map();
   let steps = 0, opening = 0;
@@ -32,6 +32,7 @@ const battleFile = (() => {
   function open(step, about, was) {
     const { post, again, next } = trail.get(step);
     beside(next);
+    speaks(about.path ? { path: () => about.path, speak: () => { close(); hooks.speak(about.path); } } : null);
     at = { about, post, again, step, pieces: [] };
     $("file-name").textContent = about.name;
     other.hidden = about.is !== "html" && !isMarked(about);

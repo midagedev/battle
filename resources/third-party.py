@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""third-party.py RATTLE YEOUL > resources/THIRD_PARTY.txt: the notices of what is inside battle's executable.
+"""third-party.py RATTLE YEOUL [windows] > resources/THIRD_PARTY.txt: the notices of what is inside battle's executable.
 
 RATTLE is a checkout of the compiler's repository at the commit that .github/compiler.sh names, with rattle/library,
 rattle/third_party, rattle/NOTICE and LICENSE. YEOUL is a checkout of yeoul. Run it again when that commit changes, or when
-something new goes into the executable; tools/release.sh refuses a file that was made for another commit.
+something new goes into the executable; tools/release.sh refuses a file that was made for another commit. With `windows` it is
+for battle.exe and goes to resources/windows/THIRD_PARTY.txt: RATTLE is then rattle-foundation/rattle at the commit in
+tools/win/compiler.sh.
 
 An executable has Rattle's library in it, and that library adapts or follows other work, which its NOTICE lists file by
 file. Every project is taken that the NOTICE ties to a source file of a crate that is linked, though most of it is not in
@@ -18,7 +20,10 @@ CRATES = "core|os|access|global|alloc|heap|std"
 # In NOTICE's list of small crates, without a folder of their own in the text.
 NAMED = ["atomic-wait", "event-listener", "regex-syntax", "replace_with", "scopeguard"]
 
-rattle, yeoul = sys.argv[1:]
+rattle, yeoul = sys.argv[1:3]
+for_windows = sys.argv[3:] == ["windows"]
+system = "the DLLs that it calls are Windows's" if for_windows else "AppKit and the other frameworks are the Mac's"
+ported = ("to Windows by\nhttps://github.com/rattle-foundation/rattle" if for_windows else "to the Mac by\nhttps://github.com/punnerud/rattle-macos")
 commit = subprocess.run(["git", "-C", rattle, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
 inside = os.path.join(rattle, "rattle")
 
@@ -82,7 +87,7 @@ line = "=" * 80
 print(f"""battle is under the MIT License (LICENSE). This file has the notices of the other work in its executable.
 Made by resources/third-party.py for Rattle {commit}.
 
-There is no other package, font, picture or framework in the app. AppKit and the other frameworks are the Mac's own.
+There is no other package, font, picture or framework in the app; {system} own.
 The icon is drawn by resources/icon.py.
 
 {line}
@@ -98,8 +103,7 @@ The Unicode Character Database, of which yeoul has tables
 {read(yeoul, "LICENSE-UNICODE")}
 
 {line}
-Rattle's library and runtime (https://github.com/anthropics/rattle), as ported to the Mac by
-https://github.com/punnerud/rattle-macos
+Rattle's library and runtime (https://github.com/anthropics/rattle), as ported {ported}
 {line}
 
 {read(rattle, "NOTICE")}

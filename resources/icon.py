@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""icon.py FOLDER.iconset: draws battle's icon, at each size that a Mac wants, with Python's own library.
+"""icon.py FOLDER.iconset | FILE.ico: draws battle's icon, at each size that a Mac or Windows wants, with Python's own library.
 
 Agents stand side by side, as the block cursors of their terminals, and one puts its hand up. Each size is drawn for
 itself: the small ones have fewer, thicker shapes that begin and end on whole pixels.
@@ -87,6 +87,17 @@ def png(size, raw):
 
 if __name__ == "__main__":
     folder = sys.argv[1]
+    if folder.endswith(".ico"):
+        sizes = (16, 32, 48, 64, 256)
+        pictures = [draw(it) for it in sizes]
+        at = 6 + 16 * len(sizes)
+        with open(folder, "wb") as file:
+            file.write(struct.pack("<HHH", 0, 1, len(sizes)))
+            for size, it in zip(sizes, pictures):
+                file.write(struct.pack("<BBBBHHII", size % 256, size % 256, 0, 0, 1, 32, len(it), at))
+                at += len(it)
+            file.write(b"".join(pictures))
+        sys.exit()
     done = {}
     for points in (16, 32, 128, 256, 512):
         for scale in (1, 2):

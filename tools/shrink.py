@@ -12,9 +12,13 @@ relocation, so here it is known what refers to what:
      constants that have no name in the source, and what the link makes for calls of the same function in C. A type's table
      is found by the address of its recipe, a pointer to a function by that of its descriptor, and a static has an address
      of its own: none of those are ever joined.
-  3. The code is laid out here in units, one directly after the other, so that only what is referred to by an address, and not
+  3. Each function is written again with the same instructions in fewer places: the compiler leaves a word free after each
+     conditional branch, jumps to what comes next anyway, and ends a function anew at each `return`. A few instructions in a
+     row become fewer where those leave the same in each register, the flags and memory: FEWER has them. A function with
+     anything in it that isn't known here stays as it is.
+  4. The code is laid out here in units, one directly after the other, so that only what is referred to by an address, and not
      by a distance, starts at a multiple of 16. The link has to keep them so, and `linked` checks that it did.
-  4. In what the link wrote, each reference to a constant has a relocation. So the constants can be moved: strings that are
+  5. In what the link wrote, each reference to a constant has a relocation. So the constants can be moved: strings that are
      a part of another aren't written again, and the rest take no more room than their alignment asks for.
 
 The format is what compiler/backend/object of the compiler writes, and nothing says that the next one keeps it. So this reads
@@ -30,6 +34,7 @@ KNOWN = {b"071f6618320a4390": "rattle-native-aarch64-macos-2026-12-22b"}
 FUNCTION, STATIC, LOCAL, RUNTIME, MARKER, RECIPE, THUNK, DESCRIPTORS, SHORTCUT = range(9)
 CODE, CONSTANT, VARIABLE, ZEROED, THREAD_LOCAL, CACHE = range(6)
 WORD_LOW, WORD_HIGH, BRANCH, ADDRESS = 3, 4, 8, 10  # of the fields, those that the compiler uses for this Mac
+NEAR = 0  # and one of ours: a conditional branch to a jump there, as it reaches a megabyte and the code is larger
 IMPORT, ENTRY, ENDS_THREAD = 0, 3, 4  # the roles of a function at the border to C, of those that matter here
 M = (1 << 64) - 1
 SLOT = 16  # what the link rounds each piece of code up to
@@ -367,7 +372,362 @@ def fold(items, order, apart):
     return same
 
 
-# --- 3. where the code is
+# --- 3. the same instructions in fewer places
+
+NOP, RETURN = 0xD503201F, 0xD65F03C0
+JUMP, WHEN = 0x14000000, 0x54000000  # b, and b.cond with its condition in the low bits
+REACH = 900_000  # bytes, less than what a conditional branch reaches by more than any function is long
+SHARED = 3  # instructions at the end of a function that are worth a jump to where they already are
+# How a block ends: it goes on at one place, at one of two, at one of a table's, not in this function, or at a routine of the
+# runtime or one place here.
+GOES, SPLITS, CHOOSES, ENDS, LEAVES = range(5)
+
+
+def signed(value, bits):
+    return value - (1 << bits) if value >> bits - 1 else value
+
+
+def is_jump(word):
+    return word >> 26 == JUMP >> 26
+
+
+def is_when(word):
+    return word & 0xFF000010 == WHEN
+
+
+def does_nothing(word):
+    """A nop, or a register that is moved to itself: all 64 bits of it, as with 32 the others would become zero."""
+    return word == NOP or word & 0xFFE0FFE0 == 0xAA0003E0 and word >> 16 & 31 == word & 31
+
+
+def is_table(words, at):
+    """Whether the jump at `at` is into the jumps behind it: adr x, there; add x, x, number, lsl #2; br x."""
+    if at < 2:
+        return False
+    first, second, x = words[at - 2], words[at - 1], words[at] >> 5 & 31
+    return first == 0x10000060 | x and second & 0xFFE0FFFF == 0x8B000800 | x << 5 | x
+
+
+def blocks(it):
+    """The function as a dictionary: where each block began, its instructions with what they refer to, and its end. The two
+    instructions that take an address are one here. None if there is something in it that isn't known."""
+    if len(it.contents) % 4 or any(offset % 4 or field not in (BRANCH, ADDRESS) for offset, field, _ in it.references):
+        return None
+    words = struct.unpack("<%dI" % (len(it.contents) // 4), it.contents)
+    refers = {offset // 4: (field, target) for offset, field, target in it.references}
+    ends, starts, inside, at = {}, {0}, set(), 0
+    while at < len(words):
+        word, after = words[at], at + 1
+        if at in refers and refers[at][0] == ADDRESS:
+            if word & 0x9F000000 != 0x90000000 or after == len(words) or words[after] & 0xFFC00000 != 0x91000000:
+                return None
+            inside.add(after)
+            after += 1
+        elif is_jump(word) and at not in refers:
+            ends[at] = GOES, at + signed(word & 0x3FFFFFF, 26)
+        elif is_when(word) and word & 15 < 14:
+            ends[at] = SPLITS, word & 15, at + signed(word >> 5 & 0x7FFFF, 19), after
+        elif word & 0xFFFFFC1F == 0xD61F0000:  # br
+            while after < len(words) and is_jump(words[after]) and after not in refers:
+                after += 1
+            if not is_table(words, at) or after == at + 1:
+                return None
+            ends[at] = CHOOSES, *(n + signed(words[n] & 0x3FFFFFF, 26) for n in range(at + 1, after))
+            inside.update(range(at - 1, after))
+        elif is_jump(word) or word == RETURN or word & 0xFFE0001F == 0xD4200000 or word >> 16 == 0:  # brk and udf
+            ends[at] = ENDS,
+        elif (is_when(word) or word & 0x7C000000 == 0x34000000 or word & 0x3B000000 == 0x18000000  # cbz, tbz, and a ldr from a place
+              or word & 0x1F000000 == 0x10000000 and not (at + 2 < len(words) and is_table(words, at + 2))):
+            return None
+        if at in ends:
+            starts.update(leads(ends[at]))
+            starts.add(after)
+        at = after
+    starts.discard(len(words))
+    known, order = {}, sorted(starts)
+    if order[0] < 0 or order[-1] >= len(words) or starts & inside:
+        return None
+    for start, after in zip(order, order[1:] + [len(words)]):
+        body, at = [], start
+        while at < after and at not in ends:
+            count_ = 2 if at in refers and refers[at][0] == ADDRESS else 1
+            if at in refers or not does_nothing(words[at]):
+                body.append((words[at:at + count_], refers.get(at)))
+            at += count_
+        end = ends.get(at, (GOES, after)) if at < after else (GOES, after)
+        if end[0] in (CHOOSES, ENDS):
+            body.append((words[at:at + 1], refers.get(at)))
+        if len(words) in leads(end):
+            return None  # it would go on behind the function
+        known[start] = body, end
+    return known
+
+
+def leads(end):
+    kind = end[0]
+    return end[1:] if kind in (GOES, CHOOSES) else end[2:] if kind == SPLITS else end[3:] if kind == LEAVES else ()
+
+
+def led(end, to):
+    """The same end, with what `to` gives for each place."""
+    if end[0] == SPLITS:
+        there, on = to(end[2]), to(end[3])
+        return (GOES, on) if there == on else (SPLITS, end[1], there, on)
+    if end[0] == LEAVES:
+        return *end[:3], to(end[3])
+    return end if end[0] == ENDS else (end[0], *map(to, end[1:]))
+
+
+# Stores and loads of a register at a place counted from another, and what does it for two registers that lie next to each
+# other: x, w, and the vector registers as q, d and s. Both count in the size of the register.
+PAIRS = {load | one: load | two for load in (0, 1 << 22) for one, two in (
+    (0xF9000000, 0xA9000000), (0xB9000000, 0x29000000), (0x3D800000, 0xAD000000), (0xFD000000, 0x6D000000), (0xBD000000, 0x2D000000))}
+
+
+def paired(one, other):
+    """For a load or store and the one next to it: both in one."""
+    kind = one & 0xFFC00000
+    if kind not in PAIRS or other & 0xFFC003E0 != kind | one & 0x3E0:
+        return None
+    place, after, first, second, base = one >> 10 & 0xFFF, other >> 10 & 0xFFF, one & 31, other & 31, one >> 5 & 31
+    if kind & 1 << 22 and (first == second or first == base and not kind & 1 << 26):
+        return None  # the first one changes where the second one looks
+    if after == place - 1:
+        place, first, second = after, second, first
+    elif after != place + 1:
+        return None
+    return (PAIRS[kind] | place << 15 | second << 10 | base << 5 | first,) if place < 64 else None
+
+
+def zeroed(*words):
+    """For eor x, x, x; tst x, x; ubfx x, x, #0, #32, which leaves zero in x and says so in the flags: ands x, xzr, xzr."""
+    x = words[0] & 31
+    zeroing = 0xCA000000 | x << 16 | x << 5 | x, 0xEA00001F | x << 16 | x << 5, 0xD3407C00 | x << 5 | x
+    return (0xEA1F03E0 | x,) if words == zeroing else None
+
+
+def doubled(*words):
+    """For mov.s a[0], b[2] and so on, which puts the upper half of b in both of a: dup.2d a, b[1]."""
+    a, b = words[0] & 31, words[0] >> 5 & 31
+    lanes = tuple(0x6E004400 | to << 19 | 1 << 18 | b << 5 | a | ((2 + to % 2) << 13) for to in range(4))
+    return (0x4E180400 | b << 5 | a,) if words == lanes and a != b else None
+
+
+# What works on a register, of all 64 bits, and only on that and what is not changed: lsl, lsr and ubfx, and asr and sxtw, by
+# numbers in the instruction. Then add, adds, sub, subs and csel with a second register.
+ALONE = {0xD3400000, 0x93400000}
+WITH = {0x8B000000: 0xFF200000, 0xAB000000: 0xFF200000, 0xCB000000: 0xFF200000, 0xEB000000: 0xFF200000, 0x9A800000: 0xFFE00C00}
+
+
+def straight(move, works):
+    """For mov a, b and then an instruction that makes a new a of the a: the one that makes it of b."""
+    a, b = move & 31, move >> 16 & 31
+    if move & 0xFFE0FFE0 != 0xAA0003E0 or 31 in (a, b) or works & 0x3FF != a << 5 | a:
+        return None
+    if works & 0xFFC00000 in ALONE or works >> 16 & 31 != a and any(works & mask == kind for kind, mask in WITH.items()):
+        return works & ~0x3E0 | b << 5,
+    return None
+
+
+def tested(makes, test):
+    """For what makes a, and then tst a, a: one that also says of a what the test would. After mov x, y that is ands x, y, y,
+    and after add w, wzr, v, lsl #n it is adds."""
+    a = makes & 31
+    if a == 31:
+        return None
+    if test == 0xEA00001F | a << 16 | a << 5 and makes & 0xFFE0FFE0 == 0xAA0003E0 and makes >> 16 & 31 != 31:
+        return 0xEA000000 | makes & 0x1F0000 | makes >> 11 & 0x3E0 | a,
+    if test == 0x6A00001F | a << 16 | a << 5 and makes & 0xFFE003E0 == 0x0B0003E0:
+        return makes | 1 << 29,
+    return None
+
+
+def short(makes, cuts):
+    """For ands x, y, #ones, with at most 32 of them, and then ubfx x, x, #0, #32: the first."""
+    x = makes & 31
+    return (makes,) if makes & 0xFFFF8000 == 0xF2400000 and x != 31 and cuts == 0xD3407C00 | x << 5 | x else None
+
+
+def flagged(*words):
+    """For mov x, #0; cset w17, when; bfxil x, x17, #0, #8: the same cset for both."""
+    x = words[0] & 31
+    if x in (17, 31) or words[0] != 0xD2800000 | x or words[1] & 0xFFFF0FFF != 0x1A9F07F1 or words[2] != 0xB3401E20 | x:
+        return None
+    return words[1], words[1] & ~31 | x
+
+
+# How many instructions, and what gives the fewer that do just what they do, or None.
+FEWER = ((2, paired), (2, straight), (2, tested), (2, short), (3, zeroed), (3, flagged), (4, doubled))
+
+
+def merged(body):
+    """The instructions of a block, with fewer where that does the same, to each register and flag."""
+    out, run = [], []
+    for words, refers in body:
+        if refers:
+            out += [((word,), None) for word in run]
+            out.append((words, refers))
+            run = []
+            continue
+        run.append(words[0])
+        for count_, make in FEWER:
+            if len(run) >= count_ and (made := make(*run[-count_:])):
+                run[-count_:] = made
+                break
+    return out + [((word,), None) for word in run]
+
+
+def settled(known, first, same):
+    """Leads past blocks that only go on, and to the one for each in `same`. Gives what is still come to."""
+    def to(at):
+        seen = set()
+        while at not in seen:
+            seen.add(at)
+            body, end = known[at]
+            if at in same:
+                at = same[at]
+            elif not body and end[0] == GOES:
+                at = end[1]
+        return at
+
+    first, after, pending = to(first), {}, []
+    pending.append(first)
+    while pending:
+        at = pending.pop()
+        if at not in after:
+            body, end = known[at]
+            after[at] = body, led(end, to)
+            pending.extend(leads(after[at][1]))
+    return {at: after[at] for at in sorted(after)}, first
+
+
+def joined(known, first):
+    """Makes one block of those that only follow each other, and of those that are the same."""
+    same = {}
+    while True:
+        known, first = settled(known, first, same)
+        comes = {first: 1}
+        for _, end in known.values():
+            for to in leads(end):
+                comes[to] = comes.get(to, 0) + 1
+        for at in list(known):
+            while at in known and known[at][1][0] == GOES and comes[known[at][1][1]] == 1 and known[at][1][1] != at:
+                body, end = known.pop(known[at][1][1])
+                known[at] = known[at][0] + body, end
+        same, seen = {}, {}
+        for at, (body, end) in known.items():
+            to = seen.setdefault((tuple(body), end), at)
+            if to != at:
+                same[at] = to
+        if not same:
+            return known, first
+
+
+def share_ends(known):
+    """Where several blocks leave the function by the same instructions, those stay in one place, and the others go there."""
+    fresh = max(known) + 1
+    while True:
+        alike = {}
+        for at, (body, end) in known.items():
+            if end[0] == ENDS and len(body) >= SHARED:
+                alike.setdefault(tuple(body[-SHARED:]), []).append(at)
+        best = None
+        for group in alike.values():
+            if len(group) > 1:
+                # Next to each other when read from the end, those with the most in common are neighbours.
+                group.sort(key=lambda at: [(words, refers or ()) for words, refers in reversed(known[at][0])])
+                for one, other in zip(group, group[1:]):
+                    one, other, length = known[one][0], known[other][0], SHARED
+                    while length < min(len(one), len(other)) and one[-length - 1] == other[-length - 1]:
+                        length += 1
+                    if best is None or length > len(best[0]):
+                        best = one[-length:], group
+        if best is None:
+            return
+        shared, group = best
+        those = [at for at in group if known[at][0][-len(shared):] == shared]
+        there = next((at for at in those if len(known[at][0]) == len(shared)), fresh)
+        if there == fresh:
+            fresh += 1
+        for at in those:
+            known[at] = known[at][0][:-len(shared)], (GOES, there)
+        known[there] = shared, (ENDS,)
+
+
+def leaving(known):
+    """Each function begins with a look at the stack, which jumps over a jump to the runtime. This goes there itself."""
+    def routine(at):
+        body, end = known[at]
+        if end[0] == ENDS and len(body) == 1 and body[0][1] and body[0][1][1][0] == RUNTIME:
+            return body[0][1][1]
+
+    for at, (body, end) in known.items():
+        if end[0] == SPLITS:
+            _, when, there, on = end
+            if routine(on):
+                known[at] = body, (LEAVES, when ^ 1, routine(on), there)
+            elif routine(there):
+                known[at] = body, (LEAVES, when, routine(there), on)
+
+
+def written(known, first):
+    """The instructions and their references. What a block goes on to comes right after it, if that isn't elsewhere yet."""
+    out, references, jumps, places, rest, at = [], [], [], {}, iter(known), first
+
+    def jump(word, to):
+        jumps.append((len(out), to))
+        out.append(word)
+
+    while at is not None:
+        places[at] = len(out)
+        body, end = known[at]
+        for words, refers in body:
+            if refers:
+                references.append((4 * len(out), *refers))
+            out.extend(words)
+        on = None
+        if end[0] == GOES:
+            on = end[1]
+        elif end[0] == SPLITS:
+            _, when, there, on = end
+            if on in places and there not in places:
+                when, there, on = when ^ 1, on, there
+            jump(WHEN | when, there)
+        elif end[0] == LEAVES:
+            _, when, routine, on = end
+            references.append((4 * len(out), NEAR, routine))
+            out.append(WHEN | when)
+        elif end[0] == CHOOSES:
+            for to in end[1:]:
+                jump(JUMP, to)
+        if on in places:
+            jump(JUMP, on)
+            on = None
+        at = next((it for it in rest if it not in places), None) if on is None else on
+    for at, to in jumps:
+        distance = places[to] - at
+        if is_jump(out[at]):
+            out[at] |= distance & 0x3FFFFFF
+        else:
+            check(-(1 << 18) <= distance < 1 << 18, "a conditional branch doesn't reach")
+            out[at] |= (distance & 0x7FFFF) << 5
+    return struct.pack("<%dI" % len(out), *out), references
+
+
+def tighten(it):
+    known = blocks(it) if it.contents else None
+    if known:
+        known, first = joined(known, 0)
+        known = {at: (merged(body), end) for at, (body, end) in known.items()}
+        share_ends(known)
+        leaving(known)
+        known, first = settled(known, first, {})
+        contents, references = written(known, first)
+        if len(contents) < len(it.contents):
+            it.contents, it.references = contents, references
+
+
+# --- 4. where the code is
 
 class Unit:
     """Code that the link gets as one piece. The first in it has a symbol, and the rest are known by their places."""
@@ -377,11 +737,14 @@ class Unit:
 
 
 def layout(items, order, first, starts):
-    """Gives the units, and where each piece of code is. `first` begins the first one."""
-    units, places, at = [], {}, 0
+    """Gives the units, and where each piece of code is. `first` begins the first one. For the conditional branches to the
+    runtime it adds jumps to `items`, and gives the one for each function and routine."""
+    units, places, near, last, at = [], {}, {}, {}, 0
     # The recipes are data that is seldom read, so they don't lie between the functions.
     order = [first] + [s for s in order if s[0] != RECIPE and s != first] + [s for s in order if s[0] == RECIPE]
-    for symbol in order:
+    order.reverse()
+    while order:
+        symbol = order.pop()
         align = SLOT if symbol in starts else RECIPE_ALIGN if symbol[0] == RECIPE else 4
         at = (at + align - 1) // align * align
         if symbol in starts:
@@ -392,12 +755,24 @@ def layout(items, order, first, starts):
         if symbol == first:
             at += 4  # the word that `shrink` fills in
         units[-1].end = (at + SLOT - 1) // SLOT * SLOT
-    return units, places
+        for routine in sorted({target for _, field, target in items[symbol].references if field == NEAR}):
+            if routine not in last or at - places[last[routine]] > REACH:
+                last[routine] = FUNCTION, child(root(b"near"), b"%d" % at)
+                check(last[routine] not in items, "two items have one hash")
+                items[last[routine]] = Item(last[routine], b"near#%d" % at, b"", CODE, struct.pack("<I", JUMP), [(0, BRANCH, routine)], 1)
+                order.append(last[routine])  # it comes next
+                places[last[routine]] = at
+            near[symbol, routine] = last[routine]
+    return units, places, near
 
 
 def resolve(code, at, field, distance):
     """As compiler/backend/link/src/macho/relocations.rt does for a target in the same section."""
-    if field == BRANCH:
+    if field == NEAR:
+        check(distance % 4 == 0 and -(1 << 20) <= distance < 1 << 20, "a conditional branch doesn't reach")
+        word = struct.unpack_from("<I", code, at)[0]
+        struct.pack_into("<I", code, at, word | (distance // 4 & 0x7FFFF) << 5)
+    elif field == BRANCH:
         check(distance % 4 == 0 and -(1 << 27) <= distance < 1 << 27, "a branch doesn't reach")
         word = struct.unpack_from("<I", code, at)[0]
         check(word & 0x7C000000 == 0x14000000, "a branch is none")
@@ -452,8 +827,17 @@ def shrink(objects, crate):
     border = {it.symbol for it in crossings}
     order = [s for s in items if s in live and s not in border and not (s[0] == THUNK and items[s].contents == b"")]
 
+    # Joined twice. Before it, two functions may lead to different places that are the same, and after it, more are the same.
     stays = {s: s for s in order}
     stays.update(fold(items, order, outside))
+    once = [s for s in order if stays[s] == s]
+    for symbol in once:
+        it = items[symbol]
+        it.references = [(a, b, stays.get(t, t)) for a, b, t in it.references]
+        if it.kind == CODE and symbol[0] in (FUNCTION, THUNK):
+            tighten(it)
+    again = fold(items, once, outside)
+    stays = {s: again.get(t, t) for s, t in stays.items()}
     for symbol in live:
         if symbol[0] == THUNK and items[symbol].contents == b"":
             stays[symbol] = stays[(FUNCTION, symbol[1])]
@@ -472,7 +856,7 @@ def shrink(objects, crate):
             target = stays.get(target, target)
             if target in items and items[target].kind == CODE and (items[symbol].kind != CODE or field == ADDRESS):
                 starts.add(target)
-    units, places = layout(items, code, main, starts)
+    units, places, near = layout(items, code, main, starts)
 
     # A unit goes by a new symbol, as the link leaves out a function's recipe and thunk where it sees no use of them. What
     # the link or the start code refers to keeps its own.
@@ -500,7 +884,7 @@ def shrink(objects, crate):
             whole[at:at + len(it.contents)] = it.contents
             for offset, field, target in it.references:
                 offset += at
-                target = stays.get(target, target)
+                target = near[symbol, target] if field == NEAR else stays.get(target, target)
                 if field != ADDRESS and target in places:
                     resolve(whole, offset, field, places[target] - (unit.start + offset))
                 else:
@@ -520,7 +904,7 @@ def shrink(objects, crate):
         name = it.name
         if it.kind == CONSTANT and not it.references:
             name = b"constant#%d" % len(constants)
-            constants.append((it.align, len(it.contents), it.name.decode()))
+            constants.append((it.align, len(it.contents), it.name.decode(), not has_no_name(it)))
         rest.append(Item(symbol, name, it.interface, it.kind, it.contents,
                          [(a, b, rename(t)) for a, b, t in it.references], it.align))
     lost = unseen(rest, [names[unit.those[0]] for unit in units], at_border)
@@ -580,11 +964,12 @@ def objects(folder, crate, paths):
         json.dump(known, file)
 
 
-# --- 4. what the link wrote
+# --- 5. what the link wrote
 
-def pack(section, constants, others):
+def pack(section, constants, others, named=()):
     """Puts the constants anew. `constants` has a place, a size and an alignment for each number, and `others` the places and
-    sizes of what isn't ours, which stays as aligned as the link had it. Gives the bytes, and the new place of each."""
+    sizes of what isn't ours, which stays as aligned as the link had it. The numbers in `named` are of what has a name in the
+    source, and so a place of its own. Gives the bytes, and the new place of each."""
     out, new, texts = bytearray(), {}, []
 
     def put(data, align):
@@ -595,7 +980,7 @@ def pack(section, constants, others):
 
     for key, (at, size, align) in sorted([*others.items(), *constants.items()], key=lambda it: (-it[1][2], it[1][0])):
         data = section[at:at + size]
-        if align > 1:
+        if align > 1 or key in named:
             new[key] = put(data, align)
         else:
             texts.append((key, data))
@@ -666,17 +1051,19 @@ def linked(folder, path):
     # The constants. Whatever refers to one does so by its symbol.
     _, header, address, size, offset, _, _, relocated = sections[1]
     check(relocated == 0, "a constant refers to something")
-    ours, others, those = {}, {}, sorted((it[4], n) for n, it in enumerate(symbols) if it[2] == 2)
+    ours, others, named, those = {}, {}, set(), sorted((it[4], n) for n, it in enumerate(symbols) if it[2] == 2)
     for (value, number), after in zip(those, [it[0] for it in those[1:]] + [address + size]):
         name = symbols[number][0]
         if name.startswith(b"constant#"):
-            align, length, called = known["constants"][int(name[9:])]
+            align, length, called, is_named = known["constants"][int(name[9:])]
             check(value % align == 0 and value + length <= after, "a constant is elsewhere")
             ours[number] = value - address, length, align
+            if is_named:
+                named.add(number)
             symbols[number][0] = called.encode()
         else:
             others[number] = value - address, after - value, SLOT
-    packed, new = pack(bytes(data[offset:offset + size]), ours, others)
+    packed, new = pack(bytes(data[offset:offset + size]), ours, others, named)
     check(len(packed) <= size, "the constants have become larger")
     for number, at in new.items():
         symbols[number][4] = address + at

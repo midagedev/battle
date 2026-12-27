@@ -3,17 +3,59 @@
 use crate::options::SESSION_FULL_ACCESS;
 use crate::start::Request;
 use crate::words::tr;
-use crate::{account, agent, daemon, env, restore, worktree};
-use tarae::client::Client;
+use crate::worktree::Tree;
+use crate::{account, agent, daemon, env, hosts, lead, provider, restore, say, worktree};
 use tarae::json::Value;
-use tarae::sys::c;
 use tarae_vt::lists::{Grow, ToList};
+
+mod leave;
+pub use leave::leave;
+use leave::full_access;
 
 /// The file in a session's folder that says it was given less than full access on purpose.
 pub const ASKS: &str = "asks";
 
+/// The same on another machine, whose battle does all of it as in its own window. In a request for one, the folder is `machine:/path`, or
+/// `machine:~/path`, and the command an agent's name with what the person wrote behind it; without any it is the shell there.
+fn there(host: &str, path: &str, request: &Request, number: &str) -> Result<String, Not> {
+    let sure = |why: String| Not { why, is_sure: true };
+    let first = request.argv.first().and_then(|it| agent::of(it)).map(|it| it.program);
+    let more = Value::Array(request.argv.iter().skip(usize::from(first.is_some())).map(|it| it.as_str().into()).listed());
+    // As here, and before that machine is asked.
+    if request.provider.is_some() && provider::says_itself(&request.argv) { return Err(sure(provider::both(&request.argv))); }
+    let or_null = |it: Option<&str>| it.map_or(Value::Null, Value::from);
+    let branch = match &request.tree { None => None, Some(Tree::Near(_)) => Some(""), Some(Tree::Named(it)) => Some(it.as_str()) };
+    let has_full_access = full_access(request, || agent::can_have_full_access(&request.argv) && {
+        // Only that machine knows what is usual there. If it doesn't say, the session asks.
+        hosts::ask(host, "about", Value::object([])).is_ok_and(|it| it.get("full_access").and_then(Value::as_bool) == Some(true))
+    }).map_err(sure)?;
+    // Whose login it is to be, that machine knows.
+    let signs_in = request.account.is_none() && account::is_login(&request.argv);
+    let answer = if signs_in { hosts::tell(host, "login", Value::object([("program", or_null(first))])) } else { hosts::tell(host, "start", Value::object([
+        ("program", or_null(first)), ("argv", more), ("cwd", path.into()), ("label", or_null(request.label.as_deref())), ("account", or_null(request.account.as_deref())),
+        ("provider", provider::as_json(request.provider.as_ref())), ("branch", or_null(branch)), ("full_access", has_full_access.into()),
+        // The same number is started once. A battle from before it starts another.
+        ("request", number.into()),
+    ])) };
+    let answer = answer.map_err(|(why, is_sure)| Not { why: if is_sure { why } else { say!(("{why}. Whether the session has started there isn't known, so look at the list first", "{why}. 세션이 시작됐는지 알 수 없으니 목록을 먼저 확인하세요")) }, is_sure })?;
+    let id = answer.get("id").and_then(Value::as_str).filter(|it| !it.is_empty() && it.chars().all(|c| c.is_ascii_alphanumeric()));
+    if let (true, Some(id)) = (signs_in, id) { hosts::whose::after_sign_in(hosts::full(host, id)); }
+    id.map(|id| hosts::full(host, id)).ok_or_else(|| Not { why: tr("The other machine gave no session. Look at the list first", "그 기계가 세션을 알려 주지 않았습니다. 목록을 먼저 확인하세요").to_owned(), is_sure: false })
+}
+
+/// Why no session is known, for the person. If not `is_sure`, the other machine may have started one all the same.
+#[derive(Debug, Drop)]
+pub struct Not { pub why: String, pub is_sure: bool }
+
+/// The same as [`session`]. On another machine, what comes again with the same `number` is not started again.
+pub fn once(request: &Request, number: &str) -> Result<String, Not> {
+    if let Some((host, path)) = hosts::folder_apart(&request.cwd) { return there(host, path, request, number); }
+    session(request).map_err(|why| Not { why, is_sure: true })
+}
+
 /// Starts what is asked for and gives the session's id. It can take seconds, as for a worktree of a large repository.
 pub fn session(request: &Request) -> Result<String, String> {
+    if let Some((host, path)) = hosts::folder_apart(&request.cwd) { return there(host, path, request, "").map_err(|it| it.why); }
     // Before the worktree, so that an account that is gone doesn't leave one behind.
     let program = request.argv.first().map_or("", |it| it.as_str());
     let account = account::for_start(request.account.as_deref(), program)?;
@@ -23,15 +65,24 @@ pub fn session(request: &Request) -> Result<String, String> {
     };
     // Sessions call `battle` too, and it has to find the same files.
     if let Ok(home) = std::env::var("BATTLE_HOME") { env.put(format!("BATTLE_HOME={home}")); }
-    let has_full_access = full_access(request)?;
+    let has_full_access = full_access(request, || SESSION_FULL_ACCESS.is_on())?;
     if !program.contains('/') && env::find(program).is_none() { return Err(env::missing(program)); }
+    let is_old = agent::is_old(&request.argv, &env)?;
+    // Before the worktree too: it can be gone, or its key.
+    let given = request.provider.as_ref();
+    let (argv, env) = match given {
+        Some(choice) => provider::apply(request.argv.clone(), env, choice)?,
+        None => (request.argv.clone(), env),
+    };
     let cwd = match &request.tree {
         Some(tree) => tree.make(&request.cwd)?,
         None => request.cwd.clone(),
     };
     let folder = cwd.trim_end_matches('/').rsplit('/').next().unwrap_or("");
-    let argv = if has_full_access { agent::with_full_access(request.argv.clone()) } else { request.argv.clone() };
-    let argv = agent::prepare_in(argv, request.label.as_deref().unwrap_or(folder), Some((&cwd, &env)));
+    let (argv, env) = lead::told(request.label.as_deref(), &cwd, argv, env, is_old)?;
+    let argv = if has_full_access && !is_old { agent::with_full_access(argv) } else { argv };
+    let argv = if is_old { argv } else { agent::prepare_in(argv, request.label.as_deref().unwrap_or(folder), Some((&cwd, &env))) };
+    let env = if is_old { env } else { agent::surround(&argv, env) };
     let id = daemon::run(&argv, &cwd, request.label.as_deref(), &env);
     // Nothing has worked in it. If that isn't so, it stays.
     if id.is_err() && request.tree.is_some() { let _ = worktree::remove(&cwd); }
@@ -39,6 +90,7 @@ pub fn session(request: &Request) -> Result<String, String> {
         account::remember(id, account);
         if account::is_login(&argv) && restore::is_app() { account::after_login(id.clone(), account.clone()); }
     }
+    if let (Ok(id), Some(choice)) = (&id, given) { provider::give(id, choice); }
     // Also where the person has said how much themselves: what they wrote isn't kept, and it would come back with more.
     let is_less = !agent::has_full_access(&argv) && (SESSION_FULL_ACCESS.is_on() || agent::says_itself(&argv));
     if let (Ok(id), true) = (&id, is_less) && let Some(path) = place(id) && let Err(why) = std::fs::write(&path, "") {
@@ -48,50 +100,7 @@ pub fn session(request: &Request) -> Result<String, String> {
 }
 
 fn place(session: &str) -> Option<std::path::PathBuf> {
-    if session.is_empty() || !session.chars().all(|c| c.is_ascii_alphanumeric()) { return None; }
-    Some(tarae::home::session_dir(&tarae::home::dir().ok()?, session).join(ASKS))
+    Some(crate::hosts::own_folder(session)?.join(ASKS))
 }
 
 pub fn asks(session: &str) -> bool { place(session).is_some_and(|it| it.exists()) }
-
-/// Whether to give it full access: as the person has set it, or has chosen for this one alone. A session can't give what it hasn't
-/// got, and one that isn't known has nothing.
-fn full_access(request: &Request) -> Result<bool, String> {
-    let usual = SESSION_FULL_ACCESS.is_on();
-    let Some(opener_has) = opener() else { return Ok(request.full_access.unwrap_or(usual)) };
-    if !opener_has && agent::skips(&request.argv) {
-        return Err(tr("a session without full access can't start one that doesn't ask. Leave that flag out, or let the user start it",
-            "풀 액세스가 없는 세션은 묻지 않는 세션을 열 수 없습니다. 그 인자를 빼거나 사용자가 직접 여세요").to_owned());
-    }
-    Ok(opener_has && usual && request.full_access != Some(false))
-}
-
-/// Whether the session has full access that this process runs in; `None` if a person starts it, in the app or outside of battle. As
-/// with settings that only the person may change, this is against mistakes: whoever can run programs can also run them without battle.
-fn opener() -> Option<bool> {
-    if restore::is_app() { return None; }
-    let unknown = std::env::var("TARAE_SESSION").is_ok_and(|it| !it.is_empty()).then_some(false);
-    let Some(all) = Client::connect_existing().ok().and_then(|mut it| daemon::sessions(&mut it).ok()) else { return unknown };
-    let mut pid = std::process::id() as i32;
-    for _ in 0..100 {
-        let own = all.as_array().into_iter().flatten().find(|it| {
-            it.get("pid").and_then(Value::as_u64) == Some(pid as u64) && it.get("exit").is_none_or(|exit| exit.is_null())
-        });
-        if let Some(own) = own {
-            let argv: Vec<String> = own.get("argv").and_then(Value::as_array).into_iter().flatten().filter_map(|it| it.as_str().map(|it| it.to_owned())).listed();
-            return Some(agent::has_full_access(&argv));
-        }
-        match parent(pid) { Some(above) if above > 1 => pid = above, _ => break }
-    }
-    unknown
-}
-
-fn parent(pid: i32) -> Option<i32> {
-    // SAFETY: zeroed is a valid value, and the kernel writes at most its size.
-    unsafe {
-        let mut info: c::proc_bsdinfo = std::mem::zeroed();
-        let size = std::mem::size_of::<c::proc_bsdinfo>() as i32;
-        let got = c::proc_pidinfo(pid, c::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size);
-        (got == size).then_some(info.pbi_ppid as i32)
-    }
-}

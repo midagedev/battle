@@ -1,0 +1,1299 @@
+//! The window: it shows a terminal and takes keys, the input method and the mouse. There is one in a process, and one thread for all of it.
+//! `window/around.rt` has what is around the terminal: the list, going from one session to another, and what floats over both.
+//!
+//! Windows calls `heard` also while a call of ours to it is under way: a new size, the input method, the focus. So the state is never locked
+//! across a call that can do that. `with` finds that out: it gives nothing then, instead of waiting for itself.
+//!
+//! Drawing happens only for `WM_PAINT`, which comes when there is nothing else to do. Whoever changes something calls `poke`. So keys never
+//! wait behind output, and nothing happens while nothing changes.
+
+use crate::call;
+use crate::card::Card;
+use crate::clipboard::{self, Board};
+use crate::compose::{Composer, Units};
+use crate::draw::{Canvas, Trouble};
+use crate::frame::{self, Scene, stale};
+use crate::grid::{self, Look, Tools, paint};
+use crate::imm;
+use crate::input::{self, Clicks, Key, Own};
+use crate::keys::{self, Encoded, Kind, Mods, Mouse, MouseForm};
+use crate::letters::{Letters, Pen};
+use crate::list::List;
+use crate::notify;
+use crate::options::FONT_SIZE;
+use crate::place::{self, Grain, Hold, Pick, Spot, Wheel};
+use crate::select;
+pub use crate::session::WAKE;
+use crate::session::{self, Session};
+use crate::side::Side;
+use crate::sys::wide;
+use crate::theme::{self, Terminal};
+use std::lang::rust::native::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::Instant;
+use yeoul::{Event, Modes, Term};
+
+pub mod around;
+pub mod caption;
+pub mod choices;
+pub mod hover;
+pub mod links;
+pub mod servers;
+pub mod setup;
+
+pub const WM_DESTROY: u32 = 0x0002;
+const WM_ACTIVATE: u32 = 0x0006;
+pub const WM_SIZE: u32 = 0x0005;
+pub const WM_SETFOCUS: u32 = 0x0007;
+pub const WM_KILLFOCUS: u32 = 0x0008;
+pub const WM_PAINT: u32 = 0x000f;
+const WM_ERASEBKGND: u32 = 0x0014;
+const WM_GETMINMAXINFO: u32 = 0x0024;
+const WM_SETTINGCHANGE: u32 = 0x001a;
+const WM_MOUSEACTIVATE: u32 = 0x0021;
+const WM_SETCURSOR: u32 = 0x0020;
+pub const WM_KEYDOWN: u32 = 0x0100;
+pub const WM_KEYUP: u32 = 0x0101;
+pub const WM_CHAR: u32 = 0x0102;
+const WM_DEADCHAR: u32 = 0x0103;
+const WM_SYSKEYDOWN: u32 = 0x0104;
+const WM_SYSKEYUP: u32 = 0x0105;
+const WM_SYSCHAR: u32 = 0x0106;
+const WM_COMMAND: u32 = 0x0111;
+const WM_TIMER: u32 = 0x0113;
+const WM_CTLCOLOREDIT: u32 = 0x0133;
+pub const WM_MOUSEMOVE: u32 = 0x0200;
+pub const WM_LBUTTONDOWN: u32 = 0x0201;
+pub const WM_LBUTTONUP: u32 = 0x0202;
+pub const WM_RBUTTONDOWN: u32 = 0x0204;
+const WM_RBUTTONUP: u32 = 0x0205;
+const WM_MBUTTONDOWN: u32 = 0x0207;
+const WM_MBUTTONUP: u32 = 0x0208;
+pub const WM_MOUSEWHEEL: u32 = 0x020a;
+const WM_MOUSELEAVE: u32 = 0x02a3;
+pub const WM_DPICHANGED: u32 = 0x02e0;
+
+// Timers.
+const BLINK: usize = 1;
+const SETTLED: usize = 2;
+const PULL: usize = 3;
+const DRAWN: usize = 4;
+const RETRY: usize = 5;
+const AGES: usize = 6;
+const NOTICE: usize = 7;
+const REST: usize = 9;
+const MOVE: usize = 8;
+/// Between two pictures of what moves. Windows makes it one every 16 ms.
+const MOVE_MS: u32 = 10;
+/// How long the size has to stay before the program is told. Each time it draws all of its screen anew.
+const SETTLE_MS: u32 = 150;
+const BLINK_MS: u32 = 600;
+/// So often, and then the cursor stays: some ten seconds after the last key or output, so that nothing wakes the machine from then on.
+const BLINKS: u32 = 16;
+/// Between two steps of the scrolling that a drag out of the window does.
+const PULL_MS: u32 = 50;
+/// How long a program may keep the window from showing what it is drawing.
+const DRAWN_MS: u32 = 150;
+const RETRY_MS: u32 = 1000;
+
+/// What a test has instead of what is the person's.
+#[derive(Clone, Debug, Drop)]
+pub struct Host {
+    pub board: Board,
+    /// No sound and no flashing.
+    pub quiet: bool,
+    /// The modifiers that are held, instead of those of the keyboard.
+    pub mods: Option<Mods>,
+    /// Where nobody sees it, never with the focus.
+    pub unseen: bool,
+}
+
+impl Host {
+    pub fn person() -> Host { Host { board: Board::System, quiet: false, mods: None, unseen: false } }
+    pub fn test() -> Host { Host { board: Board::Own(None), quiet: true, mods: Some(Mods::default()), unseen: true } }
+}
+
+/// What the button that is down does.
+#[derive(Clone, Copy, Debug)]
+enum Button { None, Told { button: u32, at: (usize, usize) }, Select }
+
+struct Pane {
+    /// What is shown. Without any it is an empty terminal.
+    session: Arc<Session>,
+    around: Around,
+    host: Host,
+    look: Look,
+    /// None while something is being drawn.
+    tools: Option<Tools>,
+    canvas: Option<Canvas>,
+    /// What is in the window.
+    shown: Option<Scene>,
+    size: (u32, u32),
+    dpi: u32,
+    points: f32,
+    hold: Hold,
+    pick: Option<Pick>,
+    ime: Composer,
+    units: Units,
+    focused: bool,
+    dark: bool,
+    blinks: u32,
+    blinking: bool,
+    /// Since when the program has been drawing, if it said so.
+    drawing: Option<Instant>,
+    /// The keys whose release the program has to hear of.
+    down: Vec<u16>,
+    mouse: Button,
+    /// Where the mouse was last, from the corner of the first cell.
+    at: (f64, f64),
+    /// The cell that the program was last told of, while no button is down.
+    hover: Option<(usize, usize)>,
+    clicks: Clicks,
+    /// The click that is about to come was for the focus.
+    focusing: bool,
+    pulling: bool,
+    wheel: Wheel,
+    /// The terminal has this size and the program doesn't know yet.
+    due: Option<(u16, u16)>,
+    seen: Seen,
+}
+
+/// What is not the terminal. `window/around.rt` has all that is done with it.
+struct Around {
+    /// The sessions are the daemon's. Tests can have a window without any.
+    is_live: bool,
+    list: List,
+    side: Side,
+    letters: Letters,
+    colors: theme::Palette,
+    is_dark: bool,
+    card: Option<Card>,
+    /// The card or the note is another one than was drawn.
+    is_due: bool,
+    /// Said over the terminal, when something is wrong between here and the session.
+    note: String,
+    /// Said there until the person goes to another session.
+    told: String,
+    /// Those that were shown stay joined, so that going back to one is at once and has its scrollback. The last shown is last.
+    views: Vec<around::View>,
+    /// Those that the person has closed, whose program may not be gone yet.
+    closing: Vec<String>,
+    /// What was shown when battle was last closed.
+    wish: Option<String>,
+    hover: hover::Hover,
+    menu: Option<crate::menu::choices::Menu>,
+    /// Something in the list is on its way, and the timer for that runs.
+    ticks: bool,
+    /// What is known of the sessions, where a test says it.
+    pretended: Option<crate::side::Facts>,
+    /// The time, where a test says it.
+    clock: Option<u64>,
+    /// The first word of the daemon has come.
+    has_looked: bool,
+    /// What was written down last.
+    written: String,
+    title: String,
+    caption: caption::Caption,
+    /// The session on screen that has ended, and the code of its program once that is known.
+    ended: Option<around::Ended>,
+    links: links::Links,
+    /// A conversation is being brought back; or why it wasn't, with the mark of its session.
+    opens: bool,
+    refused: Option<(String, String)>,
+    /// The pointer is on the button for that, or pressed it.
+    on_again: bool,
+    presses_again: bool,
+}
+
+/// What happened, for tests.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Seen { /** Of the terminal, and of only the list. */ pub draws: u32, pub lists: u32, pub rows: u32, pub bells: u32, pub last_draw: f64 }
+
+static PANE: Mutex<Option<Pane>> = Mutex::new(None);
+static INSIDE: AtomicBool = AtomicBool::new(false);
+static REENTERED: AtomicU32 = AtomicU32::new(0);
+
+/// `f` must not call what can call the window.
+fn with<R>(f: impl FnOnce(&mut Pane) -> R + Drop) -> Option<R> {
+    if INSIDE.swap(true, Ordering::Relaxed) {
+        REENTERED.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let made = PANE.lock().as_mut().map(f);
+    INSIDE.store(false, Ordering::Relaxed);
+    made
+}
+
+/// The same with the terminal.
+fn with_term<R>(f: impl FnOnce(&mut Pane, &Session, &Term) -> R + Drop) -> Option<R> {
+    with(move |pane| {
+        let session = pane.session.clone();
+        let term = session.term();
+        f(pane, &session, &term)
+    })
+}
+
+/// How often the window was called at a time when its state couldn't be had. It should be never.
+pub fn reentered() -> u32 { REENTERED.load(Ordering::Relaxed) }
+
+// The state alone.
+
+impl Pane {
+    /// Columns and rows for the window as it is. True if the program has to be told.
+    fn fit(&mut self) -> bool {
+        let (cols, rows) = self.look.fit(self.size.0, self.size.1);
+        let session = self.session.clone();
+        let mut term = session.term();
+        if (term.cols(), term.rows()) == (usize::from(cols), usize::from(rows)) { return false; }
+        let (scroll, wide) = (self.hold.scroll(&term), term.cols() != usize::from(cols));
+        term.resize(cols.into(), rows.into());
+        if wide {
+            self.hold.set(&term, scroll);
+            self.pick = None;
+        } else if let Some(pick) = &mut self.pick {
+            pick.keep(&term);
+        }
+        self.due = Some((cols, rows));
+        true
+    }
+
+    fn scale(&self) -> f32 { self.dpi as f32 / 96.0 }
+
+    /// The font for the display and the size that was chosen.
+    fn restyle(&mut self) {
+        let scale = self.scale();
+        let Some(tools) = &mut self.tools else { return };
+        if tools.set_size((self.points * scale).round()).is_err() { return; }
+        self.lay();
+    }
+
+    /// Where everything goes in a window of this size.
+    fn lay(&mut self) {
+        let scale = self.scale();
+        self.around.letters.set_scale(f64::from(scale));
+        self.around.side.set_scale(f64::from(scale));
+        if self.around.side.wide > 0.0 { self.around.side.set_size(f64::from(self.size.0) / f64::from(scale), f64::from(self.size.1) / f64::from(scale)); }
+        let left = self.around.side.edge() as f32;
+        if let Some(tools) = &self.tools { self.look = Look::new(&tools.faces, scale, self.points, self.look.colors, left); }
+        self.shown = None;
+    }
+
+    fn cell(&self) -> (u16, u16) { (self.look.cell.w as u16, self.look.cell.h as u16) }
+
+    /// Everything that decides what the window looks like. What the terminal has now, unless the program is in the middle of drawing.
+    /// Also how long to wait for that.
+    fn scene(&mut self) -> (Scene, bool) {
+        let session = self.session.clone();
+        let term = session.term();
+        let waits = term.modes().synchronized_output && {
+            let since = *self.drawing.get_or_insert_with(Instant::now);
+            (since.elapsed().as_millis() as u32) < DRAWN_MS
+        };
+        if !term.modes().synchronized_output { self.drawing = None; }
+        if waits { if let Some(old) = &self.shown {
+            let (selection, draft) = (old.selection, self.ime.draft().to_owned());
+            return (Scene { frame: old.frame.clone(), selection, draft, focused: self.focused, dark: self.dark }, true);
+        } }
+        self.hold.settle(&term);
+        if matches!(self.mouse, Button::Select) {
+            if let Some(pick) = &mut self.pick { pick.keep(&term); }
+        } else if self.pick.as_mut().is_some_and(|pick| !pick.holds(&term)) {
+            self.pick = None;
+        }
+        let frame = Arc::new(frame::copy(&term, self.hold.scroll(&term)));
+        if self.shown.as_ref().is_none_or(|old| !frame::changed(&old.frame, &frame).is_empty()) { (self.dark, self.blinks) = (false, 0); }
+        let selection = self.pick.as_ref().and_then(|pick| pick.selection(&term));
+        (Scene { frame, selection, draft: self.ime.draft().to_owned(), focused: self.focused, dark: self.dark }, false)
+    }
+
+    fn spot(&self, term: &Term) -> Spot {
+        place::spot(self.at, (f64::from(self.look.cell.w), f64::from(self.look.cell.h)), (term.cols(), term.rows()))
+    }
+
+    fn extend(&mut self, term: &Term) {
+        let at = self.spot(term);
+        let line = at.row as isize - self.hold.scroll(term) as isize;
+        if let Some(pick) = &mut self.pick { pick.extend(term, line, at); }
+    }
+
+    /// Whether the mouse is the program's: it asked, Shift doesn't say otherwise, and what is shown is its screen.
+    fn is_programs(&self, term: &Term, mods: Mods) -> bool { wants_mouse(term.modes()) && !mods.shift && self.hold.scroll(term) == 0 }
+
+    fn pull(&self, term: &Term) -> isize {
+        if !matches!(self.mouse, Button::Select) { return 0; }
+        let cell = f64::from(self.look.cell.h);
+        place::pull(self.at.1, term.rows() as f64 * cell, cell)
+    }
+
+    /// Somebody typed: they want to see where it goes.
+    fn to_newest(&mut self) -> bool { self.pick.take().is_some() | (std::mem::take(&mut self.hold) != Hold::default()) }
+
+    /// The place of an event of the mouse, from the corner of the first cell.
+    fn place(&self, l: isize) -> (f64, f64) {
+        let (x, y) = point(l);
+        (f64::from(x) - f64::from(self.look.x), f64::from(y) - f64::from(self.look.top))
+    }
+}
+
+fn wants_mouse(modes: &Modes) -> bool { modes.mouse_click || modes.mouse_drag || modes.mouse_motion }
+
+fn mouse_form(modes: &Modes) -> MouseForm {
+    if modes.mouse_sgr { MouseForm::Sgr } else if modes.mouse_utf8 { MouseForm::Utf8 } else { MouseForm::Old }
+}
+
+/// Two numbers of 16 bits with a sign.
+fn point(l: isize) -> (i32, i32) { ((l & 0xffff) as u16 as i16 as i32, (l >> 16 & 0xffff) as u16 as i16 as i32) }
+
+// Drawing.
+
+/// Something has changed. The area only says that it is us: Windows gives all of the window if that has to be drawn.
+fn poke(window: usize) {
+    call!("user32.dll", "InvalidateRect", (window => usize, &[0i32, 0, 1, 1] => *const [i32; 4], 0 => i32) -> i32);
+    // Outside of the screen, where only tests have it, a window is never asked to draw.
+    let is_asked = |window: usize| call!("user32.dll", "GetUpdateRect", (window => usize, 0 => usize, 0 => i32) -> i32) != 0;
+    if with(|pane| pane.host.unseen) == Some(true) && !is_asked(window) {
+        call!("user32.dll", "PostMessageW", (window => usize, WM_PAINT => u32, 0 => usize, 0 => isize) -> i32);
+    }
+}
+
+fn after(window: usize, timer: usize, ms: u32) {
+    call!("user32.dll", "SetTimer", (window => usize, timer => usize, ms => u32, 0 => usize) -> usize);
+}
+fn never(window: usize, timer: usize) { call!("user32.dll", "KillTimer", (window => usize, timer => usize) -> i32); }
+
+/// Draws what has changed, or everything.
+fn draw(window: usize, all: bool) {
+    let session = with(|pane| pane.session.clone());
+    let Some(session) = session else { return };
+    // Before the terminal is looked at, or news in between would be lost.
+    for event in session.look() { react(window, event); }
+    let began = Instant::now();
+    let taken = with(|pane| {
+        if pane.size.0 == 0 || pane.size.1 == 0 { return None; }
+        let tools = pane.tools.take()?;
+        let (scene, waits) = pane.scene();
+        Some((tools, pane.canvas.take(), pane.shown.clone(), scene, waits, pane.look, pane.size))
+    }).flatten();
+    let Some((mut tools, canvas, old, scene, waits, look, size)) = taken else { return };
+    if waits { after(window, DRAWN, DRAWN_MS); }
+    let (due, is_covered) = with(|pane| pane.around_due()).unwrap_or_default();
+    let mut full = all || old.is_none() || due == around::Due::All;
+    // One whose size can't be changed isn't of use any more.
+    let mut kept = None;
+    if let Some(mut canvas) = canvas {
+        if canvas.size == size { kept = Some(canvas); } else {
+            full = true;
+            if canvas.resize(size) { kept = Some(canvas); }
+        }
+    }
+    let canvas = match kept {
+        Some(canvas) => Ok(canvas),
+        None => { full = true; Canvas::window(&tools.factory, window, size) }
+    };
+    let mut rows = match (&old, full) { (Some(old), false) => Some(stale(old, &scene)), _ => None };
+    let list = due == around::Due::List;
+    // What lies over the terminal has to be drawn after it.
+    if is_covered && (list || rows.as_ref().is_some_and(|it| !it.is_empty())) { rows = None; }
+    let count = rows.as_ref().map_or(scene.frame.rows.len(), |rows| rows.iter().map(|it| it.len()).sum::<usize>());
+    let drawn = match &canvas {
+        // Nothing looks different.
+        Ok(_) if count == 0 && !list => Ok(()),
+        Ok(canvas) => {
+            canvas.begin();
+            paint(canvas, &mut tools, &look, &scene, rows.as_deref());
+            with(|pane| pane.draw_around(canvas, list || rows.is_none(), rows.is_none(), None));
+            canvas.end()
+        }
+        Err(why) => Err(Trouble::Other(why.clone())),
+    };
+    let blinks = scene.focused && scene.frame.blinks() && scene.draft.is_empty();
+    let is_drawn = drawn.is_ok();
+    let begins = with(|pane| {
+        pane.tools = Some(tools);
+        // Without a canvas the next time makes one.
+        if is_drawn { pane.canvas = canvas.ok(); pane.shown = Some(scene); } else { pane.shown = None; }
+        if list && is_drawn { pane.seen.lists += 1; }
+        if count > 0 && is_drawn {
+            pane.seen.draws += 1;
+            pane.seen.rows += count as u32;
+            pane.seen.last_draw = began.elapsed().as_secs_f64() * 1000.0;
+        }
+        let begins = is_drawn && blinks && !pane.blinking && pane.blinks < BLINKS;
+        pane.blinking |= begins;
+        (begins, pane.ime.is_composing())
+    });
+    let Some((begins, composing)) = begins else { return };
+    if begins { after(window, BLINK, BLINK_MS); }
+    around::go_on(window);
+    if composing && count > 0 { place_ime(window); }
+    match drawn {
+        Ok(()) => {}
+        Err(Trouble::Again) => poke(window),
+        Err(Trouble::Other(why)) => {
+            eprintln!("battle: {why}");
+            after(window, RETRY, RETRY_MS);
+        }
+    }
+}
+
+fn painted(window: usize) {
+    // PAINTSTRUCT: the context, whether to erase, the area, and what is the system's.
+    let mut about = [0i32; 18];
+    call!("user32.dll", "BeginPaint", (window => usize, about.as_mut_ptr() => *mut i32) -> usize);
+    let area = [about[3], about[4], about[5], about[6]];
+    call!("user32.dll", "EndPaint", (window => usize, about.as_ptr() => *const i32) -> i32);
+    draw(window, area != [0, 0, 1, 1] && area != [0; 4]);
+}
+
+fn react(window: usize, event: Event) {
+    match event {
+        Event::Title(title) => around::program_says(window, &title),
+        Event::Bell => {
+            let Some((quiet, id)) = with(|pane| { pane.seen.bells += 1; (pane.host.quiet, pane.session.id().to_owned()) }) else { return };
+            if !quiet { call!("user32.dll", "MessageBeep", (0 => u32) -> i32); }
+            around::look_again(window, notify::bell(window, &id));
+        }
+        // As on the Mac, a program can put a text on the clipboard. None gets to hear what is there.
+        Event::Copy(text) => put(window, text),
+        // The session has answered.
+        Event::Reply(_) => {}
+    }
+}
+
+/// The button in the taskbar, once, until the window is in front.
+pub fn flash(window: usize) {
+    #[repr(C)]
+    struct Flash { size: u32, pad: u32, window: usize, flags: u32, count: u32, time: u32, pad2: u32 }
+    let flash = Flash { size: 32, pad: 0, window, flags: 2 | 12, count: 1, time: 0, pad2: 0 };
+    call!("user32.dll", "FlashWindowEx", (&flash => *const Flash) -> i32);
+}
+
+// The size, the display and the colours.
+
+fn resized(window: usize, size: (u32, u32)) {
+    let due = with(|pane| {
+        pane.size = size;
+        pane.lay();
+        size.0 > 0 && size.1 > 0 && pane.fit()
+    });
+    if due == Some(true) { after(window, SETTLED, SETTLE_MS); }
+    around::put_field(window);
+    // At once, or the edge would run ahead of what is in the window.
+    draw(window, true);
+}
+
+/// Another font, by its size or by the display: the window stays, so there are other columns and rows.
+fn restyle(window: usize, f: impl FnOnce(&mut Pane) + Drop) {
+    let due = with(move |pane| {
+        f(pane);
+        pane.restyle();
+        pane.size.0 > 0 && pane.fit()
+    });
+    if due == Some(true) { after(window, SETTLED, SETTLE_MS); }
+    around::put_field(window);
+    draw(window, true);
+}
+
+/// Whether the person has programs in the dark.
+fn is_dark() -> bool {
+    let (key, name) = (wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"), wide("AppsUseLightTheme"));
+    const CURRENT_USER: usize = 0xffff_ffff_8000_0001;
+    const DWORD: u32 = 0x10;
+    let (mut light, mut size) = (0u32, 4u32);
+    let r = call!("advapi32.dll", "RegGetValueW", (CURRENT_USER => usize, key.as_ptr() => *const u16, name.as_ptr() => *const u16, DWORD => u32,
+        0 => usize, &mut light => *mut u32, &mut size => *mut u32) -> i32);
+    r != 0 || light == 0
+}
+
+/// Whether Windows' setting "Animation effects" is on.
+fn wants_motion() -> bool {
+    const GET_CLIENT_AREA_ANIMATION: u32 = 0x1042;
+    let mut is_on = 1i32;
+    call!("user32.dll", "SystemParametersInfoW", (GET_CLIENT_AREA_ANIMATION => u32, 0 => u32, &mut is_on => *mut i32, 0 => u32) -> i32);
+    is_on != 0
+}
+
+/// Whether they have asked Windows for more contrast.
+fn wants_contrast() -> bool {
+    // HIGHCONTRASTW: its size, its flags and a name.
+    let mut about = [16u32, 0, 0, 0];
+    const GET_HIGH_CONTRAST: u32 = 0x42;
+    call!("user32.dll", "SystemParametersInfoW", (GET_HIGH_CONTRAST => u32, 16 => u32, about.as_mut_ptr() => *mut u32, 0 => u32) -> i32) != 0 && about[1] & 1 != 0
+}
+
+/// What is still Windows' own around the window, such as its menu's edge and the picture of it that Alt+Tab shows, in the colours of the terminal.
+fn frame_colors(window: usize, colors: &Terminal, dark: bool) {
+    let set = |what: u32, value: u32| {
+        call!("dwmapi.dll", "DwmSetWindowAttribute", (window => usize, what => u32, &value => *const u32, 4 => u32) -> i32);
+    };
+    let number = |(r, g, b): (u8, u8, u8)| u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16;
+    const IMMERSIVE_DARK_MODE: u32 = 20;
+    const CAPTION_COLOR: u32 = 35;
+    const TEXT_COLOR: u32 = 36;
+    set(IMMERSIVE_DARK_MODE, u32::from(dark));
+    set(CAPTION_COLOR, number(colors.back));
+    set(TEXT_COLOR, number(colors.fore));
+}
+
+/// Light or dark.
+pub fn recolor(window: usize, dark: bool) {
+    let colors = if dark { theme::DARK } else { theme::LIGHT };
+    frame_colors(window, &colors, dark);
+    with(|pane| {
+        pane.around.is_dark = dark;
+        pane.around.colors = theme::colors(dark, wants_contrast());
+        pane.look.colors = colors;
+        pane.lay();
+        pane.shown = None;
+        if pane.around.is_live { crate::daemon::set_colors(&colors, dark); }
+    });
+    around::put_field(window);
+    poke(window);
+}
+
+// Keys.
+
+fn held() -> Mods {
+    if let Some(Some(mods)) = with(|pane| pane.host.mods) { return mods; }
+    let is = |vk: i32| call!("user32.dll", "GetKeyState", (vk => i32) -> i16) < 0;
+    Mods { shift: is(0x10), ctrl: is(0x11), alt: is(0x12), cmd: is(0x5b) || is(0x5c) }
+}
+
+/// What a key types in the person's layout. It leaves an accent that waits for its letter as it is.
+fn typed(key: Key, shift: bool, graph: bool) -> String {
+    let mut state = [0u8; 256];
+    if shift { state[0x10] = 0x80; }
+    if graph { state[0x11] = 0x80; state[0x12] = 0x80; }
+    state[0x14] = (call!("user32.dll", "GetKeyState", (0x14 => i32) -> i16) & 1) as u8;
+    let layout = call!("user32.dll", "GetKeyboardLayout", (0 => u32) -> usize);
+    let mut units = [0u16; 8];
+    const KEEP_STATE: u32 = 4;
+    let n = call!("user32.dll", "ToUnicodeEx", (u32::from(key.vk) => u32, u32::from(key.scan) => u32, state.as_ptr() => *const u8,
+        units.as_mut_ptr() => *mut u16, 8 => i32, KEEP_STATE => u32, layout => usize) -> i32);
+    String::from_utf16_lossy(&units[..n.clamp(0, 8) as usize])
+}
+
+#[repr(C)]
+struct Message { window: usize, message: u32, pad: u32, w: usize, l: isize, time: u32, at: [i32; 2], pad2: u32 }
+
+/// Has Windows make the characters of a key. The loop doesn't, as most keys go to the program as keys.
+fn translate(window: usize, message: u32, w: usize, l: isize) {
+    let time = call!("user32.dll", "GetMessageTime", () -> i32) as u32;
+    let it = Message { window, message, pad: 0, w, l, time, at: [0, 0], pad2: 0 };
+    call!("user32.dll", "TranslateMessage", (&it => *const Message) -> i32);
+}
+
+/// Something that a person typed.
+fn type_bytes(window: usize, bytes: &[u8]) {
+    if bytes.is_empty() { return; }
+    let moved = with(|pane| {
+        let moved = pane.to_newest();
+        pane.session.send(bytes);
+        moved
+    });
+    if moved == Some(true) { poke(window); }
+}
+
+/// Text with lines, which end with what Enter sends.
+fn type_text(window: usize, text: &str) { type_bytes(window, text.replace("\r\n", "\r").replace('\n', "\r").as_bytes()); }
+
+/// False if Windows should have it.
+fn key(window: usize, message: u32, w: usize, l: isize) -> bool {
+    let key = Key::of(w, l);
+    if key.vk == input::PROCESS || key.vk == input::PACKET { translate(window, message, w, l); return true; }
+    if key.is_modifier() {
+        // Its release ends a character by its number. But Alt alone must not go to the window's menu.
+        translate(window, message, w, l);
+        return key.vk == input::MENU;
+    }
+    let mods = held();
+    if mods.alt && !mods.ctrl && (key.vk == input::F4 || key.vk == input::SPACE) {
+        translate(window, message, w, l);
+        return false;
+    }
+    let is_down = key.kind != Kind::Up;
+    if is_down { hover::dismiss(window); }
+    // What floats over the terminal has all keys.
+    if around::card_key(window, key) { return true; }
+    if is_down && key.vk == setup::COMMA && mods == (Mods { ctrl: true, ..Mods::default() }) { setup::open(window); return true; }
+    if is_down && key.vk == around::O && mods == (Mods { ctrl: true, shift: true, ..Mods::default() }) { around::again(window, None); return true; }
+    if let Some(own) = input::own(key, mods) { if serve(window, own) { return true; } }
+    let plain = typed(key, mods.shift, false);
+    let graph = if mods.ctrl && mods.alt { typed(key, mods.shift, true) } else { String::new() };
+    let encoded = with_term(|_, _, term| input::encode(key, mods, &plain, &graph, term.modes(), term.grid().kitty_keyboard()));
+    let Some(encoded) = encoded else { return true };
+    // The input method had the key first and left it to us, so what it is composing is done and goes first.
+    if is_down { finish_composing(window); }
+    let known = with(|pane| {
+        let known = pane.down.iter().position(|vk| *vk == key.vk);
+        match (known, is_down) {
+            (Some(at), false) => { pane.down.remove(at); }
+            (None, true) => pane.down.push(key.vk),
+            _ => {}
+        }
+        known.is_some()
+    });
+    match encoded {
+        Encoded::Send(bytes) if is_down => type_bytes(window, &bytes),
+        Encoded::Send(bytes) => if known == Some(true) { with(|pane| pane.session.send(&bytes)); },
+        Encoded::Text => translate(window, message, w, l),
+        Encoded::None => {}
+    }
+    true
+}
+
+/// Does what is battle's own. False if there is nothing to do, and the program gets the key.
+fn serve(window: usize, own: Own) -> bool {
+    let scrolled = |lines: fn(isize) -> isize| {
+        let done = with_term(|pane, _, term| {
+            if term.modes().alt_screen { return false; }
+            pane.hold.by(term, lines(term.rows() as isize));
+            true
+        }) == Some(true);
+        if done { poke(window); }
+        done
+    };
+    match own {
+        Own::Next | Own::Previous | Own::Waiting | Own::New | Own::Close | Own::Rename | Own::Lead => { around::serve(window, own); true }
+        Own::Copy => { copy(window); true }
+        Own::Paste => { paste(window); true }
+        Own::All => {
+            with_term(|pane, _, term| pane.pick = Some(Pick::all(term)));
+            poke(window);
+            true
+        }
+        Own::PageUp => scrolled(|rows| (rows - 1).max(1)),
+        Own::PageDown => scrolled(|rows| -(rows - 1).max(1)),
+        Own::Top => scrolled(|_| isize::MAX),
+        Own::Bottom => scrolled(|_| isize::MIN),
+        Own::Bigger => { setup::set_letters(window, |size| size + 1.0); true }
+        Own::Smaller => { setup::set_letters(window, |size| size - 1.0); true }
+        Own::Usual => { setup::set_letters(window, |_| grid::SIZE); true }
+    }
+}
+
+// The clipboard.
+
+fn copy(window: usize) {
+    let made = with_term(|pane, _, term| {
+        let it = pane.pick.as_ref()?.selection(term)?;
+        Some(select::copied(term, &it, true).text.clone())
+    }).flatten();
+    if let Some(text) = made { put(window, text); }
+}
+
+fn put(window: usize, text: String) {
+    if text.is_empty() { return; }
+    if with(|pane| matches!(pane.host.board, Board::System)) == Some(true) { clipboard::write(window, &text); } else { with(|pane| pane.host.board = Board::Own(Some(text))); }
+}
+
+fn paste(window: usize) {
+    let own = with(|pane| match &pane.host.board { Board::System => None, Board::Own(text) => Some(text.clone()) });
+    let text = match own { Some(Some(text)) => text, Some(None) => clipboard::read(window), None => return };
+    let Some(text) = text else { return };
+    finish_composing(window);
+    let Some(bracketed) = with_term(|_, _, term| term.modes().bracketed_paste) else { return };
+    type_bytes(window, &keys::encode_paste(&text, bracketed));
+}
+
+// The input method.
+
+/// Sends what is being composed and has the input method forget it.
+fn finish_composing(window: usize) {
+    let Some(Some(text)) = with(|pane| pane.ime.take()) else { return };
+    type_text(window, &text);
+    imm::forget(window);
+    poke(window);
+}
+
+/// What the input method says: what is done, and what is still being composed.
+pub fn composed(window: usize, done: Option<String>, draft: Option<(String, usize)>) {
+    let begins = draft.as_ref().is_some_and(|it| !it.0.is_empty());
+    let done = with(|pane| {
+        if begins { pane.to_newest(); }
+        pane.ime.change(done, draft)
+    }).flatten();
+    if let Some(text) = done { type_text(window, &text); }
+    place_ime(window);
+    poke(window);
+}
+
+pub fn composing_begins() { with(|pane| pane.ime.begin()); }
+pub fn composing_ends(window: usize) { with(|pane| pane.ime.end()); poke(window); }
+
+/// Where a character of the draft is, in the window.
+fn draft_area(unit: usize) -> Option<[i32; 4]> {
+    with_term(|pane, _, term| {
+        let cursor = term.cursor();
+        let width: usize = pane.ime.width_before(usize::MAX);
+        // As `place_draft` has it: further left if there is no room up to the end of the row.
+        let start = cursor.col.min(term.cols().saturating_sub(width));
+        let col = (start + pane.ime.width_before(unit)).min(term.cols() - 1);
+        let (x, y) = pane.look.at(col, cursor.row);
+        [x as i32, y as i32, (x + 2.0 * pane.look.cell.w) as i32, (y + pane.look.cell.h) as i32]
+    })
+}
+
+fn place_ime(window: usize) { if let Some(area) = draft_area(0) { imm::place(window, area); } }
+
+/// The input method asks where a character is on the screen.
+fn char_position(window: usize, l: isize) -> isize {
+    let at = l as *mut imm::CharPosition;
+    if at.is_null() { return 0; }
+    // SAFETY: with this request Windows gives the address of one of these.
+    let asked = unsafe { *at };
+    let Some(area) = draft_area(asked.unit as usize) else { return 0 };
+    let (mut corner, mut inside) = ([area[0], area[1]], [0i32; 4]);
+    call!("user32.dll", "ClientToScreen", (window => usize, &mut corner => *mut [i32; 2]) -> i32);
+    call!("user32.dll", "GetWindowRect", (window => usize, &mut inside => *mut [i32; 4]) -> i32);
+    // SAFETY: as above.
+    unsafe { *at = imm::CharPosition { at: corner, height: (area[3] - area[1]) as u32, document: inside, ..asked }; }
+    1
+}
+
+// The focus.
+
+fn focus(window: usize, focused: bool) {
+    if !focused { finish_composing(window); }
+    with(|pane| {
+        if pane.focused == focused { return; }
+        (pane.focused, pane.blinks, pane.dark) = (focused, 0, false);
+        // Their release goes to another window.
+        pane.down.clear();
+        let reports = pane.session.term().modes().focus_reporting;
+        if reports { pane.session.send(if focused { b"\x1b[I" } else { b"\x1b[O" }); }
+    });
+    poke(window);
+}
+
+// The mouse.
+
+fn mouse_down(window: usize, button: u32, l: isize) {
+    if around::mouse_down(window, button, l) { return; }
+    finish_composing(window);
+    if links::mouse_down(window, button, l) { return; }
+    let mods = held();
+    let metric = |which: i32| call!("user32.dll", "GetSystemMetrics", (which => i32) -> i32);
+    // The size of the area that a second click has to be in, so half of that to each side.
+    let near = (metric(36) / 2, metric(37) / 2);
+    let within = call!("user32.dll", "GetDoubleClickTime", () -> u32);
+    let time = call!("user32.dll", "GetMessageTime", () -> i32) as u32;
+    let holds = with_term(|pane, session, term| {
+        pane.at = pane.place(l);
+        let clicks = if button == 0 { pane.clicks.down(time, point(l), within, near) } else { 1 };
+        let focusing = std::mem::take(&mut pane.focusing);
+        // The same button again means that its release went elsewhere.
+        let again = match pane.mouse { Button::None => false, Button::Told { button: told, .. } => told == button, Button::Select => button == 0 };
+        if again { pane.mouse = Button::None; }
+        if !matches!(pane.mouse, Button::None) { return false; }
+        let at = pane.spot(term);
+        let line = at.row as isize - pane.hold.scroll(term) as isize;
+        if pane.is_programs(term, mods) {
+            // A click that brought the focus isn't meant for what happens to be under it.
+            if focusing { return false; }
+            pane.pick = None;
+            pane.mouse = Button::Told { button, at: (at.col, at.row) };
+            session.send(&keys::encode_mouse(Mouse::Down, button, (at.col, at.row), mods, mouse_form(term.modes())));
+            return true;
+        }
+        if button != 0 { return false; }
+        pane.mouse = Button::Select;
+        match &mut pane.pick {
+            Some(pick) if mods.shift && pick.selection(term).is_some() => pick.extend(term, line, at),
+            _ => {
+                let grain = match clicks { ..=1 => Grain::Cell, 2 => Grain::Word, _ => Grain::Line };
+                pane.pick = Some(Pick::new(term, grain, line, at));
+            }
+        }
+        true
+    });
+    // So that the window hears of the rest, wherever the mouse goes.
+    if holds == Some(true) { call!("user32.dll", "SetCapture", (window => usize) -> usize); }
+    poke(window);
+}
+
+fn mouse_up(window: usize, button: u32, l: isize) {
+    if around::mouse_up(window, button, l) || links::mouse_up(window, button, l) { return; }
+    let mods = held();
+    let was = with_term(|pane, session, term| {
+        pane.at = pane.place(l);
+        let at = pane.spot(term);
+        match pane.mouse {
+            Button::Told { button: told, .. } if told == button => {
+                pane.mouse = Button::None;
+                if wants_mouse(term.modes()) {
+                    session.send(&keys::encode_mouse(Mouse::Up, button, (at.col, at.row), mods, mouse_form(term.modes())));
+                }
+            }
+            Button::Select if button == 0 => {
+                pane.mouse = Button::None;
+                if pane.pick.as_ref().is_some_and(|pick| pick.selection(term).is_none()) { pane.pick = None; }
+                if let Some(pick) = &mut pane.pick { pick.keep(term); }
+            }
+            _ => return false,
+        }
+        true
+    });
+    if was == Some(true) { call!("user32.dll", "ReleaseCapture", () -> i32); }
+    poke(window);
+}
+
+fn mouse_moved(window: usize, l: isize) {
+    if around::mouse_moved(window, l) { links::clear(window); return; }
+    links::moved(window, l);
+    let mods = held();
+    let selecting = with_term(|pane, session, term| {
+        pane.at = pane.place(l);
+        let modes = term.modes();
+        let cell = { let at = pane.spot(term); (at.col, at.row) };
+        match pane.mouse {
+            Button::Told { button, at } => {
+                if at != cell && (modes.mouse_drag || modes.mouse_motion) {
+                    pane.mouse = Button::Told { button, at: cell };
+                    session.send(&keys::encode_mouse(Mouse::Move, button, cell, mods, mouse_form(modes)));
+                }
+            }
+            Button::None => {
+                if modes.mouse_motion && pane.is_programs(term, mods) && pane.hover != Some(cell) {
+                    pane.hover = Some(cell);
+                    session.send(&keys::encode_mouse(Mouse::Move, 3, cell, mods, mouse_form(modes)));
+                }
+            }
+            Button::Select => { pane.extend(term); return true; }
+        }
+        false
+    });
+    if selecting != Some(true) { return; }
+    poke(window);
+    pull(window);
+}
+
+/// Goes on scrolling while the mouse is held outside.
+fn pull(window: usize) {
+    let begins = with_term(|pane, _, term| {
+        let begins = !pane.pulling && pane.pull(term) != 0;
+        pane.pulling |= begins;
+        begins
+    });
+    if begins == Some(true) { after(window, PULL, PULL_MS); }
+}
+
+fn pulled(window: usize) {
+    let goes_on = with_term(|pane, _, term| {
+        let lines = pane.pull(term);
+        pane.pulling = lines != 0;
+        if lines != 0 && pane.hold.by(term, lines) { pane.extend(term); }
+        pane.pulling
+    });
+    if goes_on != Some(true) { never(window, PULL); }
+    poke(window);
+}
+
+fn wheel(window: usize, w: usize, l: isize) {
+    let mut at = { let (x, y) = point(l); [x, y] };
+    call!("user32.dll", "ScreenToClient", (window => usize, &mut at => *mut [i32; 2]) -> i32);
+    let mut lines = 3u32;
+    const GET_WHEEL_SCROLL_LINES: u32 = 0x68;
+    call!("user32.dll", "SystemParametersInfoW", (GET_WHEEL_SCROLL_LINES => u32, 0 => u32, &mut lines => *mut u32, 0 => u32) -> i32);
+    let notches = f64::from((w >> 16 & 0xffff) as u16 as i16) / 120.0;
+    if notches != 0.0 && (choices::wheel(window, notches > 0.0) || servers::wheel(window, notches > 0.0)) { return; }
+    if around::wheel(window, (at[0], at[1]), notches * f64::from(lines.min(10))) { return; }
+    let mods = held();
+    let done = with_term(|pane, session, term| {
+        pane.at = pane.place((at[0] as u16 as isize) | (at[1] as u16 as isize) << 16);
+        // As many as a page is a choice of the person's too.
+        let each = if lines > 100 { term.rows() as f64 - 1.0 } else { f64::from(lines) };
+        let lines = pane.wheel.lines(notches * each, true, 1.0);
+        if lines == 0 { return false; }
+        let modes = term.modes();
+        let times = lines.unsigned_abs().min(term.rows());
+        if pane.is_programs(term, mods) {
+            let at = pane.spot(term);
+            let button = if lines > 0 { 64 } else { 65 };
+            // One for a notch, as programs scroll by several lines for each.
+            let times = (notches.abs().round() as usize).clamp(1, 10);
+            session.send(&keys::encode_mouse(Mouse::Down, button, (at.col, at.row), mods, mouse_form(modes)).repeat(times));
+        } else if modes.alt_screen {
+            if !modes.alternate_scroll { return false; }
+            let arrow: &[u8] = match (lines > 0, modes.application_cursor) {
+                (true, false) => b"\x1b[A",
+                (true, true) => b"\x1bOA",
+                (false, false) => b"\x1b[B",
+                (false, true) => b"\x1bOB",
+            };
+            session.send(&arrow.repeat(times));
+        } else if pane.hold.by(term, lines) {
+            if matches!(pane.mouse, Button::Select) { pane.extend(term); }
+            return true;
+        }
+        false
+    });
+    if done == Some(true) { poke(window); }
+}
+
+fn choose_pointer(window: usize) {
+    let mut at = [0i32; 2];
+    call!("user32.dll", "GetCursorPos", (&mut at => *mut [i32; 2]) -> i32);
+    call!("user32.dll", "ScreenToClient", (window => usize, &mut at => *mut [i32; 2]) -> i32);
+    let mods = held();
+    let is_programs = around::is_over(at) || with_term(|pane, _, term| pane.is_programs(term, mods)) == Some(true);
+    const ARROW: usize = 32512;
+    const TEXT: usize = 32513;
+    const HAND: usize = 32649;
+    let shape = if mods.ctrl && links::is_over() { HAND } else if is_programs { ARROW } else { TEXT };
+    let shape = call!("user32.dll", "LoadCursorW", (0 => usize, shape => usize) -> usize);
+    call!("user32.dll", "SetCursor", (shape => usize) -> usize);
+}
+
+fn timer(window: usize, which: usize) {
+    match which {
+        BLINK => {
+            let goes_on = with(|pane| {
+                pane.blinks = pane.blinks.saturating_add(1);
+                // It ends in the half that has the cursor.
+                pane.blinking = pane.focused && pane.blinks < BLINKS && pane.shown.as_ref().is_some_and(|it| it.frame.blinks());
+                pane.dark = pane.blinking && !pane.dark;
+                pane.blinking
+            });
+            if goes_on != Some(true) { never(window, BLINK); }
+            poke(window);
+        }
+        SETTLED => {
+            never(window, SETTLED);
+            with(|pane| pane.tell_size());
+        }
+        PULL => pulled(window),
+        AGES => { never(window, AGES); around::refresh(window); }
+        MOVE => around::step(window),
+        REST => hover::due(window),
+        NOTICE => around::look_again(window, notify::look(window)),
+        _ => { never(window, which); poke(window); }
+    }
+}
+
+// What Windows says.
+
+/// The message that the window's button in the taskbar is made, or made anew.
+fn new_button() -> u32 {
+    static KEPT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    match KEPT.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => {
+            let it = call!("user32.dll", "RegisterWindowMessageW", (wide("TaskbarButtonCreated").as_ptr() => *const u16) -> u32);
+            KEPT.store(it, std::sync::atomic::Ordering::Relaxed);
+            it
+        }
+        it => it,
+    }
+}
+
+fn default(window: usize, message: u32, w: usize, l: isize) -> isize {
+    call!("user32.dll", "DefWindowProcW", (window => usize, message => u32, w => usize, l => isize) -> isize)
+}
+
+extern "win64" fn heard(window: usize, message: u32, w: usize, l: isize) -> isize {
+    match message {
+        WAKE => around::woken(window),
+        setup::CHANGED => setup::follow(window),
+        around::FIELD_LEFT => around::field_left(window),
+        WM_PAINT => painted(window),
+        WM_ERASEBKGND => return 1,
+        caption::WM_NCCALCSIZE => return caption::inside(window, w, l),
+        caption::WM_NCHITTEST => return caption::hit(window, w, l),
+        // -1 has Windows draw nothing: there is no title bar.
+        caption::WM_NCACTIVATE => return default(window, message, w, -1),
+        0x00a0..=0x00a5 | 0x02a2 => if let Some(r) = caption::mouse(window, message, w, l) { return r; } else { return default(window, message, w, l); },
+        WM_SIZE => {
+            const MINIMIZED: usize = 1;
+            const FILLS_SCREEN: usize = 2;
+            with(|pane| pane.around.caption.is_large = w == FILLS_SCREEN);
+            if w != MINIMIZED { resized(window, ((l & 0xffff) as u32, (l >> 16 & 0xffff) as u32)); }
+        }
+        WM_GETMINMAXINFO => {
+            let least = with(|pane| (pane.least(), pane.host.unseen));
+            if let Some(((w, h), unseen)) = least {
+                // SAFETY: Windows gives five points: one of its own, the size and the place when it fills the screen, the least and the most.
+                let about = unsafe { &mut *(l as *mut [[i32; 2]; 5]) };
+                about[3] = [w, h];
+                if unseen { about[4] = [16000, 16000]; }
+            }
+        }
+        WM_DPICHANGED => {
+            let dpi = (w & 0xffff) as u32;
+            with(|pane| { pane.dpi = dpi; pane.restyle(); });
+            caption::icons(window);
+            // SAFETY: Windows gives the area that the window should have now.
+            let [left, top, right, bottom] = unsafe { *(l as *const [i32; 4]) };
+            const NOT_ORDER_NOR_FOCUS: u32 = 0x14;
+            call!("user32.dll", "SetWindowPos",
+                (window => usize, 0 => usize, left => i32, top => i32, right - left => i32, bottom - top => i32, NOT_ORDER_NOR_FOCUS => u32) -> i32);
+            // The size can be the same, and then nobody says so.
+            restyle(window, |_| {});
+        }
+        WM_SETFOCUS => if !around::hand_on_focus(window) { focus(window, true); },
+        WM_KILLFOCUS => focus(window, false),
+        // Windows itself then gives the window the keyboard.
+        WM_ACTIVATE => { around::active(window, w & 0xffff != 0); return default(window, message, w, l); }
+        WM_COMMAND => around::field_says(window, w >> 16 & 0xffff, l as usize),
+        WM_CTLCOLOREDIT => return crate::field::colors(w),
+        WM_MOUSELEAVE => around::left(window),
+        WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => if !key(window, message, w, l) { return default(window, message, w, l); },
+        WM_CHAR if around::has_card() => {}
+        WM_CHAR => {
+            if let Some(Some(c)) = with(|pane| pane.units.next((w & 0xffff) as u16)) {
+                finish_composing(window);
+                type_bytes(window, c.encode_utf8(&mut [0; 4]).as_bytes());
+            }
+        }
+        // The window's menu. Any other would only make a sound.
+        WM_SYSCHAR => if w == 0x20 { return default(window, message, w, l); },
+        WM_DEADCHAR => {}
+        imm::START => { composing_begins(); place_ime(window); }
+        // Nobody writes in the terminal while something floats over it.
+        imm::COMPOSITION if around::has_card() => imm::forget(window),
+        imm::COMPOSITION => {
+            let (done, draft) = imm::composition(window, (l & 0xffff_ffff) as u32);
+            composed(window, done, draft);
+        }
+        imm::END => composing_ends(window),
+        imm::SET_CONTEXT => return default(window, message, w, l & !imm::SHOWS_COMPOSITION),
+        imm::REQUEST if w == imm::QUERY_CHAR_POSITION => return char_position(window, l),
+        WM_MOUSEACTIVATE => { with(|pane| pane.focusing = !pane.focused); return default(window, message, w, l); }
+        WM_LBUTTONDOWN => mouse_down(window, 0, l),
+        WM_MBUTTONDOWN => mouse_down(window, 1, l),
+        WM_RBUTTONDOWN => mouse_down(window, 2, l),
+        WM_LBUTTONUP => mouse_up(window, 0, l),
+        WM_MBUTTONUP => mouse_up(window, 1, l),
+        WM_RBUTTONUP => mouse_up(window, 2, l),
+        WM_MOUSEMOVE => mouse_moved(window, l),
+        WM_MOUSEWHEEL => wheel(window, w, l),
+        WM_SETCURSOR => {
+            const CLIENT: isize = 1;
+            if l & 0xffff != CLIENT { return default(window, message, w, l); }
+            choose_pointer(window);
+            return 1;
+        }
+        WM_SETTINGCHANGE => {
+            let moves = wants_motion();
+            let now = with(|pane| {
+                if !pane.host.unseen { pane.around.side.moving.is_on = moves; }
+                (theme::contrast(pane.look.colors.back, (0, 0, 0)) < 4.5, pane.host.unseen)
+            });
+            if let Some((dark, false)) = now { if setup::wants_dark() != dark { recolor(window, !dark); } }
+            return default(window, message, w, l);
+        }
+        WM_TIMER => timer(window, w),
+        notify::WM_ICON => if let Some(id) = notify::pressed(l) { around::come(window, &id); },
+        WM_DESTROY => {
+            // Before the window that it draws into is gone.
+            let canvas = with(|pane| pane.canvas.take());
+            drop(canvas);
+            notify::withdraw(window);
+            call!("user32.dll", "PostQuitMessage", (0 => i32) -> ());
+        }
+        _ if message == new_button() => notify::put_badge(window),
+        _ => return default(window, message, w, l),
+    }
+    0
+}
+
+#[repr(C)]
+struct Class {
+    size: u32, style: u32, heard: extern "win64" fn(usize, u32, usize, isize) -> isize, more: [i32; 2], instance: usize, icon: usize, cursor: usize,
+    ground: usize, menu: usize, name: usize, small_icon: usize,
+}
+
+pub struct Options {
+    /// Without the daemon and without a list, for tests, which say themselves what a program would.
+    pub still: bool,
+    /// Of the terminal.
+    pub size: (u16, u16),
+    pub dark: Option<bool>,
+    pub host: Host,
+}
+
+/// Whether nobody can ever see the screen that this process has.
+pub fn is_service() -> bool {
+    let own = call!("kernel32.dll", "GetCurrentProcessId", () -> u32);
+    let mut session = 1u32;
+    call!("kernel32.dll", "ProcessIdToSessionId", (own => u32, &mut session => *mut u32) -> i32) != 0 && session == 0
+}
+
+/// Opens the window.
+pub fn open(options: Options) -> Result<usize, String> {
+    if let Some(why) = tarae::sys::too_old() {
+        return Err(crate::say!(("battle can't run here: {why}", "battle을 쓸 수 없습니다. Windows 10 버전 1809 이상이 필요합니다")));
+    }
+    const PER_MONITOR_V2: isize = -4;
+    call!("user32.dll", "SetProcessDpiAwarenessContext", (PER_MONITOR_V2 => isize) -> i32);
+    if options.host.unseen { crate::link::pretend(); notify::pretend(); }
+    setup::speak();
+    let points = FONT_SIZE.get();
+    let dark = options.dark.unwrap_or_else(setup::wants_dark);
+    let colors = if dark { theme::DARK } else { theme::LIGHT };
+    let instance = call!("kernel32.dll", "GetModuleHandleW", (0 => usize) -> usize);
+    // Nobody who looks for the person's window finds that of a test.
+    let (name, title) = (wide(if options.host.unseen { "battle.test" } else { "battle" }), wide("battle"));
+    let class = Class {
+        size: 80, style: 0, heard, more: [0; 2], instance, icon: 0, cursor: 0, ground: 0, menu: 0, name: name.as_ptr() as usize, small_icon: 0,
+    };
+    call!("user32.dll", "RegisterClassExW", (&class => *const Class) -> u16);
+    // What is in it, such as a field, is never drawn over.
+    const OVERLAPPED: u32 = 0x02cf_0000;
+    /// Never has the focus, and isn't in the taskbar.
+    const NO_ACTIVATE: u32 = 0x0800_0080;
+    const ANYWHERE: i32 = i32::MIN;
+    let unseen = options.host.unseen;
+    let more = if unseen { NO_ACTIVATE } else { 0 };
+    // Services have a session of their own, with a screen that no person ever sees. Tests that come in by ssh are there too, and in that
+    // one the window can be on the screen, where Windows asks it to draw.
+    let place = if !unseen { ANYWHERE } else if is_service() { 0 } else { -30000 };
+    let window = call!("user32.dll", "CreateWindowExW", (more => u32, name.as_ptr() => *const u16, title.as_ptr() => *const u16, OVERLAPPED => u32,
+        place => i32, if unseen { place } else { 0 } => i32, 800 => i32, 500 => i32, 0 => usize, 0 => usize, instance => usize, 0 => usize) -> usize);
+    if window == 0 { return Err(format!("no window: error {}", call!("kernel32.dll", "GetLastError", () -> u32))); }
+    let dpi = match call!("user32.dll", "GetDpiForWindow", (window => usize) -> u32) { 0 => 96, dpi => dpi };
+    let scale = dpi as f32 / 96.0;
+    let tools = Tools::new((points * scale).round())?;
+    let mut side = Side::new();
+    side.moving.is_on = !options.host.unseen && wants_motion();
+    // It gets its real size with the window.
+    if !options.still { side.set_size(4000.0, 1000.0); }
+    theme::set_text(theme::LETTERS);
+    let look = Look::new(&tools.faces, scale, points, colors, side.edge() as f32);
+    let mut inside = look.inside(options.size.0, options.size.1);
+    if !unseen {
+        // Large letters must not make a window that is larger than the screen, or its edges are out of reach.
+        let mut room = [0i32; 4];
+        const GET_WORK_AREA: u32 = 0x30;
+        call!("user32.dll", "SystemParametersInfoW", (GET_WORK_AREA => u32, 0 => u32, &mut room => *mut [i32; 4], 0 => u32) -> i32);
+        if room[2] > room[0] && room[3] > room[1] { inside = (inside.0.min((room[2] - room[0]) * 9 / 10), inside.1.min((room[3] - room[1]) * 9 / 10)); }
+    }
+    session::wakes(window);
+    let around = Around {
+        is_live: !options.still, list: List::default(), side, letters: Letters::new(f64::from(scale))?, colors: theme::colors(dark, wants_contrast()), is_dark: dark,
+        card: None, is_due: false, note: String::new(), told: String::new(), views: Vec::new(), closing: Vec::new(), wish: None, hover: hover::Hover::default(), menu: None, ticks: false, pretended: None, clock: None, has_looked: false,
+        written: String::new(), title: String::new(), caption: caption::Caption::new(unseen), ended: None, links: links::Links::default(), opens: false, refused: None, on_again: false, presses_again: false,
+    };
+    let pane = Pane {
+        session: Arc::new(around::nothing(options.size, options.still)), around, host: options.host, look, tools: Some(tools), canvas: None, shown: None, size: (0, 0), dpi, points,
+        hold: Hold::default(), pick: None, ime: Composer::default(), units: Units::default(), focused: false, dark: false, blinks: 0,
+        blinking: false, drawing: None, down: Vec::new(), mouse: Button::None, at: (0.0, 0.0), hover: None, clicks: Clicks::default(),
+        focusing: false, pulling: false, wheel: Wheel::default(), due: None, seen: Seen::default(),
+    };
+    *PANE.lock() = Some(pane);
+    frame_colors(window, &colors, dark);
+    caption::begin(window);
+    resize(window, inside);
+    const SHOW: i32 = 5;
+    const SHOW_NO_ACTIVATE: i32 = 4;
+    call!("user32.dll", "ShowWindow", (window => usize, if unseen { SHOW_NO_ACTIVATE } else { SHOW } => i32) -> i32);
+    if !options.still { around::begin(window, dark); setup::begin(); }
+    Ok(window)
+}
+
+/// Gives the inside of the window this size.
+pub fn resize(window: usize, (w, h): (i32, i32)) {
+    let dpi = call!("user32.dll", "GetDpiForWindow", (window => usize) -> u32);
+    let style = |which: i32| call!("user32.dll", "GetWindowLongW", (window => usize, which => i32) -> i32) as u32;
+    let mut area = [0, 0, w, h];
+    call!("user32.dll", "AdjustWindowRectExForDpi",
+        (&mut area => *mut [i32; 4], style(-16) => u32, 0 => i32, style(-20) => u32, dpi => u32) -> i32);
+    // All of the top is ours.
+    area[1] = 0;
+    const NOT_PLACE_ORDER_NOR_FOCUS: u32 = 0x16;
+    call!("user32.dll", "SetWindowPos", (window => usize, 0 => usize, 0 => i32, 0 => i32, area[2] - area[0] => i32, area[3] - area[1] => i32,
+        NOT_PLACE_ORDER_NOR_FOCUS => u32) -> i32);
+}
+
+/// If there is a window of battle's already, it comes to the front, and there is no need for another.
+pub fn come_forward() -> bool {
+    let window = call!("user32.dll", "FindWindowW", (wide("battle").as_ptr() => *const u16, 0 => usize) -> usize);
+    if window == 0 { return false; }
+    const RESTORE: i32 = 9;
+    if call!("user32.dll", "IsIconic", (window => usize) -> i32) != 0 { call!("user32.dll", "ShowWindow", (window => usize, RESTORE => i32) -> i32); }
+    call!("user32.dll", "SetForegroundWindow", (window => usize) -> i32);
+    true
+}
+
+fn dispatch(it: &Message) {
+    // The line that a person writes in is a window of its own. Some of its keys are for what is around it.
+    if it.window != 0 && it.window == crate::field::handle() {
+        if around::field_key(it.message, it.w, it.l) { return; }
+        call!("user32.dll", "TranslateMessage", (it => *const Message) -> i32);
+    }
+    call!("user32.dll", "DispatchMessageW", (it => *const Message) -> isize);
+}
+
+/// Until the window is closed.
+pub fn run() {
+    let mut it = Message { window: 0, message: 0, pad: 0, w: 0, l: 0, time: 0, at: [0, 0], pad2: 0 };
+    while call!("user32.dll", "GetMessageW", (&mut it => *mut Message, 0 => usize, 0 => u32, 0 => u32) -> i32) > 0 {
+        dispatch(&it);
+    }
+    crate::field::close();
+    let pane = PANE.lock().take();
+    drop(pane);
+}
+
+// For tests.
+
+/// Handles what has come, for so long.
+pub fn run_for(ms: u32) {
+    let began = Instant::now();
+    loop {
+        let mut it = Message { window: 0, message: 0, pad: 0, w: 0, l: 0, time: 0, at: [0, 0], pad2: 0 };
+        while call!("user32.dll", "PeekMessageW", (&mut it => *mut Message, 0 => usize, 0 => u32, 0 => u32, 1 => u32) -> i32) != 0 {
+            dispatch(&it);
+        }
+        let past = began.elapsed().as_millis() as u32;
+        if past >= ms { return; }
+        const ALL_INPUT: u32 = 0x4ff;
+        call!("user32.dll", "MsgWaitForMultipleObjects", (0 => u32, 0 => usize, 0 => i32, ms - past => u32, ALL_INPUT => u32) -> u32);
+    }
+}
+
+pub fn send(window: usize, message: u32, w: usize, l: isize) -> isize {
+    call!("user32.dll", "SendMessageW", (window => usize, message => u32, w => usize, l => isize) -> isize)
+}
+pub fn session() -> Option<Arc<Session>> { with(|pane| pane.session.clone()) }
+pub fn seen() -> Seen { with(|pane| pane.seen).unwrap_or_default() }
+pub fn hold_mods(mods: Mods) { with(|pane| pane.host.mods = Some(mods)); }
+pub fn board() -> Option<String> { with(|pane| match &pane.host.board { Board::Own(text) => text.clone(), Board::System => None }).flatten() }
+pub fn set_board(text: &str) { with(|pane| pane.host.board = Board::Own(Some(text.to_owned()))); }
+pub fn draft() -> String { with(|pane| pane.ime.draft().to_owned()).unwrap_or_default() }
+pub fn is_focused() -> bool { with(|pane| pane.focused) == Some(true) }
+pub fn look() -> Option<Look> { with(|pane| pane.look) }
+pub fn family() -> &'static str { with(|pane| pane.tools.as_ref().map_or("", |it| it.faces.family)).unwrap_or("") }
+/// Whether the window gets copies of a picture, as Direct2D gives no target for it.
+pub fn is_copied() -> bool { with(|pane| pane.canvas.as_ref().is_some_and(|it| it.is_copied())) == Some(true) }
+/// Draws all of it into the window now, and gives how many milliseconds that took.
+pub fn redraw(window: usize) -> f64 { draw(window, true); seen().last_draw }
+/// As if the display had gone away: the next time makes a new target.
+pub fn lose_canvas(window: usize) { let canvas = with(|pane| pane.canvas.take()); drop(canvas); draw(window, true); }
+
+/// What is in the window, drawn once more into a picture: its size and its pixels, and how many milliseconds the drawing took.
+pub fn picture() -> Result<((u32, u32), Vec<u8>, f64), String> {
+    let taken = with(|pane| {
+        let tools = pane.tools.take()?;
+        let (scene, _) = pane.scene();
+        Some((tools, scene, pane.look, pane.size))
+    }).flatten();
+    let (mut tools, scene, look, size) = taken.ok_or_else(|| "nothing to draw".to_owned())?;
+    let made = Canvas::picture(&tools.factory, size).and_then(|canvas| {
+        let began = Instant::now();
+        canvas.begin();
+        paint(&canvas, &mut tools, &look, &scene, None);
+        let written = if crate::field::is_open() { crate::field::text() } else { String::new() };
+        with(|pane| pane.draw_around(&canvas, true, true, Some(&written)));
+        canvas.end().map_err(|why| format!("{why:?}"))?;
+        let took = began.elapsed().as_secs_f64() * 1000.0;
+        Ok((size, canvas.pixels().ok_or_else(|| "no pixels".to_owned())?, took))
+    });
+    with(|pane| pane.tools = Some(tools));
+    made
+}
+
+/// Says why there is no window, as a program without a console has nowhere else to say it.
+pub fn refuse(why: &str) {
+    let (text, title) = (wide(why), wide("battle"));
+    call!("user32.dll", "MessageBoxW", (0 => usize, text.as_ptr() => *const u16, title.as_ptr() => *const u16, 0x10 => u32) -> i32);
+}

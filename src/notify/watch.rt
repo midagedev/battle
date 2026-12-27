@@ -1,0 +1,420 @@
+//! What to tell a person who looks at another app, and when. No system in here, so that Windows has it too.
+
+use crate::list::Session;
+use crate::sidebar::plain;
+use crate::words::tr;
+use tarae_vt::lists::{Grow, ToList};
+
+pub fn badge_text(waiting: usize) -> String {
+    match waiting {
+        0 => String::new(),
+        1..=99 => waiting.to_string(),
+        _ => "99+".to_owned(),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind { Question, Failed, Done, Bell }
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Notice {
+    pub session: String,
+    pub kind: Kind,
+    pub title: String,
+    pub body: String,
+}
+
+/// What the person has before them.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct View<'a> {
+    /// battle is the app in front.
+    pub front: bool,
+    pub shown: Option<&'a str>,
+}
+
+impl View<'_> {
+    fn has(&self, id: &str) -> bool { self.front && self.shown == Some(id) }
+}
+
+/// Which kinds the person wants.
+#[derive(Clone, Copy, Debug)]
+pub struct Choice { pub question: bool, pub done: bool, pub bell: bool }
+
+impl Choice {
+    fn wants(&self, kind: Kind) -> bool {
+        match kind {
+            Kind::Question => self.question,
+            Kind::Failed | Kind::Done => self.done,
+            Kind::Bell => self.bell,
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Drop)]
+pub struct News {
+    pub tell: Vec<Notice>,
+    /// Sessions whose notification has no more use: it was looked at, or answered.
+    pub withdraw: Vec<String>,
+}
+
+#[derive(Drop)]
+pub(super) struct Entry {
+    pub(super) session: Session,
+    /// What to tell, and when, unless it is over by then.
+    due: Option<(Kind, u64)>,
+    told: Option<(Kind, u64)>,
+    /// The last one told may still be on the screen.
+    standing: bool,
+}
+
+/// An agent that ends a turn often goes on at once, with what waited for it.
+const SETTLE: u64 = 1500;
+/// A program often rings for what its state says too, and that says more.
+const RING: u64 = 1000;
+/// Between two of one kind from one session.
+const APART: u64 = 5000;
+
+/// Follows the sessions and says what is news. Times are milliseconds from any start.
+///
+/// The state of a session is that of the whole of it: from what a program says itself (OSC 7501) tarae makes `working` as
+/// long as any task below still works, and `blocked` as soon as one is, so neither a subagent that ends nor a turn that
+/// ends with work in the background is news here. Only a state that was given with `report` can be `done` with `tasks`
+/// left, and that is no end either.
+#[derive(Default, Drop)]
+pub struct Watch { pub(super) entries: Vec<Entry> }
+
+impl Watch {
+    pub const fn new() -> Watch { Watch { entries: Vec::new() } }
+
+    /// Takes the sessions as they are now. One that wasn't there before is no news, whatever its state: when the app
+    /// starts, that is all of them.
+    pub fn update(&mut self, now: u64, sessions: &[Session], view: View<'_>, choice: Choice) -> News {
+        let mut before = std::mem::take(&mut self.entries);
+        let mut withdraw = Vec::new();
+        for session in sessions {
+            let old = before.iter().position(|e| e.session.id == session.id).map(|at| before.swap_remove(at));
+            let Some(mut entry) = old else {
+                self.entries.put(Entry { session: session.clone(), due: None, told: None, standing: false });
+                continue;
+            };
+            let new = change(&entry.session, session, view);
+            let over = match entry.due {
+                Some((Kind::Question, _)) => !blocked(session),
+                Some((Kind::Done | Kind::Failed, _)) => busy(session),
+                Some((Kind::Bell, _)) | None => false,
+            };
+            if over { entry.due = None; }
+            if let Some(kind) = new {
+                let wait = if kind == Kind::Done { SETTLE } else { 0 };
+                let apart = entry.told.filter(|(told, _)| *told == kind).map_or(0, |(_, at)| at + APART);
+                entry.due = Some((kind, (now + wait).max(apart)));
+            }
+            let answered = matches!(entry.told, Some((Kind::Question, _))) && !blocked(session);
+            if entry.standing && (answered || busy(session) && !blocked(session)) {
+                entry.standing = false;
+                withdraw.put(session.id.clone());
+            }
+            entry.session = session.clone();
+            self.entries.put(entry);
+        }
+        // What is left has been removed.
+        withdraw.put_all(before.iter().filter(|e| e.standing).map(|e| e.session.id.clone()));
+        let mut news = self.look(now, view, choice);
+        withdraw.append(&mut news.withdraw);
+        News { tell: std::mem::take(&mut news.tell), withdraw }
+    }
+
+    /// The program rang the terminal's bell.
+    pub fn bell(&mut self, now: u64, id: &str) {
+        let Some(entry) = self.entries.iter_mut().find(|e| e.session.id == id) else { return };
+        if entry.due.is_none() && entry.told.is_none_or(|(_, at)| now >= at + APART) { entry.due = Some((Kind::Bell, now + RING)); }
+    }
+
+    /// What is due by now. Also for when the person has turned to something else.
+    pub fn look(&mut self, now: u64, view: View<'_>, choice: Choice) -> News {
+        let mut news = News::default();
+        for entry in &mut self.entries {
+            let id = &entry.session.id;
+            if view.has(id) {
+                entry.due = None;
+                if std::mem::replace(&mut entry.standing, false) { news.withdraw.put(id.clone()); }
+            }
+            let Some((kind, at)) = entry.due else { continue };
+            if at > now { continue; }
+            entry.due = None;
+            if !choice.wants(kind) { continue; }
+            entry.told = Some((kind, now));
+            entry.standing = true;
+            news.tell.put(notice(&entry.session, kind));
+        }
+        news
+    }
+
+    /// What it asks is asked anew: the time has come that the person had put it off to.
+    pub fn again(&mut self, now: u64, id: &str) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.session.id == id && blocked(&e.session)) { entry.due = Some((Kind::Question, now)); }
+    }
+
+    /// What was about to be told isn't any more.
+    pub fn hush(&mut self) { for entry in &mut self.entries { entry.due = None; } }
+
+    /// When to `look` next.
+    pub fn next(&self) -> Option<u64> { self.entries.iter().filter_map(|e| e.due.map(|(_, at)| at)).min() }
+
+    pub fn has(&self, id: &str) -> bool { self.entries.iter().any(|e| e.session.id == id) }
+}
+
+fn blocked(session: &Session) -> bool { !session.exited && session.state == "blocked" }
+fn busy(session: &Session) -> bool {
+    !session.exited && match session.state.as_str() {
+        "working" | "blocked" => true,
+        "done" | "idle" => session.tasks > 0,
+        _ => false,
+    }
+}
+
+/// `quiet` is only that nothing was printed for a while, and `idle` that there is nothing to do: neither says that a turn
+/// has ended. An agent that tidies up by itself while it rests, as with a compaction, goes back to `idle`.
+fn change(old: &Session, new: &Session, view: View<'_>) -> Option<Kind> {
+    if new.exited {
+        // In battle itself it was most likely the person who ended it.
+        return ((busy(old) || new.is_cut && !old.exited) && !view.front).then_some(Kind::Done);
+    }
+    match new.state.as_str() {
+        "blocked" if !blocked(old) || old.blocked_kind != new.blocked_kind => Some(Kind::Question),
+        "error" if old.state != "error" => Some(Kind::Failed),
+        "done" if busy(old) && !busy(new) => Some(Kind::Done),
+        _ => None,
+    }
+}
+
+fn notice(session: &Session, kind: Kind) -> Notice {
+    let title = match kind {
+        Kind::Question => match session.blocked_kind.as_deref() {
+            Some("permission") => tr("Needs permission", "허락 필요"),
+            Some("auth") => tr("Needs you to sign in", "로그인 필요"),
+            _ => tr("Needs an answer", "답 필요"),
+        },
+        Kind::Failed => tr("Failed", "실패"),
+        Kind::Done if crate::daemon::by_mac(session) => tr("macOS ended it", "macOS가 끝냈습니다"),
+        Kind::Done if session.is_cut => tr("Cut off from outside", "밖에서 끊겼습니다"),
+        Kind::Done if session.exited => tr("The program ended", "프로그램이 끝났습니다"),
+        Kind::Done => tr("Done", "끝남"),
+        Kind::Bell => tr("The bell rang", "벨이 울렸습니다"),
+    };
+    let folder = crate::list::base(&session.cwd);
+    let body = match &session.label {
+        Some(label) if !label.trim().is_empty() => plain(label),
+        _ => plain(&format!("{} · {folder}", session.program)),
+    };
+    let body = match crate::hosts::apart(&session.id).0 { Some(host) => format!("{body} · {host}"), None => body };
+    Notice { session: session.id.clone(), kind, title: title.to_owned(), body }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL: Choice = Choice { question: true, done: true, bell: true };
+    const AWAY: View<'static> = View { front: false, shown: Some("1") };
+    const HERE: View<'static> = View { front: true, shown: Some("1") };
+
+    fn session(id: &str, state: &str) -> Session { Session { id: id.into(), state: state.into(), label: Some(id.into()), ..Session::default() } }
+    fn asks(id: &str, kind: &str) -> Session { Session { blocked_kind: Some(kind.into()), ..session(id, "blocked") } }
+    fn kinds(news: &News) -> Vec<Kind> { news.tell.iter().map(|n| n.kind).collect() }
+
+    #[test]
+    fn a_machine_that_is_heard_later_brings_no_old_news() {
+        let mut watch = Watch::new();
+        watch.update(0, &[session("1", "working")], AWAY, ALL);
+        let there = |state: &str, away: bool| Session { away, ..session("desk/1", state) };
+        for now in [1000, 9000] { assert_eq!(watch.update(now, &[session("1", "working"), asks("desk/2", "question"), there("done", false)], AWAY, ALL), News::default()); }
+        // Its line is cut and comes back, and it has gone on meanwhile.
+        for away in [true, false] { assert_eq!(watch.update(20_000, &[asks("desk/2", "question"), there("done", away)], AWAY, ALL), News::default()); }
+        let news = watch.update(30_000, &[Session { blocked_kind: Some("question".into()), ..there("blocked", false) }], AWAY, ALL);
+        assert_eq!(kinds(&news), [Kind::Question]);
+        assert!(news.tell[0].body.ends_with("· desk"), "{}", news.tell[0].body);
+    }
+
+    #[test]
+    fn what_was_so_when_the_app_started_is_no_news() {
+        let mut watch = Watch::new();
+        let all = [asks("1", "question"), session("2", "done"), session("3", "error")];
+        for now in [0, 9000] { assert_eq!(watch.update(now, &all, AWAY, ALL), News::default()); }
+        assert_eq!(watch.next(), None);
+    }
+
+    #[test]
+    fn a_question_is_told_once_and_at_once() {
+        let mut watch = Watch::new();
+        watch.update(0, &[session("1", "working")], AWAY, ALL);
+        let news = watch.update(10, &[asks("1", "permission")], AWAY, ALL);
+        assert_eq!(kinds(&news), [Kind::Question]);
+        assert_eq!(news.tell[0].title, tr("Needs permission", "허락 필요"));
+        assert_eq!(watch.update(20, &[asks("1", "permission")], AWAY, ALL), News::default());
+        // Answered, so what is on the screen goes; and the next one comes, but not in a flood.
+        assert_eq!(watch.update(30, &[session("1", "working")], AWAY, ALL).withdraw.join(","), "1");
+        assert_eq!(watch.update(40, &[asks("1", "permission")], AWAY, ALL), News::default());
+        assert_eq!(watch.next(), Some(5010));
+        assert_eq!(kinds(&watch.look(5010, AWAY, ALL)), [Kind::Question]);
+    }
+
+    #[test]
+    fn an_end_waits_a_moment_and_is_none_if_it_goes_on() {
+        let mut watch = Watch::new();
+        watch.update(0, &[session("1", "working")], AWAY, ALL);
+        assert_eq!(watch.update(10, &[session("1", "done")], AWAY, ALL), News::default());
+        watch.update(500, &[session("1", "working")], AWAY, ALL);
+        assert_eq!(watch.look(9000, AWAY, ALL), News::default());
+        watch.update(9000, &[session("1", "done")], AWAY, ALL);
+        // Resting after it is still the end.
+        watch.update(9100, &[session("1", "idle")], AWAY, ALL);
+        assert_eq!(kinds(&watch.look(10500, AWAY, ALL)), [Kind::Done]);
+        assert_eq!(watch.look(99000, AWAY, ALL), News::default());
+    }
+
+    fn under(id: &str, state: &str, tasks: usize) -> Session { Session { tasks, ..session(id, state) } }
+
+    #[test]
+    fn work_in_the_background_is_no_end_until_all_of_it_is() {
+        for between in ["working", "done", "idle"] {
+            let mut watch = Watch::new();
+            watch.update(0, &[session("1", "working")], AWAY, ALL);
+            for (at, tasks) in [(10, 2), (5_000, 1)] {
+                assert_eq!(watch.update(at, &[under("1", between, tasks)], AWAY, ALL), News::default());
+                assert_eq!(watch.next(), None);
+            }
+            // A question doesn't wait for the rest.
+            let asked = Session { tasks: 1, ..asks("1", "permission") };
+            assert_eq!(kinds(&watch.update(10_000, &[asked], AWAY, ALL)), [Kind::Question]);
+            watch.update(20_000, &[under("1", between, 1)], AWAY, ALL);
+            watch.update(30_000, &[session("1", "done")], AWAY, ALL);
+            assert_eq!(kinds(&watch.look(40_000, AWAY, ALL)), [Kind::Done]);
+            assert_eq!(watch.look(90_000, AWAY, ALL), News::default());
+        }
+    }
+
+    #[test]
+    fn an_end_is_none_if_something_begins_in_the_background() {
+        let mut watch = Watch::new();
+        watch.update(0, &[session("1", "working")], AWAY, ALL);
+        watch.update(10, &[session("1", "done")], AWAY, ALL);
+        watch.update(500, &[under("1", "done", 1)], AWAY, ALL);
+        assert_eq!(watch.look(9_000, AWAY, ALL), News::default());
+    }
+
+    #[test]
+    fn what_a_resting_agent_does_by_itself_is_no_news() {
+        let mut watch = Watch::new();
+        watch.update(0, &[session("1", "idle"), session("2", "done")], AWAY, ALL);
+        watch.update(10, &[session("1", "working"), session("2", "working")], AWAY, ALL);
+        watch.update(9_000, &[session("1", "idle"), session("2", "idle")], AWAY, ALL);
+        assert_eq!(watch.next(), None);
+    }
+
+    #[test]
+    fn who_looks_at_it_is_not_told() {
+        let mut watch = Watch::new();
+        watch.update(0, &[session("1", "working"), session("2", "working")], HERE, ALL);
+        let news = watch.update(10, &[asks("1", "question"), asks("2", "question")], HERE, ALL);
+        assert_eq!(news.tell.iter().map(|n| n.session.as_str()).collect::<Vec<_>>(), ["2"]);
+        // And not later either, when they have turned away.
+        assert_eq!(watch.look(9000, AWAY, ALL), News::default());
+        // Looking at the other one takes its notification away.
+        assert_eq!(watch.look(9001, View { front: true, shown: Some("2") }, ALL).withdraw.join(","), "2");
+    }
+
+    #[test]
+    fn silence_is_not_an_end() {
+        let mut watch = Watch::new();
+        watch.update(0, &[session("1", "working")], AWAY, ALL);
+        watch.update(10, &[session("1", "quiet")], AWAY, ALL);
+        assert_eq!(watch.next(), None);
+    }
+
+    #[test]
+    fn one_that_is_cut_off_is_news_also_at_rest_and_once() {
+        let cut = || Session { exited: true, is_cut: true, ..session("1", "quiet") };
+        let mut watch = Watch::new();
+        watch.update(0, &[session("1", "quiet")], AWAY, ALL);
+        watch.update(10, &[cut()], AWAY, ALL);
+        let news = watch.look(2000, AWAY, ALL);
+        assert_eq!((news.tell.len(), news.tell[0].title.as_str()), (1, tr("Cut off from outside", "밖에서 끊겼습니다")));
+        watch.update(3000, &[cut()], AWAY, ALL);
+        assert_eq!(watch.look(6000, AWAY, ALL).tell.len(), 0);
+    }
+
+    #[test]
+    fn a_program_that_ends_while_busy_is_news_and_a_shell_that_exits_is_not() {
+        let gone = |id: &str| Session { exited: true, ..session(id, "quiet") };
+        let mut watch = Watch::new();
+        watch.update(0, &[session("1", "working"), session("2", "quiet")], AWAY, ALL);
+        watch.update(10, &[gone("1"), gone("2")], AWAY, ALL);
+        let news = watch.look(2000, AWAY, ALL);
+        assert_eq!((news.tell.len(), news.tell[0].title.as_str()), (1, tr("The program ended", "프로그램이 끝났습니다")));
+        assert_eq!(watch.update(3000, &[], AWAY, ALL).withdraw.join(","), "1");
+    }
+
+    #[test]
+    fn a_bell_gives_way_to_what_the_state_says() {
+        let mut watch = Watch::new();
+        watch.update(0, &[session("1", "working")], AWAY, ALL);
+        watch.bell(10, "1");
+        assert_eq!(kinds(&watch.update(50, &[asks("1", "question")], AWAY, ALL)), [Kind::Question]);
+        watch.bell(60, "1");
+        assert_eq!(watch.next(), None);
+        watch.bell(9000, "1");
+        watch.bell(9001, "1");
+        assert_eq!(kinds(&watch.look(10000, AWAY, ALL)), [Kind::Bell]);
+        watch.bell(0, "unknown");
+    }
+
+    #[test]
+    fn a_kind_that_is_off_is_not_told() {
+        let mut watch = Watch::new();
+        watch.update(0, &[session("1", "working")], AWAY, ALL);
+        let news = watch.update(10, &[asks("1", "question")], AWAY, Choice { question: false, ..ALL });
+        assert_eq!(news, News::default());
+        assert_eq!(watch.look(9000, AWAY, ALL), News::default());
+    }
+
+    #[test]
+    fn what_came_while_the_person_focused_is_not_told_later() {
+        let none = Choice { question: false, done: false, bell: false };
+        let mut watch = Watch::new();
+        let all = |state: &str| ["1", "2", "3"].map(|id| session(id, state));
+        watch.update(0, &all("working"), AWAY, ALL);
+        assert_eq!(watch.update(10, &[asks("1", "question"), asks("2", "question"), session("3", "done")], AWAY, none), News::default());
+        watch.bell(1_400, "1");
+        // The end of 3 would be due only now.
+        watch.hush();
+        assert_eq!((watch.look(1_600, AWAY, ALL), watch.next()), (News::default(), None));
+        // What comes from then on is.
+        watch.update(8_000, &[session("1", "working"), asks("2", "question"), session("3", "done")], AWAY, ALL);
+        assert_eq!(kinds(&watch.update(9_000, &[asks("1", "question"), asks("2", "question"), session("3", "done")], AWAY, ALL)), [Kind::Question]);
+    }
+
+    #[test]
+    fn what_was_put_off_is_told_once_more_if_it_still_asks() {
+        let mut watch = Watch::new();
+        watch.update(0, &[session("1", "working"), session("2", "working")], AWAY, ALL);
+        let all = [asks("1", "question"), session("2", "working")];
+        assert_eq!(kinds(&watch.update(10, &all, AWAY, ALL)), [Kind::Question]);
+        watch.again(9_000, "1");
+        watch.again(9_000, "2");
+        assert_eq!((kinds(&watch.look(9_000, AWAY, ALL)), watch.next()), (vec![Kind::Question], None));
+    }
+
+    #[test]
+    fn a_label_is_one_plain_line() {
+        assert_eq!(plain("a\n\u{202e}b\u{1b}[1m한"), "ab[1m한");
+        assert_eq!(plain(&"x".repeat(500)).len(), 100);
+        let none = Session { program: "claude".into(), cwd: "/src/battle/".into(), ..Session::default() };
+        assert_eq!(notice(&none, Kind::Bell).body, "claude · battle");
+    }
+
+    #[test]
+    fn the_number_is_short() {
+        assert_eq!([0, 1, 99, 100].map(badge_text).join(","), ",1,99,99+");
+    }
+}

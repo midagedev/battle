@@ -1,32 +1,78 @@
 //! What the app asks of tarae's daemon apart from the screens: the sessions, and what happens to them.
 
-use crate::instant;
+use crate::{hosts, instant};
 use crate::list::Session;
 use crate::theme::Terminal;
 use crate::themes::hex;
-use std::io::BufRead;
+use std::io::{self, BufRead};
 use std::lang::rust::native::sync::Mutex;
+use std::os::unix::net::UnixStream;
 use std::time::Duration;
-use tarae::client::Client;
+use tarae::client::{Client, Refused};
 use tarae::json::Value;
-use tarae_vt::lists::ToList;
+use tarae_vt::lists::{Grow, ToList};
 
 fn text(value: &Value, key: &str) -> Option<String> {
     value.get(key).and_then(Value::as_str).map(|s| s.to_owned())
 }
 
+/// One of this Mac, with what battle keeps about it here.
 fn session(value: &Value) -> Session {
+    let mut it = bare(value);
+    let first = value.get("argv").and_then(Value::as_array).and_then(|argv| argv.first()).and_then(Value::as_str);
+    if it.state == "idle" && has_answered(first.unwrap_or(""), &it.id) { it.state = "done".to_owned(); }
+    (it.account, it.limit, it.mark) = (crate::account::of(&it.id), crate::quota::limit_of(&it.id), crate::talk::mark(&it.id));
+    it
+}
+
+/// One of another machine, after [`named`]. Nothing here is asked about it: this Mac has another one of the same number.
+pub fn far_session(value: &Value) -> Session {
+    let mut it = bare(value);
+    it.mark = value.get("pid").and_then(Value::as_u64).filter(|it| *it > 0).map(|pid| format!("{}.{pid}", it.id));
+    it
+}
+
+/// The most sessions of one machine that are taken, and the most letters of one text about them.
+const MOST: usize = 500;
+const LONGEST: usize = 4096;
+
+/// What another machine says of one of its sessions, with the names that battle has for it and its folder. All of that comes in here, and
+/// from here on it is what it looks like: a session of that machine, and nothing in it is more than one line. `None` if it is no session.
+pub fn named(mut value: Value, host: &str) -> Option<Value> {
+    let id = text(&value, "id").filter(|it| (1..=20).contains(&it.len()) && it.chars().all(|c| c.is_ascii_alphanumeric()))?;
+    clean(&mut value);
+    value["id"] = hosts::full(host, &id).as_str().into();
+    if let Some(cwd) = text(&value, "cwd") { value["cwd"] = hosts::full_folder(host, &cwd).as_str().into(); }
+    Some(value)
+}
+pub fn all_named(all: Vec<Value>, host: &str) -> Vec<Value> { all.into_iter().filter_map(|it| named(it, host)).take(MOST).listed() }
+
+fn clean(value: &mut Value) {
+    match value {
+        Value::String(it) => *it = one_line(it),
+        Value::Array(all) => for it in all { clean(it); },
+        Value::Object(all) => {
+            let keys = all.iter().map(|it| it.0.clone()).listed();
+            for key in &keys { if let Some(it) = all.get_mut(key) { clean(it); } }
+        }
+        _ => {}
+    }
+}
+
+/// Without what would begin another line, call a terminal or turn the direction of what is around it.
+pub fn one_line(text: &str) -> String {
+    text.chars().filter_map(|c| if matches!(c, '\n' | '\r' | '\t') { Some(' ') } else if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') { None } else { Some(c) }).take(LONGEST).collect()
+}
+
+/// Only what the daemon says itself.
+fn bare(value: &Value) -> Session {
     let none = Value::Null;
     let status = value.get("status").unwrap_or(&none);
-    let first = value.get("argv").and_then(Value::as_array).and_then(|argv| argv.first()).and_then(Value::as_str);
-    let id = text(value, "id").unwrap_or_default();
+    let first = value.get("argv").and_then(Value::as_array).and_then(|argv| argv.first()).and_then(Value::as_str).unwrap_or("");
     Session {
-        account: crate::account::of(&id),
-        limit: crate::quota::limit_of(&id),
-        mark: crate::talk::mark(&id),
-        id,
+        id: text(value, "id").unwrap_or_default(),
         label: text(value, "label"),
-        program: first.unwrap_or("").rsplit('/').next().unwrap_or("").to_owned(),
+        program: program_of(first).to_owned(),
         cwd: text(value, "cwd").unwrap_or_default(),
         state: text(status, "state").unwrap_or_default(),
         source: text(status, "source").unwrap_or_default(),
@@ -34,8 +80,74 @@ fn session(value: &Value) -> Session {
         message: text(status, "message"),
         tasks: status.get("tasks").and_then(Value::as_u64).unwrap_or(0) as usize,
         exited: value.get("exit").is_some_and(|exit| !exit.is_null()),
-        is_cut: value.get("exit").is_some_and(|it| is_cut(it)),
+        is_cut: was_cut(value),
+        cut_by: text(value, "stopped_by"),
+        ..Session::default()
     }
+}
+
+/// The name of a program's file, also of one of Windows.
+fn program_of(path: &str) -> &str {
+    let last = path.rsplit('/').next().unwrap_or("");
+    let own = last.rsplit('\\').next().unwrap_or(last);
+    match own.len().checked_sub(4).and_then(|at| own.split_at_checked(at)) { Some((name, end)) if end.eq_ignore_ascii_case(".exe") && !name.is_empty() => name, _ => own }
+}
+
+// ---- Whom to ask.
+
+/// A connection to the daemon that has a session, of this Mac or of another machine. It speaks battle's names on this side and the numbers of
+/// that daemon on the other, and takes no session that isn't there.
+pub struct Door { client: Client, host: Option<String> }
+
+impl Door {
+    /// To the daemon of this one. That of this Mac is started if there is none.
+    pub fn to(id: &str) -> io::Result<Door> { Door::at(hosts::apart(id).0) }
+
+    pub fn at(host: Option<&str>) -> io::Result<Door> {
+        let client = match host { None => Client::connect()?, Some(host) => far(host)? };
+        Ok(Door { client, host: host.map(|it| it.to_owned()) })
+    }
+
+    /// The same, without starting one.
+    pub fn existing(id: &str) -> io::Result<Door> {
+        let host = hosts::apart(id).0;
+        let client = match host { None => Client::connect_existing()?, Some(host) => far(host)? };
+        Ok(Door { client, host: host.map(|it| it.to_owned()) })
+    }
+
+    pub fn call(&mut self, method: &str, mut params: Value) -> io::Result<Result<Value, Refused>> {
+        if let Some(id) = text(&params, "session") {
+            let (host, number) = hosts::apart(&id);
+            if host != self.host.as_deref() { return Err(io::Error::other(format!("{id} is of another machine"))); }
+            if host.is_some() { params["session"] = number.into(); }
+        }
+        let answer = self.client.call(method, params)?;
+        let Some(host) = &self.host else { return Ok(answer) };
+        let Ok(it) = answer else { return Ok(answer) };
+        Ok(Ok(match it {
+            Value::Array(all) => Value::Array(all_named(all, host)),
+            // What has an id is about a session, and the rest is what is on its screen.
+            it if it.get("id").is_none() => it,
+            it => named(it, host).ok_or_else(|| io::Error::other(format!("{host} gave no session")))?,
+        }))
+    }
+
+    pub fn is_far(&self) -> bool { self.host.is_some() }
+
+    pub fn into_stream(self) -> io::BufReader<UnixStream> { self.client.into_stream() }
+}
+
+fn far(host: &str) -> io::Result<Client> {
+    // A name can come from a phone, or from who types it. Only what the person wrote down leads anywhere.
+    if hosts::find(host).is_none() { return Err(io::Error::other(hosts::gone(host))); }
+    tarae::hosts::connect(host).map_err(|_| io::Error::other(hosts::no_line(host)))
+}
+
+/// OpenCode says that it is at rest after a turn, too, where the others say that it is done. Its hook has told that the turn ended with an
+/// answer; one that was stopped or went wrong didn't get there.
+fn has_answered(program: &str, id: &str) -> bool {
+    use crate::agent;
+    agent::of(program).is_some_and(|it| it.record == agent::Record::Opencode) && crate::hook::facts(id).is_some_and(|it| it.is_over && it.turns > 0)
 }
 
 /// Whether this `exit` of tarae's is by "terminate" or "kill", as a shell has them in a code, too. battle and tarae end a program with a
@@ -45,9 +157,25 @@ pub(crate) fn is_cut(exit: &Value) -> bool {
     matches!(number("signal").or(number("code").and_then(|it| it.checked_sub(128))), Some(9 | 15))
 }
 
+/// Whether something else ended this one of tarae's: the program itself, or its keeper, which then hangs up on the program.
+pub(crate) fn was_cut(session: &Value) -> bool {
+    let is = |key: &str| session.get(key).filter(|it| !it.is_null());
+    is("stopped_by").is_some() || is("exit").is_some_and(|it| is_cut(it))
+}
+
+/// macOS ends all that was started in a session when an app that ran in it ends, and `loginwindow` does that (`docs/WHY.md` 169).
+pub fn by_mac(session: &Session) -> bool { session.cut_by.as_deref() == Some("loginwindow") }
+
 /// tarae's own list, without the terminals that are open for a moment: those are in no list of battle.
 pub fn sessions(client: &mut Client) -> Result<Value, String> {
     client.call("list", Value::object([])).map_err(|e| e.to_string())?.map_err(|refused| refused.message).map(instant::without)
+}
+
+/// What tarae says of one of this Mac's sessions, for who reads its files. Of one on another machine it says nothing: its folder and its
+/// records aren't here, and another session here may have its number.
+pub fn own(id: &str) -> Option<Value> {
+    if hosts::is_far(id) { return None; }
+    Client::connect_existing().ok()?.call("get", Value::object([("session", id.into())])).ok()?.ok()
 }
 
 /// Where a session began, also one that `list` leaves out.
@@ -63,9 +191,25 @@ pub fn list_from(client: &mut Client) -> Result<Vec<Session>, String> {
     Ok(sessions.as_array().map(|all| all.iter().map(session).listed()).unwrap_or_default())
 }
 
+/// Those of the machine that this session is on, asked now.
+pub fn list_beside(id: &str) -> Result<Vec<Session>, String> {
+    let Some(host) = hosts::apart(id).0 else { return list() };
+    let answer = Door::at(Some(host)).map_err(|e| e.to_string())?.call("list", Value::object([])).map_err(|e| e.to_string())?.map_err(|refused| refused.message)?;
+    Ok(answer.as_array().map(|all| all.iter().filter(|it| !instant::is_one(it)).map(far_session).listed()).unwrap_or_default())
+}
+
+/// The sessions of this Mac, and those of the other machines as they were last heard of, for which nothing is waited.
+pub fn all() -> Result<Vec<Session>, String> {
+    let mut all = list()?;
+    all.put_all(hosts::sessions());
+    Ok(all)
+}
+
 fn call(method: &str, params: Value) -> Result<Value, String> {
-    let mut client = Client::connect().map_err(|e| format!("cannot reach the daemon: {e}"))?;
-    client.call(method, params).map_err(|e| e.to_string())?.map_err(|refused| refused.message)
+    let host = params.get("session").and_then(Value::as_str).and_then(|id| hosts::apart(id).0).map(|it| it.to_owned());
+    // What `ssh` has said is for the person already.
+    let mut door = Door::at(host.as_deref()).map_err(|e| if host.is_some() { e.to_string() } else { format!("cannot reach the daemon: {e}") })?;
+    door.call(method, params).map_err(|e| e.to_string())?.map_err(|refused| refused.message)
 }
 
 /// What the terminals look like here, as the daemon's `colors` takes it: text, background, cursor, and whether it is dark.
@@ -84,9 +228,10 @@ pub fn set_colors(now: &Terminal, dark: bool) {
         *colors = now;
     }
     crate::thread::aside(|| { if let Ok(mut client) = Client::connect_existing() { tell_colors(&mut client); } });
+    hosts::tell_colors();
 }
 
-fn tell_colors(client: &mut Client) {
+pub fn tell_colors(client: &mut Client) {
     let _one = TELLING.lock();
     let colors = COLORS.lock().clone();
     let Some(([fore, back, cursor], dark)) = colors else { return };
@@ -96,13 +241,39 @@ fn tell_colors(client: &mut Client) {
     ]));
 }
 
-/// Calls `changed` with all sessions, from a thread of its own, now and whenever one of them changes. It goes on with
+/// The last list of this Mac's sessions, for when something changes on another machine. Held while the two are told as one, so that what is
+/// told last is what was so last.
+static OWN: Mutex<Option<Vec<Session>>> = Mutex::new(None);
+static WATCHES: Mutex<Vec<fn(Vec<Session>)>> = Mutex::new(Vec::new());
+
+fn tell_all(new: Option<Vec<Session>>) {
+    let mut own = OWN.lock();
+    if new.is_some() { *own = new; }
+    let Some(mut all) = own.clone() else { return };
+    all.put_all(hosts::sessions());
+    let watches = WATCHES.lock().clone();
+    for changed in watches { changed(all.clone()); }
+}
+
+/// Asks for the list and tells it, as after an event. Whoever has done something calls this before saying so. One at a time: a list that
+/// was asked for earlier would otherwise be told later, without what is there by now.
+pub fn look() -> Result<(), String> {
+    static LOOKING: Mutex<()> = Mutex::new(());
+    let _one = LOOKING.lock();
+    tell_all(Some(list()?));
+    Ok(())
+}
+
+/// Calls `changed` with all sessions, also those of other machines, from a thread of its own, now and whenever one of them changes. It goes on with
 /// the next daemon when this one goes away, and starts one if there is none.
 pub fn watch(changed: fn(Vec<Session>)) {
+    let is_first = { let mut watches = WATCHES.lock(); watches.put(changed); watches.len() == 1 };
+    if !is_first { return tell_all(None); }
+    hosts::on_change(|| tell_all(None));
     crate::thread::aside(move || {
         let mut pause = 100;
         loop {
-            if follow(changed).is_ok() { pause = 100; }
+            if follow().is_ok() { pause = 100; }
             std::thread::sleep(Duration::from_millis(pause));
             // A daemon that can't start is not asked to three times a second for ever.
             pause = (pause * 2).min(5000);
@@ -111,12 +282,12 @@ pub fn watch(changed: fn(Vec<Session>)) {
 }
 
 /// Tells of changes until the daemon goes away. An error is one that could not be asked at all.
-fn follow(changed: fn(Vec<Session>)) -> Result<(), String> {
+fn follow() -> Result<(), String> {
     let mut client = Client::connect().map_err(|e| e.to_string())?;
     tell_colors(&mut client);
     client.call("events", Value::object([])).map_err(|e| e.to_string())?.map_err(|refused| refused.message)?;
     // Listed after asking for the events, so that nothing falls between the two.
-    changed(list()?);
+    look()?;
     let mut events = client.into_stream();
     let mut line = String::new();
     while matches!(events.read_line(&mut line), Ok(n) if n > 0) {
@@ -125,7 +296,7 @@ fn follow(changed: fn(Vec<Session>)) -> Result<(), String> {
             if !matches!(events.read_line(&mut line), Ok(n) if n > 0) { return Ok(()); }
         }
         line.clear();
-        if let Ok(all) = list() { changed(all); }
+        let _ = look();
     }
     Ok(())
 }
@@ -159,6 +330,12 @@ pub fn fit() -> Result<Fit, String> {
     Ok(Fit::Replaced(version))
 }
 
+/// Writes a line where the person types, and no Return behind it: once the shell has its prompt, or as if it were typed if that never comes.
+pub fn write(id: &str, line: &str) -> Result<(), String> {
+    let paste = |is_raw: bool| Door::to(id).and_then(|mut it| it.call("paste", Value::object([("session", id.into()), ("text", line.into()), ("raw", is_raw.into()), ("ready_timeout_ms", 5000u64.into())]))).map_err(|it| it.to_string())?.map(drop).map_err(|it| it.message);
+    paste(false).or_else(|_| paste(true))
+}
+
 /// Starts a program and gives the session's id. `env` has `NAME=value`.
 pub fn run(argv: &[String], cwd: &str, label: Option<&str>, env: &[String]) -> Result<String, String> {
     let words = |all: &[String]| Value::Array(all.iter().map(|word| Value::from(word.as_str())).listed());
@@ -168,7 +345,7 @@ pub fn run(argv: &[String], cwd: &str, label: Option<&str>, env: &[String]) -> R
         ("cwd", cwd.into()),
         ("label", label.map_or(Value::Null, Value::from)),
         ("env", words(env)),
-        ("images", true.into()),
+        ("images", crate::image::SHOWN.into()),
         ("cell_width", u64::from(cell.0).into()),
         ("cell_height", u64::from(cell.1).into()),
     ]))?;
@@ -191,9 +368,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn another_machine_names_only_sessions_of_its_own() {
+        let of = |said: &str| named(tarae::json::parse(said).unwrap(), "pc").map(|it| far_session(&it));
+        for no in [r#"{"cwd":"/a"}"#, r#"{"id":7}"#, r#"{"id":""}"#, r#"{"id":"3\n4"}"#, r#"{"id":"../3"}"#, r#"{"id":"desk/3"}"#, r#"{"id":"123456789012345678901"}"#, "[]", "7"] { assert!(of(no).is_none(), "{no}"); }
+        let it = of(r#"{"id":"3","cwd":"/a\n4*  working","label":"x\u001b[31m\u202ey","pid":9,"argv":["/bin/cla\u0007ude"],"status":{"state":"blocked","message":"one\ntwo"}}"#).unwrap();
+        assert_eq!((it.id.as_str(), it.cwd.as_str(), it.label.as_deref(), it.program.as_str(), it.message.as_deref()), ("pc/3", "pc:/a 4*  working", Some("x[31my"), "claude", Some("one two")));
+        assert_eq!((it.mark.as_deref(), of(r#"{"id":"3"}"#).unwrap().mark.clone()), (Some("pc/3.9"), None));
+        let many = (0..2000).map(|n| Value::object([("id", format!("{n}").as_str().into()), ("label", "x".repeat(9000).as_str().into())])).collect();
+        let many = all_named(many, "pc");
+        assert!(many.len() == MOST && many[0]["label"].as_str().unwrap().len() == LONGEST);
+    }
+
+    #[test]
     fn terminate_and_kill_are_from_outside() {
         let cut = |exit: &str| is_cut(&tarae::json::parse(exit).unwrap());
         for it in [r#"{"code":143}"#, r#"{"code":137}"#, r#"{"signal":15}"#, r#"{"signal":9}"#] { assert!(cut(it), "{it}"); }
+        let was = |it: &str| was_cut(&tarae::json::parse(it).unwrap());
+        assert!(was(r#"{"exit":{"code":129},"stopped_by":"loginwindow"}"#) && was(r#"{"exit":{"signal":1},"stopped_by":""}"#));
+        assert!(!was(r#"{"exit":{"code":129},"stopped_by":null}"#) && !was(r#"{"exit":null}"#));
         for it in ["null", r#"{"code":0}"#, r#"{"code":1}"#, r#"{"code":15}"#, r#"{"code":129}"#, r#"{"code":130}"#, r#"{"signal":1}"#, r#"{"signal":2}"#] { assert!(!cut(it), "{it}"); }
     }
 }

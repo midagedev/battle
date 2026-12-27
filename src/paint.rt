@@ -3,6 +3,7 @@
 //! Every cell starts at a whole pixel, and characters go where their cell is, whatever the font says about their width.
 //! A row never draws beyond itself, so that rows can be drawn again one by one.
 
+use crate::ahead;
 use crate::boxes::{self, Shape, Step};
 use crate::image::{self, Pictures};
 use crate::letters::{self, Letters, Problem};
@@ -192,6 +193,19 @@ const NEXT: char = '\0';
 impl Line {
     fn char(&self, col: usize) -> char { self.chars.get(col).copied().unwrap_or(' ') }
     fn columns(&self, col: usize) -> usize { if self.char(col + 1) == NEXT { 2 } else { 1 } }
+
+    /// The columns of a hint that begins at the cursor: faint text such as `Try "fix the tests"`, which a program takes away with the first
+    /// letter. It hasn't heard of one that is still being composed, so the hint is left out for it. The cell of the cursor may be drawn as
+    /// one by the program. Faint text that is before the cursor too is a text that somebody writes in.
+    fn hint(&self, col: usize) -> Range<usize> {
+        let run = |at: usize| self.runs.iter().find(|run| at < run.end);
+        let is_faint = |at: usize| run(at).is_some_and(|run| run.has(Attrs::DIM));
+        let first = if !is_faint(col) && run(col).is_some_and(|run| run.has(Attrs::INVERSE)) { col + self.columns(col) } else { col };
+        if !is_faint(first) || col > 0 && is_faint(col - 1) && self.char(col - 1) != ' ' { return col..col; }
+        let mut end = first;
+        while end < self.chars.len() && is_faint(end) { end += 1; }
+        col..end
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,6 +239,68 @@ impl Frame {
     }
     /// The row where what is being composed goes, if it is on screen.
     pub fn caret_row(&self) -> Option<usize> { self.caret.map(|at| at.1) }
+    pub fn caret_col(&self) -> Option<usize> { self.caret.map(|at| at.0) }
+
+    /// The row of the cursor, for [`ahead::Ahead`].
+    pub fn written(&self) -> Option<ahead::Row> {
+        let (at, row) = self.caret?;
+        let line = self.rows.get(row)?;
+        let mut run = 0;
+        let cells = line.chars.iter().enumerate().map(|(col, c)| {
+            while line.runs.get(run).is_some_and(|it| it.end <= col) { run += 1; }
+            ahead::Cell { c: *c, hint: line.runs.get(run).is_some_and(is_hint), from: Some(col) }
+        }).collect();
+        Some(ahead::Row { cells, at, cols: self.cols })
+    }
+
+    /// Lays what was typed over it. Only this picture has it.
+    pub fn foresee(&mut self, it: &ahead::Shown) {
+        let Some((at, row)) = self.caret else { return };
+        let Some(line) = self.rows.get(row) else { return };
+        let plain = Run { end: 0, fore: 0, back: 0, under: 0, attrs: 0, link: false };
+        let look_of = |col: usize| line.runs.iter().find(|run| col < run.end).copied().unwrap_or(plain);
+        let inverse = Attrs::INVERSE.bits();
+        // Some programs hide the cursor and draw one of their own, which goes along.
+        let has_own = self.cursor.is_none() && look_of(at).has(Attrs::INVERSE);
+        let mut pen = it.pen.map_or(plain, look_of);
+        if it.is_late { pen.attrs |= Attrs::DIM.bits(); }
+        let (mut chars, mut clusters, mut runs): (Vec<char>, Vec<(usize, String)>, Vec<Run>) = (Vec::new(), Vec::new(), Vec::new());
+        let cells = &it.row.cells;
+        for col in 0..self.cols {
+            let cell = cells.get(col);
+            let mut look = match cell {
+                Some(ahead::Cell { from: Some(from), .. }) => {
+                    if let Some(cluster) = line.clusters.iter().find(|it| it.0 == *from) { clusters.push((col, cluster.1.clone())); }
+                    look_of(*from)
+                }
+                Some(cell) if cell.c != ' ' || col < it.row.at => pen,
+                Some(_) => Run { back: pen.back, ..plain },
+                None => look_of(col),
+            };
+            if has_own && cell.is_none_or(|it| it.from.is_none_or(|from| from == at)) { look.attrs &= !inverse; }
+            if has_own && (col == it.row.at || col == it.row.at + 1 && cell.is_some_and(|it| it.c == NEXT)) { look.attrs |= inverse; }
+            look.end = col + 1;
+            chars.push(cell.map_or(' ', |it| it.c));
+            match runs.last_mut() {
+                Some(last) if (Run { end: look.end, ..*last }) == look => last.end = look.end,
+                _ => runs.push(look),
+            }
+        }
+        while chars.last() == Some(&' ') && clusters.last().is_none_or(|it| it.0 + 1 < chars.len()) { chars.pop(); }
+        self.rows[row] = Line { chars, clusters, runs };
+        self.caret = Some((it.row.at, row));
+        if self.cursor.is_some() { self.cursor = self.caret; }
+    }
+}
+
+/// Whether a run looks like what programs suggest behind the cursor: faint, or grey.
+fn is_hint(run: &Run) -> bool {
+    let (kind, value) = (run.fore >> 24, run.fore & 0xff_ffff);
+    run.has(Attrs::DIM) || match kind {
+        1 => value == 8 || (236..=247).contains(&value),
+        2 => value >> 16 == value & 255 && value >> 8 & 255 == value & 255 && (0x40..=0xa0).contains(&(value & 255)),
+        _ => false,
+    }
 }
 
 pub fn copy(term: &Term, scroll: usize) -> Frame {
@@ -410,7 +486,9 @@ pub fn paint(context: Id, frame: &Frame, look: &Look, dirty: Rect, selection: Op
         text::clip(context, rect(x, y, frame.cols as f64 * look.cell.w, look.cell.h));
         painter.behind(line, y, &selected, frame.cols);
         painter.apart = cursor;
-        painter.cells(line, 0..frame.cols, y, None);
+        let hint = cursor.filter(|_| !marked.is_empty()).map_or(0..0, |col| line.hint(col));
+        painter.cells(line, 0..if hint.is_empty() { frame.cols } else { hint.start }, y, None);
+        if !hint.is_empty() { painter.cells(line, hint.end..frame.cols, y, None); }
         match cursor {
             Some(col) if !marked.is_empty() => painter.draft(marked, col, y, frame.cols),
             Some(col) => painter.cursor(line, col, y, frame.pointer, focused),
@@ -746,6 +824,30 @@ mod tests {
         assert_eq!(changed(&old, &frame("one\r\ntwo\r\nthree\x1b[5;1H\x1b]4;1;#ff0000\x07")), [0..5]);
     }
 
+    #[test]
+    fn what_is_typed_ahead_is_laid_over_as_the_program_would_write_it() {
+        let mut ahead = ahead::Ahead::new();
+        let first = frame("\x1b[32m$\x1b[0m ");
+        ahead.typed(b"a", &first.written().unwrap(), 0.0);
+        let mut seen = frame("\x1b[32m$\x1b[0m \x1b[36ma");
+        ahead.seen(&seen.written().unwrap(), 80.0);
+        for c in ["b", "한", "c"] { ahead.typed(c.as_bytes(), &seen.written().unwrap(), 90.0); }
+        seen.foresee(&ahead.shown(90.0).unwrap());
+        let wanted = frame("\x1b[32m$\x1b[0m \x1b[36mab한c");
+        assert_eq!(changed(&seen, &wanted), []);
+
+        // One that draws the cursor itself, and has a hint behind it.
+        let own = |typed: &str| frame(&format!("\x1b[?25l> {typed}\x1b[7m \x1b[0m\x1b[D"));
+        let mut ahead = ahead::Ahead::new();
+        let start = frame("\x1b[?25l> \x1b[7mT\x1b[0;2mry this\x1b[0m\x1b[1;3H");
+        ahead.typed(b"a", &start.written().unwrap(), 0.0);
+        let mut seen = own("a");
+        ahead.seen(&seen.written().unwrap(), 80.0);
+        ahead.typed(b"b", &seen.written().unwrap(), 90.0);
+        seen.foresee(&ahead.shown(90.0).unwrap());
+        assert_eq!(changed(&seen, &own("ab")), []);
+    }
+
     fn inks_of(text: &str) -> (Rgb, Rgb) {
         let frame = frame(text);
         inks(&palette(&frame.colors, &theme::DARK), &frame.rows[0].runs[0], 0.5)
@@ -794,6 +896,20 @@ mod tests {
         assert!(frame("a").pointer == Pointer::Underline && !frame("a").blinks() && !frame("a\x1b[1 q").blinks());
         use_cursor("block", true);
         assert!(frame("a").pointer == Pointer::Block && frame("a\x1b[0 q").blinks());
+    }
+
+    #[test]
+    fn a_hint_goes_with_the_first_letter() {
+        let hint = |text: &str, col: usize| frame(text).rows[0].hint(col);
+        assert_eq!(hint("> \x1b[2mTry it\x1b[0m |", 2), 2..8);
+        // The program draws the cursor itself.
+        assert_eq!(hint("> \x1b[7mT\x1b[0;2mry it\x1b[0m", 2), 2..8);
+        assert_eq!(hint("> \x1b[7;2mT\x1b[0;2mry it\x1b[0m", 2), 2..8);
+        // The rest of a command that a shell offers.
+        assert_eq!(hint("$ git\x1b[2m push\x1b[0m", 5), 5..10);
+        for (text, col) in [("> Try it", 2), ("\x1b[2mfaint text\x1b[0m", 3), ("> \x1b[7mT\x1b[0mry", 2), ("a \x1b[2mb\x1b[0m", 0), ("", 0), ("> ", 2)] {
+            assert!(hint(text, col).is_empty(), "{text:?}");
+        }
     }
 
     #[test]

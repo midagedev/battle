@@ -1,0 +1,76 @@
+//! `GET` and `POST /api/lead`: what the lead runs on, what there is to choose from, and the change, once the person at the phone has pressed for it.
+//! The rules are those of `lead.rt`, as on the Mac. A phone names an account by its number, and never one that it wasn't told of.
+
+use super::api::{self, Answer, bad, error, error_with, flag, good, text};
+use crate::lead::{self, Choices, One, Pick, Way};
+use crate::list::{self, Session};
+use crate::{account, agent, meta, restore, say, switch};
+use tarae::json::Value;
+use tarae_vt::lists::ToList;
+
+fn running() -> Result<Option<Session>, Answer> {
+    let Some(seat) = meta::seat() else { return Ok(None) };
+    let all = crate::daemon::list().map_err(|_| api::no_daemon())?;
+    Ok(all.into_iter().find(|it| it.mark.as_ref() == Some(&seat.mark) && !list::over(it)))
+}
+
+fn hash(it: &Session, choices: &Choices) -> String { format!("{:016x}", api::hash(&format!("{:?} {:?}", it.mark, choices))) }
+
+fn value(it: &Session, now: &Pick, choices: &Choices) -> Value {
+    let at = |id: &str| choices.accounts.iter().position(|it| it.value == id);
+    let models = |all: &[One]| Value::Array(all.iter().map(|it| Value::object([("value", it.value.as_str().into()), ("name", it.words.as_str().into()), ("lacks", it.lacks.as_deref().into())])).listed());
+    Value::object([
+        ("id", it.id.as_str().into()), ("list", hash(it, choices).into()),
+        ("now", Value::object([("program", now.program.as_str().into()), ("model", now.model.as_str().into()), ("account", at(&now.account).into())])),
+        // Whether its conversation can go on with another model or account.
+        ("keeps", (now.program == "claude" && restore::has_talk(&it.id)).into()),
+        ("agents", Value::Array(choices.agents.iter().map(|own| {
+            let first = now.with(&own.value);
+            Value::object([("value", own.value.as_str().into()), ("name", own.words.as_str().into()), ("never_asks", agent::never_asks(&[own.value.clone()]).into()),
+                ("models", models(choices.models_of(&own.value))), ("model", first.model.as_str().into()), ("account", at(&first.account).into())])
+        }).listed())),
+        ("accounts", Value::Array(choices.accounts.iter().map(|it| account::shown(&it.value).into()).listed())),
+    ])
+}
+
+/// What it runs on, or that there is none.
+pub fn read() -> Result<Answer, Answer> {
+    let Some(it) = running()? else { return Ok(good(Value::object([("id", Value::Null)]))) };
+    let now = lead::runs(&it);
+    Ok(good(value(&it, &now, &Choices::of(&now))))
+}
+
+/// `keeps` is what the page has said of the conversation. If that isn't so any more, nothing is done, and it is told anew.
+pub fn change(asked: &Value) -> Result<Answer, Answer> {
+    let Some(it) = running()? else { return Err(error(404, "no_such_session", "no lead runs")) };
+    let now = lead::runs(&it);
+    let choices = Choices::of(&now);
+    let other = || error_with(409, "lead_changed", "it is another one by now, or there are others to choose from", "lead", value(&it, &now, &choices));
+    if text(asked, "list") != Some(hash(&it, &choices).as_str()) { return Err(other()); }
+    let program = text(asked, "program").filter(|it| choices.agents.iter().any(|own| own.value == **it)).ok_or_else(|| bad("there is no such agent"))?;
+    let model = text(asked, "model").filter(|it| choices.models_of(program).iter().any(|own| own.value == **it && own.lacks.is_none())).ok_or_else(|| bad("there is no such model"))?;
+    let account = match asked.get("account") {
+        None | Some(Value::Null) => now.with(program).account.clone(),
+        Some(at) => at.as_u64().and_then(|at| choices.accounts.get(usize::try_from(at).ok()?)).filter(|_| program == "claude").ok_or_else(|| bad("there is no such account"))?.value.clone(),
+    };
+    let pick = Pick { program: program.to_owned(), model: model.to_owned(), account };
+    let way = lead::way(&it, &pick);
+    if way == Way::Same { return Ok(good(Value::object([("id", it.id.as_str().into())]))); }
+    if flag(asked, "keeps")? != (way == Way::Keeps) { return Err(other()); }
+    if pick.account != now.account && !pick.account.is_empty() {
+        switch::check(&pick.account).map_err(|no| match no {
+            switch::No::Login => { let name = account::shown(&pick.account); error(409, "no_login", &say!(("Nobody is signed in to “{name}”. Sign in on the Mac, in the settings of battle", "‘{name}’ 계정에 로그인되어 있지 않습니다. Mac에서 battle의 설정으로 로그인하세요"))) }
+            switch::No::Other(why) => error(502, "not_started", &why),
+        })?;
+    }
+    let is_agreed = flag(asked, "yes")?;
+    if list::is_at_work(&it) && !is_agreed { return Err(error_with(409, "at_work", "it works, or waits for an answer", "state", it.state.as_str().into())); }
+    let failed = |why: String| error(502, "not_started", &why);
+    let id = if way == Way::Keeps {
+        let job = lead::go_on_with(&it, &pick, !is_agreed).map_err(failed)?;
+        // The app sees by itself who has taken whose place.
+        switch::run(&job, switch::Ears { became: |_, _| switch::told(), says: |_, _| {} }).map_err(|it| failed(it.why.clone()))?;
+        meta::id().unwrap_or_default()
+    } else { lead::start_anew(&it, &pick, !is_agreed).map_err(failed)? };
+    Ok(good(Value::object([("id", id.into())])))
+}

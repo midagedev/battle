@@ -12,7 +12,14 @@ battle ask 3 '글'               답을 기다려 답만 출력한다. 100초가
 battle reply 12 '글'            편지 12에 답한다
 battle mail [12 [--wait]]       오간 편지와 전해졌는지. --wait는 물음 12의 답을 다시 기다린다
 battle start --account 회사 --label 일꾼 --cwd 폴더 --branch 이름 '첫 글' [-- 프로그램…]
+battle start --provider spark [--model 이름] -- pi    battle에 적은 프로바이더로. 목록은 battle provider pi
+battle start --on desk --cwd '~/폴더' --label 일꾼 '첫 글'    다른 기계에서. 사람이 설정의 기계에서 켠 곳만
+battle fetch desk/3 [--cwd 폴더]    그 세션이 커밋한 가지를 이쪽 저장소에 desk/가지로 가져온다
 ```
+
+다른 기계의 세션은 `desk/3`이라고 쓴다. 길은 `src/hosts/post.rt`와 `src/hosts/branch.rt`, 까닭은 `docs/WHY.md` 185·186, 시험은
+`SECONDS_MAX=420 tools/drive.sh far_letters`. 편지함에는 `out/`(다른 기계로 갈 것), `owed/`(저쪽에서 온 편지가 어떻게 되었는지 아직 말하지 않은 것),
+`came`(짝마다 이미 받은 저쪽 번호), `ties.json`(짝), 맡겨진 쪽에는 `starts/`(열어 달라는 말마다 어떻게 되었는지)가 더 생긴다. 다른 기계와 편지를 나눈 적이 없으면 하나도 없다.
 
 `--account`는 별칭, 이메일, 하나로 정해지는 앞부분을 받는다. 계정은 한 프로그램의 것이라 Codex의 계정은 `-- codex`와 함께 쓴다.
 

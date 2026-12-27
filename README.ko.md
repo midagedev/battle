@@ -1,9 +1,9 @@
 # battle
 
-**에이전트는 여럿, 볼 곳은 하나.**
+**작은 미룸이 커지지 않게.**
 
-코딩 에이전트 여럿과 함께 일하기 위한 네이티브 Mac 앱입니다. 에이전트는 저마다 진짜 터미널에서 돌고, 목록은 누가 나를 기다리는지
-말해 줍니다.
+일을 제때 하기 힘든 사람들을 위해 만든 네이티브 Mac 앱입니다. 코딩 에이전트 여럿이 저마다 진짜 터미널에서 돌고, 지금 답할 것을 하나씩만
+보여 줍니다.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="docs/pictures/waiting-dark.png">
@@ -15,7 +15,9 @@
 brew install --cask midagedev/tap/battle
 ```
 
-**[Mac용 내려받기](https://github.com/midagedev/battle/releases/latest/download/battle-arm64.dmg)** · Apple silicon, macOS 15 이상 · [battle.midagedev.com](https://battle.midagedev.com/ko.html) · [English](README.md)
+**[Mac용 내려받기](https://github.com/midagedev/battle/releases/latest/download/battle-arm64.dmg)** · Apple silicon, macOS 15 이상 · **[Windows 11 베타](https://github.com/midagedev/battle/releases/latest/download/battle-windows-x64.zip)**, x64 ([Windows가 막으면](https://github.com/midagedev/battle/blob/main/docs/INSTALL.md#windows에서)) · [battle.midagedev.com](https://battle.midagedev.com/ko.html) · [English](README.md)
+
+battle은 한 사람이 만듭니다. 마음에 들면 이 페이지 위쪽의 ☆ Star를 눌러 주세요. 다른 사람이 찾기 쉬워집니다.
 
 ### Orca를 쓰고 있다면, Orca 세션에 이렇게 말하세요
 
@@ -43,8 +45,9 @@ battle이 없으면 먼저 설치해 줘. 그다음 Orca에 열려 있는 것을
 - **세션을 닫으면 바로 사라집니다.** worktree도 함께 치웁니다. 다시 열면 커밋하지 않은 것까지 돌아옵니다.
 - **한 번에 여덟 개까지.** 아홉 번째를 열려고 하면 무엇을 닫을지 먼저 묻습니다. 수는 바꿀 수 있습니다.
 - **폰에서 답합니다.** 같은 터미널을, 내 Tailscale 안에서 엽니다.
-- **쓰던 에이전트 그대로.** Claude Code, Codex, 터미널에서 도는 무엇이든 제 화면으로 돕니다.
-- **작고 조용합니다.** 8MB. 웹뷰도, 텔레메트리도, 계정도 없습니다.
+- **기계가 여럿이어도 목록은 하나.** 다른 Mac의 세션도 함께 서고, 회선이 끊겨도 계속 일합니다.
+- **쓰던 에이전트 그대로.** Claude Code, Codex, OpenCode, pi, tongs, `agy`, 터미널에서 도는 무엇이든 제 화면으로 돕니다.
+- **작고 조용합니다.** 9MB. 웹뷰도, 텔레메트리도, 계정도 없습니다.
 
 ## 산만한 사람에게 맞춰
 
@@ -120,6 +123,26 @@ git 저장소에서는 세션마다 worktree가 따로 생기니 금방 쌓입�
 메뉴 *battle → 폰 연결…* 에서 폰의 카메라로 코드를 비추고, Mac에서 그 기기를 허락합니다. 홈 화면에 추가하면 앱처럼 열립니다. 허락한 기기는
 터미널에 글자를 넣을 수 있으니, 그 Mac에서 내가 할 수 있는 일은 다 할 수 있습니다. 같은 자리에서 뺄 수 있습니다.
 
+치는 대신 말해도 됩니다. 마이크를 한 번 누르고 말한 뒤, 잠깐 쉬고 *보내 줘*라고 하면 보냅니다. 받아쓰기는 Mac이 하고, 소리는 두 기기 밖으로 나가지 않습니다.
+
+## 다른 기계의 세션도
+
+책상이나 벽장에 Mac이 한 대 더 있나요? 그 세션도 같은 목록에 섭니다. 여기 있는 것처럼 읽고, 치고, 답하고, 새로 시작합니다. 폰에서도 같습니다.
+
+- **한 번 눌러 더합니다.** *설정, 기계*에 이 Mac이 아는 기계가 있습니다. ssh 설정과 Tailscale에서 읽습니다. 막히면 무엇이 막혔고 무엇을 하면 되는지 말합니다.
+- **일은 회선에 매여 있지 않습니다.** 세션은 그 기계에서 삽니다. 회선이 끊겨도 계속 일하고, 돌아오면 그사이 한 것과 함께 저절로 이어집니다.
+- **친 글자가 바로 보입니다.** 멀리 있는 기계에서도 그렇습니다. 비밀번호는 보이지 않습니다.
+- **누구의 구독을 쓰는지 늘 보입니다.** 세션과 계정과 프로바이더마다 어느 기계의 것인지 적혀 있습니다.
+- **리드는 하나입니다.** 기계마다 허락해 두고 "desk에서 해 줘"라고 하면, 그 기계의 폴더와 로그인으로 거기서 세션을 시작합니다. 한 일은 `battle fetch`로 브랜치째 가져옵니다.
+
+내 `ssh`로 잇고, 두 기계에 모두 battle이 있어야 합니다. 로그인과 키는 기계마다 제 것을 씁니다. battle은 옮기지 않습니다.
+
+## 쓰던 에이전트, 고른 모델
+
+Claude Code, Codex, OpenCode 2, pi, tongs, `agy`는 일하는지, 묻는지, 끝났는지 압니다. 스스로 말해 주기 때문입니다. OpenCode, pi, tongs는 누구의 모델을 쓸지도
+고릅니다. Ollama, [bloomery](https://github.com/midagedev/bloomery), OpenRouter처럼 같은 말을 하는 서버를 *설정, 프로바이더*에 한 번 적어 두고 새 세션에서 고르면 됩니다. battle에는 키가 든 변수의
+이름만 있고, 키는 없습니다.
+
 ## Mac이 왜 느리지?
 
 왼쪽 아래의 수를 클릭하세요. 어느 세션이 언제 그랬는지, 어느 worktree가 디스크를 채우는지 나옵니다. 무엇이든 지우기 전에는 묻습니다.
@@ -142,9 +165,9 @@ git 저장소에서는 세션마다 worktree가 따로 생기니 금방 쌓입�
 
 세션 안에서 도는 것은 뺀 값이고, 에이전트는 혼자서도 수백 MB를 씁니다. Orca는 5분 동안 가만히 두면 681MB로 내려갑니다. Mac 한 대에서 하루
 잰 값이고, 앱마다 하는 일이 다릅니다. 잰 방법과 다른 앱들, battle에 불리한 점은 [docs/COMPARE.md](docs/COMPARE.md)에 있습니다. 거기의
-battle은 릴리스 조금 전의 판이고, 릴리스한 판은 담은 것이 더 많은 [자체 시험](docs/SIZE.md)에서 128MB입니다.
+battle은 릴리스 조금 전의 판이고, 릴리스한 판은 담은 것이 더 많은 [자체 시험](docs/SIZE.md)에서 133MB입니다.
 
-앱은 디스크에서 8.7MB, 내려받을 때 3.4MB입니다. AppKit과 CoreText로 그리고, 웹뷰도 외부 패키지도 없습니다. 터미널 엔진은
+앱은 디스크에서 9.1MB, 내려받을 때 4MB입니다. AppKit과 CoreText로 그리고, 웹뷰도 외부 패키지도 없습니다. 터미널 엔진은
 [여울](https://github.com/midagedev/yeoul), 세션을 쥐는 것은 [타래](https://github.com/midagedev/tarae)입니다.
 
 ## 설치
@@ -218,7 +241,7 @@ battle이 세션의 계정을 저절로 바꾸는 일은 없습니다. 직접 �
 
 없습니다. 텔레메트리도, 오류 보고도, 계정도, 새 판 확인도 없습니다.
 
-**예외가 둘이고, 직접 켜야 합니다.** iPhone에서 알림을 허락하면, 세션이 기다릴 때 battle이 Apple의 서버로 푸시를 보냅니다.
+**예외가 셋이고, 직접 켜야 합니다.** 더한 기계와는 내 `ssh`로만 이야기하고, 다른 곳에는 알리지 않습니다. iPhone에서 알림을 허락하면, 세션이 기다릴 때 battle이 Apple의 서버로 푸시를 보냅니다.
 내용은 없습니다. 폰에서 다이어그램의 "그리기"를 누르면 폰이 cdn.jsdelivr.net에서 Mermaid를 한 번 받습니다. 다이어그램은 폰을 떠나지 않습니다. 에이전트와 `git`과 `tailscale`은 다른 프로그램이라, 늘 하던 대로 통신합니다. `agy usage`도 그렇습니다. `agy`가 있으면 battle이 쓴
 양을 보이려고 그 명령을 부르고, `agy`가 Google에 묻습니다. 사용량이나 계정을 볼 때와 `agy` 세션이 한 차례를 끝냈을 때, 많아야 5분에 한 번입니다.
 
@@ -227,9 +250,9 @@ battle이 세션의 계정을 저절로 바꾸는 일은 없습니다. 직접 �
 ## 아직 안 되는 것
 
 - 갓 만든 앱입니다. 한 사람이 만들고 macOS 27인 Mac 한 대에서 써 봤습니다.
-- diff 보기, 파일 편집기, 브라우저가 없습니다. 원격 호스트도 더할 수 없습니다. 에이전트가 도는 Mac에서 씁니다.
+- diff 보기, 파일 편집기, 브라우저가 없습니다.
   [그런 것을 잘하는 도구](#함께-쓰면-좋은-것)가 따로 있습니다.
-- Claude Code가 아닌 에이전트도 돌지만, 무엇을 하는지는 덜 압니다.
+- 위에 이름이 없는 에이전트도 돌지만, 무엇을 하는지는 덜 압니다.
 - 앱은 영어와 한국어로 나옵니다. 문서는 대부분 한국어뿐입니다.
 - VoiceOver로 일해 본 사람이 아직 없습니다. [아는 것](docs/ACCESS.md).
 

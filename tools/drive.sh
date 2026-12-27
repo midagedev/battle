@@ -58,7 +58,8 @@ TARAE_HOME=/tmp/ba-$(printf %s "$here/$name" | shasum | cut -c1-6)
 unset TARAE_SESSION
 export TARAE_HOME BATTLE_HOME=$TARAE_HOME/settings BATTLE_DRIVEN=1
 # Of a whole run only one goes on at a time, so there they share what was compiled, and the library is compiled once and not 70 times.
-together=${BATTLE_TURN:+drives}
+# Who runs several one after the other in lanes beside each other gives each lane a word: BATTLE_TURN=1 BATTLE_LANE=2.
+together=${BATTLE_TURN:+drives${BATTLE_LANE:-}}
 MAIN=$here/examples/$source.rt WORK=$here/out/build-${together:-$name} bash "$here/tools/build.sh" "$here/out/$name"
 finish() {
   for it in "$TARAE_HOME"/sessions/*/; do

@@ -1,6 +1,6 @@
 # Installing, updating, removing · 설치, 바꾸기, 지우기
 
-[English](#for-those-who-use-it) · [한국어](#쓰는-사람에게) · [battle을 만드는 사람에게](#묶고-설치하기)
+[English](#for-those-who-use-it) · [Windows](#on-windows) · [한국어](#쓰는-사람에게) · [Windows에서](#windows에서) · [battle을 만드는 사람에게](#묶고-설치하기)
 
 ## For those who use it
 
@@ -40,6 +40,28 @@ Then put battle.app in the Trash, and delete what is left:
 worktree list` shows them), and your conversations in `~/.claude`. battle writes nothing into `~/.claude`, and has no login
 item and nothing in LaunchAgents.
 
+## On Windows
+
+A beta, for Windows 11 on an x64 PC. [battle-windows-x64.zip](https://github.com/midagedev/battle/releases/latest/download/battle-windows-x64.zip) has one program in it, and nothing gets installed.
+
+1. Unzip it (right-click, *Extract All…*) and put `battle.exe` into a folder of your own, such as `C:\Users\you\Apps\battle`.
+2. Open it. Windows doesn't know it yet, as battle isn't signed there, so most likely it says **Windows protected your PC**, and the
+   only button is *Don't run*. Click the words **More info**, and then the button **Run anyway**. It asks once for each version.
+3. If the browser holds the file back because it isn't commonly downloaded, choose to keep it in the list of downloads.
+
+To be sure that it is the file we made, compare `Get-FileHash battle-windows-x64.zip` in PowerShell with `SHA256SUMS` on the
+[release page](https://github.com/midagedev/battle/releases/latest). Microsoft on [this warning](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation).
+
+**If there is no *Run anyway*:**
+
+- **Smart App Control is on.** It blocks unsigned apps, and Windows has no exception for a single one
+  ([Microsoft on it](https://support.microsoft.com/en-us/topic/what-is-smart-app-control-285ea03d-fa88-4d56-882e-6698afdb7003)). *Windows Security → App & browser control → Smart App Control settings* shows whether it is on.
+  We don't advise turning it off for battle: wait for the one in the Microsoft Store, which is signed.
+- **The PC is managed** by a company or a school. Its rules decide, so ask those who look after it.
+
+**A new version:** close all sessions and replace `battle.exe`. **Removing it:** the same, then delete it and the folders
+`%LOCALAPPDATA%\battle` and `%USERPROFILE%\.tarae`.
+
 ## 쓰는 사람에게
 
 **처음 열기.** 열기 전에 응용 프로그램 폴더로 옮깁니다. macOS는 받은 뒤 옮기지 않은 앱을 임시 자리에서 돌립니다(*app translocation*).
@@ -61,6 +83,28 @@ macOS가 적어 둔 것과 권한. 더한 계정은 먼저 그 계정의 세션�
 
 **남겨 둡니다. 사용자의 것입니다:** battle이 만든 worktree(따로 정하지 않았으면 저장소 옆)와 `~/.claude`의 대화. battle은 `~/.claude`에
 아무것도 쓰지 않고, 로그인 항목도 LaunchAgents도 만들지 않습니다.
+
+## Windows에서
+
+베타입니다. x64 PC의 Windows 11에서 됩니다. [battle-windows-x64.zip](https://github.com/midagedev/battle/releases/latest/download/battle-windows-x64.zip) 안에 프로그램 하나가 들어 있고, 설치 과정은 없습니다.
+
+1. 압축을 풀고(오른쪽 단추, *압축 풀기*) `battle.exe`를 내 폴더(예: `C:\Users\나\Apps\battle`)에 넣습니다.
+2. 엽니다. Windows용 battle에는 아직 서명이 없어서 **Windows의 PC 보호**라는 창이 뜰 수 있고, 단추는 *실행 안 함* 하나만 보입니다.
+   글 끝의 **추가 정보**를 누르면 **실행** 단추가 나옵니다. 판마다 한 번 묻습니다.
+3. 브라우저가 흔히 받지 않는 파일이라며 붙잡으면, 다운로드 목록에서 그 파일을 유지하도록 고릅니다.
+
+우리가 만든 파일이 맞는지는 PowerShell의 `Get-FileHash battle-windows-x64.zip`과 [릴리스 페이지](https://github.com/midagedev/battle/releases/latest)의
+`SHA256SUMS`를 견주면 압니다. [이 경고에 대한 Microsoft의 설명](https://learn.microsoft.com/ko-kr/windows/apps/package-and-deploy/smartscreen-reputation).
+
+***실행* 단추가 없으면:**
+
+- **스마트 앱 컨트롤이 켜져 있습니다.** 서명 없는 앱을 막고, 앱 하나만 예외로 둘 수 없습니다([Microsoft의 설명](https://support.microsoft.com/ko-kr/topic/what-is-smart-app-control-285ea03d-fa88-4d56-882e-6698afdb7003)).
+  *Windows 보안 → 앱 및 브라우저 컨트롤 → 스마트 앱 컨트롤 설정*에서 켜져 있는지 봅니다. battle 때문에 끄는 것은 권하지 않습니다.
+  서명이 붙는 Microsoft Store 판을 기다려 주세요.
+- **회사나 학교가 관리하는 PC입니다.** 그곳의 규칙이 정하니 관리하는 사람에게 묻습니다.
+
+**새 판:** 세션을 모두 닫고 `battle.exe`를 바꿔 넣습니다. **지우기:** 세션을 모두 닫고 그 파일과 `%LOCALAPPDATA%\battle`,
+`%USERPROFILE%\.tarae` 폴더를 지웁니다.
 
 # 묶고 설치하기
 

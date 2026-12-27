@@ -1,0 +1,763 @@
+//! What is said to a phone becomes text on this Mac. The phone sends the sound and shows what comes back; nothing of it goes any further, and
+//! nothing is kept. Why it is this way is in `docs/WHY.md` 178, the shapes in `docs/ref/phone-api.md`.
+//!
+//! The sound is cut where the person pauses, and each piece is recognized alone. So a word that was said alone is known as that, and can
+//! be an order: see [`Cues`].
+
+use crate::mac::objc::{self, class, get_flag, get_int, objc_registerClassPair, send, send_flag, send_id, send_ids, send_int, sel, string, subclass, text_of, Id, Sel, NIL};
+use crate::options::{VOICE_AGAIN, VOICE_SEND, VOICE_STOP};
+use crate::phone::api::{self, Answer};
+use crate::phone::devices::Device;
+use crate::phone::http::Request;
+use std::lang::rust::native::sync::{Arc, Mutex};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+use tarae::json::{self, Value};
+use tarae_vt::lists::{self, Grow, ToList};
+
+// ---- Orders: a few words that are no text when they are said alone.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum Cue { Send, Again, Stop }
+
+impl Cue {
+    fn name(self) -> &'static str { match self { Cue::Send => "send", Cue::Again => "again", Cue::Stop => "stop" } }
+}
+
+/// What the settings have, with commas between.
+#[derive(Clone, Debug, Drop)]
+struct Cues { stop: Vec<String>, again: Vec<String>, send: Vec<String> }
+
+/// Only its letters and figures: where a recognizer puts spaces and points is up to it. "보내 줘." is "보내줘".
+fn bare(text: &str) -> String { text.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect() }
+
+fn words(text: &str) -> Vec<String> { text.split(',').map(|it| it.trim().to_owned()).filter(|it| !bare(it).is_empty()).listed() }
+
+impl Cues {
+    fn now() -> Cues {
+        let of = |it: Option<String>| words(&composed(&it.unwrap_or_default()));
+        Cues { stop: of(VOICE_STOP.get()), again: of(VOICE_AGAIN.get()), send: of(VOICE_SEND.get()) }
+    }
+
+    /// Whether this is an order and nothing else. The one that does least comes first, should a word be in two of them.
+    fn meant(&self, text: &str) -> Option<Cue> {
+        let said = bare(text);
+        if said.is_empty() { return None; }
+        [(&self.stop, Cue::Stop), (&self.again, Cue::Again), (&self.send, Cue::Send)].into_iter()
+            .find(|(all, _)| all.iter().any(|it| bare(it) == said)).map(|it| it.1)
+    }
+
+    /// The same for a piece that is over. What it may have been as well counts only where all of it is as short as an order, and never to
+    /// send: "보여 줘" may have been "보내 줘", and what was sent can't be taken back. Nor does a mere guess at the text send.
+    fn of(&self, heard: &Heard) -> Option<Cue> {
+        if let Some(cue) = self.meant(&heard.text) { return if cue == Cue::Send && !heard.is_final { None } else { Some(cue) }; }
+        let long = |text: &str| bare(text).chars().count();
+        let most = [&self.stop, &self.again, &self.send].into_iter().flat_map(|it| it.iter()).map(|it| long(it)).max().unwrap_or(0);
+        if long(&heard.text) > most + 1 { return None; }
+        heard.others.iter().find_map(|it| self.meant(it).filter(|it| *it != Cue::Send))
+    }
+
+    fn value(&self) -> Value {
+        let all = |it: &Vec<String>| Value::Array(it.iter().map(|it| it.as_str().into()).listed());
+        Value::object([("send", all(&self.send)), ("again", all(&self.again)), ("stop", all(&self.stop))])
+    }
+}
+
+/// A file may have the parts of a syllable apart, and a recognizer never does.
+fn composed(text: &str) -> String {
+    // SAFETY: a string of ours.
+    unsafe {
+        let pool = objc::objc_autoreleasePoolPush();
+        let it = text_of(send(string(text), sel("precomposedStringWithCanonicalMapping\0")));
+        objc::objc_autoreleasePoolPop(pool);
+        it
+    }
+}
+
+// ---- Pauses
+
+/// Samples in a second, and in the piece of 20 ms that is looked at together.
+const RATE: usize = 16_000;
+const FRAME: usize = RATE / 50;
+/// In such pieces: what of the sound before the first loud one belongs to it; how long a pause ends what was said, how long one after what
+/// sounds like an order, and how long one that is taken once a piece has become `LONG`, before the recognizer gets slow.
+const BEFORE: usize = 15;
+const PAUSE: u32 = 35;
+const SHORT_PAUSE: u32 = 22;
+const BREATH: u32 = 10;
+const LONG: u32 = 40 * 50;
+const LONGEST: u32 = 55 * 50;
+
+/// Whether there was a pause there. Otherwise it is only cut, in the middle of what somebody says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+enum Turn { Begins(bool), Ends(bool) }
+
+/// Tells speech from what is always there, by how loud it is. What is always there is the quietest moment of the last few seconds: also who
+/// speaks without a pause has those between syllables. `still`: for how long it has been quiet, also from one piece to the next.
+#[derive(Clone, Debug, Default, Drop)]
+struct Pauses { lows: [f32; 4], count: u32, loud: u32, still: u32, long: u32, is_on: bool }
+
+impl Pauses {
+    /// `goes_on`: somebody may be in the middle of a sentence, so the first piece comes after a pause only if one is heard.
+    fn new(goes_on: bool) -> Pauses { Pauses { lows: [60.0; 4], still: if goes_on { 0 } else { PAUSE }, ..Pauses::default() } }
+
+    fn hear(&mut self, level: f32, is_order: bool) -> Option<Turn> {
+        if self.count % 50 == 0 { self.lows.rotate_right(1); self.lows[0] = f32::MAX; }
+        self.count = self.count.wrapping_add(1);
+        self.lows[0] = self.lows[0].min(level);
+        let floor = self.lows.iter().copied().fold(f32::MAX, |a, b| a.min(b));
+        let is_still = level < (floor * 2.0).max(140.0);
+        if !self.is_on {
+            if is_still { self.still = self.still.saturating_add(1); }
+            self.loud = if level > (floor * 3.0).max(200.0) { self.loud + 1 } else { self.loud.saturating_sub(1) };
+            if self.loud < 3 { return None; }
+            let paused = self.still >= PAUSE;
+            (self.is_on, self.still, self.long) = (true, 0, 0);
+            return Some(Turn::Begins(paused));
+        }
+        self.long += 1;
+        self.still = if is_still { self.still + 1 } else { 0 };
+        let paused = self.still >= if is_order { SHORT_PAUSE } else { PAUSE };
+        if !paused && self.long < LONGEST && (self.long <= LONG || self.still < BREATH) { return None; }
+        (self.is_on, self.loud) = (false, 0);
+        // What comes next is after this pause, also where it was a short one.
+        if paused { self.still = PAUSE; }
+        Some(Turn::Ends(paused))
+    }
+}
+
+fn level(some: &[i16]) -> f32 {
+    let sum: f64 = some.iter().map(|it| f64::from(*it) * f64::from(*it)).sum();
+    (sum / some.len().max(1) as f64).sqrt() as f32
+}
+
+// ---- What recognizes a piece
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum Trouble { NotAllowed, Off, Failed }
+
+/// What a piece says so far. `is_final`: the text is no guess any more.
+#[derive(Clone, Debug, Default, Drop)]
+pub struct Heard { pub text: String, pub others: Vec<String>, pub is_final: bool, pub is_over: bool, pub trouble: Option<Trouble> }
+
+/// For the tests, in place of the Mac's: the number of the piece, its samples, and whether it has ended.
+pub type Pretend = fn(usize, usize, bool) -> Heard;
+pub static PRETEND: Mutex<Option<Pretend>> = Mutex::new(None);
+
+#[derive(Drop)]
+enum Ear { Mac { request: usize, task: usize }, Pretend { it: Pretend, number: usize, samples: usize, ended: bool } }
+
+impl Ear {
+    fn new(number: usize, korean: bool, names: &[String]) -> Option<Ear> {
+        let pretend = *PRETEND.lock();
+        if let Some(it) = pretend { return Some(Ear::Pretend { it, number, samples: 0, ended: false }); }
+        mac::begin(korean, names).map(|(request, task)| Ear::Mac { request, task })
+    }
+    fn add(&mut self, some: &[i16]) {
+        match self { Ear::Mac { request, .. } => mac::add(*request, some), Ear::Pretend { samples, .. } => *samples += some.len() }
+    }
+    fn end(&mut self) { match self { Ear::Mac { request, .. } => mac::end(*request), Ear::Pretend { ended, .. } => *ended = true } }
+    fn heard(&self) -> Heard {
+        match self { Ear::Mac { task, .. } => mac::heard(*task), Ear::Pretend { it, number, samples, ended } => it(*number, *samples, *ended) }
+    }
+    /// Whatever it does still, it is of no use any more.
+    fn close(&self) { if let Ear::Mac { request, task } = self { mac::close(*request, *task); } }
+}
+
+// ---- One time that somebody speaks
+
+/// `is_alone`: with a pause before it and, once it has ended, one after it. Only such a one can be an order.
+#[derive(Drop)]
+struct Piece { ear: Ear, ended: Option<Instant>, is_alone: bool }
+
+#[derive(Clone, Debug, Drop)]
+struct Said { text: String, cue: Option<Cue> }
+
+/// `last`: the number of the sound that came last. `rest`: what was too little for a frame. `before`: the sound just now, while nobody speaks.
+#[derive(Drop)]
+struct Speech {
+    name: String, device: String, korean: bool, names: Vec<String>, cues: Cues,
+    last: u64, asked: Instant, rest: Vec<i16>, before: Vec<i16>, pauses: Pauses, pieces: Vec<Piece>, count: usize, said: Vec<Said>, trouble: Option<Trouble>,
+}
+
+/// How long after its end a piece may take to be text. Then what it had before counts.
+const LATE: Duration = Duration::from_secs(3);
+/// A phone that is there sends sound several times a second.
+const GONE: Duration = Duration::from_secs(10);
+
+impl Speech {
+    fn hear(&mut self, sound: &[i16]) {
+        let is_order = self.pieces.last().filter(|it| it.ended.is_none()).is_some_and(|it| self.cues.meant(&it.ear.heard().text).is_some());
+        let mut all = std::mem::take(&mut self.rest);
+        all.extend_from_slice(sound);
+        // What goes to the recognizer in one step, from where.
+        let (mut from, mut at) = (0, 0);
+        while at + FRAME <= all.len() {
+            let turn = self.pauses.hear(level(&all[at..at + FRAME]), is_order);
+            at += FRAME;
+            match turn {
+                Some(Turn::Begins(paused)) => {
+                    let Some(mut ear) = Ear::new(self.count, self.korean, &self.names) else { self.trouble = Some(Trouble::Failed); return };
+                    self.count += 1;
+                    let lead = (BEFORE * FRAME).saturating_sub(at);
+                    let kept = self.before.len();
+                    if lead > 0 && kept > 0 { ear.add(&self.before[kept.saturating_sub(lead)..]); }
+                    self.before.clear();
+                    from = at.saturating_sub(BEFORE * FRAME);
+                    self.pieces.put(Piece { ear, ended: None, is_alone: paused });
+                }
+                Some(Turn::Ends(paused)) => {
+                    if let Some(it) = self.pieces.last_mut() { it.ear.add(&all[from..at]); it.ear.end(); it.ended = Some(Instant::now()); it.is_alone &= paused; }
+                    from = at;
+                }
+                None => {}
+            }
+        }
+        if self.pauses.is_on {
+            if let Some(it) = self.pieces.last_mut() && at > from { it.ear.add(&all[from..at]); }
+        } else {
+            self.before.extend_from_slice(&all[from..at]);
+            let more = self.before.len().saturating_sub(BEFORE * FRAME);
+            if more > 0 { self.before = self.before[more..].to_vec(); }
+        }
+        self.rest = all[at..].to_vec();
+    }
+
+    /// The person is through, whether there was a pause or not.
+    fn end(&mut self) {
+        if let Some(it) = self.pieces.last_mut() && it.ended.is_none() { it.ear.end(); it.ended = Some(Instant::now()); }
+        (self.pauses.is_on, self.pauses.loud) = (false, 0);
+    }
+
+    /// Takes what is text now, in the order in which it was said.
+    fn settle(&mut self) {
+        while let Some(it) = self.pieces.first() {
+            let Some(ended) = it.ended else { break };
+            let (heard, is_alone) = (it.ear.heard(), it.is_alone);
+            if !heard.is_over && ended.elapsed() < LATE { break; }
+            it.ear.close();
+            self.pieces.remove(0);
+            // A cough is a piece too, and has no text.
+            if !bare(&heard.text).is_empty() { let cue = if is_alone { self.cues.of(&heard) } else { None }; self.said.put(Said { text: heard.text.trim().to_owned(), cue }); }
+            else if heard.trouble.is_some() { self.trouble = heard.trouble; }
+        }
+        // What can't work at all fails before the pause.
+        if let Some(it) = self.pieces.last() && self.trouble.is_none() { self.trouble = it.ear.heard().trouble.filter(|it| *it != Trouble::Failed); }
+    }
+
+    /// `got`: how many of what was said the phone has.
+    fn value(&self, got: usize) -> Value {
+        let said = self.said.iter().enumerate().skip(got).map(|(at, it)| Value::object([("n", (at + 1).into()), ("text", it.text.as_str().into()), ("cue", it.cue.map(|it| it.name()).into())])).listed();
+        let now: Vec<String> = self.pieces.iter().map(|it| it.ear.heard().text.trim().to_owned()).filter(|it| !it.is_empty()).listed();
+        let trouble = self.trouble.map(|it| match it { Trouble::NotAllowed => "not_allowed", Trouble::Off => "off", Trouble::Failed => "failed" });
+        Value::object([("got", self.last.into()), ("said", Value::Array(said)), ("now", now.join(" ").into()), ("speaks", self.pauses.is_on.into()), ("trouble", trouble.into())])
+    }
+
+    fn close(&mut self) { for it in &self.pieces { it.ear.close(); } self.pieces.clear(); }
+}
+
+/// One for each device, and few at all.
+static SPEECHES: Mutex<Vec<Arc<Mutex<Speech>>>> = Mutex::new(Vec::new());
+const MOST: usize = 3;
+
+/// Takes out those that `goes` says, and ends them.
+fn drop_those(goes: impl Fn(&Speech) -> bool + Drop) -> usize {
+    let mut all = SPEECHES.lock();
+    lists::keep(&mut all, |it| { let mut it = it.lock(); let is = goes(&it); if is { it.close(); } !is });
+    all.len()
+}
+
+/// A phone can be gone without a word.
+fn watch() {
+    crate::thread::aside(|| loop {
+        std::thread::sleep(Duration::from_secs(2));
+        if drop_those(|it| it.asked.elapsed() > GONE) == 0 { return; }
+    });
+}
+
+// ---- What a phone asks
+
+pub fn answer(request: &Request, device: &Device) -> Answer {
+    let korean = request.param("lang") != Some("en");
+    match (request.method.as_str(), request.path.as_str()) {
+        ("GET", "/api/voice") => api::good(state(korean)),
+        // The Mac asks the person who sits there, once. Whoever is at the phone reads that.
+        ("POST", "/api/voice") => { if PRETEND.lock().is_none() { mac::ask(); } api::good(state(korean)) }
+        ("POST", "/api/voice/hear") => hear(request, device, korean).unwrap_or_else(|refused| refused),
+        _ => api::error(405, "bad_method", "not that here"),
+    }
+}
+
+fn state(korean: bool) -> Value {
+    let is = if PRETEND.lock().is_some() { "ready" } else { mac::state(korean) };
+    Value::object([("state", is.into()), ("cues", Cues::now().value())])
+}
+
+fn number(request: &Request, name: &str) -> Option<u64> { request.param(name)?.parse().ok() }
+
+/// `of`: the name that the phone gave to this time. `n`: the number of this sound, from 1; the same one again is heard once. `got`: see
+/// [`Speech::value`]. `on`: it goes on from another one, perhaps in the middle of a sentence.
+fn hear(request: &Request, device: &Device, korean: bool) -> Result<Answer, Answer> {
+    let name = request.param("of").filter(|it| (1..=64).contains(&it.len())).ok_or_else(|| api::bad("of is needed"))?;
+    let n = number(request, "n").ok_or_else(|| api::bad("n is needed"))?;
+    let got = number(request, "got").unwrap_or(0) as usize;
+    if request.body.len() % 2 != 0 { return Err(api::bad("two bytes for each sample")); }
+    let found = SPEECHES.lock().iter().find(|it| { let it = it.lock(); it.name == name && it.device == device.id }).cloned();
+    let speech = match found {
+        Some(it) => it,
+        // It was given up, or this is another `battle phone` than the one that heard the beginning.
+        None if n != 1 => return Err(api::error(404, "no_speech", "nothing is being heard under that name")),
+        None => {
+            if PRETEND.lock().is_none() && mac::state(korean) != "ready" { return Err(api::error(409, "not_ready", "this Mac can't recognize speech now")); }
+            let it = Arc::new(Mutex::new(Speech { name: name.to_owned(), device: device.id.clone(), korean, names: names(), cues: Cues::now(), last: 0, asked: Instant::now(),
+                rest: Vec::new(), before: Vec::new(), pauses: Pauses::new(request.param("on").is_some()), pieces: Vec::new(), count: 0, said: Vec::new(), trouble: None }));
+            let id = device.id.clone();
+            drop_those(move |it| it.device == id);
+            let mut all = SPEECHES.lock();
+            if all.len() >= MOST { return Err(api::error(503, "busy", "others are speaking")); }
+            if all.is_empty() { watch(); }
+            all.put(Arc::clone(&it));
+            it
+        }
+    };
+    {
+        let mut it = speech.lock();
+        it.asked = Instant::now();
+        if n > it.last {
+            it.last = n;
+            let sound: Vec<i16> = request.body.chunks_exact(2).map(|it| i16::from_le_bytes([it[0], it[1]])).listed();
+            it.hear(&sound);
+        }
+        it.settle();
+        if request.param("end").is_none() { return Ok(api::good(it.value(got))); }
+        it.end();
+    }
+    // The last words are text only a moment after their end.
+    let started = Instant::now();
+    loop {
+        let mut it = speech.lock();
+        it.settle();
+        if it.pieces.is_empty() || started.elapsed() > LATE {
+            let value = it.value(got);
+            drop(it);
+            let (name, id) = (name.to_owned(), device.id.clone());
+            drop_those(move |it| it.name == name && it.device == id);
+            return Ok(api::good(value));
+        }
+        drop(it);
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+/// Words that the recognizer would otherwise take for others: those of the work, and the names of what is open here. Not those that send:
+/// it leans to what is here, and would hear them in "보여 줘".
+fn names() -> Vec<String> {
+    const OURS: [&str; 40] = ["커밋", "푸시", "풀 리퀘스트", "리베이스", "머지", "브랜치", "워크트리", "리팩터링", "리뷰", "디버그", "린트", "빌드", "배포", "롤백", "마이그레이션", "엔드포인트",
+        "컴포넌트", "타입스크립트", "파이썬", "러스트", "리액트", "도커", "쿼리", "캐시", "토큰", "테스트 코드", "Claude", "Codex", "battle", "commit", "rebase", "pull request", "worktree", "refactor",
+        "TypeScript", "API", "JSON", "README", "CI", "PR"];
+    let mut all: Vec<String> = Vec::new();
+    let cues = Cues::now();
+    for it in [&cues.again, &cues.stop] { all.extend_from_slice(it); }
+    if let Ok(sessions) = crate::daemon::all() {
+        for it in sessions {
+            all.put(crate::start::name_in(&it.cwd).to_owned());
+            if let Some(name) = it.label { all.put(name); }
+        }
+    }
+    for it in OURS { all.put(it.to_owned()); }
+    // A long one is a sentence, which helps nobody. Apple advises against more than a hundred.
+    let mut some: Vec<String> = Vec::new();
+    for it in all { if (2..=30).contains(&it.chars().count()) && cues.meant(&it) != Some(Cue::Send) && !some.contains(&it) && some.len() < 100 { some.put(it); } }
+    some
+}
+
+// ---- The Mac's own: the Speech framework, which only recognizes here on the machine as it is asked here. It is loaded when somebody speaks.
+
+mod mac {
+    use super::*;
+
+    unsafe extern "C" {
+        fn dlopen(path: *const u8, how: i32) -> *mut u8;
+        /// `initWithCommonFormat:sampleRate:channels:interleaved:`.
+        #[link_name = "objc_msgSend"]
+        fn new_format(to: Id, sel: Sel, kind: usize, rate: f64, channels: u32, together: bool) -> Id;
+        /// `initWithPCMFormat:frameCapacity:`.
+        #[link_name = "objc_msgSend"]
+        fn new_buffer(to: Id, sel: Sel, format: Id, room: u32) -> Id;
+        #[link_name = "objc_msgSend"]
+        fn send_count(to: Id, sel: Sel, a: u32);
+        #[link_name = "class_addMethod"]
+        fn add_two(class: Id, sel: Sel, f: extern "C" fn(Id, Sel, Id, Id), types: *const u8) -> bool;
+        #[link_name = "class_addMethod"]
+        fn add_flagged(class: Id, sel: Sel, f: extern "C" fn(Id, Sel, Id, bool), types: *const u8) -> bool;
+    }
+
+    /// Whether both frameworks are there.
+    fn load() -> bool {
+        static IS: OnceLock<bool> = OnceLock::new();
+        *IS.get_or_init(|| {
+            // SAFETY: both names end with a NUL. 1 is RTLD_LAZY.
+            unsafe {
+                !dlopen("/System/Library/Frameworks/Speech.framework/Speech\0".as_ptr(), 1).is_null()
+                    && !dlopen("/System/Library/Frameworks/AVFAudio.framework/AVFAudio\0".as_ptr(), 1).is_null()
+            }
+        })
+    }
+
+    /// Does it with a pool of its own, as threads of ours have none.
+    fn pooled<T: Drop>(does: impl FnOnce() -> T + Drop) -> T {
+        // SAFETY: pushed and popped here, and nothing of it goes out but values.
+        unsafe {
+            let pool = objc::objc_autoreleasePoolPush();
+            let it = does();
+            objc::objc_autoreleasePoolPop(pool);
+            it
+        }
+    }
+
+    /// macOS ends a program that asks for this and doesn't say why. The app says it, in its Info.plist; what is built for a test doesn't.
+    fn says_why() -> bool {
+        // SAFETY: a bundle is always there, and gives nil for what it hasn't.
+        unsafe { !send_id(send(class("NSBundle\0"), sel("mainBundle\0")), sel("objectForInfoDictionaryKey:\0"), string("NSSpeechRecognitionUsageDescription")).is_null() }
+    }
+
+    /// One for each language, and they stay.
+    fn recognizer(korean: bool) -> Id {
+        static BOTH: [OnceLock<usize>; 2] = [OnceLock::new(), OnceLock::new()];
+        *BOTH[usize::from(korean)].get_or_init(|| {
+            // SAFETY: as the headers have them. `queue` is the main one otherwise, on which nobody works here.
+            unsafe {
+                let place = send_id(class("NSLocale\0"), sel("localeWithLocaleIdentifier:\0"), string(if korean { "ko-KR" } else { "en-US" }));
+                let it = send_id(send(class("SFSpeechRecognizer\0"), sel("alloc\0")), sel("initWithLocale:\0"), place);
+                if !it.is_null() { send_id(it, sel("setQueue:\0"), send(send(class("NSOperationQueue\0"), sel("alloc\0")), sel("init\0"))); }
+                it as usize
+            }
+        }) as Id
+    }
+
+    /// Only looks, and asks nobody.
+    pub fn state(korean: bool) -> &'static str {
+        if !load() { return "unsupported"; }
+        pooled(|| {
+            // SAFETY: as the headers have them.
+            unsafe {
+                match get_int(class("SFSpeechRecognizer\0"), sel("authorizationStatus\0")) {
+                    1 => return "denied",
+                    2 => return "restricted",
+                    3 => {}
+                    _ => return if says_why() { "ask" } else { "unsupported" },
+                }
+                let it = recognizer(korean);
+                if it.is_null() || !get_flag(it, sel("supportsOnDeviceRecognition\0")) { "no_language" } else { "ready" }
+            }
+        })
+    }
+
+    extern "C" fn answered(_: Id, _: isize) {}
+
+    pub fn ask() {
+        if state(true) != "ask" { return; }
+        pooled(|| {
+            let call: extern "C" fn(Id, isize) = answered;
+            // SAFETY: a block that takes a number, as the header has it.
+            if let Some(done) = objc::block(call) { unsafe { send_id(class("SFSpeechRecognizer\0"), sel("requestAuthorization:\0"), done); } }
+        });
+    }
+
+    /// What was said of each task, by its address, from `begin` to `close`.
+    static HEARD: Mutex<Vec<(usize, Heard)>> = Mutex::new(Vec::new());
+
+    /// One that is closed may still have something to say, and the next task may get its address.
+    pub fn note(task: Id, change: impl FnOnce(&mut Heard) + Drop) {
+        if let Some(it) = HEARD.lock().iter_mut().find(|it| it.0 == task as usize) { change(&mut it.1); }
+    }
+
+    fn words_of(it: Id) -> String {
+        // SAFETY: a transcription, or nil.
+        unsafe { text_of(send(it, sel("formattedString\0"))) }
+    }
+
+    extern "C" fn supposed(_: Id, _: Sel, task: Id, it: Id) {
+        let text = words_of(it);
+        // After a pause of its own it may begin anew, with nothing.
+        if !text.trim().is_empty() { note(task, move |heard| { heard.text = text; heard.is_final = false; }); }
+    }
+
+    extern "C" fn recognized(_: Id, _: Sel, task: Id, it: Id) {
+        // SAFETY: a result; `transcriptions` has the best one first.
+        let all = unsafe {
+            let all = send(it, sel("transcriptions\0"));
+            (0..get_int(all, sel("count\0")).clamp(0, 10)).map(|at| words_of(send_int(all, sel("objectAtIndex:\0"), at))).listed()
+        };
+        note(task, move |heard| {
+            if let Some(best) = all.first() && !best.trim().is_empty() { heard.text = best.clone(); heard.is_final = true; }
+            heard.others = all;
+        });
+    }
+
+    extern "C" fn finished(_: Id, _: Sel, task: Id, is_good: bool) {
+        // SAFETY: a task that is over; it has an error or nil.
+        let trouble = if is_good { None } else { unsafe {
+            let error = send(task, sel("error\0"));
+            if error.is_null() { None } else { trouble(&text_of(send(error, sel("domain\0"))), get_int(error, sel("code\0"))) }
+        } };
+        note(task, move |heard| { heard.is_over = true; heard.trouble = trouble; });
+    }
+
+    /// Who is told of the tasks. One for all, and it stays.
+    fn helper() -> Id {
+        static HELPER: OnceLock<usize> = OnceLock::new();
+        *HELPER.get_or_init(|| {
+            // SAFETY: a class of our own, with methods as the headers have them.
+            unsafe {
+                let it = subclass("NSObject\0", "BattleVoice\0");
+                let mut ok = add_two(it, sel("speechRecognitionTask:didHypothesizeTranscription:\0"), supposed, "v@:@@\0".as_ptr());
+                ok &= add_two(it, sel("speechRecognitionTask:didFinishRecognition:\0"), recognized, "v@:@@\0".as_ptr());
+                ok &= add_flagged(it, sel("speechRecognitionTask:didFinishSuccessfully:\0"), finished, "v@:@B\0".as_ptr());
+                objc_registerClassPair(it);
+                assert!(ok, "a method was not added");
+                send(send(it, sel("alloc\0")), sel("init\0")) as usize
+            }
+        }) as Id
+    }
+
+    /// The request that takes the sound, and the task that tells of it.
+    pub fn begin(korean: bool, names: &[String]) -> Option<(usize, usize)> {
+        if !load() { return None; }
+        pooled(|| {
+            let own = recognizer(korean);
+            // SAFETY: as the headers have them. Both are kept until `close`.
+            unsafe {
+                // Without this it would send the sound to Apple. So nothing begins where it can't be had.
+                if own.is_null() || !get_flag(own, sel("supportsOnDeviceRecognition\0")) { return None; }
+                let request = send(send(class("SFSpeechAudioBufferRecognitionRequest\0"), sel("alloc\0")), sel("init\0"));
+                if request.is_null() { return None; }
+                send_flag(request, sel("setRequiresOnDeviceRecognition:\0"), true);
+                if !get_flag(request, sel("requiresOnDeviceRecognition\0")) { send(request, sel("release\0")); return None; }
+                send_flag(request, sel("setShouldReportPartialResults:\0"), true);
+                send_flag(request, sel("setAddsPunctuation:\0"), true);
+                // 1 is dictation.
+                send_int(request, sel("setTaskHint:\0"), 1);
+                let all = send(class("NSMutableArray\0"), sel("array\0"));
+                for it in names { send_id(all, sel("addObject:\0"), string(it)); }
+                send_id(request, sel("setContextualStrings:\0"), all);
+                // The first word comes on another thread, and waits until there is a place for it.
+                let mut heard = HEARD.lock();
+                let task = send(send_ids(own, sel("recognitionTaskWithRequest:delegate:\0"), request, helper()), sel("retain\0"));
+                if task.is_null() { send(request, sel("release\0")); return None; }
+                heard.put((task as usize, Heard::default()));
+                Some((request as usize, task as usize))
+            }
+        })
+    }
+
+    pub fn add(request: usize, some: &[i16]) {
+        if some.is_empty() { return; }
+        pooled(|| {
+            // SAFETY: a buffer with room for all of `some`, in whole numbers of 16 bits (3) and one channel.
+            unsafe {
+                let format = send(new_format(send(class("AVAudioFormat\0"), sel("alloc\0")), sel("initWithCommonFormat:sampleRate:channels:interleaved:\0"), 3, RATE as f64, 1, true), sel("autorelease\0"));
+                let buffer = send(new_buffer(send(class("AVAudioPCMBuffer\0"), sel("alloc\0")), sel("initWithPCMFormat:frameCapacity:\0"), format, some.len() as u32), sel("autorelease\0"));
+                if buffer.is_null() { return; }
+                let channels = send(buffer, sel("int16ChannelData\0")) as *const *mut i16;
+                if channels.is_null() { return; }
+                std::ptr::copy_nonoverlapping(some.as_ptr(), *channels, some.len());
+                send_count(buffer, sel("setFrameLength:\0"), some.len() as u32);
+                send_id(request as Id, sel("appendAudioPCMBuffer:\0"), buffer);
+            }
+        });
+    }
+
+    // SAFETY: a request that `begin` gave.
+    pub fn end(request: usize) { pooled(|| unsafe { send(request as Id, sel("endAudio\0")); }); }
+
+    pub fn heard(task: usize) -> Heard { HEARD.lock().iter().find(|it| it.0 == task).map(|it| it.1.clone()).unwrap_or_default() }
+
+    pub fn close(request: usize, task: usize) {
+        // SAFETY: what `begin` gave, once. To cancel one that is over does nothing.
+        pooled(|| unsafe {
+            send(task as Id, sel("cancel\0"));
+            for it in [request, task] { send(it as Id, sel("autorelease\0")); }
+        });
+        lists::keep(&mut HEARD.lock(), |it| it.0 != task);
+    }
+
+    /// That nothing was said is none.
+    pub fn trouble(domain: &str, code: isize) -> Option<Trouble> {
+        match (domain, code) {
+            ("kAFAssistantErrorDomain", 1110 | 203 | 216) | ("kLSRErrorDomain", 301) => None,
+            ("kAFAssistantErrorDomain", 1700) => Some(Trouble::NotAllowed),
+            ("kLSRErrorDomain", 201) => Some(Trouble::Off),
+            _ => Some(Trouble::Failed),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cues() -> Cues { Cues { stop: words("그만, 멈춰, stop listening"), again: words("다시, scratch that"), send: words("보내 줘, 전송, send it") } }
+    fn heard(text: &str, others: &[&str]) -> Heard { Heard { text: text.to_owned(), others: others.iter().map(|it| (*it).to_owned()).listed(), is_final: true, is_over: true, trouble: None } }
+
+    #[test]
+    fn an_order_is_said_alone() {
+        for it in ["보내 줘", "보내줘", "보내 줘.", " 보내  줘! ", "전송", "Send it.", "send It"] { assert_eq!(cues().meant(it), Some(Cue::Send), "{it}"); }
+        assert_eq!(cues().meant("다시."), Some(Cue::Again));
+        assert_eq!(cues().meant("Stop listening"), Some(Cue::Stop));
+    }
+
+    #[test]
+    fn in_a_sentence_it_is_text() {
+        for it in ["메일을 보내 줘", "보내 줘 버튼을 고쳐 줘", "다시 해 봐", "다시 보내 줘", "그만두지 말고", "전송 속도를 재 줘", "send it to the server", "보내", "", " . "] { assert_eq!(cues().meant(it), None, "{it}"); }
+    }
+
+    #[test]
+    fn what_it_may_have_been_counts_only_for_a_short_one() {
+        assert_eq!(cues().of(&heard("다지", &["다지", "다시"])), Some(Cue::Again));
+        assert_eq!(cues().of(&heard("이 글을 메일로 그 사람에게 전부 다지", &["다시"])), None);
+        assert_eq!(cues().of(&heard("다 시", &[])), Some(Cue::Again));
+        assert_eq!(cues().of(&heard("보고", &["보고", "부고"])), None);
+    }
+
+    #[test]
+    fn nothing_that_only_sounds_like_it_sends() {
+        for it in ["보여 줘", "보네 줘", "보내 죠", "봐 줘"] { assert_eq!(cues().of(&heard(it, &[it, "보내 줘", "전송"])), None, "{it}"); }
+        assert_eq!(cues().of(&heard("보내 줘", &["보내 줘", "보여 줘"])), Some(Cue::Send));
+        // The recognizer took too long, and this is only what it had until then.
+        assert_eq!(cues().of(&Heard { is_final: false, ..heard("보내 줘", &[]) }), None);
+        // Nor is it told to listen for that.
+        let (all, cues) = (names(), Cues::now());
+        assert!(!cues.send.is_empty() && cues.again.iter().all(|it| all.contains(it)) && !all.iter().any(|it| cues.meant(it) == Some(Cue::Send)));
+    }
+
+    #[test]
+    fn a_word_in_two_of_them_does_the_least() {
+        let all = Cues { stop: words("끝"), again: words("끝, 취소"), send: words("끝, 취소, 가자") };
+        assert_eq!([all.meant("끝"), all.meant("취소"), all.meant("가자")], [Some(Cue::Stop), Some(Cue::Again), Some(Cue::Send)]);
+        assert_eq!(words(" , 보내 줘 ,, .,").join("|"), "보내 줘");
+        // Signs alone would be met by every silence.
+        assert_eq!(Cues { stop: words("."), again: words(""), send: words("!") }.meant("."), None);
+    }
+
+    /// Runs through levels, each for so many frames, and says at which frame it turned.
+    fn turns(all: &[(f32, usize)], is_order: bool) -> Vec<(Turn, usize)> {
+        let (mut it, mut out, mut at) = (Pauses::new(false), Vec::new(), 0);
+        for (level, count) in all { for _ in 0..*count { if let Some(turn) = it.hear(*level, is_order) { out.put((turn, at)); } at += 1; } }
+        out
+    }
+
+    #[test]
+    fn speech_ends_with_a_pause() {
+        assert_eq!(turns(&[(20.0, 50), (2000.0, 50), (20.0, 100)], false), [(Turn::Begins(true), 52), (Turn::Ends(true), 134)]);
+        // An order needs less of one.
+        assert_eq!(turns(&[(20.0, 50), (2000.0, 50), (20.0, 100)], true), [(Turn::Begins(true), 52), (Turn::Ends(true), 121)]);
+        // A breath between two words is none.
+        assert_eq!(turns(&[(20.0, 50), (2000.0, 50), (20.0, 20), (2000.0, 50), (20.0, 20)], false).len(), 1);
+        // A click is no speech, and neither is silence.
+        assert!(turns(&[(20.0, 50), (3000.0, 2), (20.0, 100)], false).is_empty());
+        assert!(turns(&[(0.0, 500)], false).is_empty());
+    }
+
+    #[test]
+    fn a_fan_is_no_speech_for_long() {
+        let all = turns(&[(500.0, 400), (4000.0, 60), (500.0, 100)], false);
+        // It may pass for speech in the first seconds, and then what is said is told from it.
+        assert!(all.contains(&(Turn::Begins(true), 402)), "{all:?}");
+        assert!(all.contains(&(Turn::Ends(true), 494)), "{all:?}");
+    }
+
+    #[test]
+    fn nobody_speaks_for_ever() {
+        // With a short dip now and then, as speech has.
+        let all: Vec<(f32, usize)> = std::iter::repeat_n([(2000.0, 45), (30.0, 5)], 80).flatten().collect();
+        let all = turns(&all, false);
+        assert_eq!(all[1], (Turn::Ends(false), 2 + LONGEST as usize));
+        // And with a longer one after a while, there.
+        let mut all: Vec<(f32, usize)> = std::iter::repeat_n([(2000.0, 45), (30.0, 5)], 41).flatten().collect();
+        all.put_all([(2000.0, 45), (30.0, 12), (2000.0, 45)]);
+        assert_eq!(turns(&all, false)[1], (Turn::Ends(false), 41 * 50 + 45 + BREATH as usize - 1));
+    }
+
+    fn speech() -> Speech {
+        Speech { name: "a".to_owned(), device: "b".to_owned(), korean: true, names: Vec::new(), cues: cues(), last: 0, asked: Instant::now(), rest: Vec::new(), before: Vec::new(),
+            pauses: Pauses::new(false), pieces: Vec::new(), count: 0, said: Vec::new(), trouble: None }
+    }
+    fn pretend(number: usize, samples: usize, ended: bool) -> Heard {
+        let text = ["로그인 버튼이 안 눌려.", "", "고쳐 줘", "보내 줘"][number.min(3)];
+        Heard { text: if ended { text.to_owned() } else { text.chars().take(samples / 1600).collect() }, others: Vec::new(), is_final: ended, is_over: ended, trouble: None }
+    }
+    fn sound(level: i16, ms: usize) -> Vec<i16> { (0..ms * 16).map(|at| if at % 2 == 0 { level } else { -level }).listed() }
+
+    #[test]
+    fn from_sound_to_text_and_an_order() {
+        *PRETEND.lock() = Some(pretend);
+        let mut it = speech();
+        // In pieces that fit no frame, as they come from a phone.
+        let all = [sound(5, 500), sound(3000, 1000), sound(5, 800), sound(3000, 200), sound(5, 800), sound(3000, 1000), sound(5, 800), sound(3000, 600), sound(5, 600)].concat();
+        for some in all.chunks(777) { it.hear(some); it.settle(); }
+        let said: Vec<String> = it.said.iter().map(|it| format!("{}/{:?}", it.text, it.cue)).listed();
+        // The cough in the middle has left nothing.
+        assert_eq!(said.join(" "), "로그인 버튼이 안 눌려./None 고쳐 줘/None 보내 줘/Some(Send)");
+        let value = it.value(2).to_string();
+        assert!(value.contains("\"n\":3") && value.contains("\"cue\":\"send\"") && !value.contains("고쳐"), "{value}");
+        *PRETEND.lock() = None;
+    }
+
+    /// What becomes of it, where the first piece is a sentence and the next the word, or with `goes_on` the first is the word.
+    fn after(first: &[Vec<i16>], goes_on: bool) -> Vec<String> {
+        *PRETEND.lock() = Some(|number, _, ended| Heard { text: if first_is_order() || number > 0 { "보내 줘" } else { "이 파일도 고쳐서" }.to_owned(), others: Vec::new(), is_final: ended, is_over: ended, trouble: None });
+        ORDER_FIRST.store(goes_on, std::sync::atomic::Ordering::Relaxed);
+        let mut it = Speech { pauses: Pauses::new(goes_on), ..speech() };
+        for some in first.concat().chunks(3200) { it.hear(some); it.settle(); }
+        *PRETEND.lock() = None;
+        it.said.iter().map(|it| format!("{}/{:?}", it.text, it.cue)).listed()
+    }
+    static ORDER_FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    fn first_is_order() -> bool { ORDER_FIRST.load(std::sync::atomic::Ordering::Relaxed) }
+    /// So many seconds without a pause.
+    fn talk(seconds: usize) -> Vec<i16> { (0..seconds).flat_map(|_| [sound(3000, 900), sound(5, 100)].concat()).listed() }
+
+    #[test]
+    fn a_breath_makes_no_order() {
+        // After 40 seconds a breath is enough to cut, and after 55 nothing is needed. The word that comes then was in the sentence.
+        let word = [sound(3000, 600), sound(5, 900)].concat();
+        assert_eq!(after(&[sound(5, 500), talk(41), sound(3000, 500), sound(5, 240), word.clone()], false), ["이 파일도 고쳐서/None", "보내 줘/None"]);
+        assert_eq!(after(&[sound(5, 500), talk(55), word.clone()], false), ["이 파일도 고쳐서/None", "보내 줘/None"]);
+        // Where the breath became a pause it is an order.
+        assert_eq!(after(&[sound(5, 500), talk(41), sound(3000, 500), sound(5, 900), word.clone()], false), ["이 파일도 고쳐서/None", "보내 줘/Some(Send)"]);
+        // Another language was chosen in the middle of a sentence, or in a pause.
+        assert_eq!(after(&[word.clone()], true), ["보내 줘/None"]);
+        assert_eq!(after(&[sound(5, 900), word], true), ["보내 줘/Some(Send)"]);
+    }
+
+    #[test]
+    fn a_task_that_is_closed_leaves_nothing() {
+        // As the last word of one that was cancelled, which comes after it is closed.
+        mac::note(0x5150 as Id, |it| it.is_over = true);
+        assert!(!mac::heard(0x5150).is_over);
+    }
+
+    #[test]
+    fn a_piece_has_all_of_its_sound_and_a_little_before() {
+        *PRETEND.lock() = Some(pretend);
+        let mut it = speech();
+        let all = [sound(5, 1000), sound(3000, 1000)].concat();
+        for some in all.chunks(500) { it.hear(some); }
+        let Some(Piece { ear: Ear::Pretend { samples, .. }, .. }) = it.pieces.first() else { panic!("no piece") };
+        // It begins with the third loud frame, and has 300 ms up to that. What is left of a frame waits.
+        assert_eq!(samples + it.rest.len(), (1000 + 300 - 60) * 16);
+        it.end();
+        it.settle();
+        assert_eq!(it.said.len(), 1);
+        *PRETEND.lock() = None;
+    }
+
+    #[test]
+    fn silence_is_no_trouble() {
+        assert_eq!(mac::trouble("kAFAssistantErrorDomain", 1110), None);
+        assert_eq!(mac::trouble("kLSRErrorDomain", 201), Some(Trouble::Off));
+        assert_eq!(mac::trouble("kAFAssistantErrorDomain", 1700), Some(Trouble::NotAllowed));
+        assert_eq!(mac::trouble("else", 1), Some(Trouble::Failed));
+    }
+}

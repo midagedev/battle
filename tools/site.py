@@ -10,7 +10,7 @@ here = pathlib.Path(__file__).resolve().parent.parent
 site, pictures = here / "docs/site", here / "docs/pictures"
 out = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else here / "out/site"
 repo = "https://github.com/midagedev/battle"
-values = {"base": "https://battle.midagedev.com/", "repo": repo, "dmg": f"{repo}/releases/latest/download/battle-arm64.dmg",
+values = {"base": "https://battle.midagedev.com/", "repo": repo, "dmg": f"{repo}/releases/latest/download/battle-arm64.dmg", "zip": f"{repo}/releases/latest/download/battle-windows-x64.zip",
           "count": """<script type="module" src="https://static.cloudflareinsights.com/beacon.min.js" data-cf-beacon='{"token": "27877b3e6db142c3aaf9a6e613544e0f"}'></script>""",
           "css": (site / "site.css").read_text(), "js": (site / "site.js").read_text()}
 
@@ -43,7 +43,7 @@ def rows(text):
         if name != "install":
             words = " ".join(plain(it) for it in re.findall(r"<h2.*?</h2>|<p>.*?</p>", re.sub(r"<small>.*?</small>", "", inside), re.S))
             asked.append({"@type": "Question", "name": asks, "acceptedAnswer": {"@type": "Answer", "text": words}})
-    app = {"@type": "SoftwareApplication", "name": "battle", "applicationCategory": "DeveloperApplication", "operatingSystem": "macOS 15", "url": values["base"],
+    app = {"@type": "SoftwareApplication", "name": "battle", "applicationCategory": "DeveloperApplication", "operatingSystem": "macOS 15, Windows 11", "url": values["base"],
            "description": plain(re.search(r'name="description" content="(.*?)"', text)[1]), "image": values["base"] + values["card"], "screenshot": values["base"] + "pictures/waiting-light.png",
            "author": {"@type": "Person", "name": "midagedev", "url": "https://github.com/midagedev"}, "sameAs": repo, "inLanguage": ["en", "ko"], "downloadUrl": values["dmg"], "license": "https://opensource.org/license/mit", "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}}
     return "\n  ".join(made), json.dumps({"@context": "https://schema.org", "@graph": [{"@type": "WebSite", "name": "battle", "url": values["base"]}, app, {"@type": "FAQPage", "mainEntity": asked}]}, ensure_ascii=False).replace("<", "\\u003c")
@@ -69,6 +69,7 @@ for n, name in enumerate(("index.html", "ko.html")):
     (out / name).write_text(text)
 shutil.copy(pictures / "social.png", out)  # what the first two days of links have
 shutil.copy(here / "src/phone/web/icon.png", out)
+for it in pictures.glob("film-*"): shutil.copy(it, out / "pictures")
 # For search engines: every page, and each language beside the other. The article is on the branch already (tools/article.py).
 base = values["base"]
 both = "".join(f'<xhtml:link rel="alternate" hreflang="{it}" href="{base}{to}"/>' for it, to in (("en", ""), ("ko", "ko.html"), ("x-default", "")))

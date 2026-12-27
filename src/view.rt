@@ -6,6 +6,7 @@
 mod heard;
 pub(crate) mod place;
 
+use crate::ahead::Ahead;
 use crate::attach::Attached;
 use crate::ime::Composer;
 use crate::keys::{self, Encoded, Kind, Mods, Mouse, MouseForm, Press};
@@ -13,8 +14,8 @@ use crate::mac::objc::*;
 use crate::paint::{self, Frame, Look};
 use crate::surface::{Stale, Surfaces};
 use crate::motion::{self, Motion};
-use crate::options::COPY_TIDY;
-use crate::{app, back_view, chat_view, clipboard, daemon, image, link, look, say, select, sidebar, theme};
+use crate::options::{COPY_TIDY, TYPING_AHEAD};
+use crate::{app, back_view, chat_view, clipboard, daemon, hosts, image, link, look, say, select, sidebar, theme};
 use crate::select::Selection;
 use place::{Grain, Hold, Pick, Spot, Wheel};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -69,6 +70,8 @@ struct Pane {
     view: usize,
     attached: Option<Arc<Attached>>,
     ime: Composer,
+    /// What is typed is shown before the answer, in a session of another machine.
+    ahead: Option<Ahead>,
     look: Look,
     /// What is drawn, and the number of its screen's top line. None if it has to be copied from the terminal anew.
     shown: Option<(Arc<Frame>, u64)>,
@@ -203,11 +206,12 @@ pub fn register() {
         ok &= add_flag(it, sel("becomeFirstResponder\0"), focus_comes, types::FLAG.as_ptr());
         ok &= add_flag(it, sel("resignFirstResponder\0"), focus_goes, types::FLAG.as_ptr());
         ok &= add_size(it, sel("setFrameSize:\0"), resized, types::SIZE.as_ptr());
-        let none: [(&str, extern "C" fn(Id, Sel)); 14] = [
+        let none: [(&str, extern "C" fn(Id, Sel)); 15] = [
             ("updateLayer\0", update_layer),
             ("battleRest\0", rests),
             ("viewDidChangeBackingProperties\0", other_screen),
             ("battleBlink\0", blink),
+            ("battleAhead\0", ask_again),
             ("battleGlint\0", glint_goes_on),
             ("viewDidChangeEffectiveAppearance\0", turned),
             ("battleFound\0", found),
@@ -289,7 +293,7 @@ pub fn create(frame: Rect, mut look: Look) -> Id {
         send_id(view, sel("registerForDraggedTypes:\0"), kinds);
         PANES.lock().push(Pane {
             view: view as usize, attached: None, ime: Composer::default(), look, shown: None,
-            surfaces: Surfaces::default(), stale: Stale::everything(), blinking: false, dark: false, blinks: 0, hold: Hold::default(), pick: None, glint: None,
+            surfaces: Surfaces::default(), stale: Stale::everything(), blinking: false, dark: false, blinks: 0, hold: Hold::default(), pick: None, glint: None, ahead: None,
             focused: false, told: false, covered: false, focusing: -1.0, down: Vec::new(), mouse: Button::None, at: (0.0, 0.0), hover: None, link: None, press: None,
             pulling: false, wheel: Wheel::default(), pointer: Pointer::Text, due: None,
         });
@@ -380,6 +384,7 @@ pub fn show(view: Id, attached: Option<Arc<Attached>>) {
     with(view, |pane| {
         if pane.told { report_focus(pane.attached.as_deref(), false); }
         pane.told = false;
+        pane.ahead = attached.as_ref().filter(|it| it.is_far()).map(|_| Ahead::new());
         pane.attached = attached;
         tell_focus(pane);
         pane.hold = Hold::default();
@@ -415,7 +420,7 @@ pub fn changed(view: Id) {
                 pane.pick = None;
             }
         }
-        let (frame, top) = (Arc::new(paint::copy(&term, pane.hold.scroll(&term))), select::top(&term));
+        let (frame, top) = (Arc::new(picture(pane, &term)), select::top(&term));
         drop(term);
         let areas = match &pane.shown {
             // A selection moves with its text, also over rows that look the same.
@@ -425,12 +430,48 @@ pub fn changed(view: Id) {
         };
         pane.shown = Some((frame, top));
         (pane.dark, pane.blinks) = (false, 0);
-        Some(areas)
+        Some((areas, wait(pane)))
     }).flatten();
-    let Some(areas) = news else { return };
+    let Some((areas, wait)) = news else { return };
     redraw_areas(view, &areas);
+    if let Some(wait) = wait { after(view, "battleAhead\0", wait); }
     chat_view::stir(view);
 }
+
+/// What the terminal has, and over it what was typed and isn't answered.
+fn picture(pane: &mut Pane, term: &Term) -> Frame {
+    let mut frame = paint::copy(term, pane.hold.scroll(term));
+    let is_whole = pane.hold == Hold::default() && !term.modes().synchronized_output;
+    if let (Some(ahead), true) = (&mut pane.ahead, is_whole) {
+        if let Some(row) = frame.written() {
+            let now = crate::ahead::now();
+            ahead.seen(&row, now);
+            if let Some(shown) = ahead.shown(now) { frame.foresee(&shown); }
+        }
+    }
+    frame
+}
+
+/// In how many seconds what was typed ahead is to be looked at again.
+fn wait(pane: &Pane) -> Option<f64> { pane.ahead.as_ref()?.wait() }
+
+/// The picture anew without any news from the program: what was typed goes over it, or no longer.
+fn look_ahead(view: Id) {
+    // SAFETY: one of our views.
+    let bounds = unsafe { get_rect(view, sel("bounds\0")) };
+    let news = with_term(view, |pane, _, term| {
+        let Some((old, before)) = pane.shown.clone() else { return (vec![bounds], wait(pane)) };
+        let (frame, top) = (Arc::new(picture(pane, term)), select::top(term));
+        let areas = if before == top { paint::changed_areas(&old, &frame, &pane.look, bounds) } else { vec![bounds] };
+        pane.shown = Some((frame, top));
+        (areas, wait(pane))
+    });
+    let Some((areas, wait)) = news else { return };
+    redraw_areas(view, &areas);
+    if let Some(wait) = wait { after(view, "battleAhead\0", wait); }
+}
+
+extern "C" fn ask_again(view: Id, _: Sel) { look_ahead(view); }
 
 /// Another font or size, or other colours.
 pub fn set_look(view: Id, mut look: Look) {
@@ -499,6 +540,12 @@ fn laid_bare(view: Id, _: Id) {
     // SAFETY: the view's own; the one that goes is still among them.
     let left = unsafe { get_int(send(view, sel("subviews\0")), sel("count\0")) };
     if left <= 1 { chat_view::veil(view, false); }
+}
+
+/// The row of the cursor up to the cursor: as it is drawn, and as the terminal has it.
+pub fn up_to_cursor(view: Id) -> Option<(String, String)> {
+    let text = |row: crate::ahead::Row| row.cells.iter().take(row.at).map(|it| it.c).filter(|c| *c != crate::ahead::NEXT).collect::<String>();
+    with_term(view, |pane, _, term| Some((text(pane.shown.as_ref()?.0.written()?), text(paint::copy(term, 0).written()?)))).flatten()
 }
 
 /// How high a row is, and the room above the first.
@@ -598,7 +645,15 @@ fn type_bytes(view: Id, bytes: &[u8]) {
     back_view::typed(view, bytes);
     chat_view::typed(view);
     to_newest(view);
+    let is_ahead = with_term(view, |pane, _, term| {
+        if pane.ahead.is_none() { return false; }
+        let row = paint::copy(term, 0).written();
+        if !TYPING_AHEAD.is_on() || row.is_none() { pane.ahead = Some(Ahead::new()); }
+        else if let (Some(ahead), Some(row)) = (&mut pane.ahead, row) { ahead.typed(bytes, &row, crate::ahead::now()); }
+        true
+    }) == Some(true);
     send_bytes(view, bytes);
+    if is_ahead { look_ahead(view); }
 }
 
 /// Text from the input method. As typed, so a line ends with what Enter sends.
@@ -664,7 +719,7 @@ fn scene(view: Id) -> Option<Scene> {
         let (scroll, now) = (pane.hold.scroll(term), select::top(term));
         let (frame, then) = match &pane.shown {
             Some((frame, then)) => (Arc::clone(frame), *then),
-            None => (Arc::new(paint::copy(term, scroll)), now),
+            None => (Arc::new(picture(pane, term)), now),
         };
         pane.shown = Some((Arc::clone(&frame), then));
         // The frame can be older than the terminal by now, and its lines have the numbers of its time.
@@ -1040,7 +1095,8 @@ extern "C" fn marked(view: Id, _: Sel) -> Range {
 extern "C" fn first_rect(view: Id, _: Sel, range: Range, actual: *mut Range) -> Rect {
     let area = with_term(view, |pane, _, term| {
         let cursor = term.cursor();
-        let col = (cursor.col + pane.ime.width_before(range.location)).min(term.cols() - 1);
+        let col = pane.shown.as_ref().filter(|_| pane.ahead.is_some()).and_then(|it| it.0.caret_col()).unwrap_or(cursor.col);
+        let col = (col + pane.ime.width_before(range.location)).min(term.cols() - 1);
         let (x, y) = pane.look.at(col, cursor.row);
         rect(x, y, pane.look.cell.w, pane.look.cell.h)
     });
@@ -1193,8 +1249,26 @@ fn mouse_up(view: Id, event: Id) {
     redraw(view);
 }
 
+/// The machine of the session that is shown, if it isn't this Mac.
+fn machine(view: Id) -> Option<String> {
+    with(view, |pane| pane.attached.as_ref().and_then(|it| hosts::apart(it.session()).0.map(|it| it.to_owned()))).flatten()
+}
+
+/// Said over the terminal for a moment.
+fn hint(view: Id, what: &str) {
+    app::hint(what);
+    after(view, "battleQuiet\0", f64::from(SAID));
+}
+
 /// Looks for the file on another thread, as a disk can be slow, and opens it on this one.
 fn open_file(view: Id, names: Vec<link::Name>, session: String) {
+    if let Some(host) = hosts::apart(&session).0 {
+        if let Some(it) = names.iter().rev().find(|it| it.name.contains(['.', '/', '\\'])) {
+            let name = it.name.rsplit(['/', '\\']).next().unwrap_or("");
+            hint(view, &say!(("{name} is on {host}. battle can't open files there yet", "{name}: {host}에 있는 파일입니다. 아직 여기서 열지 못합니다")));
+        }
+        return;
+    }
     let view = view as usize;
     crate::thread::aside(move || {
         let folders = crate::back::folders(&session);
@@ -1222,8 +1296,7 @@ extern "C" fn found(view: Id, _: Sel) {
         let path = match path {
             Ok(path) => path,
             Err(name) => {
-                app::hint(&say!(("{name} isn't on this Mac", "{name}: 이 Mac에 없는 파일입니다")));
-                after(view, "battleQuiet\0", f64::from(SAID));
+                hint(view, &say!(("{name} isn't on this Mac", "{name}: 이 Mac에 없는 파일입니다")));
                 continue;
             }
         };
@@ -1443,9 +1516,12 @@ fn take(view: Id, tidy: bool) {
 fn paste(view: Id, _: Id) {
     // First, since a picture takes a moment to become a file.
     finish_composing(view);
-    match clipboard::taken() {
+    let host = machine(view);
+    let taken = match &host { Some(host) => clipboard::text_from(None, host), None => clipboard::taken() };
+    match taken {
         Ok(Some(text)) => paste_text(view, &text),
         Ok(None) => {}
+        Err(why) if host.is_some() => hint(view, &why),
         Err(why) => refuse("not pasted", &why),
     }
 }
@@ -1467,7 +1543,9 @@ extern "C" fn dropped(view: Id, _: Sel, info: Id) -> bool {
         let has = |kind| !send_id(board, sel("availableTypeFromArray:\0"), send_id(class("NSArray\0"), sel("arrayWithObject:\0"), string(kind))).is_null();
         (board, has("public.utf8-plain-text") && !has("public.file-url"))
     };
-    match clipboard::taken_from(board) {
+    let host = machine(view);
+    let taken = match &host { Some(host) => clipboard::text_from(Some(board), host), None => clipboard::taken_from(board) };
+    match taken {
         Ok(Some(text)) => {
             paste_text(view, &text);
             // Outside of the paste, so that an agent sees nothing but a path in it, and the next file isn't joined to it.
@@ -1475,6 +1553,7 @@ extern "C" fn dropped(view: Id, _: Sel, info: Id) -> bool {
         }
         Ok(None) => return false,
         Err(why) => {
+            if host.is_some() { hint(view, &why); return false; }
             refuse("not dropped", &why);
             return false;
         }

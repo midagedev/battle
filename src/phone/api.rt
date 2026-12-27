@@ -8,10 +8,13 @@ use crate::mac::objc::{self, class, get_real, objc_autoreleasePoolPop, objc_auto
 use crate::phone::devices::{self, Device};
 use crate::phone::guard::{self, Config, Refusal};
 use crate::phone::http::{Reply, Request};
-use crate::phone::{chat, names, engine, file, icon, picture, push, screen, web};
+use crate::phone::{chat, names, engine, file, icon, picture, push, screen, voice, web};
 use crate::theme::{self, Role};
 use crate::back::{self, Now};
-use crate::{account, clipboard, daemon, finish, focus, history, hook, last, launch, load, meta, most, notify, options, order, pace, quota, sidebar, start, themes, tidy};
+use crate::daemon::Door;
+use crate::start::there;
+use crate::{account, agent, clipboard, daemon, finish, focus, history, hook, hosts, last, launch, load, meta, most, notify, options, order, pace, provider, provider_tab, quota, restore, sidebar, start, themes, tidy};
+use crate::hosts::whose;
 use crate::later::Until;
 use crate::options::RECENT_FOLDERS;
 use crate::say;
@@ -19,8 +22,8 @@ use tarae_vt::lists::{self, Grow, ToList};
 use tarae_vt::table::Table;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::lang::rust::native::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::lang::rust::native::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tarae::client::Client;
 use tarae::json::{self, Value};
 
@@ -56,8 +59,11 @@ const MOST_UPLOAD: usize = 32 << 20;
 pub struct Answer { pub status: u16, pub kind: &'static str, pub body: String }
 
 /// A picture, and whether the page has to ask again for all of it.
-fn shown(reply: &mut Reply<'_>, it: &picture::Picture) {
+fn shown(reply: &mut Reply<'_>, it: &picture::Picture, path: Option<&str>) {
     let mut headers = HEADERS.to_vec();
+    // A header has no letters but the plainest.
+    let path: Option<String> = path.map(|it| it.bytes().map(|byte| if byte.is_ascii_alphanumeric() || b"/._-".contains(&byte) { (byte as char).to_string() } else { format!("%{byte:02X}") }).collect());
+    if let Some(path) = &path { headers.put(("Picture-Path", path.as_str())); }
     if it.is_less { headers.put(("Picture-Is-Less", "1")); }
     let _ = reply.send(200, it.kind, &headers, &it.bytes);
 }
@@ -71,7 +77,7 @@ pub(super) fn error(status: u16, code: &str, message: &str) -> Answer {
     Answer { status, kind: JSON, body: Value::object([("error", code.into()), ("message", message.into())]).to_string() }
 }
 
-fn error_with(status: u16, code: &str, message: &str, more: &str, value: Value) -> Answer {
+pub(super) fn error_with(status: u16, code: &str, message: &str, more: &str, value: Value) -> Answer {
     let body = Value::object([("error", code.into()), ("message", message.into()), (more, value)]).to_string();
     Answer { status, kind: JSON, body }
 }
@@ -92,10 +98,25 @@ enum Passed {
     Ticket(String),
 }
 
-/// What is answered without a token. Everything that isn't here needs one, also what doesn't exist.
-fn is_open(path: &str) -> bool {
-    matches!(path, "/" | "/app.js" | "/app.css" | "/manifest.webmanifest" | "/theme.css" | "/icon.png" | "/sw.js" | "/push.js" | "/term.js" | "/link.js" | "/picture.js" | "/thumbs.js" | "/file.js" | "/words.js" | "/drawing.js" | "/drawing" | "/chat.js" | "/yeoul.wasm" | "/view.js" | "/api/pair" | "/api/home" | "/home.webmanifest")
-}
+const HTML: &str = "text/html; charset=utf-8";
+const SCRIPT: &str = "text/javascript; charset=utf-8";
+
+/// The files of the page: where each one is, what it is, and what `tools/build.sh` has made of it. All that says which files there are reads
+/// this, and a test holds the folder and `docs/ref/phone-api.md` to it.
+const PAGE: [(&str, &str, &[u8]); 16] = [
+    ("/", HTML, web::INDEX_HTML), ("/app.css", "text/css; charset=utf-8", web::APP_CSS), ("/app.js", SCRIPT, web::APP_JS), ("/chat.js", SCRIPT, web::CHAT_JS),
+    ("/drawing", HTML, web::DRAWING_HTML), ("/drawing.js", SCRIPT, web::DRAWING_JS), ("/file.js", SCRIPT, web::FILE_JS), ("/lead.js", SCRIPT, web::LEAD_JS), ("/link.js", SCRIPT, web::LINK_JS),
+    ("/picture.js", SCRIPT, web::PICTURE_JS), ("/push.js", SCRIPT, web::PUSH_JS), ("/sw.js", SCRIPT, web::SW_JS), ("/term.js", SCRIPT, web::TERM_JS),
+    ("/thumbs.js", SCRIPT, web::THUMBS_JS), ("/voice.js", SCRIPT, web::VOICE_JS), ("/words.js", SCRIPT, web::WORDS_JS),
+];
+/// What else is answered without a token.
+const OPEN: [&str; 8] = ["/theme.css", "/icon.png", "/manifest.webmanifest", "/home.webmanifest", "/yeoul.wasm", "/view.js", "/api/pair", "/api/home"];
+
+/// Everything that isn't here needs a token, also what doesn't exist.
+fn is_open(path: &str) -> bool { OPEN.contains(&path) || packed(path).is_some() }
+
+/// One of the files of the page, compressed, with what it is.
+fn packed(path: &str) -> Option<(&'static str, &'static [u8])> { PAGE.iter().find(|it| it.0 == path).map(|it| (it.1, it.2)) }
 
 fn gate(request: &Request, config: &Config) -> Result<Passed, Refusal> {
     if is_open(&request.path) {
@@ -152,7 +173,7 @@ pub fn handle(request: &Request, reply: &mut Reply<'_>) {
                 if reply.stream(200, "application/x-ndjson; charset=utf-8", &HEADERS).is_err() { return; }
                 let _here = push::here(&device.id);
                 let known = || devices::is_live(&device.id);
-                events(request.param("session"), has_list(request), &mut |line| reply.chunk(line.as_bytes()).is_ok(), &known);
+                events(request.param("session"), has_list(request), Some(&device.login), &mut |line| reply.chunk(line.as_bytes()).is_ok(), &known);
                 return;
             }
             if request.path == "/api/screen" && request.method == "GET" {
@@ -166,12 +187,12 @@ pub fn handle(request: &Request, reply: &mut Reply<'_>) {
                 }
             } else if request.path == "/api/chat/picture" && request.method == "GET" {
                 match chat::picture(request) {
-                    Ok(it) => { shown(reply, &it); return; }
+                    Ok(it) => { shown(reply, &it, None); return; }
                     Err(refused) => refused,
                 }
             } else if request.path == "/api/picture" && request.method == "POST" {
                 match body(request).and_then(|asked| picture::find(&asked)) {
-                    Ok(it) => { shown(reply, &it); return; }
+                    Ok((it, path)) => { shown(reply, &it, path.as_deref()); return; }
                     Err(refused) => refused,
                 }
             } else if request.path == "/api/file" && request.method == "POST" {
@@ -197,28 +218,6 @@ pub fn handle(request: &Request, reply: &mut Reply<'_>) {
 
 /// Every browser unpacks gzip, so what it says of that isn't asked.
 const PACKED: (&str, &str) = ("Content-Encoding", "gzip");
-
-/// The files of the page as `tools/build.sh` has compressed them, with what each one is.
-fn packed(path: &str) -> Option<(&'static str, &'static [u8])> {
-    let script = "text/javascript; charset=utf-8";
-    Some(match path {
-        "/" => ("text/html; charset=utf-8", web::INDEX_HTML),
-        "/app.css" => ("text/css; charset=utf-8", web::APP_CSS),
-        "/app.js" => (script, web::APP_JS),
-        "/chat.js" => (script, web::CHAT_JS),
-        "/file.js" => (script, web::FILE_JS),
-        "/words.js" => (script, web::WORDS_JS),
-        "/drawing.js" => (script, web::DRAWING_JS),
-        "/drawing" => ("text/html; charset=utf-8", web::DRAWING_HTML),
-        "/link.js" => (script, web::LINK_JS),
-        "/picture.js" => (script, web::PICTURE_JS),
-        "/push.js" => (script, web::PUSH_JS),
-        "/sw.js" => (script, web::SW_JS),
-        "/term.js" => (script, web::TERM_JS),
-        "/thumbs.js" => (script, web::THUMBS_JS),
-        _ => return None,
-    })
-}
 
 /// The engine and what draws with it. They are of this version of battle and nobody's secret, so the phone may keep them; it asks
 /// again whether they are still the same.
@@ -260,7 +259,7 @@ fn pair(request: &Request, login: &str) -> Answer {
     let (Some(code), Some(name)) = (text(&asked, "code"), text(&asked, "name")) else {
         return bad("code and name are needed");
     };
-    match devices::pair(code, name, login) {
+    match devices::pair_again(code, name, login, text(&asked, "page")) {
         Ok(token) => good(Value::object([("token", token.into())])),
         Err(_) => error(403, "not_paired", "not paired"),
     }
@@ -292,6 +291,7 @@ fn home(request: &Request, login: &str) -> Answer {
 /// Everything but `/api/events`, for a phone that the gate let through.
 pub fn answer(request: &Request, device: &Device) -> Answer {
     if request.path == "/api/push" { return push(request, device); }
+    if matches!(request.path.as_str(), "/api/voice" | "/api/voice/hear") { return voice::answer(request, device); }
     if request.path == "/api/leave" { return if request.method == "POST" { leave(device) } else { error(405, "bad_method", "only POST here") }; }
     if request.path == "/api/handover" { return if request.method == "POST" { hand(request, device) } else { error(405, "bad_method", "only POST here") }; }
     // These come by the dozen, so [`once`] would forget for them what it has to remember. A turn of a wheel decides nothing.
@@ -305,9 +305,11 @@ pub fn answer(request: &Request, device: &Device) -> Answer {
         });
         return done.unwrap_or_else(|refused| refused);
     }
+    let is_look = request.path == "/api/lead" && request.method == "GET";
     let post = match request.path.as_str() {
-        "/api/sessions" | "/api/read" | "/api/chat" | "/api/chat/agents" | "/api/chat/find" | "/api/choices" | "/api/events" => false,
-        "/api/send" | "/api/answer" | "/api/keys" | "/api/click" | "/api/run" | "/api/lead" | "/api/close" => true,
+        "/api/lead" if is_look => false,
+        "/api/sessions" | "/api/read" | "/api/chat" | "/api/chat/agents" | "/api/chat/find" | "/api/sent" | "/api/choices" | "/api/events" => false,
+        "/api/send" | "/api/answer" | "/api/keys" | "/api/click" | "/api/run" | "/api/lead" | "/api/close" | "/api/again" | "/api/allow" => true,
         _ => return error(404, "not_found", "nothing here"),
     };
     if request.method != if post { "POST" } else { "GET" } {
@@ -316,18 +318,22 @@ pub fn answer(request: &Request, device: &Device) -> Answer {
     let done = match request.path.as_str() {
         "/api/sessions" => sessions(has_list(request)),
         "/api/read" => read(request),
+        "/api/lead" if is_look => super::lead::read(),
         "/api/chat" => chat::read(request),
         "/api/chat/agents" => chat::agents(request),
         "/api/chat/find" => chat::find(request),
-        "/api/choices" => Ok(good(Choices::now().value())),
+        "/api/sent" => sent(request, device),
+        "/api/choices" => Choices::of(request.param("host").filter(|it| !it.is_empty())).map(|it| good(it.value())),
         _ => body(request).and_then(|asked| once(request, device, &asked, || match request.path.as_str() {
-            "/api/send" => send(&asked),
+            "/api/send" => send(&asked, device),
             "/api/answer" => press(&asked),
             "/api/keys" => strokes(&asked),
             "/api/click" => click(&asked),
-            "/api/lead" => lead(),
+            "/api/lead" => match asked.get("change") { Some(what) => super::lead::change(what).inspect(|_| { let _ = sessions_now(); }), None => lead() },
             "/api/close" => close(&asked),
-            _ => run(&asked, &Choices::now()),
+            "/api/again" => again(&asked),
+            "/api/allow" => allow(&asked, device),
+            _ => Choices::of(text(&asked, "host")).and_then(|it| run(&asked, &it)),
         })),
     };
     done.unwrap_or_else(|refused| refused)
@@ -447,7 +453,7 @@ const MOST_DONE: usize = 256;
 /// Keyed anew in each process, so that nobody can prepare two texts with the same hash.
 static HASHER: LazyLock<std::hash::RandomState> = LazyLock::new(|| std::hash::RandomState::new());
 
-fn hash(text: &str) -> u64 { HASHER.hash_one(text) }
+pub(super) fn hash(text: &str) -> u64 { HASHER.hash_one(text) }
 
 /// Does it, unless this phone has asked with the same number before; then it gives the answer from then.
 fn once(request: &Request, device: &Device, asked: &Value, act: impl FnOnce() -> Result<Answer, Answer> + Drop) -> Result<Answer, Answer> {
@@ -481,15 +487,28 @@ fn once(request: &Request, device: &Device, asked: &Value, act: impl FnOnce() ->
 // ---- Tarae.
 
 /// A new connection for each question: `Client` starts a daemon when an old one breaks, and that is the Mac's to do.
-pub(super) fn connect() -> Result<Client, Answer> { Client::connect_existing().map_err(|_| no_daemon()) }
+fn connect() -> Result<Client, Answer> { Client::connect_existing().map_err(|_| no_daemon()) }
 
-pub(super) fn ask(client: &mut Client, method: &str, params: Value) -> Result<Value, Answer> {
+/// The same to the daemon that has this session, on this Mac or on another machine.
+pub(super) fn door(id: &str) -> Result<Door, Answer> {
+    Door::existing(id).map_err(|why| if hosts::is_far(id) { error(503, "offline", &format!("{why}")) } else { no_daemon() })
+}
+
+/// What tarae says of a session of this Mac, for who reads its files. Those of another machine aren't here, and what lies here by the same
+/// path is something else.
+pub(super) fn here(id: &str) -> Result<Value, Answer> {
+    if let Some(host) = hosts::apart(id).0 { return Err(error(409, "not_there", &hosts::not_there(host))); }
+    about(&mut door(id)?, id)
+}
+
+pub(super) fn ask(client: &mut Door, method: &str, params: Value) -> Result<Value, Answer> {
+    let id = text(&params, "session").unwrap_or("").to_owned();
     match client.call(method, params) {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(refused)) => Err(refusal(&refused.code)),
         // It may have been typed before the daemon went away.
         Err(_) if matches!(method, "send" | "paste" | "type" | "keys" | "click") => Err(unknown()),
-        Err(_) => Err(no_daemon()),
+        Err(_) => Err(match hosts::apart(&id).0 { Some(host) => error(503, "offline", &hosts::no_line(host)), None => no_daemon() }),
     }
 }
 
@@ -506,7 +525,7 @@ pub(super) fn refusal(code: &str) -> Answer {
 }
 
 /// What tarae says of the session with this id. Tarae would also take a label, which could be another session's id.
-pub(super) fn about(client: &mut Client, id: &str) -> Result<Value, Answer> {
+pub(super) fn about(client: &mut Door, id: &str) -> Result<Value, Answer> {
     let it = ask(client, "get", Value::object([("session", id.into())]))?;
     if text(&it, "id") == Some(id) { Ok(it) } else { Err(no_session()) }
 }
@@ -570,8 +589,11 @@ fn sessions_now() -> Result<Value, Answer> {
     let mut kept = KEPT.lock();
     let kept = kept.get_or_insert_with(|| Kept::default());
     let all = connect().and_then(|mut client| {
-        let all = finish::without(daemon::list_from(&mut client).map_err(|_| no_daemon())?);
-        let raw = daemon::sessions(&mut client).unwrap_or(Value::Null);
+        let mut all = daemon::list_from(&mut client).map_err(|_| no_daemon())?;
+        all.put_all(hosts::sessions());
+        let all = crate::lead::without(finish::without(all));
+        let mut raw = daemon::sessions(&mut client).unwrap_or(Value::Null);
+        if let Value::Array(raw) = &mut raw { raw.put_all(hosts::raw()); }
         let last = last_on_mac(&raw);
         kept.used_on_mac = last.as_ref().map_or(0, |it| it.1);
         kept.last_on_mac = last.map(|it| it.0);
@@ -645,6 +667,22 @@ fn news() -> String {
     }
 }
 
+/// The devices of this person that wait for a yes. Every phone that is in may say it, as somebody away from the Mac has no other way to
+/// add one.
+fn wants(login: &str) -> Value {
+    if !devices::has_asked() { return Value::Array(Vec::new()); }
+    Value::Array(devices::waiting().iter().filter(|it| it.login == login).map(|it| Value::object([("id", it.id.as_str().into()), ("name", it.name.as_str().into())])).listed())
+}
+
+/// `POST /api/allow`: says yes or no to one of them. Only for the same person at Tailscale.
+fn allow(asked: &Value, device: &Device) -> Result<Answer, Answer> {
+    let id = text(asked, "device").ok_or_else(|| bad("device is needed"))?;
+    let yes = flag(asked, "yes")?;
+    if !devices::waiting().iter().any(|it| it.id == id && it.login == device.login) { return Err(error(404, "no_such_device", "nothing waits by that name any more")); }
+    devices::allow(id, yes).map_err(|why| { super::note(&format!("allow: {why}")); error(500, "trouble", "the Mac could not write it down") })?;
+    Ok(good(Value::object([])))
+}
+
 /// The rows as a phone gets them. For tests.
 pub fn sessions_for_tests() -> Value { sessions_now().unwrap_or(Value::Null) }
 
@@ -657,20 +695,24 @@ fn sessions(has_list: bool) -> Result<Answer, Answer> {
 }
 
 /// The account of the session that was opened last, on a phone or on the Mac: a phone has none in view beside its list.
-fn last_account() -> Option<String> {
+fn last_account() -> (Option<String>, Option<String>) {
+    let last = last_session();
+    (last.as_ref().and_then(|it| sidebar::limited(it)), last.and_then(|it| hosts::apart(&it.id).0.map(|it| it.to_owned())))
+}
+fn last_session() -> Option<Session> {
     let kept = KEPT.lock();
     let kept = kept.as_ref()?;
     let on_mac = kept.last_on_mac.as_deref().map(|id| (kept.used_on_mac, id));
     let on_phone = kept.opened.as_ref().map(|(id, at)| (*at, id.as_str()));
     let (_, last) = on_mac.into_iter().chain(on_phone).filter_map(|(at, id)| Some((at, kept.list.get(id)?))).max_by_key(|it| it.0)?;
-    quota::account_of(&last.program, last.account.as_deref())
+    Some(last.clone())
 }
 
 /// The sessions that haven't ended, each with its account, where that has limits.
 fn running_accounts() -> Vec<(String, String)> {
     let mut out = Vec::new();
     if let Some(kept) = KEPT.lock().as_ref() {
-        for it in kept.list.all() { if !list::over(it) && let Some(account) = quota::account_of(&it.program, it.account.as_deref()) { out.put((it.id.clone(), account)); } }
+        for it in kept.list.all() { if !list::over(it) && let Some(account) = sidebar::limited(it) { out.put((it.id.clone(), account)); } }
     }
     out
 }
@@ -679,7 +721,10 @@ fn running_accounts() -> Vec<(String, String)> {
 /// its program and the sessions on it. No email, no name of the Mac and no folder is in it. Nothing is asked of Anthropic for it, and it is measured only while it is asked for.
 fn gauges() -> Value {
     static LAST: Mutex<Option<sidebar::Load>> = Mutex::new(None);
-    let account = last_account();
+    let (account, host) = last_account();
+    // This process has no other clock for it, and so the machines are asked only while a phone shows the list.
+    whose::look_at(host.as_deref());
+    whose::tick(true);
     let (mac, knows_cpu) = load::glance();
     let mut last = LAST.lock();
     // Rounded, and as it was until it is off by almost a whole one, so that little is sent.
@@ -692,14 +737,28 @@ fn gauges() -> Value {
     let busy: Vec<String> = running.iter().map(|it| it.1.clone()).listed();
     let (own, others) = sidebar::meters::split(&now.accounts, &busy, account.as_deref());
     let mac = &now.mac;
-    let said = Value::object([
+    let mut said = Value::object([
         ("own", own.as_ref().map_or(Value::Null, |it| told(it))), ("others", Value::Array(others.iter().map(|it| told(&it.it)).listed())),
         ("cores", u64::from(mac.cores).into()), ("cpu", knows_cpu.then_some(u64::from(mac.cpu)).into()),
         ("memory", mac.memory.into()), ("memory_used", mac.memory_used.into()), ("disk", mac.disk.into()), ("disk_free", mac.disk_free.into()),
         ("short_cpu", mac.short_cpu.into()), ("short_memory", mac.short_memory.into()), ("short_disk", mac.short_disk.into()),
     ]);
+    if !now.machines.is_empty() {
+        said["host"] = host.filter(|host| now.machines.iter().any(|it| it.name == *host)).into();
+        said["machines"] = Value::Array(now.machines.iter().map(|it| Value::object([
+            ("name", it.name.as_str().into()), ("away", (!it.is_there).into()), ("load", it.mac.as_ref().map_or(Value::Null, |it| load_of(it))),
+        ])).listed());
+    }
     *last = knows_cpu.then_some(now);
     said
+}
+
+/// How another machine does, in the same numbers as this Mac has in [`gauges`].
+fn load_of(it: &sidebar::Mac) -> Value {
+    Value::object([
+        ("cores", u64::from(it.cores).into()), ("cpu", u64::from(it.cpu).into()), ("memory", it.memory.into()), ("memory_used", it.memory_used.into()), ("disk", it.disk.into()), ("disk_free", it.disk_free.into()),
+        ("short_cpu", it.short_cpu.into()), ("short_memory", it.short_memory.into()), ("short_disk", it.short_disk.into()),
+    ])
 }
 
 /// The lead first.
@@ -725,15 +784,27 @@ fn row(need: Need, s: &Session, lead: Option<&str>) -> Value {
         ("program", s.program.as_str().into()),
         ("cwd", s.cwd.as_str().into()),
         ("folder", crate::list::base(&s.cwd).into()),
-        ("account", s.account.as_deref().map(|it| account::shown(it)).into()),
+        // Which other machine it is on, and that nothing is heard from there now. How it is, is then how it was.
+        ("machine", hosts::apart(&s.id).0.into()),
+        ("offline", (s.away && !s.exited).into()),
+        // Why it doesn't come back by itself, where the person has to do something about it.
+        ("refused", hosts::apart(&s.id).0.filter(|_| s.away && !s.exited).and_then(|it| match hosts::link(it) { hosts::Link::Refused(why) => Some(why), _ => None }).into()),
+        // On another machine it is said also where it is the usual one: who that is there is what isn't clear.
+        ("account", if hosts::is_far(&s.id) { whose::account_of(s).map(|it| { let name = account::shown(&it); hosts::apart(&s.id).0.and_then(|host| name.strip_suffix(host)?.strip_suffix(" · ")).unwrap_or(name) }) } else { s.account.as_deref().map(|it| account::shown(it)) }.into()),
         ("state", s.state.as_str().into()),
         ("source", s.source.as_str().into()),
         ("blocked_kind", s.blocked_kind.as_ref().into()),
         ("message", s.message.as_deref().map(|text| notify::plain(text)).into()),
         ("exited", s.exited.into()),
         ("is_cut", s.is_cut.into()),
+        ("by_mac", daemon::by_mac(s).into()),
+        ("comes_back", (s.exited && restore::comes_back(&s.id)).into()),
         ("need", need.into()),
         ("lead", lead.into()),
+        // What the lead runs on.
+        ("runs", lead.filter(|_| !list::over(s)).map(|_| crate::lead::said(s)).into()),
+        // Which session it is: its number comes back once it is gone. One of another machine has it once its program runs.
+        ("mark", s.mark.as_deref().filter(|it| !(hosts::is_far(&s.id) && it.ends_with(".0"))).into()),
     ])
 }
 
@@ -788,6 +859,7 @@ fn looked(id: &str) {
 pub fn begin() {
     static BEGUN: AtomicBool = AtomicBool::new(false);
     if BEGUN.swap(true, Ordering::AcqRel) { return; }
+    hosts::on_change(|| { let _ = sessions_now(); });
     crate::thread::aside(|| loop {
         if let Ok(mut client) = connect() {
             if matches!(client.call("events", Value::object([])), Ok(Ok(_))) {
@@ -800,14 +872,47 @@ pub fn begin() {
     });
 }
 
-/// Says a line for each change until `say` fails or the phone isn't `known` any more. One that `has_list` on screen also hears how
+/// The session that a phone has on screen, looked at over and over on one connection. That to another machine can hang for seconds, so it is
+/// asked beside, and what it said last counts meanwhile.
+#[derive(Default, Drop)]
+struct Watched { door: Option<Door>, there: Option<Arc<Mutex<Option<Value>>>> }
+
+impl Watched {
+    fn look(&mut self, id: &str) -> Option<Value> {
+        if !hosts::is_far(id) { return Watched::ask(&mut self.door, id); }
+        if let Some(it) = &self.there { return it.lock().clone(); }
+        let (said, id) = (Arc::new(Mutex::new(None)), id.to_owned());
+        self.there = Some(Arc::clone(&said));
+        crate::thread::aside(move || {
+            let mut door = None;
+            // Until the phone is gone.
+            while Arc::strong_count(&said) > 1 {
+                let now = Watched::ask(&mut door, &id);
+                *said.lock() = now;
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        });
+        None
+    }
+
+    fn ask(kept: &mut Option<Door>, id: &str) -> Option<Value> {
+        let mut it = match kept.take() { Some(it) => it, None => door(id).ok()? };
+        let said = about(&mut it, id).ok();
+        // One that failed may be broken, and the next look takes a new one.
+        if said.is_some() { *kept = Some(it); }
+        said
+    }
+}
+
+/// Says a line for each change, and for each device that waits to be let in by `login`, until `say` fails or the phone isn't `known` any more. One that `has_list` on screen also hears how
 /// much room there is.
-pub fn events(session: Option<&str>, has_list: bool, say: &mut dyn FnMut(&str) -> bool, known: &dyn Fn() -> bool) {
+pub fn events(session: Option<&str>, has_list: bool, login: Option<&str>, say: &mut dyn FnMut(&str) -> bool, known: &dyn Fn() -> bool) {
     begin();
     let _ = sessions_now();
     let mut told = String::new();
-    let mut screen = String::new();
+    let (mut screen, mut asked) = (String::new(), String::new());
     let mut spoke = Instant::now();
+    let mut watched = Watched::default();
     let (mut gauged, mut measured, mut worked) = (String::new(), None::<Instant>, String::new());
     while known() {
         let mut lines = String::new();
@@ -816,6 +921,15 @@ pub fn events(session: Option<&str>, has_list: bool, say: &mut dyn FnMut(&str) -
             lines.push_str(&now);
             lines.put('\n');
             told = now;
+        }
+        if let Some(login) = login {
+            let now = Value::object([("type", "wants".into()), ("wants", wants(login))]).to_string();
+            // Also first of all, that nobody waits: a phone that slept may still show one from before.
+            if now != asked {
+                lines.push_str(&now);
+                lines.put('\n');
+            }
+            asked = now;
         }
         if has_list && measured.is_none_or(|it| it.elapsed() >= Duration::from_secs(1)) {
             measured = Some(Instant::now());
@@ -835,8 +949,7 @@ pub fn events(session: Option<&str>, has_list: bool, say: &mut dyn FnMut(&str) -
                 worked = now;
             }
         }
-        let at = session.and_then(|id| about(&mut connect().ok()?, id).ok().map(|it| (id, it)));
-        if let Some((id, it)) = at {
+        if let Some((id, it)) = session.and_then(|id| Some((id, watched.look(id)?))) {
             // Last words come by a hook, and need not change the screen.
             let turns = hook::facts(id).map_or((0, false), |it| (it.turns, it.is_over));
             let now = format!("{} {} {turns:?}", it["output_bytes"], first_of(id));
@@ -898,7 +1011,7 @@ fn remembered(session: &str, mark: &str) -> Option<(String, Instant)> {
     MARKS.lock().seen.iter().find(|s| s.session == session && s.mark == mark).map(|s| (s.screen.clone(), s.at))
 }
 
-fn read_lines(client: &mut Client, id: &str, history: u64) -> Result<Value, Answer> {
+fn read_lines(client: &mut Door, id: &str, history: u64) -> Result<Value, Answer> {
     ask(client, "read", Value::object([("session", id.into()), ("history", history.into())]))
 }
 
@@ -934,11 +1047,12 @@ fn counted(before: &str, now: &str) -> Option<Vec<usize>> {
     Some(rows)
 }
 
-/// A row without the times in it, `1:49`, `1:02:03` or `9s`, and those in seconds.
+/// A row without the times in it, `1:49`, `1:02:03`, `9s` or `1m09s`, and those in seconds.
 fn times(row: &str) -> (String, Vec<u64>) {
     let (mut out, mut all, mut word) = (String::new(), Vec::new(), String::new());
     for c in row.chars().chain(std::iter::once('\n')) {
         if c.is_ascii_digit() || c == ':' || c == 's' && word.ends_with(|it: char| it.is_ascii_digit()) && !word.contains('s') || c.is_alphanumeric() && !word.is_empty() { word.put(c); continue; }
+        if let Some((minutes, seconds)) = word.strip_suffix('s').and_then(|it| it.split_once('m')) { word = format!("{minutes}:{seconds}"); }
         let parts = word.trim_end_matches('s').split(':').map(|it| it.parse::<u64>().ok().filter(|_| it.len() <= 3)).collect::<Option<Vec<u64>>>();
         let is_after_word = out.ends_with(|it: char| it.is_alphanumeric() || matches!(it, '.' | '/' | '-' | '_' | ':'));
         match parts.filter(|it| !is_after_word && (it.len() == 1) == word.ends_with('s') && (1..=3).contains(&it.len()) && it.iter().skip(1).all(|it| *it < 60)) {
@@ -1006,7 +1120,7 @@ const BETWEEN_LOOKS: Duration = Duration::from_millis(30);
 
 /// Looks until it is sure that the screen still is the wanted one, or gives up with `None`. The last look was the last thing
 /// asked on this connection, so a key can follow at once.
-fn still_shows(client: &mut Client, id: &str, (wanted, seen): (String, Instant)) -> Result<Option<Watch>, Answer> {
+fn still_shows(client: &mut Door, id: &str, (wanted, seen): (String, Instant)) -> Result<Option<Watch>, Answer> {
     let started = Instant::now();
     let mut watch = Watch::new(wanted);
     loop {
@@ -1019,13 +1133,13 @@ fn still_shows(client: &mut Client, id: &str, (wanted, seen): (String, Instant))
 
 /// The screen for a phone, with a mark to answer it by. At a question, or if `settle`, not one that is half drawn.
 /// The same as [`glance`], and the person has been there by that.
-fn page(client: &mut Client, id: &str, history: u64, settle: bool) -> Result<Value, Answer> {
+fn page(client: &mut Door, id: &str, history: u64, settle: bool) -> Result<Value, Answer> {
     let got = glance(client, id, history, settle)?;
     looked(id);
     Ok(got)
 }
 
-fn glance(client: &mut Client, id: &str, history: u64, settle: bool) -> Result<Value, Answer> {
+fn glance(client: &mut Door, id: &str, history: u64, settle: bool) -> Result<Value, Answer> {
     let typed = typed(id);
     let settle = settle || state(&about(client, id)?) == "blocked";
     let mut got = read_lines(client, id, history)?;
@@ -1060,28 +1174,56 @@ fn read(request: &Request) -> Result<Answer, Answer> {
     };
     // The list has a question on a card, and that is no visit: it would lose its turn by it.
     let read = if request.param("glance").is_some() { glance } else { page };
-    read(&mut connect()?, id, history, false).map(|page| good(page))
+    read(&mut door(id)?, id, history, false).map(|page| good(page))
 }
 
 // ---- Typing.
 
-fn send(asked: &Value) -> Result<Answer, Answer> {
+/// What phones sent of late, so that one can ask later what became of it: a program that is busy may take a text long after the first look, and
+/// a phone that was put away never hears the answer.
+#[derive(Clone, Drop)]
+struct Sent { device: String, number: String, id: String, words: String, at: u64, has_arrived: bool }
+static SENT: Mutex<Vec<Sent>> = Mutex::new(Vec::new());
+const MOST_SENT: usize = 64;
+
+/// `GET /api/sent?request=`: whether that text is in its session by now. `observed`, `unconfirmed`, or `unknown` for one that this battle never got.
+fn sent(request: &Request, device: &Device) -> Result<Answer, Answer> {
+    let number = request.param("request").ok_or_else(|| bad("request is needed"))?;
+    let said = |state: &str| Ok(good(Value::object([("submitted", state.into())])));
+    let Some(it) = SENT.lock().iter().find(|it| it.device == device.id && it.number == number).cloned() else { return said("unknown") };
+    if !it.has_arrived && !chat::has_since(&it.id, &it.words, it.at) { return said("unconfirmed"); }
+    if let Some(it) = SENT.lock().iter_mut().find(|it| it.device == device.id && it.number == number) { it.has_arrived = true; }
+    said("observed")
+}
+
+fn send(asked: &Value, device: &Device) -> Result<Answer, Answer> {
     let id = asked_session(asked)?;
     let words = text(asked, "text").filter(|t| !t.is_empty()).ok_or_else(|| bad("there is no text"))?;
     let force = flag(asked, "force")?;
-    let mut client = connect()?;
+    let mut client = door(id)?;
     let it = about(&mut client, id)?;
     if has_ended(&it) { return Err(refusal("session_ended")); }
     // Tarae's `force` is for a draft and for a question both. A phone may only write over the draft.
     if state(&it) == "blocked" { return Err(refusal("blocked")); }
     about_to_type(id);
-    let sent = ask(&mut client, "send", Value::object([
-        ("session", id.into()), ("text", words.into()), ("force", force.into()), ("ready_timeout_ms", 5000u64.into()),
+    let (at, number) = (SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |it| it.as_millis() as u64), text(asked, "request").unwrap_or("").to_owned());
+    {
+        let mut all = SENT.lock();
+        if all.len() >= MOST_SENT { all.remove(0); }
+        all.put(Sent { device: device.id.clone(), number: number.clone(), id: id.to_owned(), words: words.to_owned(), at, has_arrived: false });
+    }
+    // It is answered as soon as there is a sign. On a busy machine the first may take a while.
+    let mut sent = ask(&mut client, "send", Value::object([
+        ("session", id.into()), ("text", words.into()), ("force", force.into()), ("ready_timeout_ms", 5000u64.into()), ("watch_ms", 3000u64.into()),
     ]))?;
+    if text(&sent, "submitted") != Some("observed") && chat::has_since(id, words, at) { sent["submitted"] = "observed".into(); }
+    if text(&sent, "submitted") == Some("observed") && let Some(it) = SENT.lock().iter_mut().find(|it| it.device == device.id && it.number == number) { it.has_arrived = true; }
     Ok(good(Value::object([("submitted", (&sent["submitted"]).into()), ("evidence", (&sent["evidence"]).into())])))
 }
 
 fn is_digit(key: &str) -> bool { key.len() == 1 && key.as_bytes()[0].is_ascii_digit() }
+/// What tongs takes for once, always and no, in place of figures.
+fn is_letter(key: &str) -> bool { matches!(key, "y" | "a" | "n") }
 
 /// The bytes of a key, as a terminal sends them. What has no name here can't be pressed from a phone. A name has its
 /// modifiers in this one order: `ctrl-alt-shift-up`.
@@ -1126,12 +1268,23 @@ fn key_bytes(name: &str) -> Option<String> {
 /// Those that may come many at a time, from a finger that stays on them. None of them decides anything.
 fn repeats(name: &str) -> bool { matches!(name, "up" | "down" | "left" | "right" | "pgup" | "pgdn" | "backspace") }
 
-/// Two phones that saw the same question must not both answer it.
-static PRESSING: Mutex<()> = Mutex::new(());
+/// Two phones that saw the same question must not both answer it. Each session has its own: another machine can be slow, or not answer at
+/// all, and nobody else waits for that.
+static PRESSING: Mutex<Vec<(String, Arc<Mutex<()>>)>> = Mutex::new(Vec::new());
+
+fn pressing(id: &str) -> Arc<Mutex<()>> {
+    let mut all = PRESSING.lock();
+    // Those that nobody presses in now.
+    lists::keep(&mut all, |it| Arc::strong_count(&it.1) > 1);
+    if let Some(it) = all.iter().find(|it| it.0 == id) { return Arc::clone(&it.1); }
+    let new = Arc::new(Mutex::new(()));
+    all.put((id.to_owned(), Arc::clone(&new)));
+    new
+}
 
 fn press(asked: &Value) -> Result<Answer, Answer> {
     let id = asked_session(asked)?;
-    let key = text(asked, "key").filter(|key| is_digit(key) || key_bytes(key).is_some()).ok_or_else(|| bad("no such key"))?;
+    let key = text(asked, "key").filter(|key| is_digit(key) || is_letter(key) || key_bytes(key).is_some()).ok_or_else(|| bad("no such key"))?;
     let mark = match asked.get("mark") {
         None | Some(Value::Null) if matches!(key, "esc" | "ctrl-c") => None,
         Some(Value::String(mark)) => Some(mark),
@@ -1143,9 +1296,12 @@ fn press(asked: &Value) -> Result<Answer, Answer> {
         Some(Value::String(words)) if !words.trim().is_empty() && is_digit(key) => Some(words.clone()),
         _ => return Err(bad("text has to be text, and its key a figure")),
     };
-    let mut client = connect()?;
-    if has_ended(&about(&mut client, id)?) { return Err(refusal("session_ended")); }
-    let one = PRESSING.lock();
+    let mut client = door(id)?;
+    let session = about(&mut client, id)?;
+    if has_ended(&session) { return Err(refusal("session_ended")); }
+    if is_letter(key) && !session["argv"].as_array().and_then(|it| it.first()?.as_str()).and_then(|it| crate::agent::of(it)).is_some_and(|it| it.record == crate::agent::Record::Tongs) { return Err(bad("no such key")); }
+    let own = pressing(id);
+    let one = own.lock();
     let before = match mark {
         Some(mark) => match remembered(id, mark) {
             Some(wanted) => still_shows(&mut client, id, wanted)?,
@@ -1184,7 +1340,7 @@ fn press(asked: &Value) -> Result<Answer, Answer> {
 
 /// Puts an answer into the field that a question has opened, and presses Enter once the text can be seen there. If it can't, the
 /// key did something else, and an Enter would be an answer that nobody gave.
-fn write(client: &mut Client, id: &str, words: &str) -> Result<(), Answer> {
+fn write(client: &mut Door, id: &str, words: &str) -> Result<(), Answer> {
     if state(&about(client, id)?) != "blocked" { return Err(refusal("not_ready")); }
     about_to_type(id);
     // `force`, as tarae pastes nothing at a question otherwise.
@@ -1193,7 +1349,7 @@ fn write(client: &mut Client, id: &str, words: &str) -> Result<(), Answer> {
     ask(client, "keys", Value::object([("session", id.into()), ("keys", Value::Array(vec!["enter".into()]))])).map(drop)
 }
 
-fn wait_to_see(client: &mut Client, id: &str, words: &str) -> Result<(), Answer> {
+fn wait_to_see(client: &mut Door, id: &str, words: &str) -> Result<(), Answer> {
     let started = Instant::now();
     loop {
         let now = read_lines(client, id, 0)?;
@@ -1205,7 +1361,7 @@ fn wait_to_see(client: &mut Client, id: &str, words: &str) -> Result<(), Answer>
     }
 }
 
-fn type_in(client: &mut Client, id: &str, bytes: &str) -> Result<(), Answer> {
+fn type_in(client: &mut Door, id: &str, bytes: &str) -> Result<(), Answer> {
     ask(client, "type", Value::object([("session", id.into()), ("text", bytes.into()), ("person", true.into())])).map(drop)
 }
 
@@ -1260,6 +1416,9 @@ fn steps(asked: &Value) -> Result<Vec<Stroke>, Answer> {
     Ok(out)
 }
 const BETWEEN_KEYS: Duration = Duration::from_millis(4);
+/// Each stroke goes to another machine and back twice, and fifty of them would take longer than a phone waits. So it hears after a while
+/// what has gone, and sends the rest.
+const LONGEST_KEYS: Duration = Duration::from_secs(4);
 
 /// `POST /api/keys`: what is typed as it is written, and keys, for a session that asks nothing. Its screen changes with each of
 /// them, so no mark could hold. What guards a question here is that there must be none: tarae is asked before every single
@@ -1267,13 +1426,17 @@ const BETWEEN_KEYS: Duration = Duration::from_millis(4);
 fn strokes(asked: &Value) -> Result<Answer, Answer> {
     let id = asked_session(asked)?;
     let steps = steps(asked)?;
-    let mut client = connect()?;
-    let _one = PRESSING.lock();
+    let started = Instant::now();
+    let mut client = door(id)?;
+    let own = pressing(id);
+    let _one = own.lock();
     let mut typed = 0u64;
     let mut stopped = None;
     let mut done = 0u64;
+    let mut left = 0u64;
     'all: for step in &steps {
-        for _ in 0..step.times {
+        for n in 0..step.times {
+            if typed > 0 && started.elapsed() > LONGEST_KEYS { (stopped, left) = (Some("slow"), step.times - n); break 'all; }
             // With something typed already, a failure must not look as if nothing was.
             let it = match about(&mut client, id) { Err(_) if typed > 0 => return Err(unknown()), it => it? };
             stopped = if has_ended(&it) { Some("session_ended") } else if state(&it) == "blocked" { Some("blocked") } else { None };
@@ -1287,7 +1450,7 @@ fn strokes(asked: &Value) -> Result<Answer, Answer> {
     }
     match stopped {
         Some(why) if typed == 0 => Err(refusal(why)),
-        _ => Ok(good(Value::object([("done", done.into()), ("stopped", stopped.into())]))),
+        _ => Ok(good(Value::object([("done", done.into()), ("stopped", stopped.into()), ("left", left.into())]))),
     }
 }
 
@@ -1305,9 +1468,10 @@ fn click(asked: &Value) -> Result<Answer, Answer> {
         seen.put(line.as_str().ok_or_else(|| bad("seen has to be rows of text"))?.trim_end().to_owned());
     }
     if row >= seen.len() as u64 || col >= cols { return Err(bad("there is no such cell")); }
-    let mut client = connect()?;
+    let mut client = door(id)?;
     if has_ended(&about(&mut client, id)?) { return Err(refusal("session_ended")); }
-    let _one = PRESSING.lock();
+    let own = pressing(id);
+    let _one = own.lock();
     if !is_still_there(&mut client, id, &seen, row as usize, cols)? { return Err(error(409, "changed", "the screen is another one now")); }
     about_to_type(id);
     let params = Value::object([("session", id.into()), ("col", col.into()), ("row", row.into())]);
@@ -1321,7 +1485,7 @@ fn click(asked: &Value) -> Result<Answer, Answer> {
 }
 
 /// Whether what a phone saw in this row is still there, and at a question in all the others too.
-fn is_still_there(client: &mut Client, id: &str, seen: &[String], row: usize, cols: u64) -> Result<bool, Answer> {
+fn is_still_there(client: &mut Door, id: &str, seen: &[String], row: usize, cols: u64) -> Result<bool, Answer> {
     let Some(wanted) = seen.get(row) else { return Ok(false) };
     // It may be half drawn, but not for long.
     for look in 0..3 {
@@ -1344,46 +1508,144 @@ const SHELL: &str = "shell";
 /// What a phone can start. It names them by number, so that it can't name anything else.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
 pub struct Choices {
+    /// The other machine that it would be on. `None` is this Mac.
+    pub host: Option<String>,
     pub folders: Vec<String>,
     /// Their ids, of every program that has more than one.
     pub accounts: Vec<String>,
+    /// Agents by the names of their files, the one that was used last first, and then [`SHELL`].
     pub programs: Vec<String>,
+    /// Whose models a program can use besides its own setting, for each that takes that.
+    pub offers: Vec<(String, provider::Offer)>,
+    /// Whether an agent does everything without asking there.
+    pub is_full: bool,
 }
 
 impl Choices {
+    /// Those of a machine, which is asked if that wasn't just so.
+    pub fn of(host: Option<&str>) -> Result<Choices, Answer> {
+        static ASKED: Mutex<Vec<(Instant, Choices)>> = Mutex::new(Vec::new());
+        let Some(host) = host else { return Ok(Choices::now()) };
+        if !hosts::find(host).is_some_and(|it| it.is_on) { return Err(error(404, "no_such_machine", "there is no such machine")); }
+        // The numbers have to mean the same when one of them comes back.
+        if let Some(it) = ASKED.lock().iter().find(|it| it.1.host.as_deref() == Some(host) && it.0.elapsed() < Duration::from_secs(120)) { return Ok(it.1.clone()); }
+        let about = there::learn(host).map_err(|why| error_with(503, "offline", &why, "host", host.into()))?;
+        let mut folders = about.recent.iter().take(20).cloned().listed();
+        // A phone writes no path. Where nothing was started yet it gets what is in the home folder, those with a repository first.
+        if folders.len() < 4 {
+            let home = hosts::full_folder(host, "~");
+            let (_, below) = there::look_in(&home);
+            for (folder, _) in below.iter().filter(|it| it.1).chain(below.iter().filter(|it| !it.1)) { if folders.len() < 20 && !folders.contains(folder) { folders.put(folder.clone()); } }
+            if !about.home.is_empty() { folders.put(hosts::full_folder(host, &about.home)); }
+        }
+        let new = Choices {
+            host: Some(host.to_owned()), folders, programs: about.programs.iter().copied().chain([SHELL]).map(|it| it.to_owned()).listed(), is_full: about.is_full,
+            // One alone is said too: who it is there is what isn't clear.
+            accounts: about.programs.iter().flat_map(|it| whose::accounts(host, it)).map(|it| it.0.clone()).listed(),
+            offers: about.programs.iter().flat_map(|it| whose::offers(host, it).into_iter().map(|offer| ((*it).to_owned(), offer)).listed()).listed(),
+        };
+        let mut asked = ASKED.lock();
+        lists::keep(&mut asked, |it| it.1.host.as_deref() != Some(host));
+        asked.put((Instant::now(), new.clone()));
+        Ok(new)
+    }
+
     pub fn now() -> Choices {
         let mut folders: Vec<String> = Vec::new();
         for folder in RECENT_FOLDERS.list() {
             if folders.len() == 20 { break; }
             if folder.starts_with('/') && !folders.contains(&folder) && std::path::Path::new(&folder).is_dir() { folders.put(folder); }
         }
+        let mut agents = start::agents();
+        // Starting it says how to get it.
+        if agents.is_empty() { agents.put("claude"); }
+        let ways = provider_tab::ways();
+        // Nobody waits for the shell here. If there is a key now, it is there the next time that this is asked.
+        crate::thread::aside(move || { (ways.look_again)(); });
+        let offers = agents.iter().filter(|it| (ways.takes)(it)).flat_map(|it| (ways.offers)(it).into_iter().map(|offer| ((*it).to_owned(), offer)).listed()).listed();
         Choices {
-            folders,
+            folders, offers, host: None, is_full: options::SESSION_FULL_ACCESS.is_on(),
             accounts: account::programs().into_iter().map(|it| account::of_program(it)).filter(|all| all.len() > 1).flatten().map(|a| a.id.clone()).listed(),
             // The first is what a page starts that says nothing of a program.
-            programs: vec!["claude".to_owned(), "codex".to_owned(), SHELL.to_owned()],
+            programs: agents.into_iter().chain([SHELL]).map(|it| it.to_owned()).listed(),
         }
     }
 
     /// Names this very list, as the numbers mean nothing in another one.
-    fn list(&self) -> String { format!("{:016x}", hash(&format!("{:?} {:?} {:?}", self.folders, self.accounts, self.programs))) }
+    fn list(&self) -> String { format!("{:016x}", hash(&format!("{:?} {} {:?} {:?} {:?} {:?}", self.host, self.is_full, self.folders, self.accounts, self.programs, self.offers.iter().map(|(program, it)| (program, &it.id, &it.models)).listed()))) }
+
+    /// An account by its number, for the person. An email stays on the Mac: of two that begin alike one has a number.
+    fn names(&self) -> Vec<String> {
+        let Some(host) = &self.host else { return self.accounts.iter().map(|it| account::shown(it).to_owned()).listed() };
+        let mut out: Vec<String> = Vec::new();
+        for id in &self.accounts {
+            let whole = whose::accounts(host, account::program_of(id)).into_iter().find(|it| it.0 == *id).map_or_else(|| account::bare_name(id), |it| it.1.clone());
+            let short = whole.split('@').next().filter(|it| !it.is_empty()).unwrap_or(&whole).to_owned();
+            let alike = self.accounts.iter().zip(&out).filter(|it| account::program_of(it.0) == account::program_of(id) && (*it.1 == short || it.1.starts_with(&format!("{short} (")))).count();
+            out.put(if alike == 0 { short } else { format!("{short} ({})", alike + 1) });
+        }
+        out
+    }
+    fn is_first(&self, id: &str) -> bool {
+        match &self.host { Some(host) => whose::default_of(host, account::program_of(id)).as_deref() == Some(id), None => account::find(id).is_some_and(|it| account::is_default(&it)) }
+    }
+    /// Whether a session there would ask for a login first, as far as that is known.
+    fn lacks_login(&self, id: &str) -> bool { self.host.as_ref().is_some_and(|host| whose::login(host, id) == account::Login::Missing) }
 
     pub fn value(&self) -> Value {
-        let named = |all: &Vec<String>| -> Value {
-            Value::Array(all.iter().enumerate().map(|(n, name)| Value::object([("n", n.into()), ("name", name.as_str().into())])).listed())
-        };
         let folders = self.folders.iter().enumerate()
-            .map(|(n, path)| Value::object([("n", n.into()), ("name", last_part(path).into()), ("path", path.as_str().into())]));
+            .map(|(n, path)| Value::object([("n", n.into()), ("name", start::name_in(path).into()), ("path", hosts::folder_apart(path).map_or(path.as_str(), |it| it.1).into())]));
         Value::object([
             ("list", self.list().into()),
             ("folders", Value::Array(folders.listed())),
-            ("accounts", Value::Array(self.accounts.iter().enumerate().map(|(n, id)| Value::object([
-                ("n", n.into()), ("name", account::shown(id).into()), ("program", account::program_of(id).into()), ("first", account::find(id).is_some_and(|it| account::is_default(&it)).into()),
+            ("accounts", Value::Array(self.accounts.iter().zip(self.names()).enumerate().map(|(n, (id, name))| Value::object([
+                ("n", n.into()), ("name", name.into()), ("program", account::program_of(id).into()), ("first", self.is_first(id).into()), ("no_login", self.lacks_login(id).into()),
             ])).listed())),
-            ("programs", named(&self.programs)),
+            ("programs", Value::Array(self.programs.iter().enumerate().map(|(n, name)| Value::object([
+                ("n", n.into()), ("name", name.as_str().into()), ("title", agent::shown(name).into()), ("never_asks", agent::never_asks(&[name.clone()]).into()),
+            ])).listed())),
+            // The server's address stays on the Mac, and so does the name of the variable that has the key.
+            ("providers", Value::Array(self.offers.iter().enumerate().map(|(n, (program, it))| Value::object([
+                ("n", n.into()), ("id", it.id.as_str().into()), ("name", it.name.as_str().into()), ("program", program.as_str().into()), ("lacks", it.lacks.as_deref().map_or(Value::Null, Value::from)),
+                ("models", Value::Array(it.models.iter().map(|it| it.as_str().into()).listed())),
+            ])).listed())),
+            ("recent", Value::Array(self.recent())),
             // Whether [`launch`] lets the program do all without asking. A phone is told, and can't change it.
-            ("full_access", options::SESSION_FULL_ACCESS.is_on().into()),
+            ("full_access", self.is_full.into()),
+            ("host", self.host.as_ref().into()),
+            // Without one the page has nothing to choose.
+            ("machines", Value::Array(whose::machines().into_iter().map(|it| Value::object([
+                ("name", it.as_str().into()), ("away", (hosts::link(&it) != hosts::Link::Up).into()), ("load", whose::mac(&it).map_or(Value::Null, |it| load_of(&sidebar::in_round(&it, None)))),
+            ])).listed())),
         ])
+    }
+}
+
+impl Choices {
+    /// Whose models a program had the last time in each folder, by the numbers. What isn't here is as the program is set.
+    fn recent(&self) -> Vec<Value> {
+        let ways = provider_tab::ways();
+        let mut all = Vec::new();
+        for program in self.programs.iter().filter(|it| self.offers.iter().any(|own| own.0 == **it)) {
+            for (folder, path) in self.folders.iter().enumerate() {
+                let Some(last) = (ways.recent)(program, path) else { continue };
+                let Some(n) = self.offers.iter().position(|(own, it)| own == program && it.id == last.provider) else { continue };
+                let model = last.model.and_then(|model| self.offers[n].1.models.iter().position(|it| *it == model)).unwrap_or(0);
+                all.put(Value::object([("folder", folder.into()), ("program", program.as_str().into()), ("provider", n.into()), ("model", model.into())]));
+            }
+        }
+        all
+    }
+
+    /// The provider and the model that a phone names by their numbers. A model is one of its provider.
+    fn models(&self, asked: &Value, program: &str) -> Result<Option<provider::Choice>, Answer> {
+        let given = |key: &str| asked.get(key).filter(|it| **it != Value::Null);
+        let number = |it: &Value| it.as_u64().and_then(|n| usize::try_from(n).ok());
+        let Some(provider) = given("provider") else { return if given("model").is_some() { Err(bad("model needs a provider")) } else { Ok(None) } };
+        let (own, it) = number(provider).and_then(|n| self.offers.get(n)).ok_or_else(|| bad("provider has no such number"))?;
+        if own != program { return Err(bad("this provider is offered for another program")); }
+        let model = match given("model") { None => None, Some(at) => Some(number(at).and_then(|n| it.models.get(n)).ok_or_else(|| bad("model has no such number"))?.clone()) };
+        Ok(Some(provider::Choice { provider: it.id.clone(), model }))
     }
 }
 
@@ -1401,11 +1663,22 @@ fn numbered<'a>(asked: &Value, key: &str, all: &'a [String]) -> Result<Option<&'
 
 /// The folder of a session, or with `project` that of its repository. A phone says whose, and never where.
 fn folder_of(id: &str, project: bool) -> Result<String, Answer> {
-    let it = about(&mut connect()?, id)?;
-    let cwd = text(&it, "cwd").filter(|it| it.starts_with('/')).ok_or_else(|| no_session())?;
+    let it = about(&mut door(id)?, id)?;
+    let cwd = text(&it, "cwd").filter(|it| it.starts_with('/') || hosts::folder_apart(it).is_some()).ok_or_else(|| no_session())?;
     let folder = if project { list::place(cwd).root } else { cwd.to_owned() };
-    if std::path::Path::new(&folder).is_dir() { return Ok(folder); }
+    // Another machine says by itself whether it has it.
+    if hosts::is_far(id) || std::path::Path::new(&folder).is_dir() { return Ok(folder); }
     Err(error(502, "not_started", &say!(("The folder is gone: {folder}", "폴더가 없어졌습니다: {folder}"))))
+}
+
+/// Starts on other machines of which nobody knows whether they came about: what it was, its number there, and when.
+static UNSURE: Mutex<Vec<(u64, String, Instant)>> = Mutex::new(Vec::new());
+const UNSURE_FOR: Duration = Duration::from_secs(300);
+
+/// What this start is called on another machine. The same one after nobody knew has the name from then, so that it isn't started twice.
+fn far_number(asked: &Value, what: u64) -> (u64, String) {
+    let before = UNSURE.lock().iter().find(|it| it.0 == what && it.2.elapsed() < UNSURE_FOR).map(|it| it.1.clone());
+    (what, before.unwrap_or_else(|| format!("{:016x}{:016x}", hash(text(asked, "request").unwrap_or("")), hash(&format!("{:?}", Instant::now())))))
 }
 
 /// `POST /api/run`, with what may be started.
@@ -1431,6 +1704,8 @@ pub fn run(asked: &Value, choices: &Choices) -> Result<Answer, Answer> {
     let is_shell = program == SHELL;
     // It would be run as a command.
     if is_shell && !words.is_empty() { return Err(bad("a shell takes no text")); }
+    if whose.is_some_and(|id| hosts::apart(id).0 != choices.host.as_deref()) { return Err(bad("this session is on another machine")); }
+    let models = choices.models(asked, program)?;
     drop(connect()?);
     let folder = match (folder, whose) {
         (Some(folder), _) => folder.clone(),
@@ -1444,10 +1719,23 @@ pub fn run(asked: &Value, choices: &Choices) -> Result<Answer, Answer> {
             error_with(409, "too_many", "as many sessions are open as the user wants at most", "sessions", counts)
         })?)
     };
-    let id = launch::session(&start::Request {
-        argv: if is_shell { start::shell() } else { vec![program.clone()] }, cwd: folder, label: None, account: account.cloned(), tree: None, full_access: None,
-    }).map_err(|why| error(502, "not_started", &format!("{why}")))?;
+    // Those of another machine aren't counted here, and it can take half a minute to answer.
+    let turn = turn.filter(|_| choices.host.is_none());
+    let number = far_number(asked, hash(&format!("{folder}\n{program}\n{words}\n{account:?}\n{models:?}")));
+    let id = launch::once(&start::Request {
+        argv: if is_shell && choices.host.is_some() { Vec::new() } else if is_shell { start::shell() } else { agent::command_of(program, false) }, cwd: folder.clone(), label: None, account: account.cloned(), tree: None, provider: models.clone(),
+        // As the page says it.
+        full_access: Some(choices.is_full),
+    }, &number.1).map_err(|it| {
+        if it.is_sure { return error(502, "not_started", &it.why); }
+        let mut all = UNSURE.lock();
+        lists::keep(&mut all, |old| old.0 != number.0 && old.2.elapsed() < UNSURE_FOR);
+        all.put((number.0, number.1.clone(), Instant::now()));
+        error(502, "unknown", &it.why)
+    })?;
     drop(turn);
+    let ways = provider_tab::ways();
+    if choices.offers.iter().any(|it| it.0 == *program) || choices.host.is_none() && (ways.takes)(program) { (ways.remember)(program, &folder, models.as_ref()); }
     if !words.is_empty() {
         let (session, words) = (id.clone(), words.to_owned());
         first_is(&id, Value::object([("state", "waiting".into())]));
@@ -1460,13 +1748,16 @@ pub fn run(asked: &Value, choices: &Choices) -> Result<Answer, Answer> {
             first_is(&session, came);
         });
     }
-    Ok(good(Value::object([("id", id.into())])))
+    Ok(good(opened(&id)))
 }
+
+/// A new session, with the mark that its row will have. That of another machine is known once it is in the list.
+fn opened(id: &str) -> Value { Value::object([("id", id.into()), ("mark", if hosts::is_far(id) { Value::Null } else { hosts::own_mark(id).into() })]) }
 
 /// `POST /api/lead`: the lead session, started if none runs.
 fn lead() -> Result<Answer, Answer> {
     drop(connect()?);
-    let id = meta::open().map_err(|why| error(502, "not_started", &format!("{why}")))?;
+    let id = crate::lead::open().map_err(|why| error(502, "not_started", &format!("{why}")))?;
     Ok(good(Value::object([("id", id.into())])))
 }
 
@@ -1474,17 +1765,34 @@ fn lead() -> Result<Answer, Answer> {
 /// a worktree can't be taken back, so no phone can ask for it, and the answer says that there is one. It can take 15 seconds.
 fn close(asked: &Value) -> Result<Answer, Answer> {
     let id = asked_session(asked)?;
-    let find = || connect().and_then(|mut client| daemon::list_from(&mut client).map_err(|_| no_daemon())).map(|all| all.into_iter().find(|it| it.id == id));
+    let find = || door(id).and_then(|mut client| match about(&mut client, id) { Ok(it) => Ok(Some(it)), Err(it) if it.status == 404 => Ok(None), Err(it) => Err(it) });
     let session = find()?.ok_or_else(|| no_session())?;
     // Its end is no news to who asked for it.
     if let Some(kept) = KEPT.lock().as_mut() { kept.list.close(id); }
-    let place = list::place(&session.cwd);
+    let cwd = text(&session, "cwd").unwrap_or("").to_owned();
+    let place = list::place(&cwd);
     if let Err(why) = finish::finish(id, false) {
         // Someone else may have closed it meanwhile, and then it is as it was wanted.
         if !matches!(find(), Ok(None)) { return Err(error(502, "not_closed", &why)); }
     }
     let _ = sessions_now();
-    Ok(good(Value::object([("worktree", (place.linked && std::path::Path::new(&session.cwd).exists()).into())])))
+    Ok(good(Value::object([("worktree", (place.linked && std::path::Path::new(&cwd).exists()).into())])))
+}
+
+/// `POST /api/again`: goes on with the conversation of a session that has ended, as "Open Again" does on the Mac. The new one has
+/// another number, and the old one is gone.
+fn again(asked: &Value) -> Result<Answer, Answer> {
+    // Of a machine it is the line that is to be tried again. The app holds it.
+    if let Some(host) = text(asked, "host") {
+        if !hosts::find(host).is_some_and(|it| it.is_on) { return Err(error(404, "no_such_machine", "there is no such machine")); }
+        hosts::call_again();
+        return Ok(good(Value::object([("host", host.into())])));
+    }
+    let id = asked_session(asked)?;
+    here(id)?;
+    let new = restore::open_again(id).map_err(|why| error(502, "not_started", &why))?;
+    let _ = sessions_now();
+    Ok(good(opened(&new)))
 }
 
 /// What became of the first text of the sessions that a phone started.
@@ -1497,7 +1805,7 @@ fn first_of(id: &str) -> Value { FIRST.lock().get(id).cloned().unwrap_or(Value::
 /// or whether to trust the folder, and without hooks nobody says so. An Enter there would be a yes. So Enter is only pressed
 /// once the text is on the screen.
 fn first(id: &str, words: &str) -> Result<Value, Answer> {
-    let mut client = connect()?;
+    let mut client = door(id)?;
     let started = Instant::now();
     loop {
         let it = about(&mut client, id)?;
@@ -1550,6 +1858,23 @@ mod tests {
         assert!(count > 50 && names.len() == count, "{count} functions, {} names", names.len());
     }
 
+    /// The daemon of this Mac runs on then, and "it isn't running" would send the person to the wrong machine.
+    #[test]
+    fn a_line_that_goes_away_while_it_is_asked_is_that_machine_offline() {
+        hosts::add(hosts::Host { name: "pc".to_owned(), to: "me@pc".to_owned(), program: Some("battle".to_owned()), is_on: true, lead: false }).unwrap();
+        let socket = tarae::hosts::socket("pc").unwrap();
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let there = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        // It answers with something else than a session, and then with nothing.
+        std::thread::spawn(move || for it in there.incoming() { let _ = std::io::Write::write_all(&mut it.unwrap(), b"{\"result\":{\"id\":7}}\n"); });
+        let mut door = Door::existing("pc/1").ok().unwrap();
+        for _ in 0..2 {
+            let Err(it) = ask(&mut door, "get", Value::object([("session", "pc/1".into())])) else { panic!("no error") };
+            let said = &it.body;
+            assert!(it.status == 503 && said.contains("offline") && !said.contains("no_daemon"), "{said}");
+        }
+    }
+
     #[test]
     fn a_session_is_old_after_a_day_without_anybody() {
         let is = |since, used| is_old(&More { since, used, ..More::default() }, 10 * list::DAY);
@@ -1562,7 +1887,7 @@ mod tests {
     fn nobody_gets_past_the_gate_unknown() {
         let config = Config { host: "mac.example".to_owned() };
         for path in ["/", "/app.js", "/app.css", "/theme.css", "/manifest.webmanifest", "/home.webmanifest", "/api/pair", "/api/home", "/api/handover", "/api/sessions", "/api/events", "/api/read",
-            "/api/send", "/api/answer", "/api/keys", "/api/click", "/api/choices", "/api/run", "/api/lead", "/api/close", "/api/leave", "/api/screen", "/api/wheel", "/yeoul.wasm", "/view.js", "/term.js", "/link.js", "/picture.js", "/thumbs.js", "/chat.js", "/api/chat", "/api/chat/agents", "/api/chat/find", "/api/chat/picture", "/api/files", "/api/picture", "/api/thumbs", "/api/drawn", "/api/upload", "/api/none", "", "//", "/api/pair/", "/api/../api/pair"] {
+            "/api/send", "/api/answer", "/api/keys", "/api/click", "/api/choices", "/api/run", "/api/lead", "/api/close", "/api/again", "/api/allow", "/api/leave", "/api/screen", "/api/wheel", "/yeoul.wasm", "/view.js", "/term.js", "/link.js", "/picture.js", "/thumbs.js", "/chat.js", "/api/chat", "/api/chat/agents", "/api/chat/find", "/api/sent", "/api/chat/picture", "/api/files", "/api/picture", "/api/thumbs", "/api/drawn", "/api/upload", "/api/none", "", "//", "/api/pair/", "/api/../api/pair"] {
             for method in ["GET", "POST", "PUT", "OPTIONS"] {
                 assert!(gate(&request(method, path), &config).is_err(), "{method} {path}");
             }
@@ -1571,7 +1896,7 @@ mod tests {
 
     #[test]
     fn only_the_page_and_pairing_need_no_token() {
-        for path in ["/api/files", "/api/handover", "/api/sessions", "/api/events", "/api/read", "/api/chat", "/api/chat/agents", "/api/chat/find", "/api/chat/picture", "/api/send", "/api/answer", "/api/keys", "/api/click", "/api/choices", "/api/run", "/api/lead", "/api/close", "/api/leave", "/api/screen", "/api/wheel", "/api/picture", "/api/thumbs", "/api/drawn", "/api/upload", "/x", "/api/pair/"] {
+        for path in ["/api/files", "/api/handover", "/api/sessions", "/api/events", "/api/read", "/api/chat", "/api/chat/agents", "/api/chat/find", "/api/sent", "/api/chat/picture", "/api/send", "/api/answer", "/api/keys", "/api/click", "/api/choices", "/api/run", "/api/lead", "/api/close", "/api/again", "/api/allow", "/api/leave", "/api/screen", "/api/wheel", "/api/picture", "/api/thumbs", "/api/drawn", "/api/upload", "/x", "/api/pair/"] {
             assert!(!is_open(path), "{path}");
         }
     }
@@ -1579,14 +1904,19 @@ mod tests {
     #[test]
     fn the_files_of_the_page_unpack_to_what_they_were() {
         let packed_at = std::env::temp_dir().join(format!("battle-web-{}.gz", std::process::id()));
-        for (path, name) in [("/", "index.html"), ("/app.css", "app.css"), ("/app.js", "app.js"), ("/chat.js", "chat.js"), ("/file.js", "file.js"), ("/words.js", "words.js"), ("/drawing.js", "drawing.js"), ("/drawing", "drawing.html"), ("/link.js", "link.js"), ("/picture.js", "picture.js"),
-            ("/push.js", "push.js"), ("/sw.js", "sw.js"), ("/term.js", "term.js"), ("/thumbs.js", "thumbs.js")] {
+        for (path, _, bytes) in PAGE {
+            let name = match path { "/" => "index.html", "/drawing" => "drawing.html", it => &it[1..] };
             assert!(is_open(path), "{path}");
-            std::fs::write(&packed_at, packed(path).unwrap().1).unwrap();
+            std::fs::write(&packed_at, bytes).unwrap();
             let got = std::os::darwin::process::Command::new("/usr/bin/gzip").args(&["-dc", packed_at.to_str().unwrap()]).output().unwrap();
             assert!(got.stdout == std::fs::read(format!("src/phone/web/{name}")).unwrap(), "{name}");
         }
         let _ = std::fs::remove_file(&packed_at);
+        // Whatever lies in the folder is in the table, or is given by one of the others; and the paper names all that needs no token.
+        let names = std::fs::read_dir("src/phone/web").unwrap().flatten().filter_map(|it| it.file_name().to_str().map(|it| it.to_owned())).filter(|it| it.ends_with(".js") || it.ends_with(".css") || it.ends_with(".html")).listed();
+        assert_eq!(names.len(), PAGE.len(), "{names:?}");
+        let paper = std::fs::read_to_string("docs/ref/phone-api.md").unwrap();
+        for path in PAGE.iter().map(|it| it.0).chain(OPEN) { assert!(paper.contains(&format!("`{path}`")) || paper.contains(&format!("`POST {path}`")), "{path}"); }
         assert!(packed("/api/sessions").is_none() && packed("/app.js/").is_none());
     }
 
@@ -1661,6 +1991,8 @@ b"), None);
         assert_eq!(after(61.0, &asks("2:00", "ls"), &asks("0:59", "ls")), Some(true));
         assert_eq!(after(4.0, &asks("59s", "ls"), &asks("55s", "ls")), Some(true));
         assert_eq!(after(4.0, "✻ Working (1:02:03)", "✻ Working (1:02:07)"), Some(true));
+        assert_eq!(after(4.0, "waiting: approval (1m58s)", "waiting: approval (2m2s)"), Some(true));
+        assert_eq!(after(4.0, "rm v1m2s?", "rm v1m6s?"), None);
         // Another question under the same clock, a clock that is another one, and figures that are none.
         assert_eq!(after(3.0, &asks("1:49", "rm 1"), &asks("1:46", "rm 4")), None);
         assert_eq!(after(3.0, &asks("1:49", "rm a"), &asks("1:46", "rm b")), Some(false));
@@ -1752,7 +2084,7 @@ two"));
 
     #[test]
     fn numbers_mean_something_only_in_their_list() {
-        let choices = Choices { folders: vec!["/a/b".to_owned()], accounts: Vec::new(), programs: vec!["claude".to_owned()] };
+        let choices = Choices { host: None, is_full: false, folders: vec!["/a/b".to_owned()], accounts: Vec::new(), programs: vec!["claude".to_owned()], offers: Vec::new() };
         let ask = |list: String, folder: Value| run(&Value::object([("list", list.into()), ("folder", folder)]), &choices).unwrap_err().status;
         assert_eq!(ask("other".to_owned(), 0u64.into()), 409);
         for folder in [1u64.into(), Value::Null, "/etc".into(), Value::from(-1)] { assert_eq!(ask(choices.list(), folder), 400); }
@@ -1761,8 +2093,24 @@ two"));
     }
 
     #[test]
+    fn a_provider_is_named_by_numbers_of_its_program() {
+        let offer = |id: &str, models: &[&str]| provider::Offer { id: id.to_owned(), name: id.to_owned(), models: models.iter().map(|it| (*it).to_owned()).collect(), is_theirs: false, lacks: None };
+        let choices = Choices { host: None, is_full: false, folders: vec!["/a/b".to_owned()], accounts: Vec::new(), programs: ["pi", "tongs", SHELL].map(|it| it.to_owned()).to_vec(),
+            offers: vec![("pi".to_owned(), offer("home", &["a", "b"])), ("tongs".to_owned(), offer("home", &[]))] };
+        let of = |asked: &str, program: &str| choices.models(&json::parse(asked).unwrap(), program).map_err(|it| it.status);
+        let is = |model: Option<&str>| Ok(Some(provider::Choice { provider: "home".to_owned(), model: model.map(|it| it.to_owned()) }));
+        assert!(of("{}", "pi") == Ok(None) && of(r#"{"provider":null,"model":null}"#, "pi") == Ok(None));
+        assert!(of(r#"{"provider":0,"model":1}"#, "pi") == is(Some("b")) && of(r#"{"provider":1}"#, "tongs") == is(None));
+        for wrong in [r#"{"provider":1}"#, r#"{"provider":2}"#, r#"{"provider":"home"}"#, r#"{"model":0}"#, r#"{"provider":0,"model":2}"#, r#"{"provider":0,"model":"z"}"#] { assert!(of(wrong, "pi") == Err(400), "{wrong}"); }
+        assert!(of(r#"{"provider":0}"#, SHELL) == Err(400));
+        // Another model in the same place is another list.
+        let other = Choices { offers: vec![("pi".to_owned(), offer("home", &["b", "a"])), ("tongs".to_owned(), offer("home", &[]))], ..choices.clone() };
+        assert!(other.list() != choices.list());
+    }
+
+    #[test]
     fn a_shell_is_given_no_text_and_no_command() {
-        let choices = Choices { folders: vec!["/a/b".to_owned()], accounts: Vec::new(), programs: vec!["claude".to_owned(), SHELL.to_owned()] };
+        let choices = Choices { host: None, is_full: false, folders: vec!["/a/b".to_owned()], accounts: Vec::new(), programs: vec!["claude".to_owned(), SHELL.to_owned()], offers: Vec::new() };
         let more = |rest: &str| run(&json::parse(&format!(r#"{{"list":"{}","folder":0,{rest}}}"#, choices.list())).unwrap(), &choices).unwrap_err().status;
         for wrong in [r#""program":1,"text":"ls""#, r#""program":1,"text":" ""#, r#""program":"/bin/sh""#, r#""program":2"#] { assert_eq!(more(wrong), 400, "{wrong}"); }
         let own = start::shell();

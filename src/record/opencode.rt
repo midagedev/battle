@@ -1,0 +1,550 @@
+//! Where OpenCode keeps the record of a conversation, and how it is read. It is in a database, one for all: a row for each message, and one
+//! for each part of an answer, which is written again until the part is finished. See `docs/WHY.md` 172.
+//!
+//! For those that read a record by its lines, each row is one here: `{"row":…,"at":…,"id":…,"data":…}` with what the database has as `data`.
+//! `row` is the type of the message, or `part` for one of an answer, and `end` for what is known once the answer is over.
+//! The place of a line is made of the number of its message, which only grows, and of the part's in it.
+//!
+//! Which conversation a session has is known by battle's hooks alone (`agent/opencode.rt`). Nothing is guessed from the folder or the time.
+
+use crate::hook;
+use crate::record::sqlite::{Arg, Database};
+use crate::record::{field, id, is_named, items, text};
+use std::fs;
+use std::io::Read;
+use tarae::json::Value;
+use tarae_vt::lists::Grow;
+
+/// Parts of one message that have a place of their own.
+const PARTS: u64 = 1 << 10;
+/// Messages that are read at once, at most.
+const SOME: i64 = 16;
+/// No message has such a number. A place is one of these times [`PARTS`], and the phone's browser counts exactly only up to 2^53.
+const END: u64 = 1 << 43;
+
+/// The record of the conversation that a session has: the database, and the conversation in it as if that were a file there.
+pub fn file(session: &Value) -> Option<String> {
+    Some(hook::facts(session.get("id")?.as_str()?).filter(is_named)?.transcript.clone()).filter(|it| divided(it).is_some())
+}
+
+/// The database and the conversation.
+fn divided(path: &str) -> Option<(&str, &str)> {
+    let (database, name) = path.rsplit_once('/')?;
+    Some((database, name.strip_suffix(".jsonl").filter(|it| it.starts_with("ses_"))?))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Line { pub place: u64, pub text: Vec<u8> }
+
+#[derive(Drop)]
+struct Message { seq: u64, kind: Vec<u8>, id: String, made: u64, changed: u64, data: Vec<u8> }
+
+impl Message {
+    fn is_answer(&self) -> bool { self.kind == b"assistant" }
+    fn is_over(&self) -> bool { field(&self.data, "time").and_then(|it| field(it, "completed")).is_some_and(|it| it != b"null") || field(&self.data, "error").is_some_and(|it| it != b"null") }
+    fn line(&self, row: &[u8], place: u64, at: u64, data: &[u8]) -> Line {
+        let mut text = b"{\"row\":\"".to_vec();
+        text.extend_from_slice(row);
+        text.extend_from_slice(format!("\",\"at\":{at},\"id\":\"{}\",\"data\":", self.id).as_bytes());
+        text.extend_from_slice(data);
+        text.put(b'}');
+        Line { place, text }
+    }
+}
+
+#[derive(Drop)]
+struct Part { ordinal: u64, changed: u64, data: Vec<u8> }
+
+/// A conversation in an open database.
+#[derive(Drop)]
+struct Talk<'a> { database: Database, id: &'a str }
+
+impl<'a> Talk<'a> {
+    fn open(path: &'a str) -> Option<Talk<'a>> {
+        let (database, id) = divided(path)?;
+        Some(Talk { database: Database::open(database)?, id })
+    }
+
+    /// Of those with a number from `from` up to `to`: the last ones, or the first ones; in their order.
+    fn messages(&self, from: u64, to: u64, most: i64, is_last: bool) -> Option<Vec<Message>> {
+        let ask = |order: &str| format!("select seq, type, id, time_created, time_updated, data from session_message where session_id = ? and seq >= ? and seq <= ? order by seq {order} limit ?");
+        let whole = |it: u64| Arg::Number(it.min(i64::MAX as u64) as i64);
+        let mut out = Vec::new();
+        self.database.rows(&ask(if is_last { "desc" } else { "asc" }), &[Arg::Text(self.id), whole(from), whole(to), Arg::Number(most)], &mut |row| {
+            let id = String::from_utf8(row.text(2)).unwrap_or_default();
+            out.put(Message { seq: row.number(0).max(0) as u64, kind: row.text(1), id, made: row.number(3).max(0) as u64, changed: row.number(4).max(0) as u64, data: row.text(5) });
+            true
+        })?;
+        if is_last { out.reverse(); }
+        // What is put into a line without a look has to be plain.
+        let is_plain = |it: &Message| it.id.bytes().chain(it.kind.iter().copied()).all(|it| it.is_ascii_alphanumeric() || matches!(it, b'_' | b'-'));
+        if out.iter().all(|it| is_plain(it) && it.seq < END) { Some(out) } else { None }
+    }
+
+    /// The last answer, if nothing has ended it: neither the end of the turn nor another request. What only stands behind it, such as that the
+    /// person has changed the model meanwhile, ends nothing.
+    fn open_answer(&self) -> Option<Option<Message>> {
+        let mut seq = None;
+        self.database.rows("select answer from (select max(seq) as answer from session_message where session_id = ?1 and type = 'assistant') where answer is not null \
+            and not exists (select 1 from session_message where session_id = ?1 and type in ('user', 'idle') and seq > answer)", &[Arg::Text(self.id)], &mut |row| { seq = Some(row.number(0).max(0) as u64); true })?;
+        let Some(seq) = seq else { return Some(None) };
+        Some(self.messages(seq, seq, 1, true)?.pop())
+    }
+
+    fn parts(&self, message: &Message) -> Option<Vec<Part>> {
+        let mut out = Vec::new();
+        self.database.rows("select ordinal, time_updated, data from session_part where message_id = ? and type <> 'reasoning' order by ordinal", &[Arg::Text(&message.id)], &mut |row| {
+            out.put(Part { ordinal: row.number(0).max(0) as u64, changed: row.number(1).max(0) as u64, data: row.text(2) });
+            true
+        })?;
+        Some(out)
+    }
+
+    fn lines(&self, message: &Message) -> Option<Vec<Line>> {
+        let begin = message.seq * PARTS;
+        if message.kind == b"idle" {
+            // How long it was at work, from what began the turn.
+            let mut began = 0;
+            self.database.rows("select min(time_created) from session_message where session_id = ?1 and seq < ?2 and type in ('user', 'synthetic') and seq > \
+                coalesce((select max(seq) from session_message where session_id = ?1 and type = 'idle' and seq < ?2), -1)", &[Arg::Text(self.id), Arg::Number(message.seq as i64)], &mut |row| { began = row.number(0).max(0) as u64; true })?;
+            let took = if began == 0 { 0 } else { message.made.saturating_sub(began) };
+            return Some(vec![message.line(b"idle", begin, message.made, took.to_string().as_bytes())]);
+        }
+        if !message.is_answer() { return Some(vec![message.line(&message.kind, begin, message.made, &message.data)]); }
+        let mut out = Vec::new();
+        for it in self.parts(message)? { out.put(message.line(b"part", begin + (it.ordinal + 1).min(PARTS - 2), it.changed, &it.data)); }
+        if message.is_over() { out.put(message.line(b"end", begin + PARTS - 1, message.changed, &message.data)); }
+        Some(out)
+    }
+
+    /// Up to where nothing is written again. An answer that a later request follows is over, also if nobody has said so.
+    fn settled(&self) -> Option<u64> {
+        let last = self.messages(0, u64::MAX, 1, true)?;
+        let Some(last) = last.first() else { return Some(0) };
+        let Some(answer) = self.open_answer()?.filter(|it| !it.is_over()) else { return Some(last.seq * PARTS + PARTS) };
+        let begin = answer.seq * PARTS;
+        let parts = self.parts(&answer)?;
+        for (n, it) in parts.iter().enumerate() {
+            let is_done = match field(&it.data, "type") {
+                Some(b"\"tool\"") => matches!(status(&it.data), b"completed" | b"error"),
+                _ => n + 1 < parts.len(),
+            };
+            if !is_done { return Some(begin + (it.ordinal + 1).min(PARTS - 2)); }
+        }
+        // Thoughts come between, and aren't in here.
+        Some(parts.last().map_or(begin, |it| begin + (it.ordinal + 2).min(PARTS - 1)))
+    }
+}
+
+/// The lines from the end on, as [`crate::record::Backward`] gives those of a file.
+#[derive(Drop)]
+pub struct Rows<'a> {
+    talk: Talk<'a>,
+    /// Lines from here on have been read, or aren't wanted.
+    end: u64,
+    /// The last one comes first.
+    held: Vec<Line>,
+    place: u64,
+    given: Vec<u8>,
+    /// So many bytes may still be read.
+    left: u64,
+    /// How many messages are read next. Who only wants the last one shouldn't pay for more.
+    some: i64,
+    has_begun: bool,
+}
+
+impl<'a> Rows<'a> {
+    /// All that is there now, also what will be written again.
+    pub fn open(path: &'a str, most: u64) -> Option<Rows<'a>> {
+        Some(Rows { talk: Talk::open(path)?, end: u64::MAX, held: Vec::new(), place: 0, given: Vec::new(), left: most, some: 1, has_begun: true })
+    }
+
+    /// Only what stands before this place, and what is settled. As with a file, what comes first is what stands behind the last line: nothing.
+    pub fn before(path: &'a str, end: u64, most: u64) -> Option<Rows<'a>> {
+        let talk = Talk::open(path)?;
+        let end = end.min(talk.settled()?);
+        Some(Rows { talk, end, held: Vec::new(), place: end, given: Vec::new(), left: most, some: 1, has_begun: false })
+    }
+
+    pub fn place(&self) -> u64 { self.place }
+
+    /// Whether nothing stands before the line that was given last.
+    pub fn is_at_start(&self) -> bool {
+        self.held.is_empty() && (self.end == 0 || self.talk.messages(0, (self.end - 1) / PARTS, 1, true).is_some_and(|it| it.is_empty()))
+    }
+
+    pub fn next(&mut self) -> Option<&[u8]> {
+        if !self.has_begun { self.has_begun = true; return Some(&[]); }
+        while self.held.is_empty() {
+            if self.end == 0 || self.left == 0 { return None; }
+            let all = self.talk.messages(0, (self.end - 1) / PARTS, self.some, true)?;
+            self.some = (self.some * 2).min(SOME);
+            let first = all.first()?.seq * PARTS;
+            for message in &all { for it in self.talk.lines(message)? { if it.place < self.end { self.held.put(it); } } }
+            self.end = first;
+            self.left = self.left.saturating_sub(self.held.iter().map(|it| it.text.len() as u64).sum());
+        }
+        let Line { place, text } = self.held.pop()?;
+        (self.place, self.given) = (place, text);
+        Some(&self.given)
+    }
+}
+
+/// What came since then, and up to where it is. None if what was there is gone, as after the person took back what they had said, or if
+/// it is a great deal.
+pub fn after(path: &str, place: u64) -> Option<(Vec<Line>, u64)> {
+    /// Messages.
+    const MOST: i64 = 1000;
+    let talk = Talk::open(path)?;
+    let end = talk.settled()?;
+    if place > end { return None; }
+    if place > 0 && talk.messages((place - 1) / PARTS, (place - 1) / PARTS, 1, true)?.is_empty() { return None; }
+    let mut out = Vec::new();
+    if place == end { return Some((out, end)); }
+    let all = talk.messages(place / PARTS, (end - 1) / PARTS, MOST, false)?;
+    if all.len() as i64 == MOST { return None; }
+    for message in &all { for it in talk.lines(message)? { if it.place >= place && it.place < end { out.put(it); } } }
+    Some((out, end))
+}
+
+/// The line at a place.
+pub fn at(path: &str, place: u64) -> Option<Vec<u8>> {
+    let talk = Talk::open(path)?;
+    let message = talk.messages(place / PARTS, place / PARTS, 1, true)?.into_iter().next()?;
+    talk.lines(&message)?.into_iter().find(|it| it.place == place).map(|it| it.text)
+}
+
+// ---- What is in a line.
+
+#[derive(Drop)]
+pub struct Row<'a> { pub kind: &'a [u8], pub at: u64, pub message: u64, pub data: &'a [u8] }
+
+pub fn line(line: &[u8]) -> Option<Row<'_>> {
+    let kind = field(line, "row")?;
+    Some(Row { kind: kind.get(1..kind.len().checked_sub(1)?)?, at: number(field(line, "at")?)?, message: id(field(line, "id")?), data: field(line, "data")? })
+}
+
+pub fn number(it: &[u8]) -> Option<u64> { std::str::from_utf8(it).ok()?.trim().parse().ok() }
+
+/// Without its quotes; of a tool's part: `streaming`, `running`, `completed` or `error`.
+fn status(part: &[u8]) -> &[u8] {
+    let it = field(part, "state").and_then(|it| field(it, "status")).unwrap_or(b"");
+    it.get(1..it.len().max(2) - 1).unwrap_or(b"")
+}
+
+/// The call of a tool, with what came of it.
+#[derive(Drop)]
+pub struct Call<'a> { pub name: String, state: &'a [u8], status: &'a [u8] }
+
+pub fn call(part: &[u8]) -> Option<Call<'_>> {
+    if field(part, "type") != Some(b"\"tool\"") { return None; }
+    Some(Call { name: field(part, "name").and_then(text)?, state: field(part, "state")?, status: status(part) })
+}
+
+impl<'a> Call<'a> {
+    pub fn is_over(&self) -> bool { matches!(self.status, b"completed" | b"error") }
+    pub fn has_failed(&self) -> bool { self.status == b"error" }
+    pub fn input(&self, name: &str) -> Option<String> { field(field(self.state, "input")?, name).and_then(text) }
+    /// What it gave back: texts and files.
+    pub fn content(&self) -> Option<&'a [u8]> { field(self.state, "content") }
+    pub fn about(&self, name: &str) -> Option<&'a [u8]> { field(field(self.state, "metadata")?, name) }
+    /// The files that it changes, each with the lines added and taken away, and whether it is a new one. None if it is no tool for that.
+    pub fn edits(&self) -> Option<Vec<(String, Option<(u32, u32)>, bool)>> {
+        if !matches!(self.name.as_str(), "edit" | "write" | "patch") { return None; }
+        let count = |it: &[u8], name: &str| field(it, name).and_then(number).map(|it| it.min(u64::from(u32::MAX)) as u32);
+        let mut out = Vec::new();
+        for it in self.about("files").map(|it| items(it)).unwrap_or_default() {
+            let Some(path) = field(it, "file").and_then(text) else { continue };
+            out.put((path, count(it, "additions").zip(count(it, "deletions")), field(it, "status") == Some(b"\"added\"")));
+        }
+        if out.is_empty() && let Some(path) = self.input("path") {
+            let is_new = self.content().is_some_and(|it| items(it).iter().any(|it| field(it, "text").is_some_and(|it| it.starts_with(b"\"Created "))));
+            let lines = self.input("content").filter(|_| is_new).map(|it| (it.lines().count() as u32, 0));
+            out.put((path, lines, is_new));
+        }
+        Some(out)
+    }
+}
+
+/// The tokens that the model wrote, thoughts included, in what is known at the end of an answer.
+pub fn tokens(end: &[u8]) -> Option<u64> {
+    let all = field(end, "tokens")?;
+    let of = |name: &str| field(all, name).and_then(number).unwrap_or(0);
+    Some(of("output").saturating_add(of("reasoning")))
+}
+
+/// The pictures of a message of the person's, or of what a tool gave.
+pub fn pictures<'a>(it: &Row<'a>) -> Vec<&'a [u8]> {
+    let all = if it.kind == b"part" { call(it.data).and_then(|it| it.content()) } else { field(it.data, "files") };
+    let is_one = |it: &&[u8]| field(it, "mime").is_some_and(|it| it.starts_with(b"\"image/")) && field(it, "type").is_none_or(|it| it == b"\"file\"");
+    all.map(|it| items(it)).unwrap_or_default().into_iter().filter(is_one).collect()
+}
+
+/// The bytes of a picture, or the first of them. They stand beside the database under the name of their hash, or in the row itself in base64.
+pub fn bytes(path: &str, picture: &[u8], most: u64) -> Option<Vec<u8>> {
+    let uri = field(picture, "uri").and_then(text).unwrap_or_default();
+    let mut out = Vec::new();
+    if let Some(hash) = uri.strip_prefix("media:") {
+        if hash.len() != 64 || !hash.bytes().all(|it| it.is_ascii_hexdigit()) { return None; }
+        let (database, _) = divided(path)?;
+        fs::File::open(format!("{}/blobs/{hash}", database.rsplit_once('/')?.0)).ok()?.take(most).read_to_end(&mut out).ok()?;
+        return Some(out);
+    }
+    let base64 = field(picture, "data").and_then(text).or_else(|| Some(uri.strip_prefix("data:")?.split_once(";base64,")?.1.to_owned()))?;
+    // Four letters are three bytes.
+    let part = base64.get(..(most as usize).div_ceil(3).saturating_mul(4).min(base64.len()))?;
+    if crate::phone::drawn::unbase64(part.as_bytes(), &mut out) { Some(out) } else { None }
+}
+
+// ---- How much was done.
+
+/// One answer of the model with its tokens, or a call of a tool, by the hash of its number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct Did { pub id: u64, pub at: u64, pub tokens: u32, pub is_call: bool }
+
+#[derive(Default, Debug, Drop)]
+pub struct Work { pub all: Vec<Did>, pub wrote: u64, pub in_tool: bool }
+
+/// Since then, also by the agents to which it has handed work.
+pub fn work(path: &str, since: u64) -> Option<Work> {
+    const OWN: &str = "with recursive own(id) as (select ?1 union select it.id from session_v2 it join own on it.parent_id = own.id) ";
+    let talk = Talk::open(path)?;
+    let args = [Arg::Text(talk.id), Arg::Number(since as i64)];
+    let mut out = Work::default();
+    talk.database.rows(&format!("{OWN}select id, time_updated, type = 'assistant', coalesce(json_extract(data, '$.tokens.output'), 0) + coalesce(json_extract(data, '$.tokens.reasoning'), 0) \
+        from session_message where session_id in own and time_updated >= ?2"), &args, &mut |row| {
+        let at = row.number(1).max(0) as u64;
+        out.wrote = out.wrote.max(at);
+        if row.number(2) == 1 { out.all.put(Did { id: id(&row.text(0)), at, tokens: row.number(3).clamp(0, i64::from(u32::MAX)) as u32, is_call: false }); }
+        true
+    })?;
+    talk.database.rows(&format!("{OWN}select message_id || ordinal, time_updated, type = 'tool', type = 'tool' and json_extract(data, '$.state.status') in ('streaming', 'running') \
+        from session_part where session_id in own and time_updated >= ?2"), &args, &mut |row| {
+        let at = row.number(1).max(0) as u64;
+        out.wrote = out.wrote.max(at);
+        out.in_tool |= row.number(3) == 1;
+        if row.number(2) == 1 { out.all.put(Did { id: id(&row.text(0)), at, tokens: 0, is_call: true }); }
+        true
+    })?;
+    // A command that runs for an hour may not write a word meanwhile.
+    if !out.in_tool && let Some(answer) = talk.open_answer()? {
+        out.in_tool = talk.parts(&answer)?.iter().any(|it| call(&it.data).is_some_and(|it| !it.is_over()));
+    }
+    Some(out)
+}
+
+/// Which of these names of pictures a conversation has. `None` if it isn't in this database, or can't be read.
+pub fn pictures_in(path: &str, names: &[String]) -> Option<Vec<String>> {
+    let talk = Talk::open(path)?;
+    if talk.messages(0, u64::MAX, 1, true)?.is_empty() { return None; }
+    let mut found = Vec::new();
+    for table in ["session_message", "session_part"] {
+        talk.database.rows(&format!("select data from {table} where session_id = ? and instr(data, 'battle-') > 0"), &[Arg::Text(talk.id)], &mut |row| {
+            super::names_in(&row.text(0), names, &mut found);
+            true
+        })?;
+    }
+    Some(found)
+}
+
+/// The database that OpenCode uses unless its environment names another one, as if this conversation were a file there.
+pub fn usual(conversation: &str) -> Option<String> {
+    let folder = std::env::var("XDG_DATA_HOME").ok().filter(|it| it.starts_with('/')).or_else(|| Some(format!("{}/.local/share", std::env::var("HOME").ok()?)))?;
+    Some(format!("{folder}/opencode/opencode.db/{conversation}.jsonl"))
+}
+
+/// A database as OpenCode 2.6.7 makes it, with only what is read of it, for tests here and of those that show it.
+#[cfg(test)]
+pub(crate) mod example {
+    use super::*;
+
+    pub const ID: &str = "ses_one";
+
+    #[derive(Drop)]
+    pub struct Example { folder: String }
+
+    impl Example {
+        pub fn new(name: &str) -> Example {
+            let folder = format!("{}/{name}", tarae::home::dir().unwrap().to_str().unwrap());
+            fs::create_dir_all(format!("{folder}/blobs").as_str()).unwrap();
+            let it = Example { folder };
+            it.run("pragma journal_mode=wal;
+                create table session_v2(id text primary key, parent_id text);
+                create table session_message(id text primary key, session_id text, type text, seq integer, time_created integer, time_updated integer, data text);
+                create unique index one on session_message(session_id, seq);
+                create table session_part(message_id text, session_id text, ordinal integer, type text, call_id text, time_created integer, time_updated integer, data text, primary key(message_id, ordinal));
+                insert into session_v2 values('ses_one', null), ('ses_child', 'ses_one'), ('ses_other', null);");
+            it
+        }
+        pub fn run(&self, statements: &str) { super::super::sqlite::make(&format!("{}/o.db", self.folder), statements); }
+        pub fn path(&self) -> String { format!("{}/o.db/{ID}.jsonl", self.folder) }
+        pub fn folder(&self) -> &str { &self.folder }
+        /// A message, at a time that is its number.
+        pub fn message(&self, seq: u64, kind: &str, data: &str) { self.of(ID, seq, kind, data); }
+        pub fn of(&self, session: &str, seq: u64, kind: &str, data: &str) {
+            self.run(&format!("insert or replace into session_message values('msg_{session}{seq}', '{session}', '{kind}', {seq}, {seq}000, {seq}000, '{}');", data.replace('\'', "''")));
+        }
+        pub fn part(&self, seq: u64, ordinal: u64, data: &str) {
+            let kind = if data.contains("\"type\":\"tool\"") { "tool" } else if data.contains("\"type\":\"reasoning\"") { "reasoning" } else { "text" };
+            self.run(&format!("insert or replace into session_part values('msg_{ID}{seq}', '{ID}', {ordinal}, '{kind}', null, {seq}000, {seq}00{ordinal}, '{}');", data.replace('\'', "''")));
+        }
+    }
+
+    pub const OPEN: &str = r#"{"content":[],"time":{"created":1}}"#;
+    pub const OVER: &str = r#"{"content":[],"time":{"created":1,"completed":2},"tokens":{"input":9,"output":30,"reasoning":12,"cache":{"read":0,"write":0}}}"#;
+    pub fn words(text: &str) -> String { format!(r#"{{"type":"text","text":"{text}"}}"#) }
+    pub fn tool(name: &str, status: &str, more: &str) -> String { format!(r#"{{"type":"tool","id":"c","name":"{name}","state":{{"status":"{status}",{more}}},"time":{{"created":1}}}}"#) }
+    pub fn shell(status: &str, command: &str, exit: &str) -> String {
+        tool("shell", status, &format!(r#""input":{{"command":"{command}","description":"Try it"}},"content":[{{"type":"text","text":"letter 9 to session 3 \"Lead\": delivered"}}],"metadata":{{"exit":{exit}}}"#))
+    }
+    pub fn edit(file: &str) -> String {
+        tool("edit", "completed", &format!(r#""input":{{"path":"b.rs"}},"content":[],"metadata":{{"files":[{{"file":"{file}","patch":"","additions":4,"deletions":1,"status":"modified"}}]}}"#))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::example::*;
+    use super::*;
+
+    fn short(lines: &[Line]) -> String {
+        lines.iter().map(|it| { let row = line(&it.text).unwrap(); format!("{}{}", String::from_utf8_lossy(row.kind), it.place) }).collect::<Vec<String>>().join(" ")
+    }
+    fn back(path: &str, end: u64) -> String {
+        let mut it = Rows::before(path, end, u64::MAX).unwrap();
+        assert!(it.next().is_some_and(|it| it.is_empty()));
+        let mut out = vec![it.place().to_string()];
+        while let Some(line) = it.next().map(|it| it.to_vec()) { out.push(format!("{}{}", String::from_utf8_lossy(self::line(&line).unwrap().kind), it.place())); }
+        assert!(it.is_at_start());
+        out.join(" ")
+    }
+
+    /// What is still being written is neither told too early nor left out.
+    #[test]
+    fn an_answer_comes_part_by_part() {
+        let it = Example::new("parts");
+        let path = it.path();
+        assert_eq!(back(&path, u64::MAX), "0");
+        assert!(after(&path, 0) == Some((Vec::new(), 0)));
+        it.message(4, "user", r#"{"text":"go"}"#);
+        it.message(5, "assistant", OPEN);
+        it.part(5, 0, r#"{"type":"reasoning","text":"hm"}"#);
+        it.part(5, 1, &words(""));
+        let (lines, at) = after(&path, 0).unwrap();
+        assert_eq!((short(&lines).as_str(), at), ("user4096", 5122));
+        it.part(5, 1, &words("first"));
+        assert!(after(&path, at) == Some((Vec::new(), at)));
+        // The next part has begun, so the one before it is whole.
+        it.part(5, 2, &shell("running", "make", "null"));
+        let (lines, at) = after(&path, at).unwrap();
+        assert_eq!((short(&lines).as_str(), at), ("part5122", 5123));
+        it.part(5, 2, &shell("completed", "make", "0"));
+        let (lines, at) = after(&path, at).unwrap();
+        assert_eq!((short(&lines).as_str(), at), ("part5123", 5124));
+        it.message(5, "assistant", OVER);
+        it.message(9, "idle", r#"{"outcome":"success"}"#);
+        let (lines, end) = after(&path, at).unwrap();
+        assert_eq!((short(&lines).as_str(), end), ("end6143 idle9216", 10240));
+        assert!(after(&path, end) == Some((Vec::new(), end)) && after(&path, end + 1).is_none());
+        assert_eq!(line(&lines[1].text).map(|it| (it.data.to_vec(), it.at)), Some((b"5000".to_vec(), 9000)));
+        assert_eq!(back(&path, u64::MAX), "10240 idle9216 end6143 part5123 part5122 user4096");
+        assert_eq!(back(&path, 5123), "5123 part5122 user4096");
+        assert!(super::at(&path, 5122).is_some_and(|it| String::from_utf8(it).unwrap().contains("first")) && super::at(&path, 5121).is_none());
+        // The person took it back and said something else.
+        it.run("delete from session_message where seq > 4; delete from session_part;");
+        assert!(after(&path, end).is_none());
+        // One whose program was ended in the middle is over once something follows.
+        it.message(12, "assistant", OPEN);
+        it.part(12, 0, &shell("running", "make", "null"));
+        assert_eq!(after(&path, 0).unwrap().1, 12 * PARTS + 1);
+        it.message(13, "user", r#"{"text":"again"}"#);
+        assert_eq!(after(&path, 0).unwrap().1, 14 * PARTS);
+    }
+
+    #[test]
+    fn another_model_in_the_middle_ends_no_answer() {
+        let it = Example::new("switched");
+        let path = it.path();
+        it.message(4, "user", r#"{"text":"go"}"#);
+        it.message(5, "assistant", OPEN);
+        it.part(5, 0, &words("fir"));
+        for (n, kind) in ["model-switched", "agent-switched", "shell", "system"].iter().enumerate() { it.message(6 + n as u64, kind, "{}"); }
+        let (lines, at) = after(&path, 0).unwrap();
+        assert_eq!((short(&lines).as_str(), at), ("user4096", 5121));
+        it.part(5, 0, &words("first"));
+        it.part(5, 1, &words("second"));
+        it.message(5, "assistant", OVER);
+        let (lines, _) = after(&path, at).unwrap();
+        assert!(short(&lines).starts_with("part5121 part5122 end6143 ") && String::from_utf8_lossy(&lines[0].text).contains("\"first\""));
+    }
+
+    #[test]
+    fn numbers_that_are_too_large_are_no_record() {
+        let it = Example::new("large");
+        let path = it.path();
+        it.message(END - 1, "user", r#"{"text":"go"}"#);
+        assert!(after(&path, 0).is_some_and(|it| it.0.len() == 1 && it.1 == 1 << 53));
+        for seq in [END, 1 << 54, i64::MAX as u64] {
+            it.run("delete from session_message; delete from session_part;");
+            it.run(&format!("insert into session_message values('msg_a', 'ses_one', 'assistant', {seq}, {seq}, {seq}, '{{\"tokens\":{{\"output\":9223372036854775807,\"reasoning\":9223372036854775807}}}}');
+                insert into session_part values('msg_a', 'ses_one', 9223372036854775807, 'tool', null, {seq}, {seq}, '{{}}');"));
+            assert!(after(&path, 0).is_none() && Rows::before(&path, u64::MAX, u64::MAX).is_none() && Rows::open(&path, u64::MAX).unwrap().next().is_none());
+            let _ = (super::at(&path, u64::MAX), work(&path, 0), pictures_in(&path, &[]));
+        }
+        assert_eq!(tokens(br#"{"tokens":{"output":18446744073709551615,"reasoning":2}}"#), Some(u64::MAX));
+    }
+
+    #[test]
+    fn a_picture_is_found_in_what_was_said_and_done() {
+        let it = Example::new("pictures");
+        let names: Vec<String> = ["battle-1-1-1.jpg", "battle-2-1-1.png", "battle-3-1-1.png"].iter().map(|it| (*it).to_owned()).collect();
+        assert!(pictures_in(&it.path(), &names).is_none() && pictures_in("/nothing/o.db/ses_a.jsonl", &names).is_none());
+        it.message(4, "user", r#"{"text":"/x/paste/battle-1-1-1.jpg see"}"#);
+        it.message(5, "assistant", OVER);
+        it.part(5, 0, &shell("completed", "sips /x/paste/battle-2-1-1.png", "0"));
+        it.of("ses_other", 6, "user", r#"{"text":"battle-3-1-1.png"}"#);
+        assert_eq!(pictures_in(&it.path(), &names).unwrap().join(" "), "battle-1-1-1.jpg battle-2-1-1.png");
+    }
+
+    #[test]
+    fn a_long_one_is_read_in_pieces() {
+        let it = Example::new("long");
+        for n in 1..=40 { it.message(n * 3, "user", r#"{"text":"x"}"#); }
+        assert_eq!(back(&it.path(), u64::MAX).split(' ').count(), 41);
+        let path = it.path();
+        let mut few = Rows::before(&path, u64::MAX, 1).unwrap();
+        let mut count = 0;
+        while few.next().is_some() { count += 1; }
+        assert!(count == 1 + 1 && !few.is_at_start());
+    }
+
+    #[test]
+    fn work_is_counted_with_that_of_its_agents() {
+        let it = Example::new("work");
+        it.message(4, "user", r#"{"text":"go"}"#);
+        it.message(5, "assistant", OVER);
+        it.part(5, 0, &shell("completed", "make", "0"));
+        it.of("ses_child", 6, "assistant", OVER);
+        it.of("ses_other", 7, "assistant", OVER);
+        let all = work(&it.path(), 0).unwrap();
+        assert_eq!((all.all.iter().map(|it| it.tokens).sum::<u32>(), all.all.iter().filter(|it| it.is_call).count(), all.wrote, all.in_tool), (84, 1, 6000, false));
+        assert!(work(&it.path(), 5500).unwrap().all.len() == 1);
+        it.part(5, 1, &shell("running", "make", "null"));
+        assert!(work(&it.path(), 0).unwrap().in_tool);
+        // Nothing was written for long, and still it runs; until something else begins.
+        let late = |it: &Example| work(&it.path(), 1 << 40).unwrap();
+        assert!(late(&it).in_tool && late(&it).all.is_empty());
+        it.message(8, "model-switched", "{}");
+        assert!(late(&it).in_tool);
+        it.message(9, "user", r#"{"text":"again"}"#);
+        assert!(!late(&it).in_tool);
+    }
+
+    #[test]
+    fn another_database_is_no_record() {
+        let it = Example::new("other");
+        it.run("alter table session_message rename column data to content;");
+        assert!(Rows::before(&it.path(), u64::MAX, 9).is_none() && after(&it.path(), 0).is_none() && work(&it.path(), 0).is_none());
+        assert!(after("/nothing/o.db/ses_a.jsonl", 0).is_none() && after("/nothing/o.db/a.jsonl", 0).is_none() && divided("ses_a.jsonl").is_none());
+    }
+}

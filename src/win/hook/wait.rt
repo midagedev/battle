@@ -1,0 +1,105 @@
+//! The hook that stays behind while a session is at rest, and what hands it a letter. Claude Code starts a turn when it exits with 2.
+//!
+//! What it is handed is a file in a folder of the session's own, which nobody else can read, and it sleeps until something is put there. A pipe
+//! would need a name that the whole machine shares.
+
+use super::place;
+use crate::{call, sys::wide, talk};
+use std::fs::{self, File, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+struct Process(usize);
+impl Drop for Process { fn drop(&mut self) { call!("kernel32.dll", "CloseHandle", (self.0 => usize) -> i32); } }
+struct Changes(usize);
+impl Drop for Changes { fn drop(&mut self) { call!("kernel32.dll", "FindCloseChangeNotification", (self.0 => usize) -> i32); } }
+
+fn folder(session: &str) -> Option<PathBuf> { place(session, "letters") }
+
+/// Holds the lock for as long as it is open. One that looks whether somebody waits has it for a moment, too.
+fn lock(folder: &Path) -> Option<File> {
+    let file = OpenOptions::new().write(true).create(true).open(folder.join("waiter")).ok()?;
+    (0..20).any(|n| {
+        if n > 0 { std::thread::sleep(Duration::from_millis(25)); }
+        file.try_lock().is_ok()
+    }).then_some(file)
+}
+
+/// Stays until there is something for the session, or until the program that started it is gone. It doesn't wake up meanwhile.
+pub(super) fn wait(session: &str) -> Option<String> {
+    const SYNCHRONIZE: u32 = 0x10_0000;
+    const FILE_NAMES: u32 = 1;
+    let folder = folder(session)?;
+    fs::create_dir_all(&folder).ok()?;
+    let _lock = lock(&folder)?;
+    let parent = talk::sys::parent(std::process::id() as i32)?;
+    let parent = Process(call!("kernel32.dll", "OpenProcess", (SYNCHRONIZE => u32, 0 => i32, parent as u32 => u32) -> usize));
+    let name = wide(folder.to_str()?);
+    let changes = Changes(call!("kernel32.dll", "FindFirstChangeNotificationW", (name.as_ptr() => *const u16, 0 => i32, FILE_NAMES => u32) -> usize));
+    if parent.0 == 0 || changes.0 == usize::MAX { return None; }
+    let both = [parent.0, changes.0];
+    loop {
+        if let Some(text) = take(&folder) { return Some(text); }
+        let which = call!("kernel32.dll", "WaitForMultipleObjects", (2 => u32, both.as_ptr() => *const usize, 0 => i32, u32::MAX => u32) -> u32);
+        if which != 1 || call!("kernel32.dll", "FindNextChangeNotification", (changes.0 => usize) -> i32) == 0 { return None; }
+    }
+}
+
+/// What lies there for it. Whoever moves the file away has it: this one, or the one that wrote it and gave up.
+fn take(folder: &Path) -> Option<String> {
+    let (next, own) = (folder.join("next"), folder.join("taken"));
+    let since = fs::metadata(&next).ok()?.modified().ok()?;
+    // Whoever wrote it ended before it could take it back, and has not counted on it since.
+    if since.elapsed().is_ok_and(|it| it > Duration::from_secs(10)) { let _ = fs::remove_file(&next); return None; }
+    // A program that looks at new files can have it open for a moment.
+    (0..50).any(|n| {
+        if n > 0 { std::thread::sleep(Duration::from_millis(10)); }
+        fs::rename(&next, &own).is_ok()
+    }).then_some(())?;
+    let text = fs::read_to_string(&own).ok();
+    let _ = fs::remove_file(&own);
+    text
+}
+
+/// Whether something can be handed to the session now.
+pub fn is_waiting(session: &str) -> bool {
+    folder(session).and_then(|it| OpenOptions::new().write(true).open(it.join("waiter")).ok()).is_some_and(|it| it.try_lock().is_err())
+}
+
+/// Hands over what begins a turn there. False if nobody took it, and then nobody will.
+pub fn wake(session: &str, text: &str) -> bool {
+    if !is_waiting(session) { return false; }
+    let Some(folder) = folder(session) else { return false };
+    let (new, next, back) = (folder.join("new"), folder.join("next"), folder.join("back"));
+    if fs::write(&new, text).is_err() || fs::rename(&new, &next).is_err() { return false; }
+    for _ in 0..400 {
+        std::thread::sleep(Duration::from_millis(5));
+        if !next.exists() { return true; }
+    }
+    let is_back = fs::rename(&next, &back).is_ok();
+    let _ = fs::remove_file(&back);
+    !is_back
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_nobody_takes_comes_back() {
+        let home = tarae::home::dir().unwrap();
+        fs::create_dir_all(tarae::home::session_dir(&home, "61")).unwrap();
+        assert!(!is_waiting("61") && !wake("61", "x"));
+        let folder = folder("61").unwrap();
+        fs::create_dir_all(&folder).unwrap();
+        // Somebody who has the lock and never looks.
+        let lock = lock(&folder).unwrap();
+        assert!(is_waiting("61") && !wake("61", "x") && take(&folder).is_none());
+        let there = folder.clone();
+        let other = std::thread::spawn(move || (0..200).find_map(|_| { std::thread::sleep(Duration::from_millis(5)); take(&there) }));
+        assert!(wake("61", "편지\n둘"));
+        assert_eq!(other.join().unwrap().as_deref(), Some("편지\n둘"));
+        drop(lock);
+        assert!(!is_waiting("61"));
+    }
+}

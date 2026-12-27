@@ -45,11 +45,22 @@
   // It begins quiet, and then one calls.
   setTimeout(() => { next(); draw(); }, 900);
 
+  // Only who has taken battle is asked for a star, and right there.
+  const thank = from => { from.closest("header, section").querySelector(".thanks").hidden = false; };
+  for (const it of document.querySelectorAll("a[href$='.dmg']")) it.addEventListener("click", () => thank(it));
+  // Windows holds back what it doesn't know, and hides the way on: so that is said at the click, before it happens.
+  for (const it of document.querySelectorAll("a[href$='windows-x64.zip']")) it.addEventListener("click", () => {
+    const says = it.closest("header, section").querySelector(".opens");
+    if (says) says.hidden = false;
+    thank(it);
+  });
+
   for (const it of document.querySelectorAll("[data-copy]")) {
     const say = it.querySelector("em"), text = say.textContent;
     it.addEventListener("click", async () => {
       try { await navigator.clipboard.writeText(it.dataset.copy); } catch { return; }
       say.textContent = say.dataset.done;
+      thank(it);
       setTimeout(() => { say.textContent = text; }, 1600);
     });
   }

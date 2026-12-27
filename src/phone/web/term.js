@@ -987,11 +987,21 @@ const battleTerm = (() => {
     try { await navigator.clipboard.writeText(text); on.copied(true); } catch { on.copied(false); }
     drop();
   });
+  // With a mouse one copies as anywhere. The field that has the keys has nothing selected.
+  document.addEventListener("copy", event => {
+    if (!view || !at || !view.selected || !getSelection().isCollapsed || !event.clipboardData) return;
+    const from = document.activeElement;
+    if (from && "selectionStart" in from && from.selectionStart !== from.selectionEnd) return;
+    event.preventDefault();
+    event.clipboardData.setData("text/plain", view.selectedText().replace(/[ \t]+$/gm, ""));
+    on.copied(true);
+  });
   $("latest").addEventListener("click", () => { if (at && view) toEnd(); });
 
   const letters = text => (text.match(/[\p{L}\p{N}]+/gu) || []).join("").replace(/\d+/g, "0");
   return {
     begin(all) { on = { ...on, ...all }; },
+    isSelected: () => !!(view && at && view.selected),
     /// Whether this browser can show one.
     can: () => !broken,
     show, used, toggle, letterSize, layout: resized,
@@ -1000,6 +1010,12 @@ const battleTerm = (() => {
     edge(row) { if (at && at.edge !== row) { at.edge = row; at.top = null; place(); } },
     /// To its last lines, as it is only to be looked at below a conversation.
     toEnd() { if (at && view && at.shown) toEnd(); },
+    /// Whether it has ever been drawn, and stays though nothing comes any more.
+    isShown: () => !!at && at.shown,
+    /// Whether it is this one that is drawn, of whatever age.
+    shows: id => !!at && at.id === id && !!at.shown,
+    /// Now is a good time to try, sooner than it would by itself.
+    wake() { if (at && !at.stream && !at.over && at.timer) { if (at.stop) at.stop.abort(); at.wait = 300; run(at, true); } },
     /// Whether there is anything on it yet.
     isWritten: () => !!at && !!view && at.shown && !!letters(view.engine.copy([0, 0], [view.rows - 1, view.cols - 1], false)),
     /// What the keyboard of the phone is still making, where the program will write it. `sent` stays until the program has drawn it.

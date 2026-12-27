@@ -56,10 +56,61 @@ const store = {
     memory.delete(key);
     try { localStorage.removeItem("battle." + key); } catch { /* the same */ }
   },
+  /// What begins like this, without that beginning.
+  keys(begins) {
+    let all = [...memory.keys()];
+    try { all = Object.keys(localStorage).filter(key => key.startsWith("battle.")).map(key => key.slice(7)); } catch { /* the same */ }
+    return all.filter(key => key.startsWith(begins)).map(key => key.slice(begins.length));
+  },
   /// For a device that is somebody else's.
   clear() {
     memory.clear();
     try { for (const key of Object.keys(localStorage)) if (key.startsWith("battle.")) localStorage.removeItem(key); } catch { /* the same */ }
+  },
+};
+
+/// What each session has here that hasn't gone to it: `draft`, what is being written; `pics`, the pictures for it; `first`, the text that it
+/// was started with; `sent`, what was sent and had no answer. With them stands `mark`, which session it is: a number is given again once the
+/// last session with it is gone, and what was written to one must not go to another. Nothing else reads or writes them.
+const drafts = {
+  of(id) { try { return JSON.parse(store.get("kept." + id)) || {}; } catch { return {}; } },
+  /// `null` takes one away. `mark` is for a session that the list doesn't have yet.
+  put(id, what, mark) {
+    const all = { ...this.of(id), ...what }, s = sessions && sessions.find(s => s.id === id);
+    mark = mark || s && s.mark || all.mark;
+    delete all.mark;
+    for (const key of Object.keys(all)) if (!all[key]) delete all[key];
+    if (Object.keys(all).length) store.set("kept." + id, JSON.stringify({ ...all, ...mark && { mark } })); else store.drop("kept." + id);
+  },
+  /// Below what is there already.
+  add(id, text) { const { draft } = this.of(id); return draft ? draft + "\n" + text : text; },
+  /// The conversation goes on in another session.
+  move(from, to, mark) {
+    const { draft, pics } = this.of(from);
+    if (draft || pics) this.put(to, { draft, pics }, mark);
+    this.drop(from);
+  },
+  drop(id) { store.drop("kept." + id); },
+  /// The list says which sessions there are. Gives those numbers that are other ones than what was written here was for.
+  meet(now) {
+    const gone = [];
+    for (const id of store.keys("kept.")) {
+      const { mark } = this.of(id), s = now.find(s => s.id === id);
+      if (s && s.mark && !mark) this.put(id, {}, s.mark);
+      // Without a mark it is from before there were any. Of another machine the list may come later.
+      else if (s ? s.mark && s.mark !== mark : !mark && !id.includes("/")) { this.drop(id); gone.push(id); }
+    }
+    return gone;
+  },
+  /// What an earlier page has kept, each by itself. What is written to a new task isn't one's of a session.
+  begin() {
+    for (const name of ["draft", "first", "sent", "pics"]) for (const id of store.keys(name + ".")) {
+      if (id === "new") continue;
+      let it = store.get(name + "." + id);
+      try { if (name === "sent" || name === "pics") it = JSON.parse(it); } catch { it = null; }
+      if (!this.of(id)[name]) this.put(id, { [name]: it });
+      store.drop(name + "." + id);
+    }
   },
 };
 
@@ -106,13 +157,14 @@ async function ask(method, path, body, wait = 10000) {
 /// Why the Mac didn't do it, by its word for that.
 const WHY = {
   no_daemon: ["No sessions run on the Mac right now.", "지금 Mac에서 도는 세션이 없습니다."],
+  no_such_device: ["This request is over already.", "이미 끝난 요청입니다."],
   no_such_session: ["That session is gone.", "그 세션이 없습니다."],
   session_ended: ["The program has ended.", "프로그램이 이미 끝났습니다."],
   blocked: ["It is waiting for an answer. Answer that first.", "질문에 답을 기다리고 있습니다. 먼저 답해 주세요."],
   not_ready: ["The program doesn't take text yet.", "프로그램이 아직 글을 받을 준비가 되지 않았습니다."],
   not_seen: ["It didn't show up on the screen, so Enter wasn't pressed.", "화면에 보이지 않아 Enter를 누르지 않았습니다."],
   not_a_picture: ["The Mac can't read it as a picture.", "Mac이 그림으로 읽지 못했습니다."],
-  not_paired: ["Check the code, and allow it on the Mac.", "코드를 확인하고 Mac에서 허락해 주세요."],
+  not_paired: ["Check the code, and allow it on the Mac or on a phone that is connected.", "코드를 확인하고, Mac이나 연결된 폰에서 허락해 주세요."],
   refused: ["The Mac doesn't let this device in.", "Mac이 이 기기를 받지 않습니다."],
 };
 const ONE_MORE = () => t("Open one more", "이번만 더 열기");
@@ -122,7 +174,7 @@ function why(error) {
   const known = WHY[error.body.error];
   if (known) return t(...known);
   // This one has the reason in it, as the Mac gives it.
-  if (["not_started", "not_closed"].includes(error.body.error) && error.body.message) return error.body.message;
+  if (["not_started", "not_closed", "offline", "not_there"].includes(error.body.error) && error.body.message) return error.body.message;
   return t(`The Mac answered ${error.status}.`, `Mac의 답: ${error.status}`);
 }
 
@@ -136,6 +188,9 @@ let work = new Map();
 const works = s => s.need === "working" && !over(s);
 /// Only the lead's row has this.
 const leads = s => typeof s.lead === "string";
+/// The other machine that a session is on, by what the Mac calls it, or "". Its files and its record aren't on the Mac.
+const hostOf = s => s && s.machine || "";
+const hostIn = id => id && id.includes("/") ? id.split("/")[0] : "";
 const nameOf = s => leads(s) ? t("Lead", "리드") : s.label || s.program || t("No name", "이름 없음");
 const failed = s => news(s) && (s.state === "error" || s.state === "lost");
 
@@ -158,6 +213,8 @@ function howOf(s) {
     return s.later.after ? t(`after ${s.later.after}`, `${s.later.after} 뒤에`) : t("Put off", "미룸");
   }
   let word = "";
+  // Nothing has ended there, as far as anybody knows, and it goes on by itself.
+  if (s.offline && !over(s)) return t("Offline", "연결 끊김");
   if (waits(s)) word = been(s) ? t("Seen", "봄") : t(...kinds[s.blocked_kind] || ["Waiting", "기다림"]);
   else if (s.state === "lost") word = t("Lost", "잃음");
   else if (s.is_cut) word = t("Cut off", "끊김");
@@ -193,7 +250,7 @@ function underOf(s) {
   if (s.state === "error" && s.message && one(s.message)) return one(s.message);
   if (leads(s)) return givenOf(s);
   if (stepOf(s) || s.last) return stepOf(s) || s.last;
-  return [s.branch || s.folder, s.account && accountOf(s.account), s.program !== "claude" && s.program].filter(Boolean).join(" · ");
+  return [s.branch || s.folder, hostOf(s) && both.matches && sleeps(s) && hostOf(s), s.account && accountOf(s.account), s.program !== "claude" && s.program].filter(Boolean).join(" · ");
 }
 
 const clock = at => new Date(at).toLocaleTimeString(t("en-US", "ko-KR"), { hour: "numeric", minute: "2-digit" });
@@ -227,7 +284,7 @@ let sessions = null;
 
 function heard() {
   link.seen = Date.now();
-  if (!link.live || link.why) { link.live = true; link.why = ""; drawLink(); }
+  if (!link.live || link.why) { link.live = true; link.why = ""; drawLink(); setTimeout(() => { if (open) clearUp(open); }); }
 }
 /// `why` is the Mac's word for it when something did answer, and said that it can't.
 function lost(why) { link.live = false; link.why = why || ""; drawLink(); }
@@ -247,8 +304,11 @@ function wayOff() {
 function take(now) {
   heard();
   if (JSON.stringify(now) === JSON.stringify(sessions)) return;
-  const before = current();
+  const before = current(), lead = now.find(leads);
+  if (before && leads(before) && lead && !now.some(s => s.id === before.id)) leadIs(before.id, lead.id, lead.mark);
+  const others = drafts.meet(now);
   sessions = now;
+  if (open && others.includes(open.id)) { note(open, null); setDraft(open, ""); }
   for (const id of views.keys()) if (!(open && open.id === id) && !now.some(s => s.id === id)) views.delete(id);
   const s = current();
   if (s && !document.hidden) visit(s);
@@ -300,7 +360,8 @@ async function connect() {
   } catch (error) {
     if (round !== link.round) return;
     link.wait = Math.max(link.wait, 1001);
-    lost(error.body.error);
+    // What went wrong in the page itself is no answer of the Mac's. It is told, and must not end this.
+    if (error instanceof Failure) lost(error.body.error); else reportError(error);
   }
   link.wait = Date.now() - began > 20000 ? 1000 : Math.min(link.wait * 1.6, 8000);
   link.timer = setTimeout(connect, link.wait);
@@ -314,6 +375,7 @@ function told(it) {
   }
   else if (it.type === "work") { work = new Map(it.work.map(one => [one.id, one])); drawList(); }
   else if (it.type === "gauges") { gauges = it.gauges; drawGauges(); drawHead(); }
+  else if (it.type === "wants") knocks(it.wants);
   else if (it.type === "down") lost(it.error);
   else if (it.type === "screen" && open && it.session === open.id) {
     heard();
@@ -369,7 +431,7 @@ const sleeps = s => rests(s) && s.need !== "later" && (s.old || over(s));
 function arrange() {
   places = null;
   // It may stay open for days.
-  if (sessions) for (const id of rowOf.keys()) if (/^\d/.test(id) && !sessions.some(s => s.id === id)) rowOf.delete(id);
+  if (sessions) for (const id of rowOf.keys()) if (isId(id) && !sessions.some(s => s.id === id)) rowOf.delete(id);
   drawList();
 }
 /// Beside a session the list is as on the Mac: each one has the place that it has there, and keeps it. Who comes and goes
@@ -387,9 +449,9 @@ function place() {
   if (lead) all[0].id = lead.id;
   const roots = new Map();
   for (const s of calm) if (!sleeps(s)) roots.set(s.root, [...roots.get(s.root) || [], s]);
-  const names = [...roots.values()].map(([s]) => s.repo);
+  const titled = s => [s.repo, hostOf(s)].filter(Boolean).join(" · "), names = [...roots.values()].map(([s]) => titled(s));
   for (const [root, inside] of roots) {
-    const name = inside[0].repo || root;
+    const name = titled(inside[0]) || root;
     all.push({ title: names.filter(n => n === name).length > 1 ? root : name, root }, ...inside.map(s => ({ id: s.id })));
   }
   if (resting.length) all.push({ fold: resting.map(s => s.id) });
@@ -418,6 +480,8 @@ function placeOnPhone() {
   return all;
 }
 
+/// `3`, or `machine/3`.
+const isId = key => /^\d|\//.test(key);
 function row(key, go) {
   let it = rowOf.get(key);
   if (it) return it;
@@ -426,9 +490,9 @@ function row(key, go) {
   top.append(make("span", "name"), make("span", "of"), make("span", "how"));
   it.append(make("i"), top, make("span", "under"));
   it.type = "button";
-  if (go) it.addEventListener("click", go);
+  if (go) it.addEventListener("click", event => { if (it.classList.contains("is-lead") && event.target.classList.contains("of")) battleLead.open(); else go(); });
   if (go) rowOf.set(key, it);
-  if (!/^\d/.test(key)) it.dataset.alone = "";
+  if (!isId(key)) it.dataset.alone = "";
   return it;
 }
 function fill(it, look, name, how, under, of = "") {
@@ -443,13 +507,16 @@ function lookOf(s, call) {
 }
 
 /// Without the projects as parts of the list, each says beside its name whose it is.
-const projectOf = s => both.matches || leads(s) ? "" : s.repo || "";
+const projectOf = s => both.matches || leads(s) ? "" : [s.repo, hostOf(s)].filter(Boolean).join(" · ");
 
 function drawRow(id, call) {
   const s = sessions.find(s => s.id === id), it = row(id, () => go("#/s/" + encodeURIComponent(id)));
   it.disabled = !s;
   if (!s) { it.classList.add("gone"); return it; }
-  fill(it, lookOf(s, call), nameOf(s), howOf(s), underOf(s), projectOf(s));
+  // Beside the open session the lead's row has it, as on the Mac.
+  const runs = both.matches ? runsOf(s) : "";
+  fill(it, lookOf(s, call), nameOf(s), howOf(s), underOf(s), runs || projectOf(s));
+  it.classList.toggle("is-lead", !!runs);
   drawBars(it, s);
   return it;
 }
@@ -550,9 +617,9 @@ function drawCard(s, call) {
 
 /// What stands between the line above a question and its answers, without what the card says already. None if that is too much for a
 /// card, or if nobody can say where it begins.
-function askedAbove(lines, from, message) {
-  let top = from - 1;
-  while (top >= 0 && !/^\s*[╭┌]?[─━═]{8,}/u.test(lines[top])) top--;
+function askedAbove(lines, from, message, own) {
+  let top = own ?? from - 1;
+  while (own === undefined && top >= 0 && !/^\s*[╭┌]?[─━═]{8,}/u.test(lines[top])) top--;
   if (top < 0) return null;
   const plain = text => text.replace(/[\s│┃]+/gu, " ").trim(), said = plain(message || "");
   // The names of the parts of a question, and lines of it that are in the message.
@@ -563,8 +630,8 @@ function askedAbove(lines, from, message) {
 }
 
 function showCard(it, said) {
-  const lines = linesOf(said), found = optionsOf(lines), s = sessions && sessions.find(s => s.id === it.id);
-  const words = found && askedAbove(lines, found.from, s && s.message), whole = words && !found.all.some(o => o.is !== null);
+  const lines = linesOf(said), s = sessions && sessions.find(s => s.id === it.id), found = optionsOf(lines, s);
+  const words = found && askedAbove(lines, found.from, s && s.message, found.top), whole = words && !found.all.some(o => o.is !== null);
   const key = JSON.stringify([words, found && found.all]);
   if (key !== it.key) { it.key = key; it.since = Date.now(); }
   Object.assign(it, { mark: whole ? said.mark : null, all: whole ? found.all : null, words: whole ? words : [] });
@@ -698,24 +765,59 @@ function cardOf(it) {
   return card;
 }
 
+const percent = (some, all) => all ? Math.round(some / all * 100) : 0;
+const freeOf = m => m.disk < 1000 || m.disk_free < 1000 ? `${m.disk_free} GB` : `${Math.floor(m.disk_free / 1000)}.${Math.floor(m.disk_free / 100) % 10} TB`;
+/// How a machine does, by the names of its numbers and whether each is short. `brief`: with a name before it, where the disk goes without its own.
+const loadOf = (m, brief) => [
+  [m.cpu === null ? "CPU –" : `CPU ${percent(m.cpu, m.cores)}%`, m.short_cpu],
+  [t(`Memory ${percent(m.memory_used, m.memory)}%`, `메모리 ${percent(m.memory_used, m.memory)}%`), m.short_memory],
+  [!m.disk ? t("Disk –", "디스크 –") : brief ? t(`${freeOf(m)} free`, `${freeOf(m)} 남음`) : t(`Disk ${m.disk_free} GB free`, `디스크 ${m.disk_free} GB 남음`), m.short_disk],
+];
+const loadWords = (m, brief) => loadOf(m, brief).map(it => it[0]).join(" · ");
+/// All that there are, the Mac first, where there is another one; and whether each has its line.
+let isMachines = false;
+const machinesOf = g => g.machines && g.machines.length ? [{ name: "", away: false, load: g }, ...g.machines] : [];
+const machineName = it => it.name || t("The Mac", "Mac");
+/// Who has too little and isn't the one that is on screen says it first. The CPU is no reason: that passes.
+function shortOf(all, here) {
+  return all.filter(it => it !== here && it.load && (it.load.short_memory || it.load.short_disk)).slice(0, 2)
+    .map(it => make("span", "short", `${machineName(it)} · ${[it.load.short_memory && loadOf(it.load)[1][0], it.load.short_disk && loadOf(it.load)[2][0]].filter(Boolean).join(" · ")}`));
+}
+/// The line of the machine that the session opened last is on, or a line for each. It is one button, and stays the same one while its numbers change.
+function machinesIn(box, g) {
+  const all = machinesOf(g), here = all.find(it => it.name === (g.host || "")) || all[0];
+  box.classList.toggle("all", isMachines);
+  box.setAttribute("aria-expanded", isMachines);
+  if (!isMachines) {
+    const line = make("span", "one");
+    line.append(...here.name ? [make("b", "", here.name)] : [], ...!here.load ? [make("span", "", here.away ? t("Offline", "연결 끊김") : t("not known yet", "아직 모름"))]
+      : loadOf(here.load, !!here.name).map(([words, isShort]) => make("span", isShort ? "short" : "", words)));
+    return box.replaceChildren(...shortOf(all, here), line);
+  }
+  const table = make("span", "table"), cell = (words, name) => make("span", name || "", words);
+  table.append(cell(t("Machines", "기계")), cell("CPU"), cell(t("RAM", "램")), cell(t("Disk free", "남은 디스크")));
+  for (const it of all) {
+    const m = it.load, own = it === here ? "here" : "";
+    table.append(cell(machineName(it), "name " + own));
+    if (!m) table.append(cell(it.away ? t("Offline", "연결 끊김") : t("not known yet", "아직 모름"), "wide"));
+    else for (const [words, isShort] of [[m.cpu === null ? "–" : `${percent(m.cpu, m.cores)}%`, m.short_cpu], [`${percent(m.memory_used, m.memory)}%`, m.short_memory], [m.disk ? freeOf(m) : "–", m.short_disk]]) table.append(cell(words, isShort ? "short" : own));
+  }
+  box.replaceChildren(table);
+}
+
 /// The account of the session that was opened last, the others, and the Mac.
 function drawGauges() {
   const box = $("gauges"), g = gauges;
   box.hidden = !g;
   if (!g) { box.dataset.is = ""; return box.replaceChildren(); }
-  const percent = (some, all) => all ? Math.round(some / all * 100) : 0, others = g.others;
-  const mac = [
-    [g.cpu === null ? "CPU –" : `CPU ${percent(g.cpu, g.cores)}%`, g.short_cpu],
-    [t(`Memory ${percent(g.memory_used, g.memory)}%`, `메모리 ${percent(g.memory_used, g.memory)}%`), g.short_memory],
-    [!g.disk ? t("Disk –", "디스크 –") : t(`Disk ${g.disk_free} GB free`, `디스크 ${g.disk_free} GB 남음`), g.short_disk],
-  ];
-  const line = () => mac.map(([words, isShort]) => make("span", isShort ? "short" : "", words));
+  const others = g.others, isMany = machinesOf(g).length > 0;
+  const fillLast = box => isMany ? machinesIn(box, g) : box.replaceChildren(...loadOf(g).map(([words, isShort]) => make("span", isShort ? "short" : "", words)));
   // How many fit into three rows of 44 each. Where another program begins there is a gap of 8, which can cost a row its last one.
   const wide = box.clientWidth - 34, turns = others.filter((it, n) => n && others[n - 1].program !== it.program).length;
   const most = Math.max(2, Math.floor(wide / 44) * 3 - (wide % 44 < 8 ? turns : 0)), one = others.find(it => keyOf(it) === opened);
   // What is there stays as it is until it says something else. The Mac's line does every few seconds.
-  const is = JSON.stringify([t("en", "ko"), g.own, others, most, opened, isAll, g.own && spokenOf(g.own), others.map(spokenOf), one && one.sessions.map(id => { const s = sessions && sessions.find(s => s.id === id); return s && [nameOf(s), howOf(s)]; })]);
-  if (box.dataset.is === is && box.lastChild) return box.lastChild.replaceChildren(...line());
+  const is = JSON.stringify([t("en", "ko"), isMany, g.own, others, most, opened, isAll, g.own && spokenOf(g.own), others.map(spokenOf), one && one.sessions.map(id => { const s = sessions && sessions.find(s => s.id === id); return s && [nameOf(s), howOf(s)]; })]);
+  if (box.dataset.is === is && box.lastChild) return fillLast(box.lastChild);
   box.dataset.is = is;
   const held = document.activeElement && document.activeElement.dataset.account, all = [];
   if (g.own) {
@@ -747,8 +849,12 @@ function drawGauges() {
     all.push(rings);
     if (one) all.push(cardOf(one));
   }
-  const last = make("div", "mac");
-  last.append(...line());
+  const last = make(isMany ? "button" : "div", isMany ? "mac machines" : "mac");
+  if (isMany) {
+    last.type = "button";
+    last.addEventListener("click", () => { isMachines = !isMachines; fillLast(last); last.scrollIntoView({ block: "nearest" }); });
+  }
+  fillLast(last);
   box.replaceChildren(...all, last);
   if (held) { const it = [...box.querySelectorAll("button")].find(it => it.dataset.account === held); if (it) it.focus(); }
 }
@@ -782,8 +888,9 @@ function goNext() { const to = following(); if (to) go("#/s/" + encodeURICompone
 /// is, and its last words.
 function drawLead() {
   const box = $("lead"), s = sessions && sessions.find(it => leads(it) && !over(it));
-  box.hidden = both.matches || !s;
+  $("lead-box").hidden = box.hidden = both.matches || !s;
   if (box.hidden) return;
+  drawRuns($("lead-runs"), s);
   const [top, under] = box.children;
   box.className = (waits(s) ? "asks_" : news(s) ? "news" : "") + (box.bars ? " moves" : "");
   const words = [nameOf(s), (s.given || []).length ? givenOf(s) : "", howOf(s), s.message && (waits(s) || s.state === "error") ? one(s.message) : stepOf(s) || s.last || t("Tell it what is to be done, and it hands it on", "할 일을 말하면 나눠 맡깁니다")];
@@ -792,6 +899,27 @@ function drawLead() {
   drawBars(box, s);
 }
 $("lead").addEventListener("click", () => { const s = sessions && sessions.find(it => leads(it) && !over(it)); if (s) go("#/s/" + encodeURIComponent(s.id)); });
+
+/// What it runs on, as quiet words that can be pressed.
+const runsOf = s => leads(s) && s.runs && !over(s) ? s.runs.split(" · ").map(accountOf).join(" · ") : "";
+function drawRuns(it, s) {
+  const words = s ? runsOf(s) : "";
+  it.hidden = !words;
+  it.disabled = !link.live;
+  if (it.textContent !== words) { it.textContent = words; it.setAttribute("aria-label", t(`${words}. Change the lead's agent, model or account`, `${words}. 리드의 에이전트·모델·계정 바꾸기`)); }
+}
+battleLead.begin({
+  ask, t, say, why, unsure, newName, accountOf,
+  state: () => { const s = sessions && sessions.find(it => leads(it) && !over(it)); return s ? s.state : ""; },
+  became: leadIs,
+});
+/// Another session is the lead now: whoever was at the one before is at this one.
+function leadIs(from, to, mark) {
+  if (!to || from === to) return;
+  if (Object.keys(drafts.of(from)).length) drafts.move(from, to, mark);
+  if (open && open.id === from) go("#/s/" + encodeURIComponent(to));
+}
+for (const it of ["lead-runs", "here-runs"]) $(it).addEventListener("click", () => battleLead.open());
 
 /// The way to the lead while none runs. Pressed twice it is still one: the Mac starts no second.
 function startRow() {
@@ -829,6 +957,41 @@ function view(id) {
 }
 const current = () => open && sessions && sessions.find(s => s.id === open.id);
 
+/// Its machine can't be reached. What happened, and what becomes of it.
+const adrift = s => !!s && !!s.offline && !over(s);
+const adriftIs = s => t(`The Mac can't reach ${hostOf(s)}`, `${hostOf(s)}에 닿지 않습니다`);
+/// One that has something for the person to do doesn't come back by itself, and says what.
+const adriftThen = s => s.refused || t("The session goes on there, and comes back here by itself", "세션은 거기서 그대로 돌고, 이어지면 저절로 돌아옵니다");
+/// Whether what is pressed can get to the session that is open.
+const reaches = () => link.live && !adrift(current());
+/// Asks the Mac to try the line now. For a while the button says so, as nobody knows sooner that it was in vain.
+function tryLine() {
+  const v = open, s = current();
+  if (!v || !s || v.tries || !link.live) return;
+  v.tries = true;
+  drawFoot();
+  ask("POST", "/api/again", { request: newName(), host: hostOf(s) }).catch(() => {});
+  setTimeout(() => { v.tries = false; if (v === open) drawFoot(); }, 6000);
+}
+$("adrift-go").addEventListener("click", tryLine);
+/// Over an empty screen it stands in the middle. What was seen last stays, only paler, and then it stands above the keys.
+function drawAdrift(v, s) {
+  const is = adrift(s), kept = is && (drawsTerm() || drawsPane() ? glass.isShown() : v.lines.some(it => it.trim()));
+  if (!is && v.wasAdrift) glass.wake();
+  v.wasAdrift = is;
+  document.body.classList.toggle("adrift", is);
+  const button = v.tries ? t("Trying…", "해 보는 중…") : t("Try again", "다시 해 보기");
+  $("adrift").hidden = !is || kept;
+  if (is && !kept) {
+    $("adrift-is").textContent = adriftIs(s);
+    $("adrift-then").textContent = adriftThen(s);
+    $("adrift-go").textContent = button;
+    $("adrift-go").disabled = !!v.tries || !link.live;
+  }
+  if (!kept) return null;
+  if (!v.adrift || v.adrift.act !== button || v.adrift.then !== adriftThen(s)) v.adrift = { text: `${adriftIs(s)}. ${adriftThen(s)}.`, then: adriftThen(s), act: button, run: tryLine };
+  return v.adrift;
+}
 function drawAbout() {
   // While it says goodbye it still has its name.
   if (open && open === faceOf && $("session").classList.contains("closes") && !current()) return;
@@ -838,7 +1001,7 @@ function drawAbout() {
   $("name").textContent = s ? nameOf(s) : sessions ? t("No such session", "없는 세션") : "";
   $("how").textContent = s ? howOf(s) : "";
   $("under").textContent = !link.live && link.seen ? wayOff() : !s ? sessions ? t("It has been removed.", "이미 지워졌습니다.") : wayOff()
-    : waits(s) || leads(s) ? underOf(s) : [s.repo, s.branch, s.account && accountOf(s.account), s.program !== "claude" && s.program].filter(Boolean).join(" · ");
+    : waits(s) || leads(s) ? underOf(s) : [s.repo, hostOf(s), s.branch, s.account && accountOf(s.account), s.program !== "claude" && s.program].filter(Boolean).join(" · ");
   $("where").textContent = $("under").textContent;
   drawHere();
   drawFoot();
@@ -848,8 +1011,9 @@ function drawHere() {
   const s = current(), it = $("here-shell");
   $("here-new").disabled = !s || !link.live;
   it.hidden = !s || leads(s);
-  it.disabled = !s || !link.live || opening;
-  it.textContent = !s ? "" : opening ? t("Opening", "여는 중") : t("Terminal · ", "터미널 · ") + s.folder;
+  drawRuns($("here-runs"), s);
+  it.disabled = !s || !link.live || opening || !!s.offline;
+  it.textContent = !s ? "" : opening ? t("Opening", "여는 중") : t("Terminal · ", "터미널 · ") + s.folder + (hostOf(s) ? " · " + hostOf(s) : "");
   drawClose(s);
 }
 
@@ -941,10 +1105,21 @@ const linesOf = said => (said.text || "").replace(/\s+$/, "").split("\n").map(l 
 const OPTION = /^(\s*(?:[│┃|]\s*)?)(?:([❯›▶>*])\s*)?([1-9])[.)]\s+(\S.*)$/u;
 const HELP = /\b(enter|esc|tab|ctrl)\b/i;
 
+const LETTERS = /^\s*╰─ y allow once( {3}a always)? {3}n reject(?:\s|$)/u;
+/// The same for tongs, whose card has letters in place of figures and says them in its last line, above its field.
+function lettersOf(lines) {
+  const from = lines.findLastIndex(text => LETTERS.test(text)), top = lines.findLastIndex((text, n) => n < from && /^\s*╭─ /u.test(text));
+  const rest = lines.slice(from + 1).filter(l => l.trim() && !RULE.test(l));
+  if (top < 0 || rest.length > 4) return null;
+  const all = [["y", "allow once"], ["a", "always"], ["n", "reject"]].filter(([key]) => key !== "a" || LETTERS.exec(lines[from])[1]).map(([key, text]) => ({ n: from, at: false, key, text, more: "", is: null, free: false }));
+  return { all, from, top, lines: [...lines.slice(0, from), ...rest.filter(l => !HELP.test(l))] };
+}
+
 /// The numbered answers at the end of a question, for buttons that say what the figure means. They are the program's own lines, and
 /// a press sends the figure only if the screen is still this one. Anything that doesn't look like it beyond doubt gives none, and
 /// then there are the bare figures: they have to count up from 1, one of them has to be pointed at, and little may follow.
-function optionsOf(lines) {
+function optionsOf(lines, s) {
+  if (s && s.program.split("/").pop() === "tongs") return lettersOf(lines);
   const found = [];
   lines.forEach((text, n) => { const it = OPTION.exec(text.replace(/\s*[│┃]\s*$/u, "")); if (it) found.push({ n, at: !!it[2], key: it[3], text: it[4], in: it[0].length - it[4].length }); });
   let first = found.length - 1;
@@ -973,7 +1148,7 @@ function optionsOf(lines) {
   return { all, from: all[0].n, lines: [...lines.slice(0, all[0].n), ...rest.filter(l => !HELP.test(l))] };
 }
 
-const unclocked = text => text.replace(/(^|[^\p{L}\p{N}.\/\-_:])(?:\d{1,3}(?::[0-5]\d){1,2}|\d{1,3}s)(?![\p{L}\p{N}:])/gmu, "$1\0");
+const unclocked = text => text.replace(/(^|[^\p{L}\p{N}.\/\-_:])(?:\d{1,3}(?::[0-5]\d){1,2}|(?:\d{1,3}m)?\d{1,3}s)(?![\p{L}\p{N}:])/gmu, "$1\0");
 /// Puts a screen on the page. The mark always belongs to what the person sees.
 function show(v, said) {
   if (v !== open) return;
@@ -985,8 +1160,8 @@ function show(v, said) {
     v.before = v.since;
     v.since = Date.now();
   }
-  v.whole = id;
-  const s = current(), found = (s ? waits(s) : said.state === "blocked") ? optionsOf(lines) : null;
+  v.whole = v.last = id;
+  const s = current(), found = (s ? waits(s) : said.state === "blocked") ? optionsOf(lines, s) : null;
   v.options = found && found.all;
   const isTerm = drawsTerm() || drawsChat();
   if (drawsChat()) { battleChat.show(v.id); battleChat.screen(lines); }
@@ -1011,9 +1186,9 @@ let asText = store.get("text") === "1";
 /// Should this browser not even take the file with the terminal in it, everything else still has to work.
 /// While one reads further up in the terminal, what is around it slides away. It comes back at the end, and for all that has to be seen.
 let reading = false;
-const drawBare = () => document.body.classList.toggle("bare", reading && folds() && !drawsChat() && !open.note && !question() && !pad.panel && !writing && !straight);
+const drawBare = () => document.body.classList.toggle("bare", reading && folds() && !drawsChat() && !open.note && !question() && !pad.panel && !writing && !straight && !battleVoice.isOn);
 const glass = (() => {
-  try { return battleTerm; } catch { return { begin() {}, show() {}, used() {}, edge() {}, toEnd() {}, compose() {}, cursorAt: () => 0, marksPastes: () => false, isWritten: () => false, toggle() {}, letterSize() {}, agrees: () => true, can: () => false, isOver: () => false, lends: () => false, isOwn: () => false }; }
+  try { return battleTerm; } catch { return { begin() {}, show() {}, used() {}, edge() {}, toEnd() {}, compose() {}, cursorAt: () => 0, marksPastes: () => false, isWritten: () => false, isShown: () => false, shows: () => false, wake() {}, toggle() {}, letterSize() {}, agrees: () => true, can: () => false, isOver: () => false, lends: () => false, isOwn: () => false }; }
 })();
 const links = (() => {
   try { return battleLink; } catch { return { find: () => [], judge: () => ({ is: "no" }), go() {}, isPlain: () => false, isFile: () => false, isPicture: () => false, pictures: () => [], files: () => [] }; }
@@ -1021,8 +1196,8 @@ const links = (() => {
 /// A session is a conversation if its agent keeps a record. At a question it is the terminal, where the question is.
 let asChat = store.get("chat") !== "0";
 /// Those whose record `chat.rt` can read.
-const TALKS = ["claude", "codex", "agy"];
-const canChat = () => { const s = current(); return !!open && !!s && !open.noChat && TALKS.includes(s.program.split("/").pop()); };
+const TALKS = ["claude", "codex", "agy", "pi", "opencode", "tongs"];
+const canChat = () => { const s = current(); return !!open && !!s && !hostOf(s) && !open.noChat && TALKS.includes(s.program.split("/").pop()); };
 const drawsChat = () => asChat && canChat() && !waits(current());
 /// The lower half of a conversation is its terminal, with all its keys: it is the terminal as ever, only that what is further up is the
 /// conversation and not the lines that ran out of it.
@@ -1032,7 +1207,7 @@ function drawsPane() {
 }
 function drawsTerm() {
   const s = current();
-  return !drawsChat() && !!open && !!s && !over(s) && !asText && !open.asText && glass.can() && !glass.isOver(open.id);
+  return !drawsChat() && !!open && !!s && !over(s) && !asText && !open.asText && glass.can() && !glass.isOver(open.id) && (!adrift(s) || glass.shows(open.id));
 }
 /// The last picture that the session speaks of, if there is no room beside its name.
 let newest = null;
@@ -1052,9 +1227,17 @@ glass.begin({
   },
   copied(good) { if (open) { const it = { text: good ? t("Copied.", "복사했습니다.") : t("This browser doesn't let it be copied.", "이 브라우저가 복사를 막았습니다."), bad: !good }, v = open; note(v, it); setTimeout(() => { if (v.note === it) note(v, null); }, 2500); } },
 });
-const shutNote = id => () => { drawNote(null, $(id)); if (open && open.note && open.note.acts) note(open, null); };
-battleFile.begin({ session: () => open && open.id, shut: shutNote("file-note") });
+const shutNote = id => () => { setTimeout(goOn); drawNote(null, $(id)); if (open && open.note && open.note.acts) note(open, null); };
+battleFile.begin({ session: () => open && open.id, shut: shutNote("file-note"), speak: path => speakOf(path) });
 battlePicture.begin({ shut: shutNote("picture-note"), turned: () => battleFile.leave(), say: text => { if (open) note(open, text && { text, bad: true }); } });
+/// What was looked at goes into what one writes, where it is: into the terminal, or the field.
+function speakOf(path, isPicture) {
+  const v = open;
+  if (!v) return;
+  goType();
+  if (isPicture) return put(v, path, straight);
+  typeIn(v, (/[\s'"]/.test(path) ? JSON.stringify(path) : path) + " ");
+}
 /// Files that were named together, each as what opens it: `(next, isTurn) => …`. This opens one of them, and it knows its way to the others.
 function among(all, n) {
   const next = n => all.length < 2 ? null : { n, of: all.length, go: by => { if (all[n + by]) all[n + by](next(n + by), true); } };
@@ -1146,14 +1329,14 @@ function follow({ uri, text, file, lines, more, next, isTurn }) {
   else note(v, { text: t("It goes to ", "가는 곳: ") + short(to.href), acts: [go(to.href, t("Open", "열기")), copy, close] });
 }
 /// Its bytes, and whether the Mac has more of them.
-async function pictureIn(answer) { const it = await answer.blob(); it.isLess = answer.headers.get("Picture-Is-Less") === "1"; return it; }
+async function pictureIn(answer) { const it = await answer.blob(); it.isLess = answer.headers.get("Picture-Is-Less") === "1"; it.path = decodeURIComponent(answer.headers.get("Picture-Path") || ""); return it; }
 /// A picture that the session shows or speaks of. `file` is a promise of its bytes; `lines` and `url` are for the Mac to find it by.
 /// `whole` gets a `file` as it is, `all` are those in view of which it is one, and the rest is as in picture.js.
 async function picture({ file, whole, lines, url, name, all, next, isTurn }) {
   const n = all ? all.findIndex(it => it.name === name) : -1;
   if (n >= 0) return among(all.map(it => (next, isTurn) => picture({ ...it, next, isTurn })), n);
   const v = open, token = store.get("token");
-  if (!v) return;
+  if (!v || !file && isElsewhere(v)) return;
   const wait = setTimeout(() => { if (v === open) note(v, { text: t("Getting the picture…", "그림을 가져오는 중…") }); }, 400);
   const say = (text, acts) => note(v, { text, bad: true, acts: [...acts, [t("Close", "닫기"), () => note(v, null)]] });
   try {
@@ -1175,14 +1358,34 @@ async function picture({ file, whole, lines, url, name, all, next, isTurn }) {
     // Whoever has closed the one before wants no other.
     if (v !== open || isTurn && !battlePicture.state && !battleFile.state) return;
     note(v, null);
-    await battlePicture.show(bytes, name || t("A picture in the terminal", "터미널의 그림"), { next, whole: bytes.isLess ? whole : null, isTurn });
+    await battlePicture.show(bytes, name || t("A picture in the terminal", "터미널의 그림"), { next, whole: bytes.isLess ? whole : null, isTurn, speak: hostIn(v.id) ? null : spoken(v, bytes, bytes.isLess ? whole : null) });
   } catch { say(t("The picture didn't come. Press it again.", "그림을 가져오지 못했습니다. 다시 눌러 보세요."), []); }
   finally { clearTimeout(wait); }
+}
+/// One that is in a conversation has no file of its own on the Mac. It gets one when it is wanted, as a pasted one does.
+function spoken(v, bytes, whole) {
+  let made = null;
+  const get = async () => whole ? await whole() : bytes;
+  const path = () => bytes.path || (made ||= get().then(it => ask("POST", "/api/upload", it, 200000)).then(it => it.body.path).catch(error => { made = null; throw error; }));
+  return { path, speak() {
+    battlePicture.hide();
+    if (history.state && history.state.picture) history.back();
+    if (v !== open) return;
+    if (bytes.path) return speakOf(bytes.path, true);
+    goType();
+    get().then(it => addPhoto(v, it)).catch(() => note(v, { text: t("The picture didn't come. Press it again.", "그림을 가져오지 못했습니다. 다시 눌러 보세요."), bad: true }));
+  } };
+}
+/// The Mac reads only files of its own, and one there may have the same name.
+function isElsewhere(v) {
+  const host = hostIn(v.id);
+  if (host) note(v, { text: t(`Files on ${host} can't be opened from here yet.`, `${host}의 파일은 아직 여기서 열 수 없습니다.`), acts: [[CLOSE, () => note(v, null)]] });
+  return !!host;
 }
 /// Any other file. `where` is for the Mac to find it by, and `only` says of one that can't be shown what was always said.
 async function openFile(where, name, only, next, isTurn) {
   const v = open, token = store.get("token");
-  if (!v) return;
+  if (!v || isElsewhere(v)) return;
   const post = async (body, keepalive) => {
     const answer = await fetch("/api/file", { method: "POST", cache: "no-store", credentials: "omit", redirect: "error", keepalive: !!keepalive, signal: AbortSignal.timeout(30000),
       headers: { "Authorization": "Bearer " + token, "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -1276,7 +1479,7 @@ async function look() {
       show(v, said);
       $("more").hidden = noMore(said);
     } else $("newer").hidden = false;
-    first(v, said.first);
+    giveFirst(v, said.first);
   }
   if (v.once) { v.once = false; look(); }
 }
@@ -1340,7 +1543,7 @@ const CHANGED = t("The screen changed meanwhile, so nothing was pressed. Look ag
 /// `text` is an answer in the person's own words, for the field that this key opens.
 async function press(key, text) {
   const v = open, s = current(), bare = STOPS.includes(key) && !(s && waits(s));
-  if (!v || v.answering || v.sending || !link.live || !(v.mark || bare)) return false;
+  if (!v || v.answering || v.sending || !reaches() || !(v.mark || bare)) return false;
   // Nobody reads and answers that fast: a finger that was on its way when this came up.
   // What a move of the person's own has changed needs no second look.
   if (!bare && !(MOVES.includes(key) && v.own === v.since) && Date.now() - v.since < 400) { if (v.before && v.since - v.before > 1500) note(v, { text: CHANGED }); return false; }
@@ -1418,11 +1621,24 @@ function drawOptions(v, options, still) {
 /// Nothing goes to the Mac before the answer is written: only then the key that opens its field there, the words, and Enter.
 function write(key) { open.free = key; drawFoot(); draft.focus(); }
 
-/// Whether the field for the next request has the place of the keys. It is so for as long as somebody writes or something is sent.
+/// Whether the field for the next request is open, above the keys. It is so for as long as somebody writes or something is sent.
 let writing = false;
 /// To write is to type into the terminal, where one sees what the program makes of it. The field is for a request of several lines, for
 /// one that was begun there, and for where there is no terminal to type into.
-const direct = () => folds() && (drawsTerm() || drawsPane()) && !question() && link.live;
+const shows = () => (folds() || hasMouse.matches) && (drawsTerm() || drawsPane());
+const direct = () => shows() && !question() && reaches();
+/// Whether the field is there only while somebody writes in it. With a mouse it always is for who would rather write there.
+const tucked = () => folds() || shows() && !inField;
+/// With a mouse one types into the session that is open, with no press before, as in the app. This is the one, and it is so again after
+/// a question, or a picture that was looked at. A session that was reached by keys isn't it: there the keys go on to the next.
+let eager = null, byKeys = false;
+addEventListener("pointerdown", () => { byKeys = false; }, { capture: true, passive: true });
+function isFree() {
+  const at = document.activeElement;
+  return !straight && !writing && !pad.panel && !battlePicture.state && !battleFile.state && !faceOf && (!at || at === document.body || !at.closest("input, textarea, select, [role=dialog]"))
+    && getSelection().isCollapsed && !document.querySelector("dialog[open]");
+}
+function goOn() { if (open && eager === open.id && hasMouse.matches && !inField && direct() && link.live && isFree()) goStraight(true); }
 /// The person would rather write in the field also there: on a slow connection one sees a letter in the terminal late.
 let inField = store.get("in-field") === "1";
 function goType() { if (straight && direct()) recall(); else if (inField || !direct()) goWrite(); else goStraight(); }
@@ -1441,6 +1657,8 @@ function recall() {
 function goWrite() {
   if (!open || question() || $("row").hidden && $("write").hidden) return;
   if (straight) endStraight();
+  eager = null;
+  battleVoice.cut();
   closePad();
   battleChat.used();
   writing = true;
@@ -1463,6 +1681,12 @@ const NAMES = {
   codex: [
     [t("Switch mode", "모드 바꾸기"), "⇧Tab", "shift-tab"], [t("Queue it", "줄 세우기"), "Tab", "tab"], [t("Transcript", "지난 대화"), "^T", "ctrl-t"],
     [t("Find earlier", "지난 글 찾기"), "^R", "ctrl-r"], [t("Edit queued", "줄 선 글 고치기"), "⇧←", "shift-left"], [t("Edit earlier", "앞 글 고치기"), "Esc Esc", "esc", "esc"]],
+  pi: [
+    [t("Thinking level", "생각 단계"), "⇧Tab", "shift-tab"], [t("Pick a model", "모델 고르기"), "^L", "ctrl-l"], [t("Show details", "자세히 보기"), "^O", "ctrl-o"],
+    [t("Queue it", "줄 세우기"), "⌥Enter", "alt-enter"], [t("Edit queued", "줄 선 글 고치기"), "⌥↑", "alt-up"], [t("Show thinking", "생각 보기"), "^T", "ctrl-t"]],
+  tongs: [
+    [t("Switch mode", "모드 바꾸기"), "⇧Tab", "shift-tab"], [t("Tree · go back", "갈래 · 되돌아가기"), "^T", "ctrl-t"], [t("Sessions", "지난 세션"), "^O", "ctrl-o"],
+    [t("Show details", "자세히 보기"), "^X", "ctrl-x"], [t("Find earlier", "지난 글 찾기"), "^R", "ctrl-r"], [t("New line", "줄바꿈"), "^J", "ctrl-j"]],
 };
 const LINE = {
   a: t("to the start of the line", "줄 앞으로"), e: t("to the end of the line", "줄 끝으로"), u: t("delete to the start", "줄 앞까지 지우기"), k: t("delete to the end", "줄 끝까지 지우기"),
@@ -1473,6 +1697,10 @@ const MEANS = {
     j: t("new line", "줄바꿈"), g: t("to the editor", "편집기로"), l: t("draw again", "다시 그리기"), d: t("end it", "끝내기"), x: t("one more key follows", "이어서 하나 더"), z: t("suspend", "잠깐 나가기") },
   codex: { ...LINE, c: t("stop; at rest it ends", "멈추기, 쉴 때는 끝"), t: t("transcript", "지난 대화"), o: t("copy the last answer", "마지막 답 복사"), j: t("new line", "줄바꿈"), g: t("to the editor", "편집기로"),
     l: t("clear the screen", "화면 지우기"), d: t("delete a letter", "글자 지우기"), b: t("left", "왼쪽"), f: t("right", "오른쪽"), z: t("suspend", "잠깐 나가기") },
+  pi: { ...LINE, c: t("clear; twice ends it", "지우기, 두 번이면 끝"), d: t("end it, if nothing is written", "글이 없으면 끝내기"), l: t("pick a model", "모델 고르기"), p: t("next model", "다음 모델"), n: "", r: "", t: t("show thinking", "생각 보기"),
+    o: t("show details", "자세히 보기"), x: t("copy the last answer", "마지막 답 복사"), j: t("new line", "줄바꿈"), g: t("to the editor", "편집기로"), b: t("left", "왼쪽"), f: t("right", "오른쪽"), z: t("suspend", "잠깐 나가기") },
+  tongs: { ...LINE, c: t("stop; twice ends it", "멈추기, 두 번이면 끝"), t: t("the tree of the talk", "대화의 갈래"), o: t("earlier sessions", "지난 세션"), x: t("show details", "자세히 보기"),
+    y: t("copy the last answer", "마지막 답 복사"), j: t("new line", "줄바꿈"), g: t("to the editor", "편집기로"), d: t("end it", "끝내기"), p: "", n: "" },
   other: { ...LINE, c: t("stop", "멈추기"), d: t("end", "끝내기"), l: t("clear the screen", "화면 지우기"), b: t("left", "왼쪽"), f: t("right", "오른쪽"), z: t("suspend", "잠깐 나가기") },
 };
 const ALT = { b: t("a word back", "낱말 뒤로"), f: t("a word on", "낱말 앞으로"), d: t("delete a word", "낱말 지우기") };
@@ -1604,7 +1832,7 @@ const dots = onPress(button("key sign", "⋯"), () => {
 /// The way to the field. What was begun there stands on it.
 const pen = button("key pen", "");
 pen.append(make("b", "", "✎\ufe0e"), make("span"));
-pen.addEventListener("click", () => { if (open && (draft.value.trim() || picsOf(open).length)) goWrite(); else goType(); });
+pen.addEventListener("click", () => { if (open && (draft.value.trim() || picsOf(open).length)) goWrite(); else if (reaches()) goType(); });
 /// It has a part of the pen's place, so that no other key moves when it comes.
 const glimpse = button("thumb", "");
 glimpse.append(make("img"));
@@ -1620,13 +1848,18 @@ const photo = pictureButton("photo", "write-photo", t("Add a picture", "사진 �
 // Eight places. First what battle does, in the order that it has beside the field, and then the keys of a keyboard: never one among
 // the others. The dots, the picture, up and down don't move. The rest is what one can't do otherwise just then:
 //   the keyboard is up       ⋯ photo paste | Esc  ←   ↑ ↓  →       it has an Enter of its own, and no arrows
-//   it isn't                 ⋯ photo ✎ ✎   | Esc      ↑ ↓ Enter
+//   it isn't                 ⋯ photo mic ✎ | Esc      ↑ ↓ Enter    where there is no microphone the pen has both places
 //   there is a question      ⋯ | Tab  ←  →   Esc      ↑ ↓ Enter
-//   a wide screen            ⋯ photo | Tab Ctrl Esc   ↑ ↓ Enter    the field is there too
+//   one writes in the field  ⋯ photo paste | Tab  Esc ↑ ↓ Enter    the keyboard is the field's, and these are the program's
+//   a wide screen            ⋯ photo mic | Tab Ctrl Esc ↑ ↓ Enter  nine; the field is there too
 const ROW = { typing: [paster, keyButton("left"), keyButton("right")], asking: ["tab", "left", "right"].map(keyButton), wide: [keyButton("tab"), modifierButton("ctrl")] };
+ROW.field = [paster, ROW.wide[0]];
 const enterKey = keyButton("enter");
 dots.classList.add("more");
-$("row").append(dots, photo, paster, pen, glimpse, ...ROW.asking, ...ROW.wide, keyButton("esc"), ROW.typing[1], keyButton("up"), keyButton("down"), ROW.typing[2], enterKey);
+const mic = $("mic");
+mic.dataset.key = "mic";
+mic.addEventListener("click", () => { if (open && reaches() && !open.sending && !question()) speak(open); });
+$("row").append(dots, photo, mic, paster, pen, glimpse, ...ROW.asking, ...ROW.wide, keyButton("esc"), ROW.typing[1], keyButton("up"), keyButton("down"), ROW.typing[2], enterKey);
 // It opens a keyboard, which a phone allows only in the click itself.
 const directly = button("key long", "");
 directly.addEventListener("click", () => { if (direct() && (straight || !inField)) goWrite(); else if (straight) endStraight(); else goStraight(); });
@@ -1658,14 +1891,24 @@ for (const row of ["qwertyuiop", "asdfghjkl", "zxcvbnm"]) {
 
 function drawPad(asked, off) {
   const letters = pad.panel === "letters", names = pad.panel === "names", which = program();
-  pen.hidden = asked || straight && !resumes || !folds();
-  const now = asked ? "asking" : !pen.hidden ? "" : straight ? "typing" : "wide";
-  for (const it in ROW) for (const key of ROW[it]) key.hidden = it !== now;
-  photo.hidden = asked;
+  pen.hidden = asked || straight && !resumes || !tucked() || writing;
+  const now = asked ? "asking" : !pen.hidden ? "" : writing && folds() ? "field" : straight ? "typing" : "wide";
+  for (const key of new Set(Object.values(ROW).flat())) key.hidden = !(ROW[now] || []).includes(key);
+  mic.hidden = asked || now === "typing" || now === "field" || !battleVoice.can;
+  mic.disabled = off || adding || !!open && !!open.sending;
+  $("row").classList.toggle("voiced", !mic.hidden);
+  $("row").classList.toggle("wide", !folds());
+  $("row").classList.toggle("nine", battleVoice.can && (asked || now === "wide"));
+  $("row").classList.toggle("asks", asked && battleVoice.can);
   enterKey.hidden = now === "typing";
   paster.disabled = off || adding || pasting;
-  glimpse.hidden = pen.hidden || !newest;
+  // A picture lands on the Mac, and one that a session shows is a file of its machine: with another one there is neither.
+  const elsewhere = !!open && !!hostIn(open.id);
+  glimpse.hidden = pen.hidden || !newest || elsewhere;
   $("row").classList.toggle("glimpse", !glimpse.hidden);
+  photo.hidden = asked || elsewhere || !glimpse.hidden && !mic.hidden;
+  $("photos").hidden = asked || elsewhere || !photo.hidden;
+  $("photos").disabled = off || adding;
   if (!glimpse.hidden && glimpse.firstChild.src !== newest.url) {
     glimpse.firstChild.src = newest.url;
     glimpse.setAttribute("aria-label", t("Picture ", "그림 ") + newest.name);
@@ -1704,7 +1947,7 @@ function drawPad(asked, off) {
     }
     directly.textContent = direct() && (straight || !inField) ? t("Write several lines", "여러 줄로 쓰기") : straight ? t("End typing", "바로 치기 끝") : t("Type directly", "바로 치기");
     directly.disabled = asked || off;
-    $("in-field").hidden = !folds() || !drawsTerm() && !drawsPane();
+    $("in-field").hidden = !shows();
     $("in-field").textContent = inField ? t("Always type directly", "늘 바로 치기") : t("Always write several lines", "늘 여러 줄로 쓰기");
   }
   if (letters) {
@@ -1724,9 +1967,19 @@ function drawPad(asked, off) {
 
 // ---- On their way: one request at a time, so that nothing overtakes. What gathers meanwhile goes together in the next.
 
-function push(v, steps, held) {
+function push(v, steps, held, isPicture) {
   if (!steps.length) return;
-  if (!link.live) return halt(v, t("Not connected, so it didn't go.", "연결이 끊겨 보내지 못했습니다."), steps);
+  // Enter waits for a picture that is still on its way to the Mac, and so does what is typed after it.
+  if (v.brings && !isPicture) {
+    const n = v.after ? 0 : steps.findIndex(step => step.key === "enter");
+    if (n >= 0) {
+      (v.after ||= []).push(...steps.slice(n));
+      note(v, { text: t("It is sent as soon as the picture is there.", "사진이 다 옮겨지면 보냅니다.") });
+      steps = steps.slice(0, n);
+      if (!steps.length) return;
+    }
+  }
+  if (!link.live || v === open && !reaches()) return halt(v, t("Not connected, so it didn't go.", "연결이 끊겨 보내지 못했습니다."), steps);
   if (steps.some(step => step.text || step.paste)) uses();
   const queue = v.queue;
   for (const { text, key, paste, marked } of steps) {
@@ -1750,9 +2003,11 @@ async function pump(v) {
     const some = v.queue.splice(0, 16);
     try {
       const steps = some.map(step => step.paste ? { paste: step.paste, marked: step.marked } : step.text ? { text: step.text } : { key: step.key, times: step.times });
-      const { done, stopped } = (await ask("POST", "/api/keys", { request: newName(), session: v.id, do: steps }, 15000)).body;
+      const { done, stopped, left } = (await ask("POST", "/api/keys", { request: newName(), session: v.id, do: steps }, 15000)).body;
       heard();
-      if (stopped) halt(v, stopped === "blocked" ? ASKS : why({ status: 409, body: { error: stopped } }), some.slice(done));
+      // The line to its machine is slow, and what is left goes in the next one. What was typed meanwhile comes after it.
+      if (stopped === "slow") v.queue.unshift(...some.slice(done).map((step, n) => !n && step.key ? { ...step, times: left } : step));
+      else if (stopped) halt(v, stopped === "blocked" ? ASKS : why({ status: 409, body: { error: stopped } }), some.slice(done));
     } catch (error) {
       if (unsure(error)) halt(v, t("No answer from the Mac. Look at the screen to see what has arrived.", "답을 받지 못했습니다. 어디까지 갔는지 화면을 확인하세요."), []);
       else halt(v, error.body.error === "blocked" ? ASKS : t("Not pressed. ", "누르지 못했습니다. ") + why(error), some);
@@ -1765,14 +2020,14 @@ const ASKS = t("It asks something, so what you typed stopped there.", "물음이
 
 /// Nothing more goes by itself. What was written and hasn't gone is not lost: it is in the field for the next request.
 function halt(v, text, unsent) {
-  let rest = [...unsent, ...v.queue].map(step => step.paste || step.text || (step.key === "enter" ? "\n" : "")).join("");
+  let rest = [...unsent, ...v.queue, ...v.after || []].map(step => step.paste || step.text || (step.key === "enter" ? "\n" : "")).join("");
   v.queue = [];
+  v.after = null;
   if (v === open && straight) { rest += fresh(went, hold.value); leaveStraight(); }
   if (v === open) closePad();
   if (!rest.trim() && v.note && v.note.halted) { if (v === open) drawFoot(); return; }
   if (rest.trim()) {
-    const old = store.get("draft." + v.id) || "";
-    setDraft(v, (old ? old + "\n" : "") + rest.trim());
+    setDraft(v, drafts.add(v.id, rest.trim()));
     text += t(" What hadn't gone is kept as a draft.", " 못 간 글은 초안으로 남겼습니다.");
   }
   note(v, { text, halted: true });
@@ -1849,17 +2104,21 @@ function drawHeld(sent = "") {
 }
 /// A keyboard that is put away has ended it, as there is nothing else to be seen of it. While a picture is chosen it only waits.
 hold.addEventListener("blur", () => setTimeout(() => {
-  if (straight && !clearing && document.activeElement !== hold && !choosing) endStraight();
+  if (straight && !clearing && document.activeElement !== hold && !choosing) { if (!battlePicture.state && !battleFile.state) eager = null; endStraight(); }
 }));
 
-function goStraight() {
-  if (!open || question() || !link.live) return;
+/// `stays`: nobody pressed for it, so what is on screen stays as it is until something is typed.
+function goStraight(stays) {
+  if (!open || question() || !reaches()) return;
+  battleVoice.cut();
   straight = true;
   writing = false;
   closePad();
   open.side = "text";
-  stuck = true;
+  if (!stays) stuck = true;
+  if (hasMouse.matches) eager = open.id;
   emptyHold();
+  if (stays) { drawFoot(); hold.focus({ preventScroll: true }); return; }
   note(open, null);
   isTold = false;
   hold.focus();
@@ -1895,12 +2154,15 @@ function asOnePiece(v, text) {
 }
 /// A keyboard with real keys. Which one it is says `code`, as a Korean layout has other letters there, and `keyCode` is Enter for
 /// Ctrl+C on an iPad. A bare Enter isn't here: it comes as a new line in the field, whoever makes it.
+const isMacs = /Mac|iPhone|iPad/.test(navigator.userAgent);
 const HARD = { Escape: "esc", Tab: "tab", ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right", Home: "home", End: "end", PageUp: "pgup", PageDown: "pgdn" };
 hold.addEventListener("keydown", event => {
   if (event.metaKey || event.getModifierState("AltGraph")) return;
   const letter = /^Key[A-Z]$/.test(event.code) ? event.code[3].toLowerCase() : /^[a-z]$/i.test(event.key) ? event.key.toLowerCase() : "";
   const is = letter && (event.ctrlKey || event.altKey) ? letter : event.isComposing ? "" : HARD[event.key] || (event.key === "Backspace" && !hold.value ? "backspace" : "")
     || (event.key === "Enter" && (event.shiftKey || event.ctrlKey || event.altKey) ? "enter" : "");
+  // Where these are Ctrl, they are the browser's: it pastes, and copies what is selected in the terminal.
+  if (!isMacs && event.ctrlKey && !event.altKey && (letter === "v" || letter === "c" && glass.isSelected())) return;
   if (!is) { if (event.key === "Enter" && event.repeat) event.preventDefault(); return; }
   event.preventDefault();
   closePad();
@@ -1914,6 +2176,15 @@ let byFinger = false;
 addEventListener("pointerdown", event => { byFinger = event.pointerType === "touch"; }, { capture: true, passive: true });
 $("session").addEventListener("mousedown", event => {
   if (event.target.closest("#foot button") || straight && (byFinger || event.target.closest("#term")) && !event.target.closest("textarea")) event.preventDefault();
+});
+
+/// With a mouse any press on the session that does nothing else is one to type there.
+let noted = null;
+$("session").addEventListener("pointerdown", () => { noted = open && open.note; }, { capture: true, passive: true });
+$("session").addEventListener("click", event => {
+  if (!open || !hasMouse.matches || inField || !direct() || open.note !== noted || glass.isSelected() || !event.target.closest("#term, #talk") || event.target.closest("a, button, input, textarea, select, summary, video, audio, [role=button], [role=separator]")) return;
+  eager = open.id;
+  setTimeout(goOn);
 });
 
 
@@ -1957,16 +2228,19 @@ function drawNote(it, box = $("note")) {
 
 function drawFoot() {
   if (!open) return;
-  const s = current(), v = open, busy = v.sending || v.answering, gone = sessions && (!s || over(s));
-  const settles = Date.now() < (v.settles || 0), asked = !!s && waits(s);
+  const s = current(), v = open, busy = v.sending || v.answering || v.waits, gone = sessions && (!s || over(s));
+  const settles = Date.now() < (v.settles || 0), asked = !!s && waits(s), live = reaches();
   if (v.options && asked) v.asked = v.options;
   const options = !asked ? null : v.options || (settles || v.answering ? v.asked : null);
-  const still = busy || !link.live || !v.mark || !v.options;
+  const still = busy || !live || !v.mark || !v.options;
   if (!asked || options && !options.some(o => o.free && o.key === v.free)) v.free = null;
   const free = !!v.free;
   // Letters that were on their way to the program must not become an answer.
   if (asked && straight) { halt(v, ASKS, []); return; }
-  if (gone && straight) leaveStraight();
+  if ((gone || !live && link.live) && straight) leaveStraight();
+  if (battleVoice.isOn && adrift(s)) { battleVoice.cut(adriftIs(s) + "."); return; }
+  if (battleVoice.isOn && (asked || gone)) { battleVoice.cut(asked ? t("It asks something, so it stopped listening. Answer with the buttons.", "물음이 떠서 듣기를 멈췄습니다. 답은 단추로 골라 주세요.") : t("The session has ended, so it stopped listening.", "세션이 끝나 듣기를 멈췄습니다.")); return; }
+  const speaks = battleVoice.isOn;
   // It has to be seen, also from behind a panel.
   const which = question();
   if (gone || which && which !== v.asks) closePad();
@@ -2002,12 +2276,13 @@ function drawFoot() {
   $("options").hidden = !options || free || !!pad.panel;
   if (options) drawOptions(v, options, still);
   $("figures").hidden = !asked || !!options || free;
-  for (const it of $("figures").children) it.disabled = busy || !link.live || !v.mark;
-  if (asked || gone || !folds()) writing = false;
+  for (const it of $("figures").children) it.disabled = busy || !live || !v.mark;
+  if (asked || gone || !tucked()) writing = false;
   document.body.classList.toggle("writes", writing);
-  $("row").hidden = !typesHere || writing;
+  $("row").hidden = !typesHere || speaks;
+  $("voice").hidden = !speaks;
   $("straight").hidden = !straight;
-  drawPad(asked, !link.live);
+  drawPad(asked, !live);
   // The keyboard makes room for the panel, and the field keeps what is written in it.
   hold.inputMode = pad.panel ? "none" : "text";
   $("letters-size").hidden = !isTerm;
@@ -2019,24 +2294,27 @@ function drawFoot() {
   $("as-dock").textContent = battleChat.docks ? t("Let the terminal go down with it", "읽을 때 터미널도 내리기") : t("Keep the terminal below", "터미널을 아래에 두기");
   $("wide").hidden = isTerm || isChat || $("wide").classList.contains("needless") && !wants;
 
+  if (eager === v.id && !straight) setTimeout(goOn);
   const wasHidden = $("write").hidden;
-  $("write").hidden = !!gone || asked && !free || straight || !!pad.panel || folds() && !writing && !free;
+  $("write").hidden = !!gone || asked && !free || straight || speaks || !!pad.panel || tucked() && !writing && !free;
   if (wasHidden && !$("write").hidden) fit(draft);
   $("keys").textContent = free ? "✕" : "⋯";
   $("keys").setAttribute("aria-label", free ? t("Back to the answers", "고르는 답으로") : t("More keys", "다른 키"));
   draft.placeholder = free ? t("Your answer", "답") : t("Write to it", "보낼 글");
-  $("send").disabled = busy || !link.live || !(draft.value.trim() || picsOf(v).length) || free && !v.mark;
+  $("send").disabled = busy || !live || !(draft.value.trim() || picsOf(v).length || adding === v.id) || free && !v.mark;
   drawPics(v, !gone && (!asked || !!free) && !straight && !pad.panel);
   $("send").lastChild.textContent = v.sending ? t("Sending", "보내는 중") : t("Send", "보내기");
-  draft.readOnly = v.sending;
-  $("write-photo").disabled = v.sending || !link.live || adding;
-  $("write-paste").disabled = v.sending || adding || pasting;
+  draft.readOnly = v.sending || adrift(s);
+  $("write-photo").hidden = !!hostIn(open.id);
+  $("write-photo").disabled = v.sending || !live || adding;
+  $("write-paste").disabled = v.sending || adrift(s) || adding || pasting;
   $("paste").hidden = gone || asked && !free;
-  $("paste").disabled = !link.live || adding || pasting;
+  $("paste").disabled = !live || adding || pasting;
   $("note").classList.toggle("stays", !!gone);
   const ended = !v.note && gone && s ? endedNote(v) : null;
   $("note").classList.toggle("ended", !!ended);
-  drawNote(v.note || ended);
+  const cut = drawAdrift(v, s);
+  drawNote(v.note || ended || cut);
   drawBare();
   if (stuck) toEnd();
 }
@@ -2065,7 +2343,7 @@ draft.addEventListener("compositionend", () => {
 });
 draft.addEventListener("input", () => {
   if (!open) return;
-  if (draft.value) store.set("draft." + open.id, draft.value); else store.drop("draft." + open.id);
+  drafts.put(open.id, { draft: draft.value });
   fit(draft);
   drawFoot();
 });
@@ -2095,6 +2373,17 @@ async function send() {
   wanted = null;
   composing = false;
   if (!v || v !== open) return;
+  // A picture that was put in goes along. If it doesn't arrive, nothing goes, and why is said.
+  if (adding === v.id) {
+    const had = failures;
+    v.waits = true;
+    drawFoot();
+    while (adding === v.id) await new Promise(done => setTimeout(done, 60));
+    v.waits = false;
+    drawFoot();
+    if (failures !== had) return;
+    if (v !== open) return deliver(v, withPics(v, drafts.of(v.id).draft || ""), false);
+  }
   if (v.free) {
     const text = withPics(v, draft.value);
     if (text.trim() && await press(v.free, text)) { v.free = null; setDraft(v, ""); }
@@ -2103,6 +2392,41 @@ async function send() {
   // Whoever types goes on typing.
   if (v === open && hasMouse.matches && !$("write").hidden) draft.focus(); else foldAway();
 }
+
+// ---- Speaking. `voice.js` has all of it; what is said is the draft of the session, and goes the way that a draft goes.
+
+function speak(v) {
+  if (straight) endStraight();
+  closePad();
+  draft.blur();
+  writing = false;
+  note(v, null);
+  stuck = true;
+  glass.toEnd();
+  uses();
+  battleVoice.start(v, draft.value);
+}
+if (battleVoice.can) battleVoice.begin({
+  ask, t, note, write: goWrite,
+  /// With nothing in it the pictures stay, unlike in `setDraft`.
+  keep(v, text) {
+    drafts.put(v.id, { draft: text });
+    if (v === open) { draft.value = text; fit(draft); }
+  },
+  hasMore: v => picsOf(v).length > 0,
+  language: () => store.get("speaks") || (isKorean ? "ko" : "en"),
+  setLanguage: to => store.set("speaks", to),
+  send(v) { if (v === open) deliver(v, withPics(v, draft.value), false); },
+  aloud(text) { $("aloud").textContent = text; },
+  draw: drawFoot,
+  /// Where there is no field to be seen one has to read where it is.
+  stopped(v, why, hasText, bad) {
+    const kept = hasText && (tucked() || why) ? t("What you said is kept. Nothing was sent yet.", "말한 글은 남겨 두었고, 아직 보내지 않았습니다.") : "";
+    if (!why && !kept) return;
+    const acts = kept && tucked() && !question() ? [[t("Send", "보내기"), () => { note(v, null); if (v === open) deliver(v, withPics(v, draft.value), false); }], [t("Go on writing", "이어 쓰기"), () => { note(v, null); goWrite(); }]] : null;
+    note(v, { text: [why, kept].filter(Boolean).join(" "), bad, keep: !!kept, ...(acts ? { acts } : {}) });
+  },
+});
 
 const drawn = (name, all) => {
   const it = document.createElementNS("http://www.w3.org/2000/svg", name);
@@ -2116,7 +2440,7 @@ let ticks = 0;
 /// The button that one writes with is a tick for a moment, so nothing covers the lines that one waits for now. Only for what was
 /// seen to arrive: all else has words to read.
 function arrived() {
-  const on = folds() ? pen : $("send");
+  const on = folds() || tucked() && !writing ? pen : $("send");
   on.prepend(tick);
   on.classList.add("arrived");
   $("aloud").textContent = t("Sent.", "보냈습니다.");
@@ -2131,30 +2455,37 @@ function arrived() {
 
 /// Sends once. Whatever comes of it, a second time is for the person to decide. The draft stays until it was seen to arrive.
 async function deliver(v, text, force) {
-  if (v.sending || !text.trim() || !link.live) return;
+  if (v.sending || !text.trim()) return;
+  // By a word that was said one may not be looking.
+  if (!link.live || v === open && !reaches()) {
+    const words = t("There is no connection, so it wasn't sent. The text is kept.", "연결이 끊겨 보내지 않았습니다. 글은 남겨 두었습니다.");
+    $("aloud").textContent = words;
+    return note(v, { text: words, bad: true, keep: true, act: t("Send", "보내기"), run: () => { if (link.live && reaches()) deliver(v, withPics(v, drafts.of(v.id).draft || ""), force); } });
+  }
   // The same text after silence goes under the same name, so that it can't arrive twice.
-  let sent = unanswered(v);
+  let { sent } = drafts.of(v.id);
   if (!sent || sent.text !== text || sent.force !== force) sent = { request: newName(), text, force };
   v.sending = true;
   uses();
   // Kept first, in case the page is gone before the answer comes.
-  store.set("sent." + v.id, JSON.stringify(sent));
+  drafts.put(v.id, { sent, doubt: null });
   note(v, null);
-  const clear = { keep: true, act: t("Clear the text", "글 지우기"), run: () => { setDraft(v, ""); note(v, null); } };
+  const clear = { keep: true, act: t("Clear the text", "글 지우기"), run: () => { setDraft(v, ""); drafts.put(v.id, { doubt: null }); note(v, null); } };
   try {
     const { submitted } = (await ask("POST", "/api/send", { ...sent, session: v.id }, 40000)).body;
     heard();
-    store.drop("sent." + v.id);
+    drafts.put(v.id, { sent: null });
     if (submitted === "observed") {
       if (v === open) arrived();
       setDraft(v, "");
-    } else if (submitted === "unconfirmed") {
+    } else drafts.put(v.id, { doubt: { request: sent.request, text } });
+    if (submitted === "observed") { /* nothing to say */ } else if (submitted === "unconfirmed") {
       note(v, { text: t("It may not have arrived: the screen changed, but the text may still be in the field on the Mac.", "갔는지 확실하지 않습니다. 화면은 바뀌었지만 글이 아직 Mac의 입력 칸에 있을 수 있습니다."), ...clear });
     } else note(v, { text: t("It may not have arrived: nothing happened on the screen.", "갔는지 확실하지 않습니다. 화면에 아무 반응이 없습니다."), ...clear });
   } catch (error) {
     if (error.status === 0) silent(v);
     else {
-      store.drop("sent." + v.id);
+      drafts.put(v.id, { sent: null });
       if (error.body.error === "unknown") note(v, { text: t("Nobody knows whether it arrived. Look at the screen; it is not sent again by itself.", "갔는지 알 수 없습니다. 화면을 확인하세요. 저절로 다시 보내지 않습니다."), bad: true, ...clear });
       else if (error.body.error === "draft_present") {
         note(v, { text: t("Not sent: something half-written seems to be in the session's own field.", "세션의 입력 칸에 쓰다 만 글이 있는 듯해 보내지 않았습니다."), draft: true, act: t("Send anyway", "그래도 보내기"), run: () => deliver(v, withPics(v, draft.value), true) });
@@ -2163,38 +2494,64 @@ async function deliver(v, text, force) {
   }
   v.sending = false;
   if (v === open) { drawFoot(); look(); }
+  clearUp(v);
 }
 
-function unanswered(v) {
-  try { return JSON.parse(store.get("sent." + v.id)); } catch { return null; }
+/// A text may arrive after nobody saw it do so: the program was busy, or this page was put away before the answer came. So the Mac is asked
+/// again for a while, and whenever one comes back, and what has arrived doesn't stay in the field as if it hadn't. Nothing is sent by this.
+async function clearUp(v) {
+  if (v.clears) return;
+  v.clears = true;
+  for (let n = 0; n < 12; n++) {
+    const { doubt, sent } = drafts.of(v.id), it = doubt || sent;
+    if (!it || v.sending || !link.live || document.hidden) break;
+    let state = "";
+    try { state = (await ask("GET", "/api/sent?request=" + encodeURIComponent(it.request), null, 15000)).body.submitted; } catch { break; }
+    const now = drafts.of(v.id);
+    if (v.sending || (now.doubt || now.sent || {}).request !== it.request) break;
+    if (state === "observed") {
+      const text = now.draft || "", had = withPics(v, text);
+      drafts.put(v.id, { doubt: null, sent: null });
+      if (v.note && v.note.keep) note(v, null);
+      if (had === it.text) { setDraft(v, ""); if (v === open) arrived(); }
+      // Something was written below it meanwhile.
+      else if (had.startsWith(it.text)) { const rest = had.slice(it.text.length).trimStart(); setPics(v, []); setDraft(v, rest); }
+      break;
+    }
+    if (state !== "unconfirmed" || v !== open) break;
+    await new Promise(done => setTimeout(done, Math.min(1000 * (n + 1), 5000)));
+  }
+  v.clears = false;
 }
 
 function silent(v) {
   note(v, {
     text: t("No answer, so it may or may not have arrived. Look at the screen. Sent again as it is, it won't go in twice.", "답을 받지 못해 갔는지 알 수 없습니다. 화면을 확인하세요. 안 갔으면 그대로 다시 보내도 두 번 들어가지 않습니다."), bad: true, keep: true,
-    act: t("Clear the text", "글 지우기"), run: () => { setDraft(v, ""); store.drop("sent." + v.id); note(v, null); },
+    act: t("Clear the text", "글 지우기"), run: () => { setDraft(v, ""); drafts.put(v.id, { sent: null, doubt: null }); note(v, null); },
   });
 }
 
 /// What became of the text that a new task was given. It is kept here until it was seen to arrive.
-function first(v, said) {
-  const text = store.get("first." + v.id);
+function giveFirst(v, said) {
+  const { first: text } = drafts.of(v.id);
   if (!text) return;
   if (said && said.state === "waiting") {
     if (!v.note) note(v, { text: t("Waiting for the program, to give it your text.", "첫 글을 넣으려고 프로그램을 기다립니다."), first: true, keep: true });
     looking = setTimeout(look, 2000);
     return;
   }
-  store.drop("first." + v.id);
   if (v.note && v.note.first) note(v, null);
-  if (said && said.state === "sent" && said.submitted === "observed") return;
-  if (!draft.value) setDraft(v, text);
+  if (said && said.state === "sent" && said.submitted === "observed") return drafts.put(v.id, { first: null });
+  // What is being said is the draft all the while, so that has to be over.
+  battleVoice.cut();
+  drafts.put(v.id, { first: null, draft: drafts.add(v.id, text) });
+  setDraft(v, drafts.of(v.id).draft);
   note(v, { text: said && said.state === "not_sent" ? t("Your text didn't go in. ", "첫 글이 들어가지 않았습니다. ") + why({ status: 409, body: said }) + t(" Look at the screen, and send it below.", " 화면을 보고 아래에서 보내세요.")
     : t("Your text may not have arrived. Look at the screen, and send it below if so.", "첫 글이 갔는지 확실하지 않습니다. 화면을 보고, 안 갔으면 아래에서 보내세요.") });
 }
 
 function setDraft(v, text) {
-  if (text) store.set("draft." + v.id, text); else for (const key of ["draft.", "pics."]) store.drop(key + v.id);
+  drafts.put(v.id, text ? { draft: text } : { draft: null, pics: null });
   if (v === open) { draft.value = text; fit(draft); drawFoot(); }
 }
 
@@ -2202,9 +2559,9 @@ function setDraft(v, text) {
 // are sent, as when a file is dropped on the terminal there.
 
 /// The paths, as they are typed.
-function picsOf(v) { try { return JSON.parse(store.get("pics." + v.id)) || []; } catch { return []; } }
+function picsOf(v) { return drafts.of(v.id).pics || []; }
 function setPics(v, all) {
-  if (all.length) store.set("pics." + v.id, JSON.stringify(all)); else store.drop("pics." + v.id);
+  drafts.put(v.id, { pics: all.length ? all : null });
   if (v === open) drawFoot();
 }
 const withPics = (v, text) => [...picsOf(v), text].filter(it => it.trim()).join(" ");
@@ -2239,7 +2596,10 @@ function drawPics(v, isShown) {
 const file = $("photo-file");
 const MOST_FILE = 32 << 20;
 /// For which session one is being chosen, and whether one is on its way.
-let photoFor = null, adding = false, choosing = false, wroteIn = null;
+/// `adding`: the session for which a picture is on its way to the Mac. `failures`: how many never arrived.
+let failures = 0;
+const bringing = [];
+let photoFor = null, adding = null, choosing = false, wroteIn = null;
 /// The field in which somebody goes on writing, but without a keyboard: iOS puts it away to ask for a picture, and brings none back
 /// unless a finger asks for it. So any press in the session does.
 let resumes = null;
@@ -2251,16 +2611,16 @@ $("session").addEventListener("click", event => {
 }, true);
 /// The phone asks where from: its camera, its pictures or its files. It does so only in the click itself.
 function choosePhoto(event) {
-  if (!open || !link.live || adding) return;
+  if (!open || !reaches() || adding) return;
   photoFor = open;
   // From the row of keys it goes to the program, as what one types there does; from the field it is a part of what is written in it.
-  open.takes = event.currentTarget === photo && direct() && (straight || !inField) && !draft.value.trim() && !picsOf(open).length;
+  open.takes = event.currentTarget === photo && !writing && direct() && (straight || !inField) && !draft.value.trim() && !picsOf(open).length;
   choosing = true;
   wroteIn = [hold, draft].find(it => it === document.activeElement) || null;
   file.value = "";
   file.click();
 }
-for (const it of [photo, $("write-photo")]) it.addEventListener("click", choosePhoto);
+for (const it of [photo, $("photos"), $("write-photo")]) it.addEventListener("click", choosePhoto);
 /// The phone doesn't say that nothing was chosen everywhere: the next press on the page does.
 for (const it of ["change", "cancel"]) file.addEventListener(it, () => {
   // Who was writing goes on.
@@ -2276,12 +2636,38 @@ addEventListener("pointerdown", () => { choosing = false; }, { capture: true, pa
 file.addEventListener("change", () => { if (file.files[0] && photoFor) addPhoto(photoFor, file.files[0]); });
 /// Whether a picture was pasted. Text that comes with one is what was meant.
 function pastes(event) {
-  const from = event.clipboardData, it = from && [...from.files].find(it => it.type.startsWith("image/"));
-  if (!it || !open || from.getData("text/plain")) return false;
+  const from = event.clipboardData, all = from ? [...from.files].filter(it => it.type.startsWith("image/")) : [];
+  // A file that was copied in a folder comes with its name.
+  const text = from ? from.getData("text/plain").trim() : "", named = text.split(/[\r\n]+/).every(it => all.some(one => it.split(/[/\\]/).pop() === one.name));
+  if (!all.length || !open || text && !named) return false;
   event.preventDefault();
-  addPhoto(open, it);
+  addAll(all);
   return true;
 }
+/// Into the program if that is where one would type, and else above the field.
+function addAll(all) {
+  for (const it of all) { open.takes = !straight && !writing && direct() && !inField && !draft.value.trim() && !picsOf(open).length; addPhoto(open, it); }
+}
+/// With no field to paste into, the session that is open gets it.
+document.addEventListener("paste", event => {
+  if (event.defaultPrevented || !open || battlePicture.state || battleFile.state || event.target.closest && event.target.closest("input, textarea, select, dialog, [role=dialog]")) return;
+  if (pastes(event) || question()) return;
+  const text = event.clipboardData ? event.clipboardData.getData("text/plain").replace(/\r\n?/g, "\n") : "";
+  if (!text) return;
+  event.preventDefault();
+  if (hasMouse.matches && !inField && !writing && direct()) goStraight();
+  typeIn(open, text);
+});
+// A picture may also be dropped. A browser would leave the page for whatever is dropped on it.
+const drops = event => event.dataTransfer && [...event.dataTransfer.types].includes("Files");
+addEventListener("dragover", event => { if (drops(event)) { event.preventDefault(); event.dataTransfer.dropEffect = open ? "copy" : "none"; } });
+addEventListener("drop", event => {
+  if (!drops(event)) return;
+  event.preventDefault();
+  if (!open || !event.target.closest("#session")) return;
+  const all = [...event.dataTransfer.files].filter(it => it.type.startsWith("image/"));
+  if (all.length) addAll(all); else note(open, { text: t("Only pictures can be put in here.", "여기에는 그림만 넣을 수 있습니다."), bad: true });
+});
 $("draft").addEventListener("paste", pastes);
 
 /// What was copied on this device, by a button: to hold a finger on the field is hard to hit, and iOS offers no picture there. The
@@ -2289,7 +2675,7 @@ $("draft").addEventListener("paste", pastes);
 let pasting = false;
 async function paste() {
   const v = open;
-  if (!v || pasting || adding) return;
+  if (!v || pasting) return;
   const none = text => { if (v === open) note(v, { text, bad: true }); };
   if (!navigator.clipboard || !navigator.clipboard.read) return none(t("This browser has no button for that. Hold a finger on the field to paste.", "이 브라우저에서는 단추로 붙여넣을 수 없습니다. 쓰는 칸을 길게 눌러 붙여넣으세요."));
   pasting = true;
@@ -2326,7 +2712,7 @@ async function lighter(it) {
   } catch { return it; }
 }
 function typeIn(v, text) {
-  if (v !== open) return setDraft(v, (store.get("draft." + v.id) || "") + text);
+  if (v !== open) return setDraft(v, (drafts.of(v.id).draft || "") + text);
   if (straight && !question()) {
     // Between marks a program takes it as one text, whatever is in it, and sends nothing. Elsewhere each new line would be Enter.
     const all = text.replace(/[^\P{Cc}\n\t]/gu, ""), marked = glass.marksPastes() && new Blob([all]).size <= 60000;
@@ -2342,21 +2728,42 @@ function typeIn(v, text) {
   note(v, { text: t("What you pasted is in your text. Nothing was sent yet.", "붙여넣은 글을 쓰는 칸에 넣었습니다. 아직 보내지 않았습니다."), act: t("Go on writing", "이어 쓰기"), run: () => { note(v, null); goWrite(); } });
 }
 
+/// One after the other, in the order in which they were put in.
 async function addPhoto(from, it) {
+  const into = from === open && (straight || !!from.takes);
+  from.takes = false;
+  if (into && it.size <= MOST_FILE && !hostIn(from.id)) from.brings = true;
+  bringing.push([from, it, into]);
   if (adding) return;
+  while (bringing.length) await bring(...bringing.shift());
+}
+async function bring(from, it, into) {
+  const host = hostIn(from.id);
+  if (host) return note(from, { text: t(`Pictures can't be sent to ${host} yet.`, `${host}에는 아직 사진을 보낼 수 없습니다.`), acts: [[CLOSE, () => note(from, null)]] });
   // One may have left the session meanwhile and come back.
   const here = () => open && open.id === from.id ? open : from;
   const large = { text: t("The picture is too large: 32 MB at most.", "사진이 너무 큽니다. 32MB까지입니다."), bad: true };
   if (it.size > MOST_FILE) return note(here(), large);
-  adding = true;
+  adding = from.id;
   drawFoot();
   const coming = { text: t("The picture is on its way to the Mac.", "사진을 Mac으로 옮기는 중입니다.") };
   const slow = setTimeout(() => note(here(), coming), 600);
   let path = "", failed = null;
   try { path = (await ask("POST", "/api/upload", it, 200000)).body.path; } catch (error) { failed = error; }
   clearTimeout(slow);
-  adding = false;
+  if (failed) failures++;
+  const isLast = !bringing.some(([of]) => of.id === from.id);
+  // What is being sent is cleared when it has arrived, and this isn't a part of it.
+  while (!failed && here().sending) await new Promise(done => setTimeout(done, 100));
+  if (!failed) put(here(), path, into);
+  adding = null;
   if (here().note === coming) here().note = null;
+  if (isLast) {
+    const v = here(), after = v.after;
+    from.brings = v.brings = false;
+    if (after && !failed) { v.after = null; if (v.note && !v.note.acts) v.note = null; push(v, after); }
+    else if (after) halt(v, "", []);
+  }
   drawFoot();
   if (failed) {
     // It changed nothing that one could see, so once more does no harm.
@@ -2364,48 +2771,66 @@ async function addPhoto(from, it) {
     const said = failed.status ? why(failed) : t("No answer from the Mac.", "Mac에서 답이 없습니다.");
     return note(here(), failed.status === 413 ? large : { text: t("The picture wasn't added. ", "사진을 넣지 못했습니다. ") + said, bad: true, ...again });
   }
-  // What is being sent is cleared when it has arrived, and this isn't a part of it.
-  while (here().sending) await new Promise(done => setTimeout(done, 100));
-  put(here(), path);
 }
 
 /// Puts it above what one writes, or directly into the program if one types there.
-function put(v, path) {
+function put(v, path, into) {
   // As a paste, which an agent takes for the picture itself. The space is outside of it, or it would be a part of the name.
-  const takes = v.takes;
-  v.takes = false;
-  if (v === open && (straight || takes) && !question()) { flush(); push(v, [{ paste: path, marked: glass.marksPastes() }, { text: " " }]); return; }
+  const enter = { text: t("The picture is added.", "사진을 넣었습니다."), acts: [[t("Send", "보내기"), () => { note(v, null); if (v === open) strike(named("enter")); }], [CLOSE, () => note(v, null)]] };
+  if ((v === open && (straight || into) || v.after) && !(v === open && question())) {
+    if (v === open) flush();
+    push(v, [{ paste: path, marked: v !== open || glass.marksPastes() }, { text: " " }], false, true);
+    // Whoever types has Enter under the hand.
+    if (v === open && !v.after && document.activeElement !== hold) passes(v, enter);
+    return;
+  }
   setPics(v, [...picsOf(v), path]);
   if (v === open && !$("write").hidden) {
     $("aloud").textContent = t("The picture is added.", "사진을 넣었습니다.");
     return setTimeout(() => { $("aloud").textContent = ""; }, 1400);
   }
-  const done = { text: t("The picture is added. Nothing was sent yet.", "사진을 넣었습니다. 아직 보내지 않았습니다."), act: t("Go on writing", "이어 쓰기"), run: () => { note(v, null); goWrite(); } };
-  note(v, done);
-  setTimeout(() => { if (v.note === done) note(v, null); }, 8000);
+  const done = { text: t("The picture is added. Nothing was sent yet.", "사진을 넣었습니다. 아직 보내지 않았습니다."), acts: [[t("Send", "보내기"), () => { note(v, null); if (v === open) deliver(v, withPics(v, draft.value), false); }], [t("Go on writing", "이어 쓰기"), () => { note(v, null); goWrite(); }]] };
+  passes(v, done);
 }
+/// A note that nobody has to press away.
+function passes(v, it) { note(v, it); setTimeout(() => { if (v.note === it) note(v, null); }, 8000); }
 
 // ---- A new session
 
 let choices = null, starting = false, unsureRun = null;
 /// What the new one is to be: in whose folder (`of`, or with `project` in that of its repository), and whether a terminal.
 let wish = {};
+/// Which machine it is to be on, "" for the Mac, and those that there are. What each has to choose from is asked anew with each page.
+let where = "", machines = [], whereTurn = 0;
+/// What was chosen last is kept for each of them.
+const whereKey = key => where ? `${key}@${where}` : key;
+const placeIn = path => path.replace(/^[^/:]+:(?=.)/, "");
 const SHELL = "shell";
 const chosen = (id, all) => all[$(id).selectedIndex] || null;
 /// The folders to choose from. The one that was wished for may be none that the Mac offers, and then it goes by the session.
 function foldersNow() {
   const all = choices ? choices.folders : [], { of, path } = wish;
   if (!choices || !of || all.some(f => f.path === path)) return all;
-  return [{ name: path.split("/").pop() || path, path, session: of.id, project: !!wish.project }, ...all];
+  return [{ name: path.split(/[/\\]/).pop() || path, path, session: of.id, project: !!wish.project }, ...all];
 }
 const programNow = () => { const it = choices && chosen("new-program", choices.programs); return it ? it.name : ""; };
 /// An account belongs to one program.
 const accountsNow = () => (choices && choices.accounts || []).filter(it => it.program === programNow());
+/// Whose models a program can use. The first of [`providersNow`] is none of them: as the program is set on the Mac.
+const providersNow = () => [null, ...(choices && choices.providers || []).filter(it => it.program === programNow())];
+const providerNow = () => providersNow()[$("new-provider").selectedIndex] || null;
+/// What the person chose here for this program, by its id, as the numbers may change; or else what it had the last time in this folder.
+function modelsWished() {
+  const of = programNow(), folder = chosen("new-folder", foldersNow());
+  if (wish.models && wish.models[of]) return wish.models[of];
+  const last = folder && !folder.session && (choices.recent || []).find(it => it.program === of && it.folder === folder.n), it = last && choices.providers[last.provider];
+  return it ? { provider: it.id, model: it.models[last.model] } : {};
+}
 const isShell = () => { const it = choices && chosen("new-program", choices.programs); return it ? it.name === SHELL : !!wish.shell; };
 
 function toNew(it) {
   wish = it;
-  if (it.of) { wish.path = wish.pick = it.project ? it.of.root : it.of.cwd; }
+  if (it.of) { wish.path = wish.pick = hostOf(it.of) ? placeIn(it.project ? it.of.root : it.of.cwd) : it.project ? it.of.root : it.of.cwd; }
   if (location.hash === "#/new") openNew(); else go("#/new");
 }
 /// A terminal goes where the person was last: here, or else on the Mac.
@@ -2421,41 +2846,91 @@ async function openNew() {
   $("new-folder").shown = null;
   drawNew();
   if (hasMouse.matches) $(isShell() ? "new-go" : "new-text").focus();
-  try { choices = (await ask("GET", "/api/choices")).body; heard(); }
-  catch (error) { if (!choices) say($("new-note"), t("The Mac didn't say which folders there are. Go back, and open this again.", "폴더 목록을 받지 못했습니다. 돌아갔다가 다시 여세요."), true); }
+  // Beside a session it is on the same machine.
+  const wanted = wish.of ? hostOf(wish.of) : wish.shell ? hostOf(lastSeen()) : store.get("last.where") || "";
+  await chooseWhere("");
+  if (wanted && machines.some(it => it.name === wanted)) await chooseWhere(wanted);
+}
+const isAway = () => machines.some(it => it.name === where && it.away);
+/// Asks the machine what there is to choose from. The others stay to be chosen meanwhile, and also if this one doesn't answer.
+async function chooseWhere(name, isAgain) {
+  const turn = ++whereTurn;
+  if (name !== where) choices = null;
+  where = name;
+  if (!isAgain) say($("new-note"), name ? t(`Asking ${name}…`, `${name}에 묻는 중…`) : "");
+  drawNew();
+  let all = null, failed = null;
+  try { all = (await ask("GET", "/api/choices" + (name ? "?host=" + encodeURIComponent(name) : ""), null, name ? 40000 : undefined)).body; heard(); } catch (error) { failed = error; }
+  if (turn !== whereTurn) return;
+  // The same again leaves alone what the person has chosen meanwhile.
+  if (all) { machines = all.machines || []; if (!isAgain || !choices || choices.list !== all.list) choices = all; }
+  // Its numbers come a moment after the first question.
+  if (all && !isAgain && machines.some(it => it.name === name && !it.away && !it.load)) setTimeout(() => { if (turn === whereTurn && location.hash === "#/new" && !starting) chooseWhere(name, true); }, 1500);
+  // It comes back by itself, and then there is something to start here.
+  if (name && (failed || isAway())) setTimeout(() => { if (turn === whereTurn && location.hash === "#/new" && !starting) chooseWhere(name, true); }, 4000);
+  say($("new-note"), !failed ? "" : name ? failed.status ? why(failed) : t(`${name} didn't answer.`, `${name}에서 답이 없습니다.`)
+    : choices ? "" : t("The Mac didn't say which folders there are. Go back, and open this again.", "폴더 목록을 받지 못했습니다. 돌아갔다가 다시 여세요."), !!failed);
   drawNew();
 }
+$("new-where").addEventListener("change", () => { delete wish.of; delete wish.pick; store.set("last.where", $("new-where").value); chooseWhere($("new-where").value); });
 
 function drawNew() {
+  const at = $("new-where"), names = ["", ...machines.map(it => it.name)], known = machines.map(it => it.name + it.away).join("\n");
+  at.parentNode.hidden = !machines.length;
+  if (at.known !== known) {
+    at.known = known;
+    at.replaceChildren(...names.map((name, n) => { const o = make("option", "", !n ? t("The Mac", "Mac") : machines[n - 1].away ? t(`${name} (offline)`, `${name} (연결 끊김)`) : name); o.value = name; return o; }));
+  }
+  at.value = where;
   const { programs = [], full_access } = choices || {}, folders = foldersNow(), box = $("new-folder");
   if (box.shown !== choices) {
     box.shown = choices;
-    const above = path => path.split("/").slice(-2, -1)[0] || "/", twice = name => folders.filter(f => f.name === name).length > 1;
-    for (const [id, all, is] of [["new-folder", folders, f => f.path === (wish.pick || store.get("last.folder"))],
-      ["new-program", programs, p => p.name === (wish.shell ? SHELL : store.get("last.program"))]]) {
-      $(id).replaceChildren(...all.map(it => { const o = make("option", "", it.path && twice(it.name) ? `${it.name} (${above(it.path)})` : id === "new-program" && it.name === SHELL ? t("Terminal", "터미널") : it.name); o.value = it.n; return o; }));
+    const above = path => path.split(/[/\\]/).slice(-2, -1)[0] || "/", twice = name => folders.filter(f => f.name === name).length > 1;
+    for (const [id, all, is] of [["new-folder", folders, f => f.path === (wish.pick || store.get(whereKey("last.folder")))],
+      ["new-program", programs, p => p.name === (wish.shell ? SHELL : store.get(whereKey("last.program")))]]) {
+      $(id).replaceChildren(...all.map(it => { const o = make("option", "", it.path && twice(it.name) ? `${it.name} (${above(it.path)})` : id === "new-program" ? it.name === SHELL ? t("Terminal", "터미널") : it.title || it.name : it.name); o.value = it.n; return o; }));
       $(id).selectedIndex = all.length ? Math.max(0, all.findIndex(is)) : -1;
       $(id).parentNode.hidden = !all.length;
     }
-    if (choices && !folders.length) say($("new-note"), t("Open a session on the Mac once, and its folder will be here.", "Mac에서 세션을 한 번 열면 그 폴더가 여기 나옵니다."));
+    if (choices && !folders.length && !where) say($("new-note"), t("Open a session on the Mac once, and its folder will be here.", "Mac에서 세션을 한 번 열면 그 폴더가 여기 나옵니다."));
   }
   // A terminal is only opened: nothing is asked of it, and it has no account.
   const shell = isShell(), own = accountsNow(), of = programNow();
   if (box.whose !== choices || box.of !== of) {
     Object.assign(box, { whose: choices, of });
     $("new-account").replaceChildren(...own.map(it => { const o = make("option", "", accountOf(it.name)); o.value = it.n; return o; }));
-    const last = own.findIndex(it => it.name === store.get("last.account." + of));
+    const last = own.findIndex(it => it.name === store.get(whereKey("last.account." + of)));
     $("new-account").selectedIndex = own.length ? Math.max(0, last >= 0 ? last : own.findIndex(it => it.first)) : -1;
   }
+  const whose = providersNow(), wished = modelsWished(), fill = (id, all, at) => { $(id).replaceChildren(...all.map(name => make("option", "", name))); $(id).selectedIndex = Math.max(0, at); };
+  fill("new-provider", whose.map(it => it ? it.name : where ? t(`As set on ${where}`, `${where} 설정대로`) : t("As set on the Mac", "Mac 설정대로")), whose.findIndex(it => it && it.id === wished.provider));
+  const models = (providerNow() || { models: [] }).models, lacks = (providerNow() || {}).lacks;
+  fill("new-model", models, models.indexOf(wished.model));
+  $("new-provider").parentNode.hidden = whose.length < 2;
+  $("new-model").parentNode.hidden = !models.length;
   $("new-title").textContent = shell ? t("New terminal", "새 터미널") : t("New session", "새 세션");
   $("new-text").hidden = shell;
   $("new-account").parentNode.hidden = !own.length;
-  // Set on the Mac, and only there.
-  say($("new-mode"), full_access && !shell ? t("Runs without asking for permission, as set on the Mac.", "허락을 묻지 않고 돕니다. Mac에서 정한 대로입니다.") : "");
-  $("new-go").disabled = starting || !folders.length;
+  // Set on that machine, and only there.
+  const asks = where && !shell && own.some(it => it.no_login && it === own[$("new-account").selectedIndex]) && !providerNow();
+  const itself = chosen("new-program", programs);
+  const all = !choices || shell ? "" : itself && itself.never_asks ? t(`${itself.title} always acts without asking.`, `${itself.title}: 늘 묻지 않고 합니다.`) : full_access ? where ? t(`Runs without asking for permission, as set on ${where}.`, `허락을 묻지 않고 돕니다. ${where}에서 정한 대로입니다.`) : t("Runs without asking for permission, as set on the Mac.", "허락을 묻지 않고 돕니다. Mac에서 정한 대로입니다.") : "";
+  say($("new-mode"), lacks ? lacks : choices && isAway() ? t(`${where} can't be reached now. As soon as it is back, this can start.`, `지금 ${where}에 닿지 않습니다. 다시 이어지면 바로 시작할 수 있습니다.`)
+    : [asks && t(`Not signed in on ${where}. It asks you to when it starts.`, `${where}에 로그인 없음. 시작하면 로그인을 묻습니다.`), all].filter(Boolean).join(" "));
+  // How the machine does that was chosen, as it says itself. There is no word on which would be better.
+  const m = machines.find(it => it.name === where), load = m ? m.load : gauges;
+  say($("new-load"), machines.length && load && !(m && m.away) ? loadWords(load) : "");
+  $("new-go").disabled = starting || !folders.length || !!lacks || isAway();
+  // Why it can't be pressed is in sight on a small phone too.
+  if (lacks) $("new-mode").scrollIntoView({ block: "nearest" });
   $("new-go").textContent = starting ? t("Starting", "시작하는 중") : wish.over ? ONE_MORE() : shell ? t("Open", "열기") : t("Start", "시작");
 }
-$("new-program").addEventListener("change", drawNew);
+for (const id of ["new-program", "new-folder"]) $(id).addEventListener("change", drawNew);
+for (const id of ["new-provider", "new-model"]) $(id).addEventListener("change", () => {
+  const it = providerNow();
+  wish.models = { ...wish.models, [programNow()]: it ? { provider: it.id, model: id === "new-model" ? it.models[$(id).selectedIndex] : it.models[0] } : {} };
+  drawNew();
+});
 
 $("new-text").addEventListener("input", () => {
   const text = $("new-text").value;
@@ -2476,15 +2951,17 @@ $("new-form").addEventListener("submit", event => {
 
 async function start() {
   const shell = isShell(), folder = chosen("new-folder", foldersNow()), account = chosen("new-account", accountsNow()), program = chosen("new-program", choices.programs);
-  const text = shell ? "" : $("new-text").value, body = { list: choices.list, ...placeOf(folder), text };
+  const text = shell ? "" : $("new-text").value, body = { list: choices.list, ...where && { host: where }, ...placeOf(folder), text };
   if (account) body.account = account.n;
   if (program) body.program = program.n;
+  const provider = providerNow();
+  if (provider) { body.provider = provider.n; if (provider.models.length) body.model = $("new-model").selectedIndex; }
   if (wish.over) body.over = true;
-  store.set("last.folder", folder.path);
+  store.set(whereKey("last.folder"), folder.path);
   // The default is not remembered, so that another one can take its place.
-  if (account) { if (account.first) store.drop("last.account." + programNow()); else store.set("last.account." + programNow(), account.name); }
+  if (account) { const key = whereKey("last.account." + programNow()); if (account.first) store.drop(key); else store.set(key, account.name); }
   // The next one is most likely an agent again. A terminal has its own button.
-  if (program && !shell) store.set("last.program", program.name);
+  if (program && !shell) store.set(whereKey("last.program"), program.name);
   // Should the list on the Mac have changed, the same is chosen again.
   Object.assign(wish, { pick: folder.path, shell });
   // As with sending: the same again after silence is the same task, not a second one.
@@ -2492,8 +2969,8 @@ async function start() {
   const request = unsureRun && unsureRun.what === what ? unsureRun.request : newName();
   unsureRun = null;
   try {
-    const { id } = (await ask("POST", "/api/run", { request, ...body }, 40000)).body;
-    if (text) store.set("first." + id, text);
+    const { id, mark } = (await ask("POST", "/api/run", { request, ...body }, 40000)).body;
+    if (text) drafts.put(id, { first: text }, mark);
     if (!shell) store.drop("draft.new");
     if (!shell) born = id;
     if (location.hash === "#/new") location.replace("#/s/" + encodeURIComponent(id));
@@ -2505,7 +2982,7 @@ async function start() {
     wish.over = said === "too_many" || !!body.over && error.status === 0;
     say($("new-note"), error.status === 0 ? t("No answer. Look at the list to see whether it started. Pressed again as it is, it won't start twice.", "답을 받지 못했습니다. 시작됐는지 목록을 확인하세요. 그대로 다시 눌러도 두 번 시작되지 않습니다.")
       : said === "unknown" ? t("Nobody knows whether it started. Look at the list first.", "시작됐는지 알 수 없습니다. 목록을 먼저 확인하세요.")
-      : said === "choices_changed" ? t("The folders on the Mac have changed. Choose again.", "Mac의 목록이 바뀌었습니다. 다시 골라 주세요.")
+      : said === "choices_changed" ? where ? t(`The folders on ${where} have changed. Choose again.`, `${where}의 목록이 바뀌었습니다. 다시 골라 주세요.`) : t("The folders on the Mac have changed. Choose again.", "Mac의 목록이 바뀌었습니다. 다시 골라 주세요.")
       : said === "too_many" ? why(error)
       : t("Not started. ", "시작하지 못했습니다. ") + why(error), said !== "too_many");
   }
@@ -2524,8 +3001,8 @@ async function openShell(over) {
   note(v, null);
   drawHere();
   try {
-    const { list, programs } = (await ask("GET", "/api/choices")).body, program = programs.find(p => p.name === SHELL);
-    const body = { list, session: v.id, program: program.n, ...over && { over } }, what = JSON.stringify(body);
+    const host = hostOf(s), { list, programs } = (await ask("GET", "/api/choices" + (host ? "?host=" + encodeURIComponent(host) : ""), null, host ? 40000 : undefined)).body, program = programs.find(p => p.name === SHELL);
+    const body = { list, ...host && { host }, session: v.id, program: program.n, ...over && { over } }, what = JSON.stringify(body);
     const request = unsureShell && unsureShell.what === what ? unsureShell.request : newName();
     // Until the Mac has said what became of it, the same again is the same terminal.
     unsureShell = { what, request };
@@ -2548,7 +3025,7 @@ $("here-new").addEventListener("click", () => { const s = current(); if (s) toNe
 /// When the question came up, or 0; and what the list says once after a session was closed.
 let closes = 0, left = "";
 function drawClose(s) {
-  const v = open, busy = !!v && !!v.closing, off = !s || !link.live || busy;
+  const v = open, busy = !!v && !!v.closing, off = !s || !link.live || adrift(s) || busy;
   if (off || over(s)) closes = 0;
   say($("close-ask"), closes ? closing(s) : "");
   $("close-no").hidden = $("close-yes").hidden = !closes;
@@ -2560,16 +3037,36 @@ function drawClose(s) {
 function closing(s) {
   return [s.state === "working" ? t("It is working.", "작업 중입니다.") : s.state === "blocked" ? t("It waits for an answer.", "답을 기다리고 있습니다.") : "",
     t("Closing ends the program in it.", "닫으면 도는 프로그램을 끝냅니다."),
-    s.program === "claude" ? t("The conversation stays on the Mac, under Past Sessions.", "대화는 Mac의 ‘지난 세션’에 남습니다.") : ""].filter(Boolean).join(" ");
+    s.program === "claude" && !hostOf(s) ? t("The conversation stays on the Mac, under Past Sessions.", "대화는 Mac의 ‘지난 세션’에 남습니다.") : ""].filter(Boolean).join(" ");
 }
 /// The same one as long as nothing about it changes, or its button would be another one under the finger.
 function endedNote(v) {
-  const how = `${!!v.closing} ${link.live}`;
+  const s = current(), how = `${!!v.closing} ${!!v.returns} ${link.live} ${s && s.by_mac} ${s && s.is_cut} ${s && s.comes_back}`;
   if (!v.ended || v.ended.how !== how) {
-    const text = v.closing ? t("Closing", "닫는 중") : t("This session has ended.", "끝난 세션입니다.");
-    v.ended = { how, text, acts: !v.closing && link.live ? [[t("Remove from the list", "목록에서 치우기"), () => closeIt(v)]] : [] };
+    const text = v.closing ? t("Closing", "닫는 중") : v.returns ? t("Opening again", "다시 여는 중")
+      : s && s.by_mac ? t("An app that ran in this session ended, and macOS ended the session with it.", "이 세션에서 돌던 앱이 끝나자 macOS가 세션도 끝냈습니다.")
+      : s && s.is_cut && hostOf(s) ? t(`Something else on ${hostOf(s)} ended this session.`, `${hostOf(s)}의 다른 것이 이 세션을 끝냈습니다.`)
+      : s && s.is_cut ? t("Something else on the Mac ended this session.", "Mac의 다른 것이 이 세션을 끝냈습니다.")
+      : t("This session has ended.", "끝난 세션입니다.");
+    const acts = s && s.comes_back ? [[t("Open again", "다시 열기"), () => openAgain(v)]] : [];
+    v.ended = { how, text, acts: !v.closing && !v.returns && link.live ? [...acts, [t("Remove from the list", "목록에서 치우기"), () => closeIt(v)]] : [] };
   }
   return v.ended;
+}
+/// The conversation goes on in a new session, and what was being written goes along.
+async function openAgain(v) {
+  if (v.returns || v.closing || !link.live) return;
+  v.returns = true;
+  if (v === open) drawFoot();
+  let id = null, mark = null, failed = null;
+  try { ({ id, mark } = (await ask("POST", "/api/again", { request: newName(), session: v.id }, 40000)).body); } catch (error) { failed = error; }
+  v.returns = false;
+  if (failed) {
+    note(v, { text: unsure(failed) ? t("No answer. Look at the list to see whether it is open.", "답을 받지 못했습니다. 열렸는지 목록을 확인하세요.") : t("Not opened. ", "열지 못했습니다. ") + why(failed), bad: true, keep: true });
+    return;
+  }
+  drafts.move(v.id, id, mark);
+  if (v === open) go("#/s/" + encodeURIComponent(id));
 }
 $("close").addEventListener("click", () => {
   const s = current();
@@ -2624,7 +3121,7 @@ async function saidBye(v, s) {
   for (const it of face.firstChild.children) it.style.setProperty("--y", getComputedStyle(it).translate.split(" ")[1] || "0px");
   face.className = "done";
   say(face.children[1], s && NAMES[s.program.split("/").pop()] ? t("Well done", "수고했어요") : t("Closed", "닫았습니다"));
-  say(face.lastChild, s && s.program === "claude" ? t("The conversation is on the Mac, under Past Sessions.", "대화는 Mac의 ‘지난 세션’에 남습니다.") : "");
+  say(face.lastChild, s && s.program === "claude" && !hostOf(s) ? t("The conversation is on the Mac, under Past Sessions.", "대화는 Mac의 ‘지난 세션’에 남습니다.") : "");
   // Who has seen it often enough presses, and is in the list.
   await new Promise(done => { skip = done; setTimeout(done, 1350); });
   if (v !== faceOf) return;
@@ -2670,12 +3167,52 @@ async function closeIt(v) {
     if (v === open) drawHere();
     return;
   }
-  for (const key of ["draft.", "pics.", "sent.", "first."]) store.drop(key + v.id);
+  drafts.drop(v.id);
   if (sessions) sessions = sessions.filter(s => s.id !== v.id);
   const words = worktree ? t("Closed. Its worktree is still there. You can remove it on the Mac.", "닫았습니다. worktree는 남았습니다. Mac에서 지울 수 있습니다.") : "";
   if (v === open) { left = words; go("#/", "ends"); }
   else { if (document.body.dataset.at === "list") say($("left"), words); arrange(); }
 }
+
+// ---- Another device that wants in. Who has this phone in hand may say yes, as at the Mac.
+
+let door = null;
+function knocks(all) {
+  const box = $("wants");
+  // One that was over when it was pressed stays until it was read.
+  if (door && (all.some(it => it.id === door.id) || door.isOver && box.open)) return;
+  door = all[0] || null;
+  if (!door) { if (box.open) box.close(); return; }
+  door.since = Date.now();
+  say($("wants-who"), t(`Connect “${door.name}” to your Mac?`, `‘${door.name}’ 등록을 허락할까요?`));
+  say($("wants-note"), "");
+  $("wants-yes").disabled = $("wants-no").disabled = false;
+  $("wants-yes").hidden = false;
+  $("wants-no").textContent = t("Don’t Allow", "거절");
+  if (!box.open) box.showModal();
+}
+async function answerDoor(yes) {
+  const it = door;
+  // It came up under a finger that was on its way to something else.
+  if (!it || yes && Date.now() - it.since < 700) return;
+  if (it.isOver) { door = null; $("wants").close(); return; }
+  $("wants-yes").disabled = $("wants-no").disabled = true;
+  try { await ask("POST", "/api/allow", { request: newName(), device: it.id, yes }); }
+  catch (error) {
+    if (door !== it) return;
+    it.isOver = error.body.error === "no_such_device";
+    if (yes || !it.isOver) {
+      say($("wants-note"), (it.isOver ? "" : t("That didn’t arrive. ", "전하지 못했습니다. ")) + why(error), true);
+      $("wants-yes").disabled = $("wants-no").disabled = false;
+      if (it.isOver) { $("wants-yes").hidden = true; $("wants-no").textContent = CLOSE; }
+      return;
+    }
+  }
+  if (door === it) $("wants").close();
+}
+$("wants-yes").addEventListener("click", () => answerDoor(true));
+$("wants-no").addEventListener("click", () => answerDoor(false));
+// Escape and the like are no answer: it waits at the Mac, and for two minutes at most.
 
 // ---- Pairing, and leaving
 
@@ -2747,23 +3284,36 @@ function codeOf(text) {
 }
 $("pair-code").addEventListener("blur", () => { $("pair-code").value = codeOf($("pair-code").value); });
 
+const pageName = () => [...crypto.getRandomValues(new Uint8Array(16))].map(it => it.toString(16).padStart(2, "0")).join("");
+/// The code that this page was waiting with a moment ago. The Mac waits for two minutes.
+function waited() {
+  try {
+    const it = JSON.parse(store.get("pairing"));
+    return it && Date.now() - it.at < 110000 && it.at <= Date.now() ? it : null;
+  } catch { return null; }
+}
 $("pair-form").addEventListener("submit", async event => {
   event.preventDefault();
   if (pairing) return;
   const code = codeOf($("pair-code").value), name = $("pair-name").value.trim();
   if (!code || !name) return;
   pairing = true;
+  // Loaded again while it waits, the page goes on where it was: the Mac knows it by this name.
+  const before = waited(), page = before && before.code === code ? before.page : pageName();
+  store.set("pairing", JSON.stringify({ code, page, at: before && before.code === code ? before.at : Date.now() }));
   handed = null;
   if (document.activeElement) document.activeElement.blur();
   $("pair-go").disabled = true;
-  say($("pair-note"), t("Now allow it on the Mac.", "Mac에서 허락해 주세요."));
+  say($("pair-note"), t("Now allow it, on the Mac or on a phone that is connected already.", "Mac이나 이미 연결된 폰에서 허락해 주세요."));
   store.set("name", name);
   try {
     // No answer comes until somebody at the Mac says yes or no, for up to two minutes.
-    const said = await ask("POST", "/api/pair", { code, name }, 150000);
+    const said = await ask("POST", "/api/pair", { code, name, page }, 150000);
+    store.drop("pairing");
     $("pair-code").value = "";
     enter(said.body.token);
   } catch (error) {
+    if (error.status) store.drop("pairing");
     say($("pair-note"), error.status === 0 ? t("The Mac can't be reached. See that Tailscale is on here, and press again.", "Mac에 닿지 않습니다. Tailscale이 켜져 있는지 보고 다시 눌러 주세요.")
       : t("Not connected. ", "연결하지 못했습니다. ") + why(error), true);
   }
@@ -2933,6 +3483,7 @@ function route() {
   clearTimeout(looking);
   wanted = null;
   if (straight) { flush(); leaveStraight(); }
+  battleVoice.cut();
   closePad();
   writing = false;
   $("about").setAttribute("aria-expanded", "false");
@@ -2945,18 +3496,23 @@ function route() {
   if (which !== "session") { glass.show(null); battleChat.show(null); }
   if (which === "session") {
     const v = open = view(id), s = current();
+    eager = byKeys ? null : id;
     // What was there last is shown at once, and can't be answered before the Mac has said that it still is so.
     Object.assign(v, { lines: [], mark: null, history: TAIL, since: 0, before: 0, whole: null, options: null, free: null, settles: 0, asText: false, told: undefined });
     $("text").replaceChildren();
-    draw(v, v.kept);
-    v.lines = v.kept.length ? v.lines : [];
-    $("session").classList.toggle("old", !!v.kept.length);
+    // From one that can't be reached nothing else will come, so the last words of its terminal are there too.
+    const words = v.kept.length || !adrift(current()) ? v.kept : (v.last || "").split("\n").slice(-200);
+    draw(v, words);
+    v.lines = words.some(it => it.trim()) ? v.lines : [];
+    if (!v.lines.length) $("text").replaceChildren();
+    $("session").classList.toggle("old", !!v.lines.length);
     $("newer").hidden = true;
     $("more").hidden = true;
     stuck = true;
     toEnd();
-    draft.value = store.get("draft." + id) || "";
-    if (!v.sending && !v.note && unanswered(v)) silent(v);
+    draft.value = drafts.of(id).draft || "";
+    if (!v.sending && !v.note && drafts.of(id).sent) silent(v);
+    clearUp(v);
     if (s) visit(s);
     store.set("last.session", id);
     drawAbout();
@@ -2991,7 +3547,7 @@ addEventListener("keydown", event => {
   if (event.metaKey || event.ctrlKey || event.altKey || event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
   if (!store.get("token") || !sessions || event.target.closest("input, textarea, select")) return;
   const at = document.body.dataset.at, step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
-  const done = act => { event.preventDefault(); if (!event.repeat || step) act(); };
+  const done = act => { event.preventDefault(); byKeys = true; if (!event.repeat || step) act(); };
   if (step) {
     const ids = [...$("rows").querySelectorAll(".row")].map(it => [...rowOf].find(([, el]) => el === it)[0]).filter(id => sessions.some(s => s.id === id));
     const here = open ? ids.indexOf(open.id) : step > 0 ? -1 : ids.length, to = ids[here + step];
@@ -3002,7 +3558,7 @@ addEventListener("keydown", event => {
   else if (at === "session" && /^[1-9]$/.test(event.key)) {
     const o = open.options && open.options.find(o => o.key === event.key), s = current();
     if (s && waits(s)) done(() => { if (o && o.free) write(o.key); else if (o || !open.options) press(event.key); });
-  } else if (at === "session" && event.key === "Enter" && !event.target.closest("button")) done(goWrite);
+  } else if (at === "session" && event.key === "Enter" && !event.target.closest("button")) done(goType);
 });
 if (hasMouse.matches) {
   $("go").title = "J";
@@ -3134,8 +3690,13 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", tint);
 $("wide").setAttribute("aria-pressed", wants);
 room();
 drawLink();
+drafts.begin();
 route();
 connect();
 takeOver();
 readCode();
+{
+  const it = !store.get("token") && !handed && !$("pair-code").value && waited();
+  if (it) { $("pair-code").value = it.code; $("pair-form").requestSubmit(); }
+}
 if (store.get("token")) battlePush.start(ask, drawPush); else drawPush("");

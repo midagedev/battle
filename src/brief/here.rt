@@ -1,0 +1,69 @@
+//! The folders of sessions on this Mac: what git says of them, and how they are written. Windows has a file of its own in the place of this one.
+
+use std::io::Read;
+use std::lang::rust::native::sync::{Arc, Mutex};
+use std::os::darwin::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use tarae::sys::c;
+use tarae_vt::lists::{self, Grow};
+use tarae_vt::table::Table;
+
+/// How long `git` may take, all folders together. Those that aren't done by then are shown without it.
+const GIT_MS: u64 = 600;
+
+/// Whether it is a folder of this machine.
+pub(super) fn is_here(folder: &str) -> bool { folder.starts_with('/') }
+
+/// As a person writes it.
+pub(super) fn short(folder: &str) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    match folder.strip_prefix(home.as_str()) {
+        Some(rest) if rest.starts_with('/') && !home.is_empty() => format!("~{rest}"),
+        _ => folder.to_owned(),
+    }
+}
+
+/// The branch and how many files are changed, for each folder that is in a repository.
+pub(crate) fn folders(all: Vec<String>) -> Table<String, String> {
+    let Some(git) = crate::env::git_in(&std::env::var("PATH").unwrap_or_default()) else { return Table::new() };
+    let git = Arc::new(git);
+    let count = all.len();
+    let left = Arc::new(Mutex::new(all));
+    let done: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+    let running: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+    for _ in 0..count.min(8) {
+        let (git, left, done, running) = (Arc::clone(&git), Arc::clone(&left), Arc::clone(&done), Arc::clone(&running));
+        crate::thread::aside(move || loop {
+            let Some(folder) = left.lock().pop() else { return };
+            let said = changes(&git, &folder, &running);
+            done.lock().put((folder, said));
+        });
+    }
+    let started = Instant::now();
+    while done.lock().len() < count && started.elapsed() < Duration::from_millis(GIT_MS) { std::thread::sleep(Duration::from_millis(5)); }
+    left.lock().clear();
+    for pid in running.lock().iter() {
+        // SAFETY: it is taken off the list before anybody waits for it, so the number is still its own.
+        unsafe { c::kill(*pid as i32, 15); }
+    }
+    let done = done.lock();
+    done.iter().filter_map(|(folder, said)| Some((folder.clone(), said.clone()?))).collect()
+}
+
+fn changes(git: &str, folder: &str, running: &Mutex<Vec<u32>>) -> Option<String> {
+    let mut command = Command::new(git);
+    // As in `worktree.rt`: no program that the repository names, and nothing written into it.
+    command.args(&["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch"])
+        .current_dir(folder).env("GIT_OPTIONAL_LOCKS", "0").env("GIT_NO_LAZY_FETCH", "1").env("LC_ALL", "C");
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] { command.env_remove(name); }
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = command.spawn().ok()?;
+    let id = child.id();
+    running.lock().put(id);
+    let mut out = Vec::new();
+    let read = child.stdout.take().map(|mut pipe| pipe.read_to_end(&mut out));
+    lists::keep(&mut running.lock(), |it| *it != id);
+    let good = child.wait().is_ok_and(|it| it.success());
+    if !good || !matches!(read, Some(Ok(_))) { return None; }
+    Some(super::changed(&String::from_utf8_lossy(&out)))
+}

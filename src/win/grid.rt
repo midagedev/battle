@@ -1,0 +1,389 @@
+//! Draws a terminal. Every cell starts at a whole pixel, and characters go where their cell is, whatever the font says about their width. A row
+//! never draws beyond itself, so rows can be drawn again one by one. As the Mac's `src/paint.rt`, with Direct2D instead of CoreGraphics.
+
+use crate::boxes::{self, Shape, Step};
+use crate::draw::{Canvas, Factory, Path, Rect, rect};
+use crate::fonts::{Cell, Faces};
+use crate::frame::{BACK, CURSOR, FORE, Line, NEXT, Pointer, Run, Scene, inks, palette, place_draft, real};
+use crate::signs;
+use crate::theme::{self, Rgb, Terminal, mix};
+use std::collections::HashMap;
+use std::ops::Range;
+use yeoul::Attrs;
+
+/// Around the text, and the size of the font, where a display has 96 pixels for an inch. The room is `docs/WHY.md` 17's.
+pub const PAD: f32 = 12.0;
+pub const SIZE: f32 = 14.0;
+
+/// The size of a cell, and colours.
+#[derive(Clone, Copy, Debug)]
+pub struct Look {
+    pub cell: Cell,
+    /// Around the text, right of it and below it.
+    pub pad: f32,
+    /// Where the first row begins, below the band that the window is held by.
+    pub top: f32,
+    /// Where the terminal's ground begins, right of the list, and where its text does.
+    pub edge: f32,
+    pub x: f32,
+    /// How thick a line is.
+    line: f32,
+    pub colors: Terminal,
+    faint: f64,
+}
+
+impl Look {
+    /// `scale` is how many pixels there are for one at 96 for an inch, and `size` that of the font at such a display. `left` is what a list takes, which
+    /// has some room at its right already.
+    pub fn new(faces: &Faces, scale: f32, size: f32, colors: Terminal, left: f32) -> Look {
+        let edge = (left * scale).round();
+        let x = edge + ((if left > 0.0 { theme::NEAR as f32 } else { PAD }) * scale).round();
+        Look { cell: faces.cell, pad: (PAD * scale).round(), top: (theme::BAND as f32 * scale).round(), edge, x, line: (size * scale / 14.0).round().max(1.0), colors, faint: theme::faint(&colors) }
+    }
+
+    /// Columns and rows that fit.
+    pub fn fit(&self, w: u32, h: u32) -> (u16, u16) {
+        let count = |room: f32, one: f32| (room / one).floor().clamp(2.0, 1000.0) as u16;
+        (count(w as f32 - self.x - self.pad, self.cell.w), count(h as f32 - self.top - self.pad, self.cell.h))
+    }
+
+    /// The least window for so many, in pixels.
+    pub fn inside(&self, cols: u16, rows: u16) -> (i32, i32) {
+        ((self.x + self.pad + f32::from(cols) * self.cell.w) as i32, (self.top + self.pad + f32::from(rows) * self.cell.h) as i32)
+    }
+
+    /// The corner of a cell.
+    pub fn at(&self, col: usize, row: usize) -> (f32, f32) { (self.x + col as f32 * self.cell.w, self.top + row as f32 * self.cell.h) }
+}
+
+/// A box as it is drawn, made once.
+enum Drawn { Blocks(Vec<boxes::Block>), Shade(f32), Path(Path, f32) }
+
+/// What drawing needs besides a canvas. It is as good for the next one.
+pub struct Tools {
+    pub factory: Factory,
+    pub faces: Faces,
+    shapes: HashMap<char, Drawn>,
+}
+
+impl Tools {
+    pub fn new(size: f32) -> Result<Tools, String> { Ok(Tools { factory: Factory::new()?, faces: Faces::new(size)?, shapes: HashMap::new() }) }
+
+    /// Another size of the font, in pixels.
+    pub fn set_size(&mut self, size: f32) -> Result<(), String> {
+        self.faces = Faces::of(&[self.faces.family], size)?;
+        self.shapes = HashMap::new();
+        Ok(())
+    }
+}
+
+/// Glyphs of one font, size and colour in a row, drawn by one call.
+struct Batch { face: u16, size: f32, base: f32, ink: Rgb, glyphs: Vec<u16>, xs: Vec<f32> }
+
+struct Painter<'a> {
+    canvas: &'a Canvas,
+    look: &'a Look,
+    tools: &'a mut Tools,
+    palette: Vec<Rgb>,
+    batches: Vec<Batch>,
+    /// The blocks that are still to be drawn, in the colour `block_ink`.
+    blocks: Vec<Rect>,
+    block_ink: Rgb,
+}
+
+/// Draws these rows of a terminal, or with `None` all of the canvas. Between `begin` and `end` of the canvas.
+pub fn paint(canvas: &Canvas, tools: &mut Tools, look: &Look, scene: &Scene, rows: Option<&[Range<usize>]>) {
+    let frame = &*scene.frame;
+    let palette = palette(&frame.colors, &look.colors);
+    let ground = palette[BACK];
+    let every = [0..frame.rows.len()];
+    if rows.is_none() { canvas.clear(ground); }
+    tools.faces.trim();
+    let mut painter = Painter { canvas, look, tools, palette, batches: Vec::new(), blocks: Vec::new(), block_ink: look.colors.fore };
+    for range in rows.unwrap_or(&every) {
+        if rows.is_some() {
+            canvas.fill(rect(look.edge, look.at(0, range.start).1, canvas.size.0 as f32 - look.edge, range.len() as f32 * look.cell.h), ground);
+        }
+        for row in range.clone() {
+            let Some(line) = frame.rows.get(row) else { break };
+            let (x, y) = look.at(0, row);
+            let selected = scene.selection.map(|it| it.columns(row as isize - frame.scroll as isize, frame.cols)).unwrap_or(0..0);
+            let cursor = if !scene.draft.is_empty() { frame.caret } else if scene.dark { None } else { frame.cursor };
+            let cursor = cursor.filter(|at| at.1 == row).map(|at| at.0);
+            if line.chars.is_empty() && line.runs.len() < 2 && line.runs.iter().all(|run| run.back == 0 && run.attrs == 0 && !run.link)
+                && selected.is_empty() && cursor.is_none() { continue; }
+            canvas.clip(rect(x, y, frame.cols as f32 * look.cell.w, look.cell.h));
+            painter.behind(line, y, &selected, frame.cols);
+            let hint = cursor.filter(|_| !scene.draft.is_empty()).map_or(0..0, |col| line.hint(col));
+            painter.cells(line, 0..if hint.is_empty() { frame.cols } else { hint.start }, y, None);
+            if !hint.is_empty() { painter.cells(line, hint.end..frame.cols, y, None); }
+            match cursor {
+                Some(col) if !scene.draft.is_empty() => painter.draft(line, &scene.draft, col, y, frame.cols),
+                Some(col) => painter.cursor(line, col, y, frame.pointer, scene.focused),
+                None => {}
+            }
+            canvas.unclip();
+        }
+    }
+}
+
+impl Painter<'_> {
+    fn x(&self, col: usize) -> f32 { self.look.x + col as f32 * self.look.cell.w }
+
+    fn area(&self, columns: &Range<usize>, y: f32) -> Rect {
+        rect(self.x(columns.start), y, columns.len() as f32 * self.look.cell.w, self.look.cell.h)
+    }
+
+    /// Everything that isn't text, as a slanted character can reach into the next run.
+    fn behind(&mut self, line: &Line, y: f32, selected: &Range<usize>, cols: usize) {
+        let mut selected = selected.clone();
+        if !selected.is_empty() {
+            // Both halves of a wide character or none.
+            if line.char(selected.start) == NEXT { selected.start = selected.start.saturating_sub(1); }
+            if line.char(selected.end) == NEXT { selected.end += 1; }
+            self.canvas.fill(self.area(&selected, y), self.look.colors.selected);
+        }
+        let (ground, mut start) = (self.palette[BACK], 0);
+        for run in &line.runs {
+            let columns = start..run.end.min(cols);
+            start = columns.end;
+            if run.back == 0 && !run.has(Attrs::INVERSE) { continue; }
+            let back = inks(&self.palette, run, self.look.faint).1;
+            if back == ground { continue; }
+            self.canvas.fill(self.area(&columns, y), back);
+            // Dark text on a light ground has to stay readable while it is selected.
+            let both = columns.start.max(selected.start)..columns.end.min(selected.end);
+            if both.start < both.end { self.canvas.fill(self.area(&both, y), mix(self.look.colors.selected, back, 0.5)); }
+        }
+    }
+
+    /// The text in `columns` with its lines, all in the colour `ink` if there is one.
+    fn cells(&mut self, line: &Line, columns: Range<usize>, y: f32, ink: Option<Rgb>) {
+        let mut start = 0;
+        for run in &line.runs {
+            let (from, to) = (start.max(columns.start), run.end.min(columns.end));
+            start = run.end;
+            if from >= to || run.has(Attrs::HIDDEN) { continue; }
+            let fore = ink.unwrap_or_else(|| inks(&self.palette, run, self.look.faint).0);
+            self.text(line, from, to, y, usize::from(run.attrs & 1) | usize::from(run.attrs >> 1 & 2), fore);
+            if run.link || run.attrs != 0 { self.lines(run, from..to, y, fore, ink.is_some()); }
+        }
+        self.flush();
+    }
+
+    fn text(&mut self, line: &Line, from: usize, to: usize, y: f32, style: usize, ink: Rgb) {
+        let base = y + self.look.cell.base;
+        let mut cluster = line.clusters.partition_point(|it| it.0 < from);
+        // The batch for this style of the font itself, which is nearly always the next one's too.
+        let mut own = usize::MAX;
+        for col in from..to.min(line.chars.len()) {
+            let c = line.chars[col];
+            let more = line.clusters.get(cluster).is_some_and(|it| it.0 == col);
+            if more {
+                cluster += 1;
+                self.laid(&line.clusters[cluster - 1].1, style, line.columns(col), self.x(col), y, ink);
+                continue;
+            }
+            if c == ' ' || c == NEXT { continue; }
+            if c.is_ascii() {
+                let glyph = self.tools.faces.ascii(c, style);
+                if glyph != 0 {
+                    if own == usize::MAX { own = self.batch(style as u16, self.tools.faces.size(), base, ink); }
+                    let x = self.look.x + col as f32 * self.look.cell.w;
+                    let batch = &mut self.batches[own];
+                    batch.glyphs.push(glyph);
+                    batch.xs.push(x);
+                    continue;
+                }
+            }
+            if boxes::is_box(c) || self.sign(c) { self.shape(c, self.x(col), y, ink); continue; }
+            let columns = line.columns(col);
+            match self.tools.faces.glyph(c, style, columns) {
+                Some(it) => {
+                    let batch = self.batch(it.face, it.size, base + it.dy, ink);
+                    let x = self.x(col) + it.dx;
+                    self.batches[batch].glyphs.push(it.glyph);
+                    self.batches[batch].xs.push(x);
+                }
+                None => self.laid(c.encode_utf8(&mut [0; 4]), style, columns, self.x(col), y, ink),
+            }
+        }
+    }
+
+    fn laid(&mut self, text: &str, style: usize, columns: usize, x: f32, y: f32, ink: Rgb) {
+        if let Some(it) = self.tools.faces.laid(text, style, columns) { self.canvas.layout(&it.it, x + it.dx, y + it.dy, ink, it.colored); }
+    }
+
+    fn batch(&mut self, face: u16, size: f32, base: f32, ink: Rgb) -> usize {
+        // Not all of them: a row can have a colour for each cell.
+        let first = self.batches.len().saturating_sub(8);
+        for (at, it) in self.batches[first..].iter().enumerate() {
+            if it.face == face && it.ink == ink && it.size == size && it.base == base { return first + at; }
+        }
+        self.batches.push(Batch { face, size, base, ink, glyphs: Vec::new(), xs: Vec::new() });
+        self.batches.len() - 1
+    }
+
+    fn flush(&mut self) {
+        let mut advances: Vec<f32> = Vec::new();
+        for batch in &self.batches {
+            // How far it is to the next one. They go from left to right.
+            advances.clear();
+            for pair in batch.xs.windows(2) { advances.push(pair[1] - pair[0]); }
+            advances.push(0.0);
+            self.canvas.glyphs(self.tools.faces.face(batch.face), batch.size, (batch.xs[0], batch.base), &batch.glyphs, &advances, batch.ink);
+            if let Some(more) = self.tools.faces.fuller(batch.face, batch.size) { self.canvas.glyphs(self.tools.faces.face(batch.face), batch.size, (batch.xs[0] + more, batch.base), &batch.glyphs, &advances, batch.ink); }
+        }
+        self.batches.clear();
+        self.flush_blocks();
+    }
+
+    fn flush_blocks(&mut self) {
+        if self.blocks.is_empty() { return; }
+        self.canvas.fill_all(&self.blocks, self.block_ink);
+        self.blocks.clear();
+    }
+
+    /// Whether it is one of our own signs, which is made now if it wasn't yet.
+    fn sign(&mut self, c: char) -> bool {
+        if !matches!(c, '\u{23b0}'..='\u{23ff}') { return false; }
+        if self.tools.shapes.contains_key(&c) { return true; }
+        let Some((steps, width)) = signs::shape(c, self.look.cell, self.tools.faces.middle, self.look.line) else { return false };
+        let Ok(path) = self.tools.factory.path(&steps, width == 0.0) else { return false };
+        self.tools.shapes.insert(c, Drawn::Path(path, width));
+        true
+    }
+
+    fn shape(&mut self, c: char, x: f32, y: f32, ink: Rgb) {
+        let cell = self.look.cell;
+        if !self.tools.shapes.contains_key(&c) {
+            let made = match boxes::shape(c, cell.w as i32, cell.h as i32, self.look.line as i32) {
+                Shape::Blocks(all) => Drawn::Blocks(all),
+                Shape::Shade(part) => Drawn::Shade(part as f32),
+                Shape::Path { steps, width } => match self.tools.factory.path(&steps, width == 0.0) {
+                    Ok(path) => Drawn::Path(path, width as f32),
+                    Err(_) => return,
+                },
+            };
+            self.tools.shapes.insert(c, made);
+        }
+        match &self.tools.shapes[&c] {
+            Drawn::Blocks(_) => {
+                if self.block_ink != ink { self.flush_blocks(); self.block_ink = ink; }
+                // `flush_blocks` takes all of `self`, so the shape is looked up again.
+                let Drawn::Blocks(blocks) = &self.tools.shapes[&c] else { return };
+                for b in blocks {
+                    let area = Rect { left: x + b.left as f32, top: y + b.top as f32, right: x + b.right as f32, bottom: y + b.bottom as f32 };
+                    // A long line is one block.
+                    if let Some(last) = self.blocks.last_mut() {
+                        if last.top == area.top && last.bottom == area.bottom && last.right == area.left { last.right = area.right; continue; }
+                    }
+                    self.blocks.push(area);
+                }
+            }
+            Drawn::Shade(part) => self.canvas.fill_part(rect(x, y, cell.w, cell.h), ink, *part),
+            Drawn::Path(path, width) => self.canvas.path(path, (x, y), *width, ink),
+        }
+    }
+
+    /// Lines below, through and above the text. `own` is whether `ink` goes before the underline's own colour.
+    fn lines(&mut self, run: &Run, columns: Range<usize>, y: f32, ink: Rgb, own: bool) {
+        let area = self.area(&columns, y);
+        let line = self.look.line;
+        if run.link || run.has(Attrs::ANY_UNDERLINE) {
+            let color = if own || run.under == 0 { ink } else { real(&self.palette, run.under, FORE) };
+            self.underline(run.attrs, area, color);
+        }
+        let across = |at: f32| rect(area.left, y + at, area.right - area.left, line);
+        if run.has(Attrs::STRIKETHROUGH) { self.canvas.fill(across(self.tools.faces.strike), ink); }
+        if run.has(Attrs::OVERLINE) { self.canvas.fill(across(0.0), ink); }
+    }
+
+    fn underline(&mut self, attrs: u16, area: Rect, ink: Rgb) {
+        let (cell, line) = (self.look.cell, self.look.line);
+        let has = |kind: Attrs| attrs & kind.bits() != 0;
+        let (left, right, bottom) = (area.left, area.right, area.top + cell.h);
+        let top = (area.top + cell.base + line + (line / 2.0).floor()).min(bottom - line);
+        if has(Attrs::CURLY_UNDERLINE) {
+            // Each cell has one wave, so that the runs of a word join.
+            let middle = f64::from((top + line / 2.0).min(bottom - 1.75 * line));
+            let (w, high) = (f64::from(cell.w), f64::from(2.0 * line));
+            let mut steps = vec![Step::Move(f64::from(left), middle)];
+            let mut x = f64::from(left);
+            while x < f64::from(right) - 0.01 {
+                steps.push(Step::Curve(x + w * 0.18, middle - high, x + w * 0.32, middle - high, x + w / 2.0, middle));
+                steps.push(Step::Curve(x + w * 0.68, middle + high, x + w * 0.82, middle + high, x + w, middle));
+                x += w;
+            }
+            if let Ok(path) = self.tools.factory.path(&steps, false) { self.canvas.path(&path, (0.0, 0.0), line, ink); }
+            return;
+        }
+        let across = |at: f32| rect(left, at, right - left, line);
+        if has(Attrs::DOUBLE_UNDERLINE) {
+            let upper = top.min(bottom - 3.0 * line);
+            self.canvas.fill_all(&[across(upper), across(upper + 2.0 * line)], ink);
+        } else if has(Attrs::UNDERLINE) {
+            self.canvas.fill(across(top), ink);
+        } else {
+            // Dots, also for a link that has no line of its own. The dashes of a cell are half of it, so they go on evenly.
+            let dashed = has(Attrs::DASHED_UNDERLINE);
+            let (step, long) = if dashed { (cell.w, (cell.w / 2.0).round()) } else { (2.0 * line, line) };
+            let mut parts = Vec::new();
+            let mut x = left;
+            while x < right - 0.01 {
+                parts.push(rect(x, top, long.min(right - x), line));
+                x += step;
+            }
+            self.canvas.fill_all(&parts, ink);
+        }
+    }
+
+    fn cursor(&mut self, line: &Line, col: usize, y: f32, pointer: Pointer, focused: bool) {
+        let col = if line.char(col) == NEXT && col > 0 { col - 1 } else { col };
+        let columns = col..col + line.columns(col);
+        let area = self.area(&columns, y);
+        let (x, w, h, thin) = (area.left, area.right - area.left, area.bottom - area.top, self.look.line);
+        let ink = self.palette[CURSOR];
+        if !focused {
+            self.canvas.fill_all(&[rect(x, y, w, thin), rect(x, y + h - thin, w, thin),
+                rect(x, y + thin, thin, h - 2.0 * thin), rect(x + w - thin, y + thin, thin, h - 2.0 * thin)], ink);
+            return;
+        }
+        match pointer {
+            Pointer::Bar => self.canvas.fill(rect(x, y, self.bar(), h), ink),
+            Pointer::Underline => self.canvas.fill(rect(x, y + h - 2.0 * thin, w, 2.0 * thin), ink),
+            Pointer::Block => {
+                self.canvas.clip(area);
+                self.canvas.fill(area, ink);
+                self.cells(line, columns, y, Some(self.palette[BACK]));
+                self.canvas.unclip();
+            }
+        }
+    }
+
+    fn bar(&self) -> f32 { (self.look.cell.w / 6.0).round().max(1.0) }
+
+    /// Text that isn't in the terminal yet, over the cells, with a line below it and the cursor after it.
+    fn draft(&mut self, under: &Line, text: &str, col: usize, y: f32, cols: usize) {
+        let (start, parts) = place_draft(text, col, cols);
+        let end = start + parts.iter().map(|part| part.1).sum::<usize>();
+        let area = self.area(&(start..end), y);
+        let ink = self.palette[FORE];
+        // No half of a wide character stays beside it.
+        let covered = start - usize::from(start > 0 && under.char(start) == NEXT)..end + usize::from(end < cols && under.char(end) == NEXT);
+        self.canvas.fill(self.area(&covered, y), self.palette[BACK]);
+        let mut line = Line { chars: Vec::new(), clusters: Vec::new(), runs: Vec::new() };
+        line.chars.resize(start, ' ');
+        for (part, columns) in &parts {
+            if part.chars().nth(1).is_some() { line.clusters.push((line.chars.len(), part.clone())); }
+            line.chars.push(part.chars().next().unwrap_or(' '));
+            if *columns == 2 { line.chars.push(NEXT); }
+        }
+        self.text(&line, start, end, y, 0, ink);
+        self.flush();
+        self.underline(Attrs::UNDERLINE.bits(), area, ink);
+        let bar = self.bar();
+        let x = self.x(end).min(self.x(cols) - bar);
+        self.canvas.fill(rect(x, y, bar, self.look.cell.h), self.palette[CURSOR]);
+    }
+}

@@ -1,0 +1,731 @@
+//! Real sessions in one window, in a daemon and a home of the test's own. tools/win/sessions-check.py runs `first` and then `second`, and looks from
+//! outside at what the command line says and which programs are left.
+
+use crate::{BOTH, CTRL, NONE, SHIFT, check, enter, holds, press, save, shown as screen, wheel};
+use battle_win::card::{Line, Spot};
+use battle_win::restore::{self, Record};
+use battle_win::menu::choices::Act;
+use battle_win::window::{self, Host, Options, around, choices};
+use battle_win::{call, daemon, field, foot, input, link, meta, options, pace, quota, settings, start, talk, words};
+use std::io::{Read, Write};
+use tarae::client::Client;
+use tarae::json::Value;
+
+fn open() -> usize {
+    assert!(std::env::var_os("TARAE_HOME").is_some() && std::env::var_os("BATTLE_HOME").is_some());
+    words::set_korean(true);
+    window::open(Options { still: false, size: (90, 28), dark: Some(true), host: Host::test() }).unwrap()
+}
+
+fn until(what: impl Fn() -> bool + Drop, ms: u32) -> bool {
+    for _ in 0..ms / 25 {
+        if what() { return true; }
+        window::run_for(25);
+    }
+    false
+}
+fn has(text: &str, ms: u32) -> bool { let text = text.to_owned(); until(move || screen().contains(&text), ms) }
+
+/// Writes a line as with the input method for Korean, whose last syllable the Enter ends.
+fn write(window: usize, line: &str) {
+    for c in line.chars() {
+        if ('가'..='힣').contains(&c) {
+            window::composing_begins();
+            window::composed(window, None, Some((c.to_string(), 1)));
+            window::composed(window, Some(c.to_string()), None);
+            window::composing_ends(window);
+        } else {
+            for unit in c.encode_utf16(&mut [0; 2]) { window::send(window, window::WM_CHAR, usize::from(*unit), 0); }
+        }
+    }
+    enter(window);
+}
+
+/// What is on the screen of a session as the daemon has it.
+fn read(id: &str) -> String {
+    let answer = Client::connect_existing().ok().and_then(|mut it| it.call("read", Value::object([("session", id.into())])).ok()).and_then(|it| it.ok());
+    answer.and_then(|it| it.get("text").and_then(Value::as_str).map(|it| it.to_owned())).unwrap_or_default()
+}
+
+fn daemon_pid() -> u32 {
+    let answer = Client::connect_existing().ok().and_then(|mut it| it.call("daemon.info", Value::object([])).ok()).and_then(|it| it.ok());
+    answer.and_then(|it| it.get("pid").and_then(Value::as_u64)).unwrap_or(0) as u32
+}
+
+fn end_process(pid: u32) {
+    let it = call!("kernel32.dll", "OpenProcess", (1 => u32, 0 => i32, pid => u32) -> usize);
+    call!("kernel32.dll", "TerminateProcess", (it => usize, 9 => u32) -> i32);
+}
+
+/// Starts one with the panel, by keys alone.
+fn begin(window: usize, folder: &str, program: &str) -> String {
+    let before = around::shown();
+    if !around::card_said().starts_with("new") { press(window, 0x4e, 0x31, BOTH); }
+    field::set_text(folder);
+    for _ in 0..4 { if around::card_said().starts_with(&format!("new {program}")) { break; } press(window, input::TAB, 0x0f, NONE); }
+    // The stand-ins have more agents than have room beside each other, so the second shell is the last of the menu.
+    if !around::card_said().starts_with(&format!("new {program}")) {
+        for (key, scan) in [(0x71, 0x3c), (input::UP, 0x48), (input::RETURN, 0x1c)] { press(window, key, scan, NONE); }
+    }
+    window::run_for(350);
+    enter(window);
+    holds(&format!("{program} begins"), until(move || around::shown() != before && around::card_said().is_empty(), 15_000));
+    around::shown()
+}
+
+fn click(window: usize, id: &str, cross: bool) {
+    let Some((x, y)) = around::row_at(id, cross) else { holds("a row is there to click on", false); return };
+    let l = (x | y << 16) as isize;
+    window::send(window, window::WM_MOUSEMOVE, 0, l);
+    window::send(window, window::WM_LBUTTONDOWN, 1, l);
+    window::send(window, window::WM_LBUTTONUP, 0, l);
+    window::run_for(50);
+}
+
+extern "win64" fn found(window: usize, l: isize) -> i32 {
+    let mut name = [0u16; 64];
+    let n = call!("user32.dll", "GetClassNameW", (window => usize, name.as_mut_ptr() => *mut u16, 64 => i32) -> i32);
+    let name = String::from_utf16_lossy(&name[..n.max(0) as usize]);
+    if call!("user32.dll", "IsWindowVisible", (window => usize) -> i32) != 0 && (name == "ConsoleWindowClass" || name.contains("CASCADIA")) {
+        // SAFETY: `consoles` gives the address of its number.
+        unsafe { *(l as *mut u32) += 1; }
+    }
+    1
+}
+/// Windows of consoles that a person would see.
+fn consoles() -> u32 {
+    let mut count = 0u32;
+    let f: extern "win64" fn(usize, isize) -> i32 = found;
+    call!("user32.dll", "EnumWindows", (f => extern "win64" fn(usize, isize) -> i32, &mut count as *mut u32 as isize => isize) -> i32);
+    count
+}
+
+/// What `battle far` answers, as `ssh` has it run: by pipes, and in a process of its own.
+fn ask_far(word: &str, what: &str) -> Value {
+    let words = ["far".to_owned(), word.to_owned()];
+    let (child, [mut to, mut from, _errors]) = tarae::sys::start::piped(&std::env::current_exe().unwrap(), &words).unwrap();
+    to.write_all(what.as_bytes()).unwrap();
+    drop(to);
+    let mut said = String::new();
+    from.read_to_string(&mut said).unwrap();
+    child.end(std::time::Duration::from_secs(5));
+    tarae::json::parse(said.strip_prefix("BATTLE-FAR 1\n").unwrap_or("null")).unwrap()
+}
+
+/// Another machine begins a session here while the window is open.
+fn from_afar(here: &str) {
+    let shown = around::shown();
+    let was_full = options::SESSION_FULL_ACCESS.is_on();
+    options::SESSION_FULL_ACCESS.set(true).unwrap();
+    let folder = format!("{here}\\t\\work 하나");
+    let what = Value::object([("program", "claude".into()), ("cwd", folder.as_str().into()), ("label", "먼 곳에서".into()), ("full_access", true.into())]).to_string();
+    let id = ask_far("start", &what).get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+    options::SESSION_FULL_ACCESS.set(was_full).unwrap();
+    let new = id.clone();
+    holds("a session begun from another machine is in the list by itself, under its name",
+        !id.is_empty() && until(move || around::said(&new).starts_with("먼 곳에서 | "), 10_000));
+    check("and the window stays where it was", &around::shown(), &shown);
+    let argv = daemon_argv(&id);
+    holds("Claude works there as the person has chosen over there", argv.contains("--dangerously-skip-permissions") && argv.contains("--settings="));
+    let recent = ask_far("about", "").get("recent").and_then(Value::as_array).and_then(|it| it.first()).and_then(Value::as_str).unwrap_or("").to_owned();
+    check("and its folder is the last one", &recent, &folder);
+    let _ = daemon::end(&id);
+    let old = id.clone();
+    until(move || daemon::list().is_ok_and(|all| all.iter().any(|it| it.id == old && it.exited)), 10_000);
+    let _ = daemon::forget(&id);
+    holds("once it is gone there its row is gone here", until(move || !around::ids().contains(&id), 10_000));
+}
+
+fn daemon_argv(id: &str) -> String {
+    let answer = Client::connect_existing().ok().and_then(|mut it| it.call("get", Value::object([("session", id.into())])).ok()).and_then(|it| it.ok());
+    answer.and_then(|it| it.get("argv").map(|it| it.to_string())).unwrap_or_default()
+}
+
+pub fn first(folder: &str) {
+    let here = std::env::current_dir().unwrap().to_string_lossy().into_owned();
+    let bin = format!("{here}\\b\\stand-in");
+    let claude = start::programs()[0].path.clone();
+    // The real one must never start here.
+    assert_eq!(claude, format!("{bin}\\claude.cmd"));
+    let at_first = consoles();
+    let window = open();
+    holds("the first window asks how Claude may work", until(|| around::card_said() == "first asks", 15_000));
+    press(window, input::DOWN, 0x50, NONE);
+    check("an arrow goes to the other choice", &around::card_said(), "first full");
+    press(window, input::ESCAPE, 1, NONE);
+    holds("whoever skips it is asked", !options::SESSION_FULL_ACCESS.is_on() && options::FIRST_SEEN.is_on() && settings::text("session.full-access").is_none());
+    holds("without any session the panel for a new one comes up", until(|| around::card_said().starts_with("new Claude Code"), 15_000));
+    save(folder, "live-empty");
+
+    let cmd = begin(window, &format!("{here}\\t\\work 하나"), "명령 프롬프트");
+    holds("cmd.exe says its prompt, in that folder", has("work 하나>", 10_000));
+    write(window, "echo 안녕하세요, 베틀입니다 😀");
+    holds("Korean typed through the window comes back", has("\n안녕하세요, 베틀입니다 😀", 5_000));
+    let power = begin(window, &format!("{here}\\t\\work two"), "PowerShell");
+    holds("PowerShell says its prompt", has("work two>", 20_000));
+    write(window, "\"$(1+1) 둘 $($PSStyle -ne 'x')\"");
+    holds("and answers", has("\n2 둘 True", 10_000));
+    check("two sessions are in the list", &around::ids().len().to_string(), "2");
+
+    press(window, input::TAB, 0x0f, CTRL);
+    check("Ctrl+Tab goes round to the first", &around::shown(), &cmd);
+    holds("which has its screen at once", screen().contains("안녕하세요, 베틀입니다"));
+    press(window, input::TAB, 0x0f, BOTH);
+    check("Ctrl+Shift+Tab goes back", &around::shown(), &power);
+    click(window, &cmd, false);
+    check("a click goes to a session", &around::shown(), &cmd);
+    window::send(window, window::WM_SETFOCUS, 0, 0);
+    save(folder, "live-two");
+    for (cols, rows) in [(100u16, 30u16), (70, 14), (90, 28)] {
+        let look = window::look().unwrap();
+        window::resize(window, look.inside(cols, rows));
+        window::run_for(700);
+        write(window, "cls & mode con");
+        let is = |number: u16| until(move || screen().lines().any(|line| line.trim_end().ends_with(&format!(" {number}"))), 5_000);
+        holds(&format!("the console has {cols} columns and {rows} rows"), is(cols) && is(rows));
+    }
+
+    // A console types what comes after an ESC that it gets alone.
+    write(window, "cls");
+    for n in 0..1500 {
+        window::session().unwrap().send(b"\x1b[I");
+        if n % 10 == 0 { window::run_for(2); }
+    }
+    window::run_for(300);
+    holds("an escape sequence is never cut in two", !screen().contains("[I") && !screen().contains('I'));
+
+    // Three hundred lines go out while the other one is on screen.
+    write(window, "cls & (for /l %i in (1,1,300) do @echo line %i 줄) & echo 끝났다");
+    click(window, &power, false);
+    window::run_for(1500);
+    check("the other one is on screen meanwhile", &around::shown(), &power);
+    click(window, &cmd, false);
+    holds("what was said meanwhile is there", has("\n끝났다", 5_000));
+    // The prompt may be on its way still. Once nothing comes any more they are the same, or something was lost.
+    let one = cmd.clone();
+    let is_same = until(move || screen().trim_end() == read(&one).trim_end(), 3_000);
+    if !is_same { println!("note    the window: {:?}\nnote    the daemon: {:?}", screen(), read(&cmd)); }
+    holds("the window and the daemon have the same screen", is_same);
+
+    // The daemon goes away under the window.
+    let old = daemon_pid();
+    holds("the daemon is another process", old != 0 && old != call!("kernel32.dll", "GetCurrentProcessId", () -> u32));
+    let before = screen();
+    end_process(old);
+    println!("note    said once the daemon is gone: {:?}", { until(|| !around::noted().is_empty(), 1_500); around::noted() });
+    holds("the window finds the next daemon", until(move || { let now = daemon_pid(); now != 0 && now != old }, 15_000));
+    holds("and is joined again", until(|| around::noted().is_empty(), 15_000));
+    window::run_for(500);
+    holds("with the same screen", screen().trim_end() == before.trim_end());
+    write(window, "echo 다시 이어짐");
+    holds("and it takes what is typed", has("\n다시 이어짐", 5_000));
+    click(window, &power, false);
+    write(window, "\"또 $(2+3)\"");
+    holds("the other session too", has("\n또 5", 10_000));
+    println!("note    said after that: {:?}", around::noted());
+
+    states(window, folder, &here, &cmd);
+
+    full_access(window, &here);
+
+    from_afar(&here);
+
+    lead(window, folder, &power);
+
+    // Another name.
+    click(window, &power, false);
+    press(window, 0x52, 0x13, BOTH);
+    field::set_text("이름을 바꾼 것");
+    enter(window);
+    let id = power.clone();
+    holds("a session gets another name", until(move || around::said(&id).starts_with("이름을 바꾼 것 | "), 5_000));
+
+    // An end by itself, and one that is asked about.
+    let third = begin(window, "C:\\Windows", "명령 프롬프트");
+    holds("a third one", has("Windows>", 10_000));
+    write(window, "exit 3");
+    holds("the window says that a session has ended", until(|| around::noted().starts_with("끝난 세션. 프로그램이 코드 3"), 10_000));
+    let id = third.clone();
+    until(move || around::ids().contains(&id), 5_000);
+    println!("said    {}", around::said(&third));
+    save(folder, "live-ended");
+    click(window, &third, true);
+    check("one that has ended is closed without a question", &around::card_said(), "");
+    holds("its row is gone at once", !around::ids().contains(&third));
+    let id = third.clone();
+    holds("and the daemon has removed it", until(move || daemon::list().is_ok_and(|all| all.iter().all(|it| it.id != id)), 10_000));
+    let fourth = begin(window, "C:\\Windows", "명령 프롬프트");
+    holds("a fourth one", has("Windows>", 10_000));
+    write(window, "ping -n 100 127.0.0.1");
+    let id = fourth.clone();
+    until(move || around::ids().contains(&id), 5_000);
+    press(window, 0x57, 0x11, BOTH);
+    holds("one that runs is asked about", around::card_said().starts_with("ask "));
+    enter(window);
+    holds("Enter that was on its way is no answer", around::card_said().starts_with("ask "));
+    save(folder, "live-question");
+    press(window, input::ESCAPE, 1, NONE);
+    holds("Esc leaves it", around::card_said().is_empty() && around::ids().contains(&fourth));
+    press(window, 0x57, 0x11, BOTH);
+    window::run_for(350);
+    enter(window);
+    holds("Enter ends it, and another is shown", !around::ids().contains(&fourth) && around::shown() != fourth && !around::shown().is_empty());
+    let id = fourth.clone();
+    holds("its program and session are gone", until(move || daemon::list().is_ok_and(|all| all.iter().all(|it| it.id != id)), 20_000));
+
+    setup(window, folder);
+    servers(window, folder);
+
+    check("no window of a console has come up", &consoles().to_string(), &at_first.to_string());
+    check("the window was never called at a wrong time", &window::reentered().to_string(), "0");
+    click(window, &cmd, false);
+    window::run_for(500);
+    std::fs::write(&format!("{folder}/left.txt"), &format!("{cmd}\n{power}\n{}\n", screen().trim_end())).unwrap();
+    println!("the window is killed now");
+    let failed = crate::FAILED.load(std::sync::atomic::Ordering::Relaxed);
+    if failed > 0 { println!("{failed} FAILED"); }
+    end_process(call!("kernel32.dll", "GetCurrentProcessId", () -> u32));
+}
+
+/// What Claude Code's hooks make of the list.
+fn states(window: usize, folder: &str, here: &str, other: &str) {
+    let id = begin(window, &format!("{here}\\t\\work two"), "Claude Code");
+    holds("Claude starts so that it asks", has("stand-in for claude: --name=", 10_000));
+    holds("the stand-in has its hooks, and isn't inside of an agent", has("hooks: there", 10_000) && has("inside of another agent: 0", 2_000));
+    let said = |what: &str, wanted: &str| {
+        write(window, what);
+        holds(&format!("the hook for {what} is called"), has(&format!("did {what}: 0 out 0 err 0"), 10_000));
+        let (of, text) = (id.clone(), wanted.to_owned());
+        until(move || around::said(&of).contains(&text), 8_000);
+        let got = around::said(&id);
+        if got.contains(wanted) { println!("ok      {what}: {got}"); } else { check(&format!("the list after {what}"), &got, wanted); }
+    };
+    said("start", "| Resting |");
+    said("prompt", "| Working |");
+    check("while it works the list has what it was asked", &foot::last(&id).unwrap_or_default(), "fix it");
+    said("read", "| Working |");
+    // It is on screen, so it has been seen. That says nothing there, and what it waits for does.
+    said("permission", "| Ask | 허락 방금 | Bash: npm test -- --all");
+    said("notice", "| Ask | 허락 방금 | Bash: npm test -- --all");
+    save(folder, "live-asks");
+    // From elsewhere, by the key for what waits.
+    said("ran", "| Working |");
+    click(window, other, false);
+    let _ = Client::connect_existing().ok().and_then(|mut it| it.call("type", Value::object([("session", id.as_str().into()), ("text", "question\r".into())])).ok());
+    let asks = id.clone();
+    holds("one out of sight calls", until(move || around::said(&asks).contains("| Call |") && around::said(&asks).contains("어느 쪽?"), 10_000));
+    save(folder, "live-calls");
+    press(window, 0x4a, 0x24, BOTH);
+    check("Ctrl+Shift+J goes to it", &around::shown(), &id);
+    said("answered", "| Working |");
+    said("below", "| Working |");
+    said("stop", "| Resting |");
+    check("when it is done, what it said", &foot::last(&id).unwrap_or_default(), "Done.");
+    write(window, "limits");
+    holds("the status line is called by both shells", has("did limits: 0 out 0 err 0 0 out 0 err 0", 20_000));
+    holds("and the limits are known", quota::views().is_some_and(|it| matches!(it[0], quota::View::Now { used: 4250, .. }) && it[1] == quota::View::Unknown));
+    let mut paces = pace::Watch::default();
+    let worked = battle_win::talk::mark(&id).map(|mark| paces.look(&[(mark, id.clone())])).and_then(|all| all.first().map(|it| it.1));
+    holds("and its record says when it did something", worked == Some([0, 0, 0, 0, 0, 0, 0, 8]));
+    said("prompt", "| Working |");
+    said("fail", "You have hit your limit");
+    said("prompt", "| Working |");
+    said("escape", "| Resting |");
+    said("prompt", "| Working |");
+    said("idle", "| Resting |");
+    // From here on tarae goes by the programs below again, and by `claude.cmd` there is one.
+    said("end", "work two");
+    write(window, "quit");
+    let gone = id.clone();
+    holds("it has ended", until(move || around::noted().starts_with("끝난 세션") && around::shown() == gone, 10_000));
+    // Its conversation can go on, once the person presses for it.
+    let talk = battle_win::talk::mark(&id).and_then(|it| restore::of(&it)).map_or("none".to_owned(), |it| it.conversation);
+    holds("the line has a button for its conversation", until(|| around::again_at().is_some(), 5_000));
+    save(folder, "live-ended-claude");
+    let Some((x, y)) = around::again_at() else { return };
+    let l = (x | y << 16) as isize;
+    for (message, w) in [(window::WM_MOUSEMOVE, 0), (window::WM_LBUTTONDOWN, 1), (window::WM_LBUTTONUP, 0)] { window::send(window, message, w, l); }
+    let before = id.clone();
+    holds("a press opens it in a new session", until(move || !around::shown().is_empty() && around::shown() != before, 15_000));
+    holds("with the number of the conversation", has(&format!("conversation: {talk}"), 10_000));
+    let (old, new) = (id.clone(), around::shown());
+    holds("which is in the place of the old one", until(move || !around::ids().contains(&old) && around::ids().contains(&new), 5_000));
+    let id = around::shown();
+    write(window, "quit");
+    let gone = id.clone();
+    holds("that one has ended too", until(move || around::noted().starts_with("끝난 세션") && around::shown() == gone, 10_000));
+    press(window, 0x57, 0x11, BOTH);
+    holds("and goes without a question", around::card_said().is_empty() && !around::ids().contains(&id));
+}
+
+const LEAD: (u16, u32) = (0x4c, 0x26);
+
+/// The text that a session of Claude's was given by a file.
+fn told(id: &str) -> String {
+    let argv = daemon_argv(id);
+    let path = argv.split("--append-system-prompt-file=").nth(1).and_then(|it| it.split('"').next()).unwrap_or("").replace("\\\\", "\\");
+    std::fs::read_to_string(&path).unwrap_or_default()
+}
+
+/// The session that hands out work: one key leads there and back, and starts it if need be.
+fn lead(window: usize, folder: &str, other: &str) {
+    click(window, other, false);
+    save(folder, "live-no-lead");
+    press(window, LEAD.0, LEAD.1, BOTH);
+    press(window, LEAD.0, LEAD.1, BOTH);
+    let was = other.to_owned();
+    holds("Ctrl+Shift+L starts the lead", until(move || around::shown() != was && meta::id().as_deref() == Some(around::shown().as_str()), 15_000));
+    let id = around::shown();
+    window::run_for(500);
+    check("once, and it is the first in the list", &around::ids().iter().position(|it| *it == id).map_or(String::new(), |it| it.to_string()), "0");
+    check("there is one", &daemon::list().unwrap().iter().filter(|it| it.label.as_deref() == Some(meta::NAME)).count().to_string(), "1");
+    holds("it says how its work is", around::said(&id).starts_with("리드 | ") && around::said(&id).ends_with("맡긴 일 없음"));
+    holds("it runs in its own folder, with its hooks", has("stand-in for claude: ", 10_000) && has("hooks: there", 5_000));
+    let (role, argv) = (told(&id), daemon_argv(&id));
+    holds("it knows what it is there for, in whole lines", role.starts_with("You are the lead session of battle.") && role.contains("\n- First, before anything else") && role.contains("There are no accounts") && !role.contains("--account"));
+    holds("with the model for that, and no more rights than others", argv.contains("--model=sonnet") && !argv.contains("skip-permissions"));
+    write(window, "start");
+    write(window, "prompt");
+    let of = id.clone();
+    holds("it works like any other", until(move || around::said(&of).contains("| Working |"), 8_000));
+    save(folder, "live-lead");
+    press(window, 0x52, 0x13, BOTH);
+    holds("its name stays", around::said(&id).starts_with("리드 | ") && !field::is_open());
+    press(window, LEAD.0, LEAD.1, BOTH);
+    check("the same key leads back", &around::shown(), other);
+    click(window, &id, false);
+    check("and a click to it", &around::shown(), &id);
+    write(window, "stop");
+    write(window, "quit");
+    until(|| around::noted().starts_with("끝난 세션"), 10_000);
+    press(window, 0x57, 0x11, BOTH);
+    holds("once it is closed the window says how to have it back", around::noted().starts_with("리드를 닫았습니다") && around::noted().contains("Ctrl+Shift+L"));
+    let of = id.clone();
+    holds("and its row is gone", !around::ids().contains(&id) && until(move || daemon::list().is_ok_and(|all| all.iter().all(|it| it.id != of)), 10_000));
+    holds("what it wrote down stays", std::fs::metadata(&settings::within("lead\\meta.md").unwrap()).is_ok());
+}
+
+/// What Windows' restart leaves: a record of a session that tarae doesn't know any more.
+const CUT: &str = "0a1b2c3d-0000-4000-8000-00000000000f";
+const CUT_LEAD: &str = "0a1b2c3d-0000-4000-8000-00000000001e";
+fn cut_off() {
+    let home = std::env::var("BATTLE_HOME").unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let transcript = format!("{home}\\talk-{CUT}.jsonl");
+    std::fs::write(&transcript, "{}").unwrap();
+    let top = home.rsplitn(4, '\\').nth(3).unwrap().to_owned();
+    let it = Record { mark: "1.999".to_owned(), program: "claude".to_owned(), asks: false, provider: None, conversation: CUT.to_owned(), transcript, folder: format!("{top}\\t\\work two"), name: Some("끊긴 대화".to_owned()), ended: false };
+    restore::practise(&it).unwrap();
+    // The lead was cut off too.
+    std::fs::write(&format!("{home}\\talk-{CUT_LEAD}.jsonl"), "{}").unwrap();
+    restore::practise(&Record { mark: "1.996".to_owned(), conversation: CUT_LEAD.to_owned(), transcript: format!("{home}\\talk-{CUT_LEAD}.jsonl"), name: Some(meta::NAME.to_owned()), ..it.clone() }).unwrap();
+    options::META_SESSION.set("996 1.996");
+    // The person had quit this one, and in the other nothing was said.
+    restore::practise(&Record { mark: "1.998".to_owned(), ended: true, ..it.clone() }).unwrap();
+    restore::practise(&Record { mark: "1.997".to_owned(), transcript: format!("{home}\\none.jsonl"), ..it }).unwrap();
+}
+
+/// Those of the other agents, each by the words that it goes on with. They are closed again.
+fn others_back() {
+    let home = std::env::var("BATTLE_HOME").unwrap();
+    let folder = format!("{}\\t\\work two", home.rsplitn(4, '\\').nth(3).unwrap());
+    std::fs::write(&format!("{home}\\opencode.db"), "x").unwrap();
+    let all = [
+        ("codex", String::new(), String::new(), "resume --no-daemon"), ("agy", String::new(), String::new(), "--continue"),
+        ("opencode", "ses_0a1b2c3d4e".to_owned(), format!("{home}\\opencode.db/ses_0a1b2c3d4e.jsonl"), "--session ses_0a1b2c3d4e"),
+        ("pi", CUT_LEAD.to_owned(), format!("{home}\\talk-{CUT_LEAD}.jsonl"), "--session 0a1b2c3d"),
+    ];
+    for (n, (program, conversation, transcript, words)) in all.into_iter().enumerate() {
+        let mark = format!("1.{}", 980 + n);
+        let it = Record { mark: mark.clone(), program: program.to_owned(), asks: true, provider: None, conversation, transcript, folder: folder.clone(), name: Some(format!("끊긴 {program}")), ended: false };
+        restore::practise(&it).unwrap();
+        let id = match restore::start(&mark) { Ok(id) => id, Err(why) => { holds(&format!("{program} comes back: {why}"), false); continue } };
+        let argv = || Client::connect_existing().ok().and_then(|mut it| it.call("get", Value::object([("session", id.as_str().into())])).ok()?.ok()).map_or(String::new(), |it| {
+            it["argv"].as_array().map_or(String::new(), |it| it.iter().filter_map(Value::as_str).collect::<Vec<&str>>().join(" "))
+        });
+        let argv = argv();
+        println!("note    {argv}");
+        holds(&format!("{program} goes on with its conversation, and asks as it did"), argv.contains(words) && !argv.contains("dangerously") && !argv.contains("--auto"));
+        if program == "agy" {
+            restore::practise(&Record { mark: "1.990".to_owned(), ..it.clone() }).unwrap();
+            holds("agy isn't put beside one in the same folder, whose conversation it would take", restore::start("1.990").is_err());
+            restore::forget("1.990");
+        }
+        holds("and its new session has the record", talk::mark(&id).and_then(|it| restore::read(&it)).is_some_and(|it| it.program == program && it.asks));
+        if let Some(it) = talk::mark(&id) { restore::forget(&it); }
+        let ended = daemon::end(&id);
+        let of = id.clone();
+        if !until(move || daemon::forget(&of).is_ok(), 15_000) { holds(&format!("and is closed again: {ended:?} {:?}", daemon::forget(&id)), false); }
+    }
+}
+
+fn brought_back(window: usize, folder: &str) {
+    let count = || Client::connect_existing().ok().and_then(|mut it| it.call("list", Value::object([])).ok()?.ok()?.as_array().map(|it| it.len())).unwrap_or(0);
+    let cut = || around::ids().into_iter().filter(|it| it.starts_with("again")).collect::<Vec<String>>();
+    let all = cut();
+    check("two conversations were cut off, and the lead's is above", &all.join(" "), "again1996 again1999");
+    let Some(id) = all.get(1).cloned() else { return };
+    println!("note    {}", around::said(&id));
+    holds("it says so", around::said(&id).starts_with("끊긴 대화 | News | 끊김"));
+    let had = count();
+    click(window, &id, false);
+    window::run_for(500);
+    holds("its row says what can be done, and starts nothing", around::noted().contains("대화는 남아 있습니다") && around::again_at().is_some() && count() == had);
+    save(folder, "live-cut-dark");
+    window::recolor(window, false);
+    save(folder, "live-cut-light");
+    window::recolor(window, true);
+    enter(window);
+    window::run_for(500);
+    holds("Enter starts nothing either", count() == had);
+    press(window, 0x4f, 0x18, BOTH);
+    press(window, 0x4f, 0x18, BOTH);
+    holds("Ctrl+Shift+O goes on with it", has(&format!("conversation: {CUT}"), 15_000));
+    let id = around::shown();
+    let of = id.clone();
+    holds("once, under its name, and the other row is gone", until(move || cut().len() == 1 && around::said(&of).starts_with("끊긴 대화 | "), 5_000) && count() == had + 1);
+    holds("a second time it refuses", restore::start("1.999").is_err());
+    others_back();
+    write(window, "quit");
+    until(|| around::noted().starts_with("끝난 세션"), 10_000);
+    press(window, 0x57, 0x11, BOTH);
+    window::run_for(500);
+    press(window, LEAD.0, LEAD.1, BOTH);
+    holds("the lead goes on with its conversation", has(&format!("conversation: {CUT_LEAD}"), 15_000));
+    let id = around::shown();
+    holds("it is the lead again, and is told so again", until(|| cut().is_empty(), 5_000) && meta::id().as_ref() == Some(&id) && around::ids().first() == Some(&id) && told(&id).starts_with("You are the lead session"));
+    write(window, "quit");
+    until(|| around::noted().starts_with("끝난 세션"), 10_000);
+    press(window, 0x57, 0x11, BOTH);
+    window::run_for(500);
+}
+
+/// Presses something on the card, or for nothing the word for the settings in the list.
+fn press_spot(window: usize, spot: Option<Spot>) {
+    let Some((x, y)) = around::spot_at(spot) else { holds("it is there to press", false); return };
+    let l = (x | y << 16) as isize;
+    for (message, w) in [(window::WM_MOUSEMOVE, 0), (window::WM_LBUTTONDOWN, 1), (window::WM_LBUTTONUP, 0)] { window::send(window, message, w, l); }
+    window::run_for(50);
+}
+
+/// The providers in the settings: one is written, with what a person gets wrong, then a second from the menu, changed, put in order and taken away.
+fn servers(window: usize, folder: &str) {
+    const F2: u16 = 0x71;
+    const DELETE: u16 = 0x2e;
+    let said = || around::card_said();
+    let key = |vk: u16, scan: u32| press(window, vk, scan, NONE);
+    let go = |text: &str| { field::set_text(text); key(input::TAB, 0x0f); };
+    let beside = |vk: u16| match vk { input::UP => 0x48, _ => 0x50 };
+    let both = |name: &str| for (dark, end) in [(true, "dark"), (false, "light")] { window::recolor(window, dark); save(folder, &format!("{name}-{end}")); };
+    press(window, 0xbc, 0x33, CTRL);
+    press_spot(window, Some(Spot::Set(Line::Providers, 0)));
+    window::run_for(300);
+    check("the settings lead to the providers, of which there are none", &said(), "providers 0 [] 0");
+    both("providers-none");
+    press_spot(window, Some(Spot::AddServer));
+    holds("a sheet comes up, and one can write there", said().starts_with("sheet 0") && field::is_open());
+    both("provider-new");
+    go("집 서버");
+    go("http://127.0.0.1:8000/v1");
+    window::run_for(400);
+    go("sk-0123 made up");
+    holds("what may be a key isn't kept for a moment", said().starts_with("sheet 2") && !said().contains("made up") && field::text().is_empty());
+    both("provider-wrong");
+    go("");
+    window::run_for(400);
+    enter(window);
+    holds("without a model it isn't added, and it says so", said().starts_with("sheet 3") && said().contains("모델을 하나 이상"));
+    field::set_text("qwen3, glm-5");
+    holds("the words go once one writes", !said().contains("하나 이상"));
+    window::run_for(400);
+    enter(window);
+    check("then it is", &said(), "providers 0 [\"집 서버\"] 0");
+    let written = || std::fs::read_to_string(settings::within("providers.txt").unwrap()).unwrap_or_default();
+    holds("and is in the file", written().contains("name = 집 서버") && written().contains("model = glm-5"));
+
+    key(F2, 0x3c);
+    key(F2, 0x3c);
+    holds("the menu of the known servers takes the field away", choices::at(Act::Sample(1)).is_some() && !field::is_open());
+    save(folder, "provider-samples-light");
+    key(input::UP, 0x48);
+    holds("and the last of them is reached, however many there are", choices::at(Act::Sample(battle_win::provider::SAMPLES.len())).is_some());
+    save(folder, "provider-samples-end-light");
+    key(input::ESCAPE, 1);
+    holds("Esc takes only the menu away", said().starts_with("sheet 0") && field::is_open());
+    let of = |name: &str| battle_win::provider::SAMPLES.iter().position(|it| it.name == name).unwrap() + 1;
+    key(F2, 0x3c);
+    for _ in 0..=of("OpenRouter") { key(input::DOWN, 0x50); }
+    key(input::RETURN, 0x1c);
+    holds("a known one fills the sheet", said().contains("openrouter.ai") && said().contains("OPENROUTER_API_KEY") && field::text() == "OpenRouter");
+    for _ in 0..3 { key(input::TAB, 0x0f); }
+    field::set_text("a/b");
+    save(folder, "provider-filled-light");
+    window::recolor(window, true);
+    window::run_for(400);
+    enter(window);
+    window::run_for(400);
+    holds("it is there, the keyboard is on it", said().starts_with("providers 1 [\"집 서버\", \"OpenRouter\"]"));
+    both("providers-two");
+    press_spot(window, Some(Spot::ServerMore(1)));
+    both("provider-menu");
+    key(input::ESCAPE, 1);
+    window::recolor(window, true);
+    press(window, input::UP, beside(input::UP), CTRL);
+    holds("Ctrl+up puts it above, in the file too", said().starts_with("providers 0 [\"OpenRouter\", \"집 서버\"]") && written().find("OpenRouter") < written().find("집 서버"));
+    enter(window);
+    window::run_for(400);
+    // Somebody else changes the file while one writes.
+    std::fs::write(settings::within("providers.txt").unwrap(), written().replace("a/b", "c/d")).unwrap();
+    field::set_text("Mine");
+    enter(window);
+    holds("what was changed in the file meanwhile isn't written over", said().contains("c/d") && !written().contains("Mine") && said().contains("그사이"));
+    window::run_for(400);
+    field::set_text("Mine");
+    enter(window);
+    holds("and the next time it is saved", written().contains("Mine") && written().contains("c/d") && said().starts_with("providers 0 [\"Mine\""));
+    window::run_for(400);
+    key(DELETE, 0x53);
+    holds("one is asked about before it goes", said().ends_with("asks"));
+    both("provider-remove");
+    window::recolor(window, true);
+    key(input::ESCAPE, 1);
+    holds("Esc leaves it", !said().ends_with("asks") && written().contains("Mine"));
+    key(DELETE, 0x53);
+    enter(window);
+    holds("Enter takes it away", said().starts_with("providers 0 [\"집 서버\"]") && !written().contains("Mine"));
+    for n in 0..9 { battle_win::provider::add(battle_win::provider::Provider { name: format!("서버 {n}"), id: String::new(), address: format!("http://127.0.0.1:{}/v1", 8001 + n), api: battle_win::provider::Api::OpenAi, key: battle_win::provider::Key::Variable("NOT_THERE_KEY".to_owned()), models: vec!["m".to_owned()] }).unwrap(); }
+    key(input::ESCAPE, 1);
+    holds("Esc goes back to the settings", said().starts_with("settings Some(Providers)"));
+    save(folder, "settings-providers-dark");
+    enter(window);
+    window::run_for(400);
+    for _ in 0..9 { key(input::DOWN, 0x50); }
+    holds("with many the last one is reached by the keys", around::spot_at(Some(Spot::Server(9))).is_some() && around::spot_at(Some(Spot::Server(0))).is_none());
+    save(folder, "providers-many-dark");
+    for _ in 0..3 { wheel(window, 1); }
+    holds("and the first ones by the wheel", around::spot_at(Some(Spot::Server(9))).is_none());
+    key(input::ESCAPE, 1);
+    key(input::ESCAPE, 1);
+    check("Esc closes all of it", &said(), "");
+    std::fs::remove_file(settings::within("providers.txt").unwrap()).unwrap();
+}
+
+/// The settings, with keys and with the mouse.
+fn setup(window: usize, folder: &str) {
+    const COMMA: (u16, u32) = (0xbc, 0x33);
+    let is_light = || window::look().unwrap().colors.back == battle_win::theme::LIGHT.back;
+    press(window, COMMA.0, COMMA.1, CTRL);
+    holds("Ctrl+, opens the settings", around::card_said().starts_with("settings None"));
+    for _ in 0..2 { press(window, input::DOWN, 0x50, NONE); }
+    press(window, input::RIGHT, 0x4d, NONE);
+    holds("arrows choose the light colours, and the window has them", around::card_said().starts_with("settings Some(Theme)") && is_light() && settings::text("theme.mode").as_deref() == Some("light"));
+    press(window, input::RIGHT, 0x4d, NONE);
+    holds("and the dark ones", !is_light() && settings::text("theme.mode").as_deref() == Some("dark"));
+    let before = window::look().unwrap().cell;
+    press(window, input::DOWN, 0x50, NONE);
+    press(window, input::RIGHT, 0x4d, NONE);
+    holds("the letters get larger, and that is kept", window::look().unwrap().cell.h > before.h && settings::text("font.size").as_deref() == Some("15"));
+    press(window, input::DOWN, 0x50, NONE);
+    press(window, input::RIGHT, 0x4d, NONE);
+    holds("English", !words::is_korean());
+    // Somebody else writes the file: as an editor does that empties it first, and as one that puts another in its place.
+    let path = settings::within(settings::FILE).unwrap();
+    let old = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, old.replace("dark", "light").replace("language = en", "language = ko")).unwrap();
+    holds("a file that somebody else changed counts at once", until(|| is_light() && words::is_korean(), 3_000));
+    std::fs::write(format!("{path}.new"), &old).unwrap();
+    std::fs::rename(format!("{path}.new"), &path).unwrap();
+    holds("and one that took its place", until(|| !is_light() && !words::is_korean(), 3_000));
+    save(folder, "live-settings");
+    press(window, input::RIGHT, 0x4d, NONE);
+    holds("Korean", words::is_korean() && settings::text("language").as_deref() == Some("ko"));
+    press(window, input::DOWN, 0x50, NONE);
+    press(window, input::DOWN, 0x50, NONE);
+    press(window, input::SPACE, 0x39, NONE);
+    holds("the space bar turns a notice off", !options::NOTIFY_QUESTION.is_on());
+    press(window, input::RIGHT, 0x4d, NONE);
+    holds("and an arrow on", options::NOTIFY_QUESTION.is_on());
+    press(window, input::ESCAPE, 1, NONE);
+    check("Esc closes them", &around::card_said(), "");
+    press(window, 0xbb, 0x0d, CTRL);
+    holds("Ctrl+plus is kept too", settings::text("font.size").as_deref() == Some("16"));
+    press(window, 0x30, 0x0b, CTRL);
+    holds("and Ctrl+0 is the usual size", settings::text("font.size").is_none() && window::look().unwrap().cell == before);
+
+    press_spot(window, None);
+    holds("the word above the list opens them", around::card_said().starts_with("settings None"));
+    press_spot(window, Some(Spot::Set(Line::Access, 1)));
+    holds("a press gives full access", options::SESSION_FULL_ACCESS.is_on());
+    press_spot(window, Some(Spot::Set(Line::Access, 0)));
+    holds("and takes it", !options::SESSION_FULL_ACCESS.is_on());
+    press_spot(window, Some(Spot::Set(Line::Notice(3), 0)));
+    holds("a press on a line turns its switch", !options::NOTIFY_BADGE.is_on());
+    press_spot(window, Some(Spot::Set(Line::Notice(3), 0)));
+    link::pretended();
+    for n in 0..4 { press_spot(window, Some(Spot::Set(Line::Help, n))); window::run_for(150); }
+    let all = link::pretended();
+    println!("note    Help leads to {}", all.join(" "));
+    let version = battle_win::VERSION;
+    holds("Help leads to the maker, with the versions of battle and of Windows", all.len() == 4
+        && all[0].starts_with(&format!("https://github.com/midagedev/battle/issues/new?template=bug.yml&version={version}&mac=Windows%2010.0."))
+        && all[1].ends_with("template=wish.yml") && all[2].starts_with("mailto:") && all[3] == "https://x.com/midagedev");
+    press_spot(window, Some(Spot::Leave));
+    check("the button closes them", &around::card_said(), "");
+}
+
+/// Claude is started as the person has chosen.
+fn full_access(window: usize, here: &str) {
+    around::open_first(window);
+    press(window, input::DOWN, 0x50, NONE);
+    enter(window);
+    check("Enter that was on its way chooses nothing", &around::card_said(), "first full");
+    window::run_for(350);
+    enter(window);
+    holds("full access is chosen", around::card_said().is_empty() && options::SESSION_FULL_ACCESS.is_on());
+    let id = begin(window, &format!("{here}\\t\\work two"), "Claude Code");
+    holds("and Claude starts with it", has("stand-in for claude: --dangerously-skip-permissions --name=", 10_000));
+    options::SESSION_FULL_ACCESS.set(false).unwrap();
+    write(window, "quit");
+    until(|| around::noted().starts_with("끝난 세션"), 10_000);
+    press(window, 0x57, 0x11, BOTH);
+    holds("that one is closed", !around::ids().contains(&id));
+}
+
+/// Another window, after the first was killed.
+pub fn second(folder: &str) {
+    let left = std::fs::read_to_string(&format!("{folder}/left.txt")).unwrap();
+    let mut parts = left.splitn(3, '\n');
+    let (cmd, power, was) = (parts.next().unwrap().to_owned(), parts.next().unwrap().to_owned(), parts.next().unwrap().trim_end().to_owned());
+    cut_off();
+    let window = open();
+    let (id, want) = (cmd.clone(), was.clone());
+    holds("the next window shows the session that the last one had", until(move || around::shown() == id && screen().trim_end() == want, 15_000));
+    let own = || around::ids().into_iter().filter(|it| !it.starts_with("again")).collect::<Vec<String>>();
+    check("and has both in its list", &own().join(" "), &{ let mut all = [cmd.clone(), power.clone()]; if !own().first().is_some_and(|it| *it == cmd) { all.reverse(); } all.join(" ") });
+    brought_back(window, folder);
+    click(window, &cmd, false);
+    window::run_for(500);
+    wheel(window, 200);
+    for _ in 0..40 { press(window, input::PRIOR, 0x49, SHIFT); }
+    let (_, pixels, _) = window::picture().unwrap();
+    holds("the picture of the history isn't empty", pixels.iter().any(|it| *it > 100));
+    let term = window::session().unwrap();
+    let kept = { let term = term.term(); term.grid().history_len() };
+    println!("note    {kept} lines above the screen");
+    holds("the lines above the screen are there", kept >= 270);
+    save(folder, "live-history");
+    write(window, "echo 새 창에서");
+    holds("it takes what is typed", has("\n새 창에서", 5_000));
+    click(window, &power, false);
+    holds("the other one has its screen", has("또 5", 5_000));
+    holds("and its name", around::said(&power).starts_with("이름을 바꾼 것 | "));
+    save(folder, "live-reopened");
+    for id in [&power, &cmd] {
+        click(window, id, true);
+        window::run_for(350);
+        if !around::card_said().is_empty() { enter(window); }
+    }
+    holds("both are closed", until(|| daemon::list().is_ok_and(|all| all.is_empty()), 20_000));
+    check("and the list is empty", &around::ids().len().to_string(), "0");
+    check("the window was never called at a wrong time", &window::reentered().to_string(), "0");
+}

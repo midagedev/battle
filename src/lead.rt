@@ -1,0 +1,427 @@
+//! What the lead runs on: which agent, which model, which account. What it is now, what there is to choose from, and the change, for the
+//! list, the settings and the phone alike. `docs/WHY.md` 193 and 194.
+//!
+//! **Only the person's own choice begins a change**, as in `switch.rt`. No command and no agent gets to it, and nothing here speaks of limits.
+//!
+//! With a new conversation, the new lead stands before the old one ends. While that goes on there is a file, `lead-next`, and as long as
+//! it is there only the session that is noted as the lead is shown ([`without`]). Whoever starts battle next clears up what was broken off.
+
+use crate::agent::{self, Record};
+use crate::list::{self, Session};
+use crate::options::{self, META_ACCOUNT, META_AGENT, META_MODEL, META_MODEL_OPENCODE, META_MODEL_PI, Setting};
+use crate::start::Request;
+use crate::words::tr;
+use crate::{account, daemon, env, finish, hook, launch, meta, provider, restore, say, settings, skill, switch, talk, tidy};
+use std::fs;
+use std::io::{Read, Seek, SeekFrom};
+use std::lang::rust::native::sync::Mutex;
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+use tarae::json::{self, Value};
+use tarae_vt::lists::{self, Grow, ToList};
+
+/// The agents that take the role, and the word with each request that keeps it from being forgotten.
+pub const AGENTS: [&str; 3] = ["claude", "pi", "opencode"];
+/// Claude's models by the names that stay.
+const FAMILIES: [&str; 4] = ["sonnet", "opus", "haiku", "fable"];
+
+// ---- What it is to run on
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+pub struct Pick {
+    pub program: String,
+    /// Of Claude its name. Of the others `PROVIDER/MODEL`, or nothing: as the program itself is set.
+    pub model: String,
+    /// The id of an account of Claude, and nothing with the others.
+    pub account: String,
+}
+
+impl Pick {
+    fn is_claude(&self) -> bool { self.program == "claude" }
+
+    /// The same agent, or another one with the model that it had last.
+    pub fn with(&self, program: &str) -> Pick {
+        if self.program == program { return self.clone(); }
+        let account = if program == "claude" { usual_account() } else { String::new() };
+        Pick { program: program.to_owned(), model: model_of(program).map(|it| options::now(it).value).unwrap_or_default(), account }
+    }
+
+    fn save(&self) {
+        let put = |it: &'static Setting, to: &str| if options::now(it).value != to { options::put(it, Some(to.to_owned())); };
+        put(META_AGENT.setting(), &self.program);
+        if let Some(it) = model_of(&self.program) { put(it, &self.model); }
+        if self.is_claude() && account::is_choice("claude") { put(META_ACCOUNT.setting(), &self.account); }
+    }
+}
+
+/// The setting with the model of an agent. Each has its own, as a name of one says nothing to another.
+pub fn model_of(program: &str) -> Option<&'static Setting> {
+    match program { "claude" => Some(META_MODEL.setting()), "pi" => Some(META_MODEL_PI.setting()), "opencode" => Some(META_MODEL_OPENCODE.setting()), _ => None }
+}
+
+fn usual_account() -> String { meta::account().or_else(|| account::default_of("claude")).unwrap_or_else(|| account::usual("claude")) }
+
+/// What the next lead runs on.
+pub fn set() -> Pick {
+    let program = META_AGENT.get();
+    Pick { model: model_of(&program).map(|it| options::now(it).value).unwrap_or_default(), account: if program == "claude" { usual_account() } else { String::new() }, program }
+}
+
+fn choice_of(model: &str) -> Option<provider::Choice> {
+    let (provider, model) = model.split_once('/')?;
+    Some(provider::Choice { provider: provider.to_owned(), model: Some(model.to_owned()).filter(|it| !it.is_empty()) })
+}
+
+// ---- What there is to choose from
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct One {
+    pub value: String,
+    pub words: String,
+    /// Why it can't be used now.
+    pub lacks: Option<String>,
+}
+
+fn one(value: &str, words: &str) -> One { One { value: value.to_owned(), words: words.to_owned(), lacks: None } }
+
+/// Those that are on this Mac, and `now`. OpenCode can take a moment to say which version it is, so not on the main thread.
+pub fn agents(now: &str) -> Vec<One> {
+    let env = env::for_sessions();
+    AGENTS.into_iter().filter(|it| *it == now || env::find(it).is_some() && !agent::is_old(&[(*it).to_owned()], &env).unwrap_or(true)).map(|it| one(it, agent::shown(it))).listed()
+}
+
+/// `now` stays to be chosen, also where it isn't in any list.
+pub fn models(program: &str, now: &str) -> Vec<One> {
+    let mut all = if program == "claude" { FAMILIES.map(|it| one(it, &model_words(it))).to_vec() } else {
+        let mut all = vec![one("", tr("As it is set there", "그 프로그램의 설정대로"))];
+        for it in provider::offers(program) {
+            for model in &it.models { all.put(One { value: format!("{}/{model}", it.id), words: format!("{model} · {}", it.name), lacks: it.lacks.clone() }); }
+        }
+        all
+    };
+    if !all.iter().any(|it| it.value == now) { all.put(one(now, &model_words(now))); }
+    all
+}
+
+/// Nothing where there is only one: then nobody has to know of accounts.
+pub fn accounts(program: &str) -> Vec<One> {
+    if program != "claude" || !account::is_choice("claude") { return Vec::new(); }
+    account::of_program("claude").into_iter().map(|it| one(&it.id, &account::whole(&it.id))).listed()
+}
+
+/// All that a card or a page needs, for each agent.
+#[derive(Clone, Debug, Default, Drop)]
+pub struct Choices { pub agents: Vec<One>, pub models: Vec<(String, Vec<One>)>, pub accounts: Vec<One> }
+
+impl Choices {
+    /// Not on the main thread, as it reads files of the programs.
+    pub fn of(now: &Pick) -> Choices {
+        let agents = agents(&now.program);
+        let models = agents.iter().map(|it| (it.value.clone(), models(&it.value, &now.with(&it.value).model))).listed();
+        Choices { agents, models, accounts: accounts("claude") }
+    }
+    pub fn models_of(&self, program: &str) -> &[One] { self.models.iter().find(|it| it.0 == program).map_or(&[], |it| &it.1) }
+}
+
+/// "Sonnet 5.6" for `claude-sonnet-5-6`, and of another's the name without its provider.
+pub fn model_words(model: &str) -> String {
+    let bare = model.split('[').next().unwrap_or(model);
+    let Some(family) = FAMILIES.into_iter().find(|it| bare == *it || bare.starts_with("claude-") && bare.split('-').any(|part| part == *it)) else {
+        return choice_of(model).and_then(|it| it.model.clone()).unwrap_or_else(|| model.to_owned());
+    };
+    // Without the day on which it came out.
+    let number = bare.split('-').filter(|it| !it.is_empty() && it.len() < 4 && it.bytes().all(|it| it.is_ascii_digit())).collect::<Vec<&str>>().join(".");
+    let name = [family[..1].to_ascii_uppercase().as_str(), &family[1..]].concat();
+    if number.is_empty() { name } else { format!("{name} {number}") }
+}
+
+// ---- What it runs on
+
+/// The model as the program has it, `claude-sonnet-5-6` or `sonnet`, for as long as no other turn has ended.
+fn running_model(session: &Session) -> String {
+    static KNOWN: Mutex<Option<(String, String)>> = Mutex::new(None);
+    if agent::base(&session.program) != "claude" {
+        return provider::of(&session.id).map(|it| format!("{}/{}", it.provider, it.model.as_deref().unwrap_or(""))).unwrap_or_default();
+    }
+    let facts = hook::facts(&session.id);
+    let key = format!("{} {:?} {} {}", session.id, session.mark, facts.as_ref().map_or(0, |it| it.turns), facts.as_ref().is_some_and(|it| it.is_over));
+    if let Some(it) = KNOWN.lock().as_ref().filter(|it| it.0 == key) { return it.1.clone(); }
+    let model = facts.and_then(|it| last_model(&it.transcript)).or_else(|| started_model(&session.id)).unwrap_or_default();
+    *KNOWN.lock() = Some((key, model.clone()));
+    model
+}
+
+/// That of the last answer, as `claude` writes it down. A person may have changed it in there.
+fn last_model(transcript: &str) -> Option<String> {
+    const END: u64 = 1 << 18;
+    let mut file = fs::File::open(transcript).ok()?;
+    let long = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(long.saturating_sub(END))).ok()?;
+    let mut end = Vec::new();
+    file.take(END).read_to_end(&mut end).ok()?;
+    String::from_utf8_lossy(&end).lines().rev().filter(|it| it.contains("\"assistant\"")).find_map(|line| {
+        let it = json::parse(line).ok()?;
+        if it["type"].as_str() != Some("assistant") || it["isSidechain"].as_bool() == Some(true) { return None; }
+        // What it says by itself, as of an error, has `<synthetic>`.
+        it["message"]["model"].as_str().filter(|it| it.starts_with("claude")).map(|it| it.to_owned())
+    })
+}
+
+/// The one that it was started with.
+fn started_model(id: &str) -> Option<String> {
+    let spec = tarae::wire::Spec::decode(&fs::read(crate::hosts::own_folder(id)?.join("spec")).ok()?)?;
+    let argv: Vec<String> = spec.argv.iter().map(|it| it.to_string_lossy().into_owned()).listed();
+    argv.iter().find_map(|it| it.strip_prefix("--model=")).map(|it| it.to_owned())
+}
+
+/// As it could have been picked.
+pub fn runs(session: &Session) -> Pick {
+    let program = agent::base(&session.program).to_owned();
+    let model = running_model(session);
+    if program != "claude" { return Pick { program, model, account: String::new() }; }
+    let set = options::now(META_MODEL.setting()).value;
+    // By its family, unless the person has set that very one.
+    let family = if model == set { None } else { FAMILIES.into_iter().find(|it| model.split(['-', '[']).any(|part| part == *it)) };
+    Pick { program, model: family.map_or(model, |it| it.to_owned()), account: session.account.clone().unwrap_or_else(|| account::usual("claude")) }
+}
+
+/// The quiet words beside its name.
+pub fn said(session: &Session) -> String {
+    let program = agent::base(&session.program);
+    let mut all = vec![if program == "claude" { "Claude".to_owned() } else { agent::shown(program).to_owned() }];
+    let model = model_words(&running_model(session));
+    if !model.is_empty() { all.put(model); }
+    if program == "claude" && account::is_choice(program) { all.put(account::shown(session.account.as_deref().unwrap_or(&account::usual(program))).to_owned()); }
+    all.join(" · ")
+}
+
+// ---- What a change means
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    Same,
+    /// The conversation goes on.
+    Keeps,
+    New,
+}
+
+pub fn way(session: &Session, pick: &Pick) -> Way {
+    let runs = runs(session);
+    if runs == *pick { return Way::Same; }
+    if runs.is_claude() && pick.is_claude() && restore::has_talk(&session.id) { Way::Keeps } else { Way::New }
+}
+
+/// What happens, to be read before it does. The page of the phone has the same words.
+pub fn outcome(way: Way, pick: &Pick) -> String {
+    let mut words = match way {
+        Way::Same => tr("This is how it runs now.", "지금 이렇게 돌고 있습니다.").to_owned(),
+        Way::Keeps => tr("The conversation goes on.", "대화는 그대로 이어집니다.").to_owned(),
+        Way::New => tr("Starts a new conversation. Its notes and the work it gave stay with it.\nThe conversation until now stays among the past sessions.",
+            "새 대화로 시작합니다. 적어 둔 것과 맡긴 일은 이어집니다.\n지금까지의 대화는 지난 세션에 남습니다.").to_owned(),
+    };
+    if way == Way::New && agent::never_asks(&[pick.program.clone()]) {
+        words.push('\n');
+        words.push_str(&say!(("{} always acts without asking.", "{}: 늘 묻지 않고 합니다."), agent::shown(&pick.program)));
+    }
+    words
+}
+
+/// The question before the change: only of a lead that works or waits for an answer.
+pub fn question(session: &Session) -> Option<(String, String)> {
+    if !list::is_at_work(session) { return None; }
+    Some(if session.state == "blocked" {
+        (tr("The lead is waiting for an answer", "리드가 답을 기다리는 중입니다").to_owned(), tr("What it asks goes unanswered, and its work stops there.", "답하지 않은 채로 끝나고, 하던 일은 거기서 멈춥니다.").to_owned())
+    } else { (tr("The lead is still working", "리드가 아직 일하는 중입니다").to_owned(), tr("What it is doing stops. The sessions that it gave work to go on.", "지금 하던 일은 멈춥니다. 맡긴 세션들은 계속합니다.").to_owned()) })
+}
+
+// ---- How it is started
+
+fn request(cwd: &str) -> Request { request_for(&set(), cwd) }
+
+fn request_for(pick: &Pick, cwd: &str) -> Request {
+    let mut it = meta::request(cwd);
+    if pick.is_claude() {
+        it.argv[1] = format!("--model={}", pick.model);
+        if !pick.account.is_empty() { it.account = Some(pick.account.clone()); }
+    } else {
+        // What it has to be told comes from `told`.
+        (it.argv, it.account, it.provider) = (vec![pick.program.clone()], None, choice_of(&pick.model));
+    }
+    it
+}
+
+/// The lead's session. Starts one if none runs.
+pub fn open() -> Result<String, String> {
+    go_on();
+    meta::open_with(request)
+}
+
+/// `battle meta`
+pub fn main(words: &[String]) -> ExitCode { meta::main_with(words, open) }
+
+/// A command and its environment with what the lead has to know, if this is to be the lead and its program isn't Claude Code: that gets it
+/// in `meta.rt` and `restore.rt`. It holds for all conversations of that program.
+pub fn told(label: Option<&str>, cwd: &str, argv: Vec<String>, env: Vec<String>, is_old: bool) -> Result<(Vec<String>, Vec<String>), String> {
+    let (mut argv, mut env) = (argv, env);
+    if label != Some(meta::NAME) || meta::name_of_folder(cwd).is_none() { return Ok((argv, env)); }
+    let Some(record) = argv.first().and_then(|it| agent::of(it)).map(|it| it.record) else { return Ok((argv, env)) };
+    let file = |folder: &str| -> Result<String, String> {
+        let folder = settings::folder().filter(|it| it.is_absolute()).ok_or("no home folder")?.join(folder);
+        skill::put(&folder, hook::pi::ROLE, &meta::role_text()).map_err(|why| format!("{}: {why}", folder.display()))?;
+        Ok(folder.join(hook::pi::ROLE).to_str().ok_or("the folder's name isn't text")?.to_owned())
+    };
+    match record {
+        Record::Pi => { argv.splice(1..1, ["--append-system-prompt".to_owned(), file("pi")?]); }
+        Record::Opencode if is_old => return Err(tr("The lead needs OpenCode 2", "리드에는 OpenCode 2가 필요합니다").to_owned()),
+        Record::Opencode => provider::into_content(&mut env, Value::object([("instructions", Value::Array(vec![file("opencode-plugin")?.into()]))]))?,
+        _ => {}
+    }
+    Ok((argv, env))
+}
+
+// ---- A new one in the place of the old one
+
+fn marker() -> Option<std::path::PathBuf> { Some(settings::folder()?.join("lead-next")) }
+fn is_on() -> bool { marker().is_some_and(|it| it.exists()) }
+
+fn is_lead(it: &Session) -> bool { it.label.as_deref() == Some(meta::NAME) && !crate::hosts::is_far(&it.id) && meta::name_of_folder(&it.cwd).is_some() }
+
+/// How old a list of the sessions can be when it gets here.
+const LATE: Duration = Duration::from_secs(3);
+
+/// The sessions without the second lead, as long as there are two for a moment.
+pub fn without(mut sessions: Vec<Session>) -> Vec<Session> {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let is_on = is_on() || switch::all().iter().any(|it| it.is_lead());
+    let mut last = LAST.lock();
+    if is_on { *last = Some(Instant::now()); }
+    // What was asked of the daemon just before the end comes here after it, with both of them in it.
+    if last.is_none_or(|it| it.elapsed() > LATE) { return sessions; }
+    drop(last);
+    let Some(seat) = meta::seat() else { return sessions };
+    lists::keep(&mut sessions, |it| !is_lead(it) || it.mark.as_ref() == Some(&seat.mark));
+    sessions
+}
+
+/// Clears up what was broken off, once nobody is at it: the one that is noted as the lead stays, and it is the old one until the new one stood.
+pub fn go_on() {
+    if !is_on() { return; }
+    let Ok(_turn) = meta::turn() else { return };
+    if is_on() { clear(); }
+}
+
+fn clear() {
+    // With none noted nobody can say which one it is, so none is ended.
+    if let Some(seat) = meta::seat() {
+        for it in daemon::list().unwrap_or_default().into_iter().filter(|it| is_lead(it) && it.mark.as_ref() != Some(&seat.mark)) {
+            if let Err(why) = finish::finish(&it.id, false) { eprintln!("battle: a lead that was left: {why}"); }
+        }
+    }
+    if let Some(path) = marker() { let _ = fs::remove_file(path); }
+}
+
+/// Starts a new lead, and ends the old one once the new one stands. It takes seconds, so not on the main thread. An error means that the old one
+/// is there as it was, but for one that says so. `rested`: it was at rest, and nobody was asked.
+pub fn start_anew(old: &Session, pick: &Pick, rested: bool) -> Result<String, String> {
+    let gone = || tr("There is no such session any more", "이제 없는 세션입니다").to_owned();
+    let _turn = meta::turn()?;
+    let from = meta::seat().filter(|it| Some(&it.mark) == old.mark.as_ref()).ok_or_else(gone)?;
+    if switch::is_on(&from.id, &from.mark) { return Err(tr("It is changing accounts already", "이미 계정을 바꾸는 중입니다").to_owned()); }
+    let may = || -> Result<(), String> {
+        let now = daemon::list()?.into_iter().find(|it| it.mark.as_ref() == Some(&from.mark)).ok_or_else(gone)?;
+        if rested && list::is_at_work(&now) { Err(tr("It has begun to work, so it stays as it is", "그 사이 일을 시작해서 바꾸지 않았습니다").to_owned()) } else { Ok(()) }
+    };
+    may()?;
+    let path = marker().ok_or("no home folder")?;
+    talk::write_private(path.to_str().ok_or("the folder's name isn't text")?, "")?;
+    let done = stand(pick, &may).and_then(|new| meta::note(&new).map(|()| new.clone()).inspect_err(|_| take_away(&new)));
+    if done.is_ok() {
+        // What the old one had made, taken and handed out is the new one's.
+        if let Some(to) = meta::seat() { tidy::pass(&from, &to); }
+        pick.save();
+        if let Err(why) = finish::finish(&from.id, false) { eprintln!("battle: the lead before: {why}"); }
+    }
+    let _ = fs::remove_file(path);
+    done
+}
+
+/// The new one, once it has shown that it runs. Otherwise there is nothing of it.
+fn stand(pick: &Pick, may: &dyn Fn() -> Result<(), String>) -> Result<String, String> {
+    let id = launch::session(&request_for(pick, &meta::place()?))?;
+    let mark = talk::mark(&id).unwrap_or_default();
+    let why = switch::failed(&id, &mark).map(|why| say!(("It didn't start, so the lead is the same: {why}", "뜨지 못해 리드는 그대로입니다: {why}"))).or_else(|| may().err());
+    let Some(why) = why else { return Ok(id) };
+    take_away(&id);
+    Err(why)
+}
+
+fn take_away(id: &str) {
+    let _ = daemon::end(id);
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(5) && daemon::list().is_ok_and(|all| all.iter().any(|it| it.id == id && !it.exited)) { std::thread::sleep(Duration::from_millis(50)); }
+    let _ = daemon::forget(id);
+}
+
+/// Has the conversation go on with another model, another account or both: a job for [`switch::run`].
+pub fn go_on_with(session: &Session, pick: &Pick, rested: bool) -> Result<switch::Job, String> {
+    let model = Some(pick.model.clone()).filter(|it| *it != runs(session).model).map(|to| (started_model(&session.id).unwrap_or_default(), to));
+    switch::begin(session, &pick.account, model, rested, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pick(program: &str, model: &str, account: &str) -> Pick { Pick { program: program.to_owned(), model: model.to_owned(), account: account.to_owned() } }
+
+    #[test]
+    fn a_model_is_called_as_people_call_it() {
+        for (model, words) in [("sonnet", "Sonnet"), ("claude-sonnet-5-6", "Sonnet 5.6"), ("claude-opus-4-5-20251101", "Opus 4.5"), ("opus[1m]", "Opus"), ("claude-3-5-sonnet-20241022", "Sonnet 3.5"),
+            ("home/qwen/big", "qwen/big"), ("home/", "home/"), ("", ""), ("my-opus-7", "my-opus-7")] { assert_eq!(model_words(model), words, "{model}"); }
+    }
+
+    #[test]
+    fn each_agent_has_its_own_model() {
+        settings::afresh();
+        META_MODEL.set("opus");
+        META_MODEL_PI.set("home/big");
+        let now = set();
+        assert!(now == pick("claude", "opus", "기본") || now.model == "opus" && now.is_claude());
+        assert_eq!(now.with("pi"), pick("pi", "home/big", ""));
+        assert_eq!(now.with("pi").with("opencode"), pick("opencode", "", ""));
+        pick("opencode", "x/y", "").save();
+        assert!(set() == pick("opencode", "x/y", "") && META_MODEL.get().as_deref() == Some("opus"));
+        settings::afresh();
+    }
+
+    #[test]
+    fn another_agent_is_asked_for_nothing_of_claudes() {
+        let it = request_for(&pick("pi", "home/a/b", ""), "/no");
+        assert!(it.argv == ["pi"] && it.account.is_none() && it.label.as_deref() == Some(meta::NAME));
+        assert!(it.provider.is_some_and(|it| it.provider == "home" && it.model.as_deref() == Some("a/b")));
+        assert_eq!(request_for(&pick("claude", "haiku", ""), "/no").argv[1], "--model=haiku");
+    }
+
+    #[test]
+    fn only_the_lead_is_told_what_a_lead_has_to_know() {
+        let cwd = meta::place().unwrap();
+        let words = |it: &str| vec![it.to_owned()];
+        let (argv, _) = told(Some(meta::NAME), &cwd, words("pi"), Vec::new(), false).unwrap();
+        assert!(argv[1] == "--append-system-prompt" && fs::read_to_string(&argv[2]).unwrap().contains("You are the lead session"));
+        // It would come back with it twice.
+        assert_eq!(hook::pi::without(&argv).join(" "), "pi");
+        let (_, env) = told(Some(meta::NAME), &cwd, words("opencode"), Vec::new(), false).unwrap();
+        assert!(env[0].starts_with("OPENCODE_CONFIG_CONTENT=") && env[0].contains("battle-lead.md"));
+        assert!(told(Some(meta::NAME), &cwd, words("opencode"), Vec::new(), true).is_err());
+        assert!(told(Some("other"), &cwd, words("pi"), Vec::new(), false).unwrap().0.len() == 1 && told(Some(meta::NAME), "/tmp", words("pi"), Vec::new(), false).unwrap().0.len() == 1);
+    }
+
+    #[test]
+    fn the_model_is_that_of_the_last_answer() {
+        let path = tarae::home::dir().unwrap().join("lead-talk.jsonl");
+        fs::write(&path, "{\"type\":\"assistant\",\"message\":{\"model\":\"claude-opus-5-6\"}}\n{\"type\":\"assistant\",\"message\":{\"model\":\"claude-sonnet-5-6\"}}\n\
+            {\"type\":\"assistant\",\"isSidechain\":true,\"message\":{\"model\":\"claude-haiku-5-5\"}}\n{\"type\":\"assistant\",\"message\":{\"model\":\"<synthetic>\"}}\n{\"type\":\"user\"}\n").unwrap();
+        assert_eq!(last_model(path.to_str().unwrap()).as_deref(), Some("claude-sonnet-5-6"));
+        assert!(last_model("/no/such").is_none());
+    }
+}

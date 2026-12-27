@@ -1,0 +1,542 @@
+//! What each other machine has said of itself: who is signed in there, whose models its agents can use, and how it does. All of it is kept
+//! in memory only, as emails are in it, and only the person's own screens show those (`docs/WHY.md` 181).
+//!
+//! The same person on several machines is one here: the email and the organization say so, and nothing else does. Whoever isn't known is
+//! somebody else on each machine. A login stays where it is, so every one of them also says on which machines it has one.
+//!
+//! An account of another machine has the machine's name in its id, with [`BETWEEN`] behind it, which no name and no file has.
+
+use super::Link;
+use crate::account::{self, Login, Person};
+use crate::host_tab::ways;
+use crate::list::Session;
+use crate::load::{self, Mac};
+use crate::provider::{self, Offer, Provider};
+use crate::quota::{self, Meter, Seen};
+use crate::words::tr;
+use crate::{agent, say};
+use std::lang::rust::native::sync::Mutex;
+use std::time::{Duration, Instant};
+use tarae::json::Value;
+use tarae_vt::lists::{self, Grow, ToList};
+
+const BETWEEN: char = '\u{1f}';
+
+/// An account as its machine tells of it.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct There {
+    /// As that machine has it.
+    pub id: String,
+    pub program: &'static str,
+    /// What it is called there where nobody may see an email.
+    pub title: String,
+    pub alias: Option<String>,
+    pub person: Person,
+    pub login: Login,
+    pub is_default: bool,
+    pub seen: Seen,
+}
+
+impl There {
+    /// In the language of this battle, where it isn't a name that somebody gave.
+    fn said(&self) -> String { if account::is_usual(&self.id) { account::bare_name(&self.id) } else { self.title.clone() } }
+}
+
+/// A provider that is written down there, and whether sessions there have its variable. `None` is not known.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct Served { pub it: Provider, pub has_key: Option<bool> }
+
+#[derive(Clone, Drop)]
+struct Kept {
+    host: String,
+    accounts: Vec<There>,
+    /// `macos`, `windows` or `linux`, and the programs that are there.
+    system: String,
+    programs: Vec<&'static str>,
+    providers: Vec<Served>,
+    offers: Vec<(String, Vec<Offer>)>,
+    /// The account of each session, by its number there. Empty for the usual one.
+    running: Vec<(String, String)>,
+    /// And when it said so.
+    mac: Option<(Mac, Instant)>,
+}
+
+static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+/// What other machines have seen of the limits of accounts of this one, by the folder.
+static ELSEWHERE: Mutex<Vec<(String, Seen)>> = Mutex::new(Vec::new());
+
+fn with<R>(host: &str, f: impl FnOnce(&mut Kept) -> R + Drop) -> R {
+    let mut all = KEPT.lock();
+    let at = match all.iter().position(|it| it.host == host) {
+        Some(at) => at,
+        None => {
+            all.put(Kept { host: host.to_owned(), accounts: Vec::new(), system: String::new(), programs: Vec::new(), providers: Vec::new(), offers: Vec::new(), running: Vec::new(), mac: None });
+            all.len() - 1
+        }
+    };
+    f(&mut all[at])
+}
+fn kept(host: &str) -> Option<Kept> { KEPT.lock().iter().find(|it| it.host == host).cloned() }
+
+/// The machines that are turned on, in the person's order.
+pub fn machines() -> Vec<String> { (ways().all)().into_iter().filter(|it| it.is_on).map(|it| it.name.clone()).listed() }
+fn is_up(host: &str) -> bool { is_there(host) }
+
+// ---- Ids.
+
+pub fn full(host: &str, id: &str) -> String { format!("{host}{BETWEEN}{id}") }
+pub fn apart(id: &str) -> (Option<&str>, &str) { match id.split_once(BETWEEN) { Some((host, id)) => (Some(host), id), None => (None, id) } }
+pub fn is_far(id: &str) -> bool { id.contains(BETWEEN) }
+
+// ---- What comes in.
+
+fn text(of: &Value, key: &str) -> String { of.get(key).and_then(Value::as_str).filter(|it| it.len() < 400 && !it.chars().any(|c| c.is_control())).unwrap_or("").trim().to_owned() }
+fn list(of: &Value, key: &str) -> Vec<Value> { of.get(key).and_then(Value::as_array).cloned().unwrap_or_default() }
+fn is(of: &Value, key: &str) -> bool { of.get(key).and_then(Value::as_bool) == Some(true) }
+
+fn account_in(it: &Value) -> Option<There> {
+    let (id, said) = (text(it, "id"), text(it, "program"));
+    let program = account::programs().into_iter().find(|own| *own == said)?;
+    if id.is_empty() { return None; }
+    let login = match text(it, "login").as_str() { "stored" => Login::Stored, "missing" => Login::Missing, _ => Login::Unknown };
+    Some(There {
+        title: Some(text(it, "title")).filter(|it| !it.is_empty()).unwrap_or_else(|| account::bare_name(&id)), alias: Some(text(it, "alias")).filter(|it| !it.is_empty()),
+        person: Person { email: text(it, "email"), plan: text(it, "plan"), organization: text(it, "organization") },
+        login, is_default: is(it, "is_default"), seen: quota::seen_from(it.get("limits").unwrap_or(&Value::Null)), id, program,
+    })
+}
+
+fn offer_in(it: &Value) -> Option<Offer> {
+    let (id, name) = (text(it, "id"), text(it, "name"));
+    if id.is_empty() { return None; }
+    let models = list(it, "models").iter().filter_map(Value::as_str).map(|it| it.to_owned()).listed();
+    Some(Offer { name: if name.is_empty() { id.clone() } else { name }, id, models, is_theirs: is(it, "is_theirs"), lacks: Some(text(it, "lacks")).filter(|it| !it.is_empty()) })
+}
+
+/// Takes an answer to `far about`.
+pub fn take_about(host: &str, it: &Value) {
+    let accounts = list(it, "accounts").iter().filter_map(|it| account_in(it)).listed();
+    let programs = list(it, "programs").iter().filter(|it| is(it, "is_there")).filter_map(|it| agent::of(&text(it, "id"))).map(|it| it.program).listed();
+    let providers: Vec<Served> = list(it, "providers").iter().filter_map(|it| Some(Served { it: provider::from_value(it)?, has_key: it.get("has_key").and_then(Value::as_bool) })).listed();
+    let mut offers: Vec<(String, Vec<Offer>)> = Vec::new();
+    for program in &programs {
+        let Some(all) = it.get("offers").and_then(|it| it.get(program)) else { continue };
+        let mut all = all.as_array().into_iter().flatten().filter_map(|it| offer_in(it)).listed();
+        // What is missing is said here in the person's language, and with where it is missing.
+        for offer in &mut all {
+            if let Some(own) = providers.iter().find(|own| own.it.id == offer.id && own.has_key == Some(false)) && let provider::Key::Variable(name) = &own.it.key { offer.lacks = Some(no_key(host, name)); }
+        }
+        offers.put(((*program).to_owned(), all));
+    }
+    let system = text(it, "system");
+    with(host, |own| {
+        own.system = system;
+        (own.accounts, own.programs, own.providers, own.offers) = (accounts, programs, providers, offers);
+    });
+    settle();
+}
+
+/// Takes an answer to `far load`.
+pub fn take_load(host: &str, it: &Value) {
+    let count = |key: &str| it.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let mac = Mac {
+        cores: count("cores").min(4096) as u32, cpu: quota::number(it.get("cpu")).filter(|it| it.is_finite() && *it >= 0.0).unwrap_or(0.0),
+        memory: count("memory"), memory_used: count("memory_used"), disk: count("disk"), disk_free: count("disk_free"),
+        short_cpu: is(it, "short_cpu"), short_memory: is(it, "short_memory"), short_disk: is(it, "short_disk"), ..Mac::default()
+    };
+    let pairs = |key: &str| match it.get(key) { Some(Value::Object(all)) => all.iter().map(|(name, it)| (name.to_owned(), it.clone())).listed(), _ => Vec::new() };
+    let running = pairs("running").into_iter().filter_map(|(id, it)| Some((id, it.as_str()?.to_owned()))).listed();
+    let limits = pairs("limits");
+    with(host, |own| {
+        // A number that goes up and down all the time says little: it is of the last few looks, unless it runs short.
+        let mut mac = mac;
+        if let Some(old) = own.mac.as_ref().filter(|it| !mac.short_cpu && it.1.elapsed() < OLD).map(|it| &it.0) { mac.cpu = old.cpu + (mac.cpu - old.cpu) / 2.0; }
+        own.mac = Some(mac).filter(|it| it.cores > 0).map(|it| (it, Instant::now()));
+        own.running = running;
+        for (id, it) in &limits { if let Some(own) = own.accounts.iter_mut().find(|own| own.id == *id) { own.seen = quota::newest(own.seen, quota::seen_from(it)); } }
+    });
+    settle();
+}
+
+/// One was just started there, and the next answer to `far load` may be a while.
+pub fn started(host: &str, answer: &Value) {
+    let word = |key: &str| answer.get(key).and_then(Value::as_str).map(|it| it.to_owned());
+    let (Some(id), Some(account)) = (word("id"), word("account")) else { return };
+    with(host, |own| { lists::keep(&mut own.running, |it| it.0 != id); own.running.put((id, account)); });
+}
+
+/// The line is gone, and what the machine used then says nothing of now.
+fn forget_load(host: &str) { with(host, |own| own.mac = None); }
+
+/// Puts together again who is where, after something came, an account of this Mac has changed, or a machine. Forgets those that aren't there
+/// any more.
+pub fn settle() {
+    let there = (ways().all)().into_iter().map(|it| it.name.clone()).listed();
+    lists::keep(&mut KEPT.lock(), |it| there.contains(&it.host));
+    let everyone = gather();
+    *EVERYONE.lock() = everyone.clone();
+    if everyone.is_empty() { ELSEWHERE.lock().clear(); return; }
+    let own = account::people();
+    let mut out: Vec<(String, Seen)> = Vec::new();
+    for one in everyone {
+        let Some(own) = one.here.as_ref().and_then(|id| own.iter().find(|it| it.0.id == *id)) else { continue };
+        out.put((own.0.folder.clone(), one.seen));
+    }
+    *ELSEWHERE.lock() = out;
+}
+
+/// What other machines have seen of the limits of this account of the Mac's.
+pub fn elsewhere(folder: &str) -> Seen { ELSEWHERE.lock().iter().find(|it| it.0 == folder).map_or([None; 2], |it| it.1) }
+
+/// Which machine has seen what counts of each window of this account, and `None` where that is what this Mac has seen itself.
+pub fn heard_on(id: &str, own: Seen) -> [Option<String>; 2] {
+    let Some(one) = everyone().into_iter().find(|it| it.id == id || it.here.as_deref() == Some(id)) else { return [None, None] };
+    let there = one.places.iter().filter_map(|at| kept(&at.host)?.accounts.iter().find(|it| it.id == at.id).map(|it| (at.host.clone(), it.seen))).listed();
+    newest_on(own, &there)
+}
+
+fn newest_on(own: Seen, there: &[(String, Seen)]) -> [Option<String>; 2] {
+    let (mut best, mut on) = (own, [None, None]);
+    for (host, seen) in there {
+        let next = quota::newest(best, *seen);
+        for at in 0..2 { if next[at] != best[at] { on[at] = Some(host.clone()); } }
+        best = next;
+    }
+    on
+}
+
+// ---- People.
+
+/// Where one is signed in, or could be.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct Place { pub host: String, pub id: String, pub login: Login, pub is_default: bool }
+
+/// Somebody with an account on other machines, and maybe here.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct One {
+    /// That of the first place.
+    pub id: String,
+    pub program: &'static str,
+    /// The account of this Mac that is the same person's.
+    pub here: Option<String>,
+    pub places: Vec<Place>,
+    pub alias: Option<String>,
+    pub person: Person,
+    title: String,
+    /// The newest that any of these machines has seen.
+    pub seen: Seen,
+}
+
+impl One {
+    /// All of the name.
+    pub fn whole(&self) -> String { self.alias.clone().or_else(|| Some(self.person.email.clone()).filter(|it| !it.is_empty())).unwrap_or_else(|| self.title.clone()) }
+    fn is_known(&self) -> bool { !self.person.email.is_empty() }
+    /// Where there is little room. Whoever isn't known has the machine with it, as each has a `Usual login`.
+    fn short(&self) -> String {
+        let whole = self.whole();
+        let short = whole.split('@').next().filter(|it| !it.is_empty()).unwrap_or(&whole).to_owned();
+        if self.is_known() { short } else { format!("{short} · {}", self.places.first().map_or("", |it| it.host.as_str())) }
+    }
+    /// The machines where it is signed in, or may be.
+    pub fn hosts(&self) -> Vec<String> { self.places.iter().filter(|it| it.login != Login::Missing).map(|it| it.host.clone()).listed() }
+}
+
+fn is_same(a: &Person, b: &Person) -> bool { !a.email.is_empty() && a.email.eq_ignore_ascii_case(&b.email) && a.organization == b.organization }
+
+/// Everybody who has an account on another machine that is turned on, in the order of the machines. As it was when something was heard last,
+/// or [`settle`] was called: a list that asks this for each of its lines reads no file for it.
+pub fn everyone() -> Vec<One> { EVERYONE.lock().clone() }
+static EVERYONE: Mutex<Vec<One>> = Mutex::new(Vec::new());
+
+fn gather() -> Vec<One> {
+    let machines = machines();
+    if machines.is_empty() { return Vec::new(); }
+    let own = account::people();
+    let mut out: Vec<One> = Vec::new();
+    for host in machines {
+        let Some(kept) = kept(&host) else { continue };
+        for it in &kept.accounts {
+            let place = Place { host: host.clone(), id: it.id.clone(), login: it.login, is_default: it.is_default };
+            if let Some(same) = out.iter_mut().find(|own| own.program == it.program && is_same(&own.person, &it.person)) {
+                same.places.put(place);
+                same.seen = quota::newest(same.seen, it.seen);
+                if same.alias.is_none() { same.alias = it.alias.clone(); }
+                continue;
+            }
+            let here = own.iter().find(|own| own.0.program == it.program && is_same(&own.2, &it.person)).map(|it| it.0.id.clone());
+            out.put(One { id: full(&host, &it.id), program: it.program, here, places: vec![place], alias: it.alias.clone(), person: it.person.clone(), title: it.said(), seen: it.seen });
+        }
+    }
+    out
+}
+
+fn one(id: &str) -> Option<One> {
+    let (host, own) = apart(id);
+    let host = host?;
+    everyone().into_iter().find(|it| it.places.iter().any(|it| it.host == host && it.id == own))
+}
+
+/// What an account of another machine is called where there is little room. `None` for one of this Mac.
+pub fn shown(id: &str) -> Option<&'static str> {
+    let (host, own) = apart(id);
+    let host = host?;
+    Some(account::for_good(&one(id).map_or_else(|| format!("{} · {host}", account::bare_name(own)), |it| it.short())))
+}
+pub fn whole(id: &str) -> Option<String> { let (host, own) = apart(id); let host = host?; Some(one(id).map_or_else(|| format!("{} · {host}", account::bare_name(own)), |it| if it.is_known() { it.whole() } else { it.short() })) }
+
+/// Those that have limits to know and no account on this Mac, for who shows all of the person's.
+pub fn meters() -> Vec<Meter> {
+    everyone().into_iter().filter(|it| it.here.is_none() && quota::is_known_of(it.program) && !it.hosts().is_empty())
+        .map(|it| Meter { id: it.id.clone(), name: account::for_good(&it.short()), program: it.program, views: quota::views_of(it.seen) }).listed()
+}
+
+/// The account that a session of another machine runs as: that of this Mac if it is the same person's. `None` until the machine has said it.
+pub fn account_of(session: &Session) -> Option<String> {
+    let (host, id) = super::apart(&session.id);
+    let host = host?;
+    let program = agent::base(&session.program);
+    let kept = kept(host)?;
+    let own = match kept.running.iter().find(|it| it.0 == id) {
+        Some(it) if !it.1.is_empty() => it.1.clone(),
+        Some(_) => account::usual(program),
+        // That machine hasn't said it yet, and to guess would be to name somebody.
+        None => return None,
+    };
+    if !kept.accounts.iter().any(|it| it.id == own && it.program == program) { return None; }
+    let far = full(host, &own);
+    Some(one(&far).map_or(far, |it| it.here.clone().unwrap_or_else(|| it.id.clone())))
+}
+
+// ---- What can be chosen there.
+
+/// The accounts of a program on that machine as `id there` and name, its default first in the second of the pair; empty if it can have only one.
+pub fn accounts(host: &str, program: &str) -> Vec<(String, String)> {
+    let Some(kept) = kept(host) else { return Vec::new() };
+    if !account::has_several(program) { return Vec::new(); }
+    let own: Vec<&There> = kept.accounts.iter().filter(|it| it.program == agent::base(program)).listed();
+    let name = |it: &There| it.alias.clone().or_else(|| Some(it.person.email.clone()).filter(|it| !it.is_empty())).unwrap_or_else(|| it.said());
+    let short = |it: &There| { let whole = name(it); whole.split('@').next().filter(|it| !it.is_empty()).unwrap_or(&whole).to_owned() };
+    own.iter().map(|it| {
+        let is_alike = own.iter().any(|other| other.id != it.id && short(other) == short(it));
+        (it.id.clone(), if is_alike { let whole = name(it); if own.iter().any(|other| other.id != it.id && name(other) == whole) { format!("{whole} ({})", it.said()) } else { whole } } else { short(it) })
+    }).listed()
+}
+pub fn default_of(host: &str, program: &str) -> Option<String> { kept(host)?.accounts.iter().find(|it| it.program == agent::base(program) && it.is_default).map(|it| it.id.clone()) }
+/// What is known of the limits of one there, from wherever that was seen last.
+pub fn views(host: &str, id: &str) -> [quota::View; 2] {
+    let Some(it) = one(&full(host, id)) else { return [quota::View::Unknown; 2] };
+    let own = it.here.as_ref().and_then(|id| account::find(id)).map_or([None; 2], |it| quota::seen(&[it.folder.clone()])[0]);
+    quota::views_of(quota::newest(it.seen, own))
+}
+pub fn login(host: &str, id: &str) -> Login { kept(host).and_then(|it| it.accounts.iter().find(|it| it.id == id).map(|it| it.login)).unwrap_or(Login::Unknown) }
+
+pub fn offers(host: &str, program: &str) -> Vec<Offer> { kept(host).and_then(|it| it.offers.iter().find(|it| it.0 == agent::base(program)).map(|it| it.1.clone())).unwrap_or_default() }
+pub fn providers(host: &str) -> Vec<Served> { kept(host).map(|it| it.providers.clone()).unwrap_or_default() }
+/// What puts a key in the shell there without the key being in it: it is asked for, isn't shown, and is in no history. None where no such
+/// way is known, as on Windows. battle's sessions see only what a login shell sets, so it goes into that file, as text (`docs/ref/keys.md`, 4).
+pub fn key_command(host: &str, variable: &str) -> Option<String> {
+    let (ask, file) = match kept(host)?.system.as_str() { "macos" => (format!("read -rs \"{variable}?key: \""), "~/.zprofile"), "linux" => (format!("read -rsp 'key: ' {variable}"), "~/.profile"), _ => return None };
+    provider::is_variable(variable).then(|| format!("{ask} && printf '\\nexport {variable}=%q\\n' \"${variable}\" >> {file}; unset {variable}"))
+}
+/// Whether the machine has said what it has. Until then nothing is said to be missing there.
+pub fn is_known(host: &str) -> bool { kept(host).is_some_and(|it| !it.programs.is_empty()) }
+
+/// The machines that have this program and nobody signed in to it, as far as that can be known.
+pub fn without_login(program: &str) -> Vec<String> {
+    machines().into_iter().filter(|host| kept(host).is_some_and(|it| {
+        let own: Vec<&There> = it.accounts.iter().filter(|it| it.program == program).listed();
+        it.programs.iter().any(|it| *it == program) && !own.is_empty() && own.iter().all(|it| it.login == Login::Missing)
+    })).listed()
+}
+/// Those where somebody else is signed in to it and this one isn't.
+pub fn not_yet(program: &str, places: &[Place]) -> Vec<String> {
+    machines().into_iter().filter(|host| !places.iter().any(|it| it.host == *host && it.login != Login::Missing) && kept(host).is_some_and(|it| it.programs.iter().any(|it| *it == program) && it.accounts.iter().any(|it| it.program == program))).listed()
+}
+
+// ---- Words of `docs/ref/keys.md`, 5.
+
+pub fn no_key(host: &str, variable: &str) -> String { say!(("{variable} isn't set on {host}. A new key for this machine is best.", "{host}에 {variable} 변수가 없습니다. 이 기계에서 쓸 키를 새로 만드는 것이 좋습니다.")) }
+pub fn sign_in_words(host: &str, program: &str) -> String {
+    match program {
+        "claude" => say!(("Sign in on each machine. On {host}, sign in with claude.", "로그인은 기계마다 합니다. {host}에서 claude로 로그인하세요.")),
+        "codex" => say!(("Sign in separately on {host}. No browser there? Use a device code.", "{host}에서 따로 로그인합니다. 브라우저가 없으면 코드로 로그인할 수 있습니다.")),
+        _ => say!(("Sign in with {program} on {host}. battle doesn't move sign-ins.", "{host}에서 {program} 명령으로 로그인하세요. battle은 로그인을 옮기지 않습니다.")),
+    }
+}
+/// `This Mac · desk`.
+pub fn where_words(is_here: bool, hosts: &[String]) -> String {
+    is_here.then(|| tr("This Mac", "이 Mac").to_owned()).into_iter().chain(hosts.iter().cloned()).listed().join(" · ")
+}
+
+// ---- When they are asked. How each does is asked often only while the person sees it, and what is there now and then.
+
+/// For the machine that is looked at, for the others, and while nobody sees the window.
+const SOON: Duration = Duration::from_secs(10);
+const USUAL: Duration = Duration::from_secs(60);
+const AWAY: Duration = Duration::from_secs(300);
+/// What was used then says nothing of now, as after no phone has looked for a while.
+const OLD: Duration = Duration::from_secs(400);
+/// Who is there changes seldom, and whoever opens a page about it asks then.
+const ANEW: Duration = Duration::from_secs(3600);
+
+#[derive(Drop)]
+struct Turn { host: String, is_asking: bool, asked: Option<Instant>, learned: Option<Instant>, /** It knows no such question. */ is_old: bool }
+static TURNS: Mutex<Vec<Turn>> = Mutex::new(Vec::new());
+/// The machine of the session on screen, and which places show all of them: the list, and the sheet of a new session.
+static VIEWED: Mutex<(Option<String>, [bool; 2])> = Mutex::new((None, [false; 2]));
+/// The machines at the last tick.
+static LAST: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The person looks at a session of this machine now.
+pub fn look_at(host: Option<&str>) {
+    let is_new = { let mut viewed = VIEWED.lock(); let is_new = viewed.0.as_deref() != host; if is_new { viewed.0 = host.map(|it| it.to_owned()); } is_new };
+    if is_new && host.is_some() { load::wake(); }
+}
+/// The list, or the sheet, shows all machines from now on, or no more.
+pub fn look_at_all(is_sheet: bool, on: bool) {
+    let was = std::mem::replace(&mut VIEWED.lock().1[usize::from(is_sheet)], on);
+    if on && !was { load::wake(); }
+}
+
+/// Whether there is a line to it.
+pub fn is_there(host: &str) -> bool { matches!((ways().link)(host), Link::Up) }
+/// How a machine does, if there is a line to it and it has said so.
+pub fn mac(host: &str) -> Option<Mac> { if is_up(host) { kept(host)?.mac.filter(|it| it.1.elapsed() < OLD).map(|it| it.0.clone()) } else { None } }
+
+/// Asks whoever is due. It is called every few seconds and asks on other threads.
+pub fn tick(is_seen: bool) {
+    let machines = machines();
+    let is_other = { let mut last = LAST.lock(); let is_other = *last != machines; if is_other { *last = machines.clone(); } is_other };
+    if is_other { settle(); }
+    let mut turns = TURNS.lock();
+    lists::keep(&mut turns, |it| machines.contains(&it.host));
+    if machines.is_empty() { return; }
+    let viewed = VIEWED.lock().clone();
+    for host in machines {
+        if !turns.iter().any(|it| it.host == host) { turns.put(Turn { host: host.clone(), is_asking: false, asked: None, learned: None, is_old: false }); }
+        let Some(it) = turns.iter_mut().find(|it| it.host == host) else { continue };
+        if !is_up(&host) { if it.asked.is_some() { forget_load(&host); } (it.asked, it.learned, it.is_old) = (None, None, false); continue; }
+        if it.is_asking { continue; }
+        let wait = if !is_seen { AWAY } else if viewed.1.contains(&true) || viewed.0.as_ref() == Some(&host) { SOON } else { USUAL };
+        let learns = it.learned.is_none_or(|it| it.elapsed() > ANEW);
+        let asks = !it.is_old && it.asked.is_none_or(|it| it.elapsed() + Duration::from_secs(1) > wait);
+        if !learns && !asks { continue; }
+        it.is_asking = true;
+        if learns { it.learned = Some(Instant::now()); }
+        if asks { it.asked = Some(Instant::now()); }
+        crate::thread::aside(move || ask(&host, learns, asks));
+    }
+}
+
+fn ask(host: &str, learns: bool, asks: bool) {
+    let mut is_old = false;
+    let had = kept(host).is_some_and(|it| it.mac.is_some());
+    if learns && let Err(why) = learn(host, false) { eprintln!("battle: {host}: {why}"); }
+    if asks {
+        match (ways().ask)(host, "load", Value::object([])) { Ok(it) => take_load(host, &it), Err(_) => { is_old = is_up(host); forget_load(host); } }
+    }
+    if let Some(it) = TURNS.lock().iter_mut().find(|it| it.host == host) { (it.is_asking, it.is_old) = (false, is_old || it.is_old && !asks); }
+    // The first of it isn't waited for.
+    if asks && !had { load::wake(); }
+}
+
+/// Asks a machine what is there. With `who` it also has its programs say who is signed in, if it doesn't know, which takes seconds.
+pub fn learn(host: &str, who: bool) -> Result<(), String> {
+    let it = (ways().ask)(host, "about", Value::object([("who", who.into())]))?;
+    crate::start::there::take(host, &it);
+    take_about(host, &it);
+    Ok(())
+}
+
+/// Asks all of them beside, for a page that shows it, and calls `done` from another thread after each. Nothing happens without a machine.
+pub fn learn_all(done: impl Fn() + Clone + Send + Drop + 'static) {
+    for host in machines().into_iter().filter(|it| is_up(it)) {
+        let done = done.clone();
+        crate::thread::aside(move || { if learn(&host, true).is_ok() { done(); } });
+    }
+}
+
+/// What starts a session there that signs in to a program: [`crate::launch`] knows it by the command, and the machine takes a login that is
+/// empty, or a new one beside those that aren't.
+pub fn sign_in(host: &str, program: &str) -> crate::start::Request {
+    crate::start::Request { argv: account::login_command(&account::usual(program)), cwd: super::full_folder(host, "~"), label: None, account: None, tree: None, provider: None, full_access: None }
+}
+
+/// Asks who it is once this session, which signs in, has ended.
+pub fn after_sign_in(session: String) {
+    let Some(host) = super::apart(&session).0.map(|it| it.to_owned()) else { return };
+    crate::thread::aside(move || {
+        // As long as a person may take for it. Whoever opens the page asks again anyway.
+        let mut was_there = false;
+        for _ in 0..450 {
+            std::thread::sleep(Duration::from_secs(2));
+            let is_there = super::sessions().iter().any(|it| it.id == session && !it.exited);
+            was_there |= is_there;
+            if was_there && !is_there && is_up(&host) { let _ = learn(&host, true); return; }
+        }
+    });
+}
+
+/// Writes a provider down there: its name, address, kind, models and the name of its variable, and never what that has. Gives whether
+/// sessions there have that variable, if it needs one.
+pub fn provide(host: &str, it: &Provider) -> Result<Option<bool>, String> {
+    let answer = (ways().ask)(host, "provide", provider::as_value(it))?;
+    let _ = learn(host, false);
+    Ok(answer.get("has_key").and_then(Value::as_bool))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tarae::json;
+
+    fn there(id: &str, email: &str, organization: &str, login: &str) -> String {
+        format!(r#"{{"id":"{id}","program":"claude","title":"Usual login","email":"{email}","organization":"{organization}","plan":"max","login":"{login}","is_default":true,"limits":[{{"name":"five_hour","used_percentage":12.5,"resets_at":0,"seen_at":1}}]}}"#)
+    }
+
+    #[test]
+    fn an_account_elsewhere_is_read_and_junk_isnt() {
+        let it = account_in(&json::parse(&there("기본", "mina@example.test", "Lab", "stored")).unwrap()).unwrap();
+        assert!(it.person.email == "mina@example.test" && it.login == Login::Stored && it.seen[0] == Some((1250, 0, 1000)) && it.seen[1].is_none());
+        for junk in ["{}", r#"{"id":"x","program":"rm"}"#, r#"{"program":"claude"}"#, "[]", "3"] { assert!(account_in(&json::parse(junk).unwrap()).is_none(), "{junk}"); }
+        // What an older one doesn't say isn't known, which is something else than that there is none.
+        let old = account_in(&json::parse(r#"{"id":"기본","program":"claude"}"#).unwrap()).unwrap();
+        assert!(old.login == Login::Unknown && old.person == Person::default());
+    }
+
+    #[test]
+    fn the_same_person_needs_the_same_organization() {
+        let of = |email: &str, organization: &str| Person { email: email.to_owned(), plan: String::new(), organization: organization.to_owned() };
+        assert!(is_same(&of("a@b.c", "x"), &of("A@b.c", "x")));
+        assert!(!is_same(&of("a@b.c", "x"), &of("a@b.c", "y")) && !is_same(&of("", ""), &of("", "")));
+    }
+
+    #[test]
+    fn ids_of_other_machines_are_told_from_those_here() {
+        assert_eq!(apart(&full("desk", "codex:기본")), (Some("desk"), "codex:기본"));
+        assert!(apart("a/b · c") == (None, "a/b · c") && !is_far("desk/3"));
+        assert_eq!(account::program_of(&full("desk", "codex:기본")), "codex");
+    }
+
+    #[test]
+    fn a_command_for_a_key_has_no_key_and_only_where_a_way_is_known() {
+        for (host, system) in [("test-mac", "macos"), ("test-pc", "windows"), ("test-box", "linux")] { with(host, |it| it.system = system.to_owned()); }
+        let zsh = key_command("test-mac", "A_KEY").unwrap();
+        assert!(zsh.starts_with("read -rs \"A_KEY?key: \" && ") && zsh.ends_with(">> ~/.zprofile; unset A_KEY"), "{zsh}");
+        assert!(key_command("test-box", "A_KEY").unwrap().starts_with("read -rsp 'key: ' A_KEY && "));
+        assert!(key_command("test-pc", "A_KEY").is_none() && key_command("nobody", "A_KEY").is_none() && key_command("test-mac", "A; rm").is_none());
+        lists::keep(&mut KEPT.lock(), |it| !it.host.starts_with("test-"));
+    }
+
+    #[test]
+    fn a_window_is_known_by_the_newest_of_all_machines() {
+        let (old, new) = ([Some((5000, 100, 1)), None], [Some((4000, 130, 9)), Some((1, 7, 1))]);
+        // The same window: it never becomes less.
+        assert_eq!(quota::newest(old, new), [Some((5000, 100, 1)), Some((1, 7, 1))]);
+        assert_eq!(quota::newest(old, [Some((10, 90_000, 2)), None])[0], Some((10, 90_000, 2)));
+        assert_eq!(quota::newest([None; 2], old), old);
+        let there = [("desk".to_owned(), new), ("studio".to_owned(), [Some((4500, 100, 5)), Some((1, 7, 1))])];
+        assert_eq!(newest_on(old, &there), [None, Some("desk".to_owned())]);
+        assert_eq!(newest_on([None; 2], &there), [Some("studio".to_owned()), Some("desk".to_owned())]);
+    }
+}

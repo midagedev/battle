@@ -498,6 +498,8 @@ def compare(old, new):
 
 # ---- Drives
 
+# Parts of a drive whose word there isn't the name of the file: `phone_page far` is battle on the other machine.
+WORDS = {"phone_far": "machines"}
 # What is no check: pictures for a person, or measuring.
 NO_CHECK = {"scene", "film", "calm", "flood", "measure", "trees_time", "settings_time", "load_live", "bundle", "window"}
 
@@ -509,7 +511,7 @@ def drives_of(modules, files):
         if module.startswith("@") and not module.startswith("@@"):
             whole, _, part = module[1:].partition("::")
             if part:
-                drives[f"{whole} {part.split('_')[-1]}"] = module
+                drives[f"{whole} {WORDS.get(part, part.split('_')[-1])}"] = module
             elif re.search(r"^(?:pub )?fn main\(", files[path], re.M):
                 drives[whole] = module
     return drives

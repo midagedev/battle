@@ -1,0 +1,681 @@
+//! The tab of the providers in the settings: those that the person wrote down, with where their key is and whether it is there, adding one, changing,
+//! the order, and taking one away. Those that an agent has in settings of its own are only shown. It is made and speaks as the tab of the accounts.
+//!
+//! The sheet for a new session and the phone ask [`ways`] too, so that one place knows what `provider.rt` can do.
+//! A key is never asked for, and one that is put where its variable's name belongs is thrown away: `docs/WHY.md` 170.
+//!
+//! AppKit calls back into this file while a call to it is under way, so `UI` is never locked across one.
+
+use crate::hosts::whose::{self, Served};
+use crate::knob::{self, Kind};
+use crate::mac::objc::*;
+use crate::provider::form::{ADDRESS, APIS, Form, KEY, MODELS, NAME, api_words, models_words};
+use crate::provider::{self, Choice, Key, Offer, Provider, SAMPLES};
+use crate::rows::{self, Press, Rows};
+use crate::theme::{self, BUTTON, EDGE, Face, HAIR, NEAR, ROUND, Role, TIGHT};
+use crate::words::{is_korean, tr};
+use crate::{agent, clipboard, env, link, say, settings_view};
+use std::lang::rust::native::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use tarae_vt::lists::{self, Grow, ToList};
+
+/// What the screens ask of `provider.rt`, for a test to give its own.
+#[derive(Clone, Copy)]
+pub struct Ways {
+    pub takes: fn(&str) -> bool,
+    pub all: fn() -> Vec<Provider>,
+    /// Not on the main thread.
+    pub offers: fn(&str) -> Vec<Offer>,
+    /// The new one has its `id` from there.
+    pub add: fn(Provider) -> Result<Provider, String>,
+    /// The first is what it was when the person began.
+    pub change: fn(&Provider, Provider) -> Result<(), String>,
+    pub remove: fn(&str) -> Result<(), String>,
+    /// To this place in the list.
+    pub reorder: fn(&str, usize) -> Result<(), String>,
+    /// What can't be used of what was written by hand, and why.
+    pub troubles: fn() -> Vec<String>,
+    /// What was chosen last for a program in a folder. `None` is as the program itself is set.
+    pub recent: fn(&str, &str) -> Option<Choice>,
+    pub remember: fn(&str, &str, Option<&Choice>),
+    /// Whether sessions have a variable of this name with something in it. Not on the main thread.
+    pub has: fn(&str) -> bool,
+    /// Asks the shell again if a variable isn't there, and says whether it did.
+    pub look_again: fn() -> bool,
+}
+
+/// None stands for the real ones.
+static WAYS: Mutex<Option<Ways>> = Mutex::new(None);
+/// For tests; there is no other way to change them.
+pub fn pretend(ways: Ways) { *WAYS.lock() = Some(ways); }
+pub fn ways() -> Ways {
+    (*WAYS.lock()).unwrap_or(Ways {
+        takes: provider::takes, all: provider::all, offers: provider::offers, add: provider::add, change: provider::change, remove: provider::remove, reorder: provider::reorder,
+        recent: provider::recent, remember: provider::remember, has: provider::has, look_again: provider::look_again, troubles: provider::troubles,
+    })
+}
+
+/// The models of one that can be chosen, by name.
+pub fn choices_of(offer: &Offer) -> Vec<(Choice, String)> {
+    offer.models.iter().map(|it| (Choice { provider: offer.id.clone(), model: Some(it.clone()) }, it.clone())).listed()
+}
+
+// ---- What it knows ----
+
+const CHANGE: usize = 0;
+const UP: usize = 1;
+const DOWN: usize = 2;
+const REMOVE: usize = 3;
+fn action_words(what: usize) -> &'static str {
+    match what { CHANGE => tr("Change…", "고치기…"), UP => tr("Move up", "위로"), DOWN => tr("Move down", "아래로"), _ => tr("Remove…", "빼기…") }
+}
+
+/// What a control does. `More` is the menu of a row.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+enum Act {
+    Do(usize, String), More(String), New, Server, Speaks, Field(usize), Never, Yes,
+    /// Writes one down on a machine too: from this Mac there, or from there here.
+    There { id: String, host: String }, Here { id: String, host: String },
+    MoreThere { id: String, host: String }, Key { id: String, host: String }, Page(&'static str), Copy(String),
+}
+
+/// The question that is open.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+enum Ask { New, /** What it was when the form was opened. */ Change(Provider), Remove(String), /** How a key gets to a machine that has none. */ Key { id: String, host: String } }
+
+/// Another machine, with what is written down there.
+#[derive(Clone, Debug, PartialEq, Drop)]
+struct Other { host: String, is_known: bool, all: Vec<Served> }
+
+/// All that is shown. It is made anew when this changes. `drawn` counts what is to be shown anew though the person writes.
+#[derive(Clone, PartialEq, Drop)]
+struct Page {
+    is_korean: bool, rows: Vec<Provider>, troubles: Vec<String>,
+    /// The variables that sessions have, or `None` until that is known.
+    set: Option<Vec<String>>,
+    theirs: Vec<(&'static str, Vec<Offer>)>,
+    others: Vec<Other>,
+    /// The machine that one is being written down on, and the command that was copied last.
+    sending: Option<String>, copied: Option<String>,
+    asked: Option<Ask>, wrong: String, drawn: usize,
+}
+
+#[derive(Drop)]
+struct Ui {
+    root: usize,
+    settled: fn(),
+    /// The left edge and the width that it has, and the height that came of it.
+    place: (f64, f64),
+    high: f64,
+    page: Option<Page>,
+    acts: Vec<Act>,
+    buttons: Vec<usize>,
+    /// Those of the rows before these. One may be held down while the rows are made anew.
+    before: Vec<(usize, Act)>,
+    /// What the menus have, by their tags.
+    picks: Vec<Act>,
+    /// The fields of the form, or 0, and the areas that they are on.
+    fields: [usize; 4],
+    grounds: [usize; 4],
+    form: Form,
+    set: Option<Vec<String>>,
+    theirs: Vec<(&'static str, Vec<Offer>)>,
+    sending: Option<String>,
+    copied: Option<String>,
+    asked: Option<Ask>,
+    wrong: String,
+    drawn: usize,
+    next: Option<Act>,
+    /// Counts the questions to another thread. An answer to an older one is dropped.
+    turn: usize,
+}
+
+#[derive(Drop)]
+enum News { Set(Vec<String>), Theirs(&'static str, Vec<Offer>), /** A machine has said what it has. */ Machine, Sent { host: String, name: String, done: Result<Option<bool>, String> } }
+
+static UI: Mutex<Option<Ui>> = Mutex::new(None);
+/// The object that all the controls and the other thread call.
+static HELPER: AtomicUsize = AtomicUsize::new(0);
+static NEWS: Mutex<Vec<(usize, News)>> = Mutex::new(Vec::new());
+static TURN: AtomicUsize = AtomicUsize::new(0);
+/// While the rows are made anew.
+static BUILDING: AtomicBool = AtomicBool::new(false);
+
+/// `f` must not call AppKit.
+fn with<R>(f: impl FnOnce(&mut Ui) -> R + Drop) -> Option<R> { UI.lock().as_mut().map(f) }
+
+/// What [`open`] gave, while it is open.
+pub fn view() -> Option<Id> { with(|ui| ui.root as Id) }
+
+fn page() -> Option<Page> {
+    let (rows, troubles) = ((ways().all)(), (ways().troubles)());
+    let others = whose::machines().into_iter().map(|host| Other { is_known: whose::is_known(&host), all: whose::providers(&host), host }).listed();
+    with(|ui| Page { is_korean: is_korean(), rows, troubles, others, sending: ui.sending.clone(), copied: ui.copied.clone(), set: ui.set.clone(), theirs: ui.theirs.clone(), asked: ui.asked.clone(), wrong: ui.wrong.clone(), drawn: ui.drawn })
+}
+
+/// Asks which variables are there, and what the agents know themselves. What was known stays until there is an answer.
+fn look() {
+    let turn = TURN.fetch_add(1, Ordering::AcqRel) + 1;
+    if with(|ui| ui.turn = turn).is_none() { return; }
+    let ways = ways();
+    let tell = move |news: News| {
+        NEWS.lock().put((turn, news));
+        let to = HELPER.load(Ordering::Acquire);
+        if to != 0 { later(to as Id, "battleProviderNews:\0"); }
+    };
+    whose::learn_all(move || tell(News::Machine));
+    crate::thread::aside(move || {
+        let set = || (ways.all)().iter().filter_map(|it| if let Key::Variable(name) = &it.key { Some(name.clone()) } else { None }).filter(|it| (ways.has)(it)).listed();
+        tell(News::Set(set()));
+        if (ways.look_again)() { tell(News::Set(set())); }
+        let own = env::for_sessions();
+        for it in agent::all().iter().filter(|it| (ways.takes)(it.program) && env::find_in(&own, it.program).is_some()) {
+            tell(News::Theirs(it.program, (ways.offers)(it.program).into_iter().filter(|it| it.is_theirs).listed()));
+        }
+    });
+}
+
+fn news(_: Id, _: Id) {
+    let all = std::mem::take(&mut *NEWS.lock());
+    for (turn, one) in all {
+        if with(|ui| ui.turn) != Some(turn) && !matches!(one, News::Sent { .. }) { continue; }
+        with(|ui| match one {
+            News::Set(names) => ui.set = Some(names),
+            News::Machine => {}
+            News::Sent { host, name, done } => {
+                ui.sending = None;
+                match done {
+                    // What is still to be done there is shown at once.
+                    Ok(Some(false)) => if ui.asked.is_none() && let Some(it) = whose::providers(&host).into_iter().find(|it| it.it.name == name) {
+                        let id = it.it.id.clone();
+                        ui.asked = Some(Ask::Key { id, host });
+                        ui.next = Some(Act::Never);
+                    },
+                    Ok(_) => {}
+                    Err(why) => ui.wrong = why,
+                }
+            }
+            News::Theirs(program, offers) => {
+                lists::keep(&mut ui.theirs, |it| it.0 != program);
+                if !offers.is_empty() { ui.theirs.put((program, offers)); }
+            }
+        });
+    }
+    refresh();
+}
+
+// ---- What the person does ----
+
+/// Opens a question, or ends the one that is open.
+fn ask(what: Option<Ask>, form: Form, next: Act) { with(|ui| { ui.asked = what; ui.form = form; ui.wrong = String::new(); ui.next = Some(next); }); }
+
+/// Back to what asked.
+fn never() {
+    let Some(was) = with(|ui| ui.asked.clone()).flatten() else { return };
+    // It may be there now.
+    if matches!(was, Ask::Key { .. }) { look(); }
+    ask(None, Form::empty(), match was { Ask::New => Act::New, Ask::Change(it) => Act::Do(CHANGE, it.id.clone()), Ask::Remove(id) => Act::More(id), Ask::Key { id, host } => Act::Key { id, host } });
+}
+
+/// Writes one of this Mac down on another machine: all but what the variable has, which isn't even read.
+fn send_there(it: Provider, host: String) {
+    if with(|ui| { let is_free = ui.sending.is_none(); if is_free { ui.sending = Some(host.clone()); ui.wrong = String::new(); } is_free }) != Some(true) { return; }
+    crate::thread::aside(move || {
+        let done = whose::provide(&host, &it);
+        NEWS.lock().put((0, News::Sent { host, name: it.name.clone(), done }));
+        let to = HELPER.load(Ordering::Acquire);
+        if to != 0 { later(to as Id, "battleProviderNews:\0"); }
+    });
+}
+
+fn act(what: Act, from: Id) {
+    // SAFETY: a menu of the form, if it is one.
+    let chosen = || unsafe { get_int(from, sel("indexOfSelectedItem\0")) }.max(0) as usize;
+    match what {
+        Act::New => ask(Some(Ask::New), Form::empty(), Act::Server),
+        Act::Server => { let at = chosen(); with(|ui| { ui.form.choose(at); ui.wrong = String::new(); ui.drawn += 1; ui.next = Some(Act::Server); }); }
+        Act::Speaks => { if let Some(api) = APIS.get(chosen()) { with(|ui| ui.form.api = *api); } return; }
+        Act::Never => never(),
+        Act::Yes => submit(),
+        Act::More(_) | Act::Field(_) | Act::MoreThere { .. } => return,
+        Act::There { id, host } => { if let Some(it) = (ways().all)().into_iter().find(|it| it.id == id) { send_there(it, host); } }
+        Act::Here { id, host } => {
+            let Some(it) = whose::providers(&host).into_iter().find(|it| it.it.id == id) else { return refresh() };
+            match (ways().add)(it.it.clone()) { Ok(new) => { ask(None, Form::empty(), Act::Do(CHANGE, new.id.clone())); look(); } Err(why) => { with(|ui| ui.wrong = why); } }
+        }
+        Act::Key { id, host } => { ask(Some(Ask::Key { id, host }), Form::empty(), Act::Never); with(|ui| ui.copied = None); }
+        Act::Page(it) => { let _ = link::open(it); return; }
+        Act::Copy(words) => { clipboard::copy(&words); with(|ui| { ui.copied = Some(words.clone()); ui.next = Some(Act::Copy(words)); }); }
+        Act::Do(what, id) => {
+            let all = (ways().all)();
+            let Some(at) = all.iter().position(|it| it.id == id) else { return refresh() };
+            match what {
+                CHANGE => ask(Some(Ask::Change(all[at].clone())), Form::of(&all[at]), Act::Field(NAME)),
+                REMOVE => ask(Some(Ask::Remove(id)), Form::empty(), Act::Never),
+                _ => {
+                    let to = if what == UP { at.saturating_sub(1) } else { (at + 1).min(all.len() - 1) };
+                    ask(None, Form::empty(), Act::More(id.clone()));
+                    if let Err(why) = (ways().reorder)(&id, to) { with(|ui| ui.wrong = why); }
+                }
+            }
+        }
+    }
+    refresh();
+}
+
+/// Does what the open question asks for.
+fn submit() {
+    let Some((asked, form)) = with(|ui| (ui.asked.clone(), ui.form.clone())) else { return };
+    let ways = ways();
+    let whole = |why: String| (NAME, why);
+    let done = match &asked {
+        None | Some(Ask::Key { .. }) => return,
+        Some(Ask::New) => form.read("").and_then(|it| (ways.add)(it).map_err(whole)).map(|it| Act::Do(CHANGE, it.id.clone())),
+        Some(Ask::Change(old)) => form.read(&old.id).and_then(|it| (ways.change)(old, it).map_err(|why| {
+            // Changed in the file meanwhile: the form has what is there now.
+            if let Some(now) = (ways.all)().into_iter().find(|it| it.id == old.id && it != old) { with(|ui| { ui.form = Form::of(&now); ui.asked = Some(Ask::Change(now.clone())); }); }
+            whole(why)
+        })).map(|_| Act::Do(CHANGE, old.id.clone())),
+        Some(Ask::Remove(id)) => (ways.remove)(id).map_err(whole).map(|_| Act::New),
+    };
+    match done {
+        Ok(next) => { ask(None, Form::empty(), next); look(); }
+        Err((at, why)) => { with(|ui| {
+            ui.wrong = why;
+            // It may be the key itself.
+            if at == KEY { ui.form.written[KEY] = String::new(); }
+            ui.drawn += 1;
+            ui.next = Some(if matches!(ui.asked, Some(Ask::Remove(_))) { Act::Never } else { Act::Field(at) });
+        }); }
+    }
+}
+
+// ---- What AppKit calls ----
+
+unsafe extern "C" {
+    #[link_name = "class_addMethod"]
+    fn add_ask(class: Id, sel: Sel, f: extern "C" fn(Id, Sel, Id, Id, Sel) -> bool, types: *const u8) -> bool;
+}
+
+fn helper() -> Id {
+    let before = HELPER.load(Ordering::Acquire);
+    if before != 0 { return before as Id; }
+    // SAFETY: each function has the shape that AppKit's headers give the method. The object is never released.
+    unsafe {
+        let it = subclass("NSObject\0", "BattleProviders\0");
+        let mut ok = true;
+        let actions: [(&str, fn(Id, Id)); 4] = [("battleProviderNews:\0", news), ("battleProviderPress:\0", pressed), ("battleProviderPick:\0", picked), ("controlTextDidChange:\0", text_changed)];
+        for (name, f) in actions { ok &= add_action(it, name, f); }
+        ok &= add_ask(it, sel("control:textView:doCommandBySelector:\0"), command, "B@:@@:\0".as_ptr());
+        assert!(ok, "a method was not added");
+        objc_registerClassPair(it);
+        let made = send(send(it, sel("alloc\0")), sel("init\0"));
+        HELPER.store(made as usize, Ordering::Release);
+        made
+    }
+}
+
+fn pressed(_: Id, button: Id) {
+    let what = with(|ui| ui.buttons.iter().copied().zip(ui.acts.iter().cloned()).chain(ui.before.iter().cloned()).find(|it| it.0 == button as usize).map(|it| it.1)).flatten();
+    if let Some(what) = what { act(what, button); }
+}
+
+fn picked(_: Id, item: Id) {
+    // SAFETY: an item of a menu of ours.
+    let at = unsafe { get_int(item, sel("tag\0")) } as usize;
+    if let Some(what) = with(|ui| ui.picks.get(at).cloned()).flatten() { act(what, NIL); }
+}
+
+fn text_changed(_: Id, _: Id) {
+    let Some(fields) = with(|ui| ui.fields) else { return };
+    for (at, field) in fields.into_iter().enumerate().filter(|it| it.1 != 0) {
+        // SAFETY: a field of ours.
+        let text = text_of(unsafe { send(field as Id, sel("stringValue\0")) });
+        with(|ui| { if at == KEY && ui.form.written[KEY] != text { ui.form.is_filled = false; } ui.form.written[at] = text; });
+    }
+}
+
+extern "C" fn command(_: Id, _: Sel, _: Id, editor: Id, what: Sel) -> bool {
+    let what = name_of(what);
+    if what != "insertNewline:" && what != "cancelOperation:" { return false; }
+    // SAFETY: the editor of our field. A syllable that is being put together is ended first, and nothing else.
+    unsafe { if get_flag(editor, sel("hasMarkedText\0")) { send(editor, sel("unmarkText\0")); return true; } }
+    text_changed(NIL, NIL);
+    if what == "insertNewline:" { submit(); } else { never(); }
+    refresh();
+    true
+}
+
+/// The view with all of it, for a page to put in its place. `settled` is called whenever it has another height or other buttons, but not
+/// from [`lay`]. The same view for as long as it is open.
+pub fn open(settled: fn()) -> Id {
+    if let Some(root) = view() { return root; }
+    helper();
+    // SAFETY: a new view, which is ours until `close`.
+    let root = unsafe { send(rows::made(rows::body(), Rect::default()), sel("retain\0")) };
+    *UI.lock() = Some(Ui {
+        root: root as usize, settled, place: (0.0, 0.0), high: 0.0, page: None, acts: Vec::new(), buttons: Vec::new(), before: Vec::new(), picks: Vec::new(),
+        fields: [0; 4], grounds: [0; 4], form: Form::empty(), set: None, theirs: Vec::new(), sending: None, copied: None, asked: None, wrong: String::new(), drawn: 0, next: None, turn: 0,
+    });
+    look();
+    root
+}
+
+/// It is no longer seen.
+pub fn close() {
+    let Some(ui) = UI.lock().take() else { return };
+    // SAFETY: the view goes with the pool of the event under way, as one of its buttons may have been pressed for this.
+    unsafe {
+        send(ui.root as Id, sel("removeFromSuperview\0"));
+        send(ui.root as Id, sel("autorelease\0"));
+    }
+}
+
+/// Lays it out in a column of this width that begins at `x`, and gives its height.
+pub fn lay(x: f64, wide: f64) -> f64 {
+    let Some((was, page)) = with(|ui| (std::mem::replace(&mut ui.place, (x, wide)), ui.page.clone())) else { return 0.0 };
+    let page = page.filter(|it| it.is_korean == is_korean());
+    if (was != (x, wide) || page.is_none()) && let Some(page) = page.or_else(self::page) { build(&page); }
+    with(|ui| ui.high).unwrap_or(0.0)
+}
+
+/// What the Tab key gets to, in order.
+pub fn keys() -> Vec<usize> { with(|ui| ui.buttons.clone()).unwrap_or_default() }
+
+/// Escape: a question is taken back first. Whether there was one.
+pub fn escape() -> bool {
+    if with(|ui| ui.asked.is_some()) != Some(true) { return false; }
+    never();
+    refresh();
+    true
+}
+
+/// This control of the settings has the keyboard now: a field that has it has a line around it.
+pub fn reached(control: usize) {
+    let Some((fields, grounds)) = with(|ui| (ui.fields, ui.grounds)) else { return };
+    for (field, ground) in fields.into_iter().zip(grounds).filter(|it| it.0 != 0) {
+        // SAFETY: an area of the form, which is there as long as its field.
+        unsafe {
+            send_id(ground as Id, sel("setBorderColor:\0"), theme::color(Role::Focus));
+            send_real(ground as Id, sel("setBorderWidth:\0"), if field == control { 1.0 } else { 0.0 });
+        }
+    }
+}
+
+/// Makes it anew if what it shows has changed.
+fn refresh() {
+    if BUILDING.load(Ordering::Acquire) { return; }
+    let Some(page) = page() else { return };
+    let Some((old, settled, is_writing, has_place)) = with(|ui| (ui.page.clone(), ui.settled, ui.fields != [0; 4], ui.place.1 > 0.0)) else { return };
+    // Nothing that is found out meanwhile takes the fields from under who writes.
+    let is_same = old.as_ref().is_some_and(|it| *it == page || is_writing && it.asked == page.asked && it.wrong == page.wrong && it.copied == page.copied && it.drawn == page.drawn);
+    if has_place && !is_same { build(&page); settled(); }
+}
+
+// ---- The rows ----
+
+/// Where the key is, and whether the row needs something done.
+fn key_words(key: &Key, set: Option<&[String]>) -> (String, bool) {
+    match (key, set) {
+        (Key::None, _) => (tr("No key", "키 없음").to_owned(), false),
+        (Key::Variable(name), None) => (say!(("Key in {name}", "키는 {name}")), false),
+        (Key::Variable(name), Some(set)) if set.iter().any(|it| it == name) => (say!(("Key in {name}, which your shell has", "키는 {name}, 셸에 있음")), false),
+        (Key::Variable(name), Some(_)) => (say!(("{name} isn't set in your shell", "셸에 {name} 변수가 없음")), true),
+    }
+}
+
+/// Whether two are the same server with the same name, on whichever machines.
+fn is_same(a: &Provider, b: &Provider) -> bool { a.name == b.name && a.address == b.address }
+
+/// Where it is, on a machine of that name.
+fn address_words(it: &Provider, host: &str) -> String {
+    if !provider::is_local(it) { return it.address.clone(); }
+    format!("{} · {}", say!(("A server on {host}", "{host} 안의 서버")), it.address)
+}
+
+/// One that is written down on another machine. Only that machine can change it.
+fn row_there(b: &mut Rows<Act>, own: &Served, host: &str, page: &Page, picks: &mut Vec<Act>) {
+    let it = &own.it;
+    let is_missing = own.has_key == Some(false);
+    let key = match (&it.key, own.has_key) {
+        // An own server has the key that its person gave it.
+        (Key::Variable(name), Some(false)) if provider::is_local(it) => say!(("Put your server's key in {name} on {host}.", "서버에 정한 키를 {host}의 {name}에 넣으세요.")),
+        (Key::Variable(name), Some(false)) => whose::no_key(host, name),
+        (Key::Variable(name), Some(true)) => say!(("Key in {name}, which {host} has", "키는 {name}, {host}에 있음")),
+        (Key::Variable(name), None) => say!(("Key in {name}", "키는 {name}")),
+        (Key::None, _) if provider::is_local(it) => say!(("No key needed. This address is a server on {host}.", "키가 필요 없습니다. 이 주소는 {host} 안의 서버입니다.")),
+        (Key::None, _) => tr("No key", "키 없음").to_owned(),
+    };
+    // Where nothing needs a key the words for that say where the server is.
+    let mut lines = vec![if it.key == Key::None { it.address.clone() } else { address_words(it, host) }, models_words(&it.models), key];
+    if provider::is_zai_plan(it) { lines.put(provider::zai_words().to_owned()); }
+    let is_open = page.asked == Some(Ask::Key { id: it.id.clone(), host: host.to_owned() });
+    let mut all: Vec<Press<Act>> = Vec::new();
+    if is_missing && !is_open { all.put((tr("Set up the key…", "키 넣기…"), Act::Key { id: it.id.clone(), host: host.to_owned() }, Kind::Button, say!(("Set up the key: {} on {host}", "키 넣기: {host}의 {}"), it.name)));}
+    let is_here = page.rows.iter().any(|own| is_same(own, it));
+    let whole = b.wide;
+    if !is_here { b.wide -= BUTTON + NEAR; }
+    let top = b.y;
+    let high = b.row(&it.name, &lines.join("\n"), &all);
+    b.wide = whole;
+    if !is_here {
+        let menu = knob::more(&say!(("More for {} on {host}", "{host}의 {} 더 보기"), it.name));
+        // What is on a machine's own address is another server here.
+        knob::add_to(menu, tr("Use on This Mac too", "이 Mac에도 쓰기"), false, helper(), "battleProviderPick:\0", picks.len() as isize);
+        picks.put(Act::Here { id: it.id.clone(), host: host.to_owned() });
+        b.add(menu, Act::MoreThere { id: it.id.clone(), host: host.to_owned() }, rect(b.x + b.wide - BUTTON, top + ((high - BUTTON) / 2.0).round(), BUTTON, BUTTON));
+    }
+    if is_open && let Key::Variable(name) = &it.key { key_box(b, it, name, host, page.copied.as_deref()); }
+}
+
+/// How the person puts a key there themselves. battle doesn't see it.
+fn key_box(b: &mut Rows<Act>, it: &Provider, name: &str, host: &str, copied: Option<&str>) {
+    let command = whose::key_command(host, name);
+    let mut words: Vec<String> = Vec::new();
+    if !provider::is_local(it) {
+        words.put(tr("A key of this machine's own can be taken back alone. For a work key, check your company's rules first.", "이 기계만의 키는 그것만 따로 끊을 수 있습니다. 회사 키라면 회사의 규칙을 먼저 확인하세요.").to_owned());
+    }
+    words.put(match &command {
+        Some(it) => format!("{}\n\n{it}\n\n{}", say!(("Run this in a terminal on {host}. It asks for the key and doesn't show it.", "{host}의 터미널에서 이것을 치세요. 키를 묻고, 화면에 보이지 않습니다.")),
+            tr("The key is then readable text in a file of your shell there. battle never reads it.", "키는 그 기계의 셸 설정 파일에 글자로 남습니다. battle은 값을 읽지 않습니다.")),
+        None => say!(("Add {name} on {host} yourself, in the settings of its system for environment variables. battle never reads it.", "{host}의 시스템 설정에 있는 환경 변수에 {name} 이름으로 직접 더하세요. battle은 값을 읽지 않습니다.")),
+    });
+    let mut all: Vec<Press<Act>> = vec![(tr("Close", "닫기"), Act::Never, Kind::Quiet, String::new())];
+    if let Some(it) = command { let is_copied = copied == Some(it.as_str()); all.put((if is_copied { tr("Copied", "복사함") } else { tr("Copy command", "명령 복사") }, Act::Copy(it), Kind::Button, String::new())); }
+    if let Some(page) = provider::key_page(it) { all.put((tr("Open the key page", "키 페이지 열기"), Act::Page(page), Kind::First, String::new())); }
+    b.asks(&say!(("{name} on {host}", "{host}의 {name}")), &words.join("\n"), Role::Control, Role::Name, &all);
+}
+
+fn row(b: &mut Rows<Act>, it: &Provider, (at, count): (usize, usize), page: &Page, picks: &mut Vec<Act>) {
+    let (key, is_missing) = key_words(&it.key, page.set.as_deref());
+    let role = if is_missing { Role::Name } else { Role::Quiet };
+    let room = b.wide - BUTTON - EDGE;
+    let has_others = !page.others.is_empty();
+    let address = if has_others { address_words(it, tr("This Mac", "이 Mac")) } else { it.address.clone() };
+    let mut words = format!("{address}\n{}\n{key}", models_words(&it.models));
+    if has_others && provider::is_zai_plan(it) { words = format!("{words}\n{}", provider::zai_words()); }
+    let below = theme::height(theme::paragraph(&words, Face::Small, role), room + HAIR * 2.0);
+    let line = Face::Name.line();
+    let (top, high) = (b.y + theme::page_air(), line + below + theme::page_air() * 2.0);
+    let name = knob::button(Kind::Word, &it.name, helper(), "battleProviderPress:\0");
+    let size = knob::size(name);
+    // SAFETY: the button just made.
+    unsafe {
+        send_id(name, sel("setToolTip:\0"), string(tr("Press to change it", "눌러서 고치기")));
+        send_id(name, sel("setAccessibilityLabel:\0"), string(&say!(("Change {}", "{} 고치기"), it.name)));
+    }
+    b.add(name, Act::Do(CHANGE, it.id.clone()), rect(b.x - TIGHT, top + ((line - size.h) / 2.0).round(), size.w.min(room + TIGHT * 2.0), size.h));
+    b.text(&words, (b.x, top + line, room), Face::Small, role);
+    let menu = knob::more(&say!(("More for {}", "{} 더 보기"), it.name));
+    let can = [true, at > 0, at + 1 < count, true];
+    let mut last = 0;
+    for what in [CHANGE, UP, DOWN, REMOVE] {
+        if !can[what] { continue; }
+        if what == REMOVE {
+            for (n, other) in page.others.iter().filter(|own| own.is_known && !own.all.iter().any(|own| is_same(&own.it, it))).enumerate() {
+                knob::add_to(menu, &say!(("Use on {} too", "{}에도 쓰기"), other.host), n == 0, helper(), "battleProviderPick:\0", picks.len() as isize);
+                picks.put(Act::There { id: it.id.clone(), host: other.host.clone() });
+            }
+        }
+        let group = match what { CHANGE => 1, UP | DOWN => 2, _ => 3 };
+        knob::add_to(menu, action_words(what), last != 0 && last != group, helper(), "battleProviderPick:\0", picks.len() as isize);
+        last = group;
+        picks.put(Act::Do(what, it.id.clone()));
+    }
+    b.add(menu, Act::More(it.id.clone()), rect(b.x + b.wide - BUTTON, b.y + ((high - BUTTON) / 2.0).round(), BUTTON, BUTTON));
+    b.y += high;
+}
+
+/// What went wrong, where it was asked for.
+fn wrong(b: &mut Rows<Act>, page: &Page) {
+    if !page.wrong.is_empty() { b.y += b.text(&page.wrong, (b.x, b.y, b.wide), Face::Name, Role::Fail).1 + NEAR; }
+}
+
+fn form(b: &mut Rows<Act>, is_new: bool, page: &Page) {
+    let form = with(|ui| ui.form.clone()).unwrap_or_else(Form::empty);
+    let side = theme::page_least();
+    let wide = (b.wide - side - NEAR).min(theme::field_wide() + side);
+    let label = |b: &Rows<Act>, words: &str| { b.line(words, (b.x, theme::base(b.y, BUTTON, Face::Name), side), Face::Name, Role::Quiet); };
+    b.y += theme::page_air();
+    // A menu to choose one from, by its place.
+    let choose = |b: &mut Rows<Act>, name: &str, all: &[&str], at: usize, what: Act| {
+        label(b, name);
+        let it = knob::menu(helper(), "battleProviderPress:\0");
+        // SAFETY: a new menu's button, on the main thread.
+        unsafe {
+            for words in all { send_id(it, sel("addItemWithTitle:\0"), string(words)); }
+            send_int(it, sel("selectItemAtIndex:\0"), at as isize);
+            send_id(it, sel("setAccessibilityLabel:\0"), string(name));
+        }
+        let size = knob::size(it);
+        b.add(it, what, rect(b.x + side + NEAR, b.y, size.w.min(wide), BUTTON));
+        b.y += BUTTON + NEAR;
+    };
+    if is_new {
+        let all: Vec<&str> = [tr("Another server", "다른 서버")].into_iter().chain(SAMPLES.iter().map(|it| it.name)).listed();
+        choose(b, tr("Server", "서버"), &all, form.server, Act::Server);
+    }
+    let fields = [
+        (NAME, tr("Name", "이름"), tr("As you call it", "부를 이름")), (ADDRESS, tr("Address", "주소"), "http://127.0.0.1:8000/v1"),
+        (KEY, tr("Key variable", "키 변수"), tr("Nothing if it needs none", "키가 없으면 비움")), (MODELS, tr("Models", "모델"), tr("The first is the default", "맨 앞이 기본")),
+    ];
+    for (at, name, hint) in fields {
+        label(b, name);
+        let place = rect(b.x + side + NEAR, b.y, wide, BUTTON);
+        let ground = theme::area(b.on, Role::Control, place, ROUND);
+        // SAFETY: a field of the settings, on the area just made.
+        unsafe {
+            let field = settings_view::field(name, helper());
+            theme::hint_in(field, hint, Face::Name, Role::Faint);
+            send_id(field, sel("setStringValue:\0"), string(&form.written[at]));
+            theme::put(field, place.origin.x + NEAR, theme::base(b.y, BUTTON, Face::Name), wide - NEAR * 2.0, None);
+            send_id(b.on, sel("addSubview:\0"), field);
+            b.acts.put(Act::Field(at));
+            b.buttons.put(field as usize);
+            with(|ui| { ui.fields[at] = field as usize; ui.grounds[at] = ground as usize; });
+        }
+        b.y += BUTTON + TIGHT;
+        if at == KEY {
+            b.y += b.text(tr("Only the name of the variable in your shell that has the key. battle never takes the key itself.", "키가 든 셸 변수의 이름만 적습니다. 키 자체는 battle이 받지 않습니다."),
+                (place.origin.x, b.y, wide), Face::Small, Role::Quiet).1 + TIGHT;
+        }
+        b.y += TIGHT;
+        // What it speaks belongs to its address.
+        if at == ADDRESS {
+            let all: Vec<&str> = APIS.iter().map(|it| api_words(*it)).listed();
+            choose(b, "API", &all, APIS.iter().position(|it| *it == form.api).unwrap_or(0), Act::Speaks);
+        }
+    }
+    wrong(b, page);
+    let (y, end) = (b.y, b.x + side + NEAR + wide);
+    b.press(&[(tr("Cancel", "취소"), Act::Never, Kind::Quiet, String::new()), (if is_new { tr("Add", "더하기") } else { tr("Save", "저장") }, Act::Yes, Kind::First, String::new())], end, y, BUTTON);
+    b.y += BUTTON + theme::page_air();
+}
+
+fn build(page: &Page) {
+    let Some((root, (x, wide), before, acts, next)) = with(|ui| {
+        ui.fields = [0; 4];
+        (ui.root as Id, ui.place, ui.buttons.clone(), ui.acts.clone(), ui.next.take())
+    }) else { return };
+    BUILDING.store(true, Ordering::Release);
+    let keys = rows::keys(root, &before, &acts);
+    let mut b: Rows<Act> = Rows::new(x, wide, false, helper(), "battleProviderPress:\0");
+    let mut picks = Vec::new();
+    b.head(tr("Your providers", "내 프로바이더"));
+    if page.rows.is_empty() && page.troubles.is_empty() && page.asked.is_none() {
+        b.y += b.text(tr("A provider is a server that has models: one on this Mac, or one on the internet. Write it down once, and choose it for a new session.", "프로바이더는 모델을 내주는 서버입니다. 이 Mac에 띄운 것도, 인터넷에 있는 것도 됩니다. 한 번 적어 두면 새 세션을 열 때 고를 수 있습니다."),
+            (x, b.y, wide), Face::Name, Role::Quiet).1 + NEAR;
+    }
+    for (at, it) in page.rows.iter().enumerate() {
+        if matches!(&page.asked, Some(Ask::Change(own)) if own.id == it.id) { form(&mut b, false, page); continue; }
+        row(&mut b, it, (at, page.rows.len()), page, &mut picks);
+        if page.asked == Some(Ask::Remove(it.id.clone())) {
+            b.asks(&say!(("Remove “{}”?", "‘{}’ 프로바이더를 뺄까요?"), it.name),
+                tr("What is written here goes. The server and the key stay as they are, and so do sessions that run.", "여기 적은 것만 지웁니다. 서버와 키, 이미 도는 세션은 그대로입니다."), Role::Control, Role::Name,
+                &[(tr("Cancel", "취소"), Act::Never, Kind::Quiet, String::new()), (tr("Remove", "빼기"), Act::Yes, Kind::First, String::new())]);
+            wrong(&mut b, page);
+        }
+    }
+    b.troubles(provider::FILE, &page.troubles);
+    if page.asked == Some(Ask::New) { form(&mut b, true, page); } else {
+        b.y += TIGHT;
+        let all: [Press<Act>; 1] = [(tr("Add a provider…", "프로바이더 더하기…"), Act::New, Kind::Button, String::new())];
+        let (end, y) = (x + b.wide_of(&all), b.y);
+        b.press(&all, end, y, BUTTON);
+        b.y += BUTTON + NEAR;
+    }
+    if page.asked.is_none() { wrong(&mut b, page); }
+    if let Some(host) = &page.sending { b.y += b.text(&say!(("Writing it down on {host}…", "{host}에 적는 중…")), (x, b.y, wide), Face::Name, Role::Quiet).1 + NEAR; }
+    for other in page.others.iter().filter(|it| !it.all.is_empty()) {
+        let host = &other.host;
+        b.head(&say!(("Providers on {host}", "{host}의 프로바이더")));
+        for it in &other.all { row_there(&mut b, it, host, page, &mut picks); }
+    }
+    for it in agent::all() {
+        let Some((_, offers)) = page.theirs.iter().find(|own| own.0 == it.program) else { continue };
+        b.head(&say!(("In the settings of {}", "{} 설정에 있는 것"), it.title));
+        for offer in offers {
+            let words = [models_words(&offer.models), offer.lacks.clone().unwrap_or_default()].into_iter().filter(|it| !it.is_empty()).listed().join("\n");
+            b.row(&offer.name, &words, &[]);
+        }
+    }
+    b.y += theme::page_group() - NEAR;
+    let takers = agent::all().iter().filter(|it| (ways().takes)(it.program)).map(|it| it.title).listed().join(", ");
+    let whom = if takers.is_empty() { String::new() } else { say!(("For {takers}. ", "{takers}에서 씁니다. ")) };
+    let rest = tr("Claude and Codex have accounts instead. battle asks these servers nothing itself, and doesn't change the settings of the agents.", "Claude와 Codex는 프로바이더 대신 계정을 씁니다. battle은 이 서버들에 아무것도 묻지 않고, 에이전트의 설정도 고치지 않습니다.");
+    b.y += b.text(&format!("{whom}{rest}{}", if page.others.is_empty() { "" } else { tr(" A provider belongs to the machine it is written down on; to another one go its name, address, models and the name of its variable, and never the key.", " 프로바이더는 적은 기계의 것입니다. 다른 기계에는 이름과 주소, 모델, 변수 이름만 가고 키는 가지 않습니다.") }), (x, b.y, wide), Face::Small, Role::Quiet).1;
+
+    let to = next.or_else(|| keys.at.clone()).and_then(|act| b.acts.iter().position(|it| *it == act)).map(|at| b.buttons[at]);
+    // SAFETY: views of the page, on the main thread.
+    unsafe {
+        send_rect(b.on, sel("setFrame:\0"), rect(0.0, 0.0, x + wide, b.y));
+        send_id(root, sel("addSubview:\0"), b.on);
+    }
+    let fields = with(|ui| {
+        ui.page = Some(page.clone());
+        ui.before = before.iter().copied().zip(acts.iter().cloned()).listed();
+        ui.acts = b.acts.clone();
+        ui.buttons = b.buttons.clone();
+        ui.picks = picks;
+        ui.high = b.y;
+        ui.fields
+    }).unwrap_or([0; 4]);
+    keys.give(root, to);
+    if let Some(field) = to.filter(|it| fields.contains(it)) {
+        // SAFETY: the editor of the field that has the keyboard now. What is written goes on at its end.
+        unsafe { let editor = send(field as Id, sel("currentEditor\0")); if !editor.is_null() { send_id(editor, sel("moveToEndOfDocument:\0"), NIL); } }
+    }
+    BUILDING.store(false, Ordering::Release);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn providers_say_whether_the_key_is_there() {
+        crate::words::set_korean(false);
+        let key = Key::Variable("A_KEY".to_owned());
+        assert!(!key_words(&key, None).1 && !key_words(&key, Some(&["A_KEY".to_owned()])).1 && key_words(&key, Some(&[])).1);
+    }
+}

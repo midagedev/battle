@@ -1,0 +1,278 @@
+//! breaker.exe: what tools/win/break-check.sh does to battle from outside, and the programs that it runs in sessions. All of it is on purpose.
+#![dialect(Rust)]
+
+use battle_win::call;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
+use tarae::wire;
+
+mod break_window;
+
+fn number(words: &[String], at: usize, usual: usize) -> usize { words.get(at).and_then(|it| it.parse().ok()).unwrap_or(usual) }
+
+fn main() {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    match words.first().map_or("", |it| it.as_str()) {
+        // The daemon that a window starts is the program itself.
+        "__keeper" => tarae::keeper::main(),
+        "daemon" => { tarae::cli::main(words); }
+        "count" => for pid in &words[1..] { count(pid.parse().unwrap_or(0)); },
+        "stacks" => stacks(number(&words, 1, 0) as u32),
+        "ask" => ask(&words[1], number(&words, 2, 0)),
+        "frames" => frames(&words[1], &words[2]),
+        "flood" => flood(number(&words, 1, 100)),
+        "line" => line(number(&words, 1, 10)),
+        "noise" => noise(number(&words, 1, 1), number(&words, 2, 5)),
+        "screens" => screens(number(&words, 1, 500)),
+        "keys" => keys(&words[1], number(&words, 2, 0)),
+        "storm" => break_window::storm(number(&words, 1, 1), number(&words, 2, 200)),
+        "watch" => break_window::watch(&words[1], number(&words, 2, 5)),
+        "rests" => break_window::rests(&words[1], number(&words, 2, 30)),
+        "types" => break_window::types(&words[1], number(&words, 2, 100), number(&words, 3, 0), number(&words, 4, 0) as u32),
+        "argv" => for it in &words[1..] { println!("[{it}]"); },
+        other => { eprintln!("breaker: no {other:?}"); std::process::exit(64) }
+    }
+}
+
+// ---- What a process has
+
+const QUERY_AND_READ: u32 = 0x400 | 0x10;
+
+fn open(pid: u32) -> usize { call!("kernel32.dll", "OpenProcess", (QUERY_AND_READ => u32, 0 => i32, pid => u32) -> usize) }
+fn shut(it: usize) { call!("kernel32.dll", "CloseHandle", (it => usize) -> i32); }
+
+/// `THREADENTRY32`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Entry { size: u32, usage: u32, thread: u32, owner: u32, priority: i32, change: i32, flags: u32 }
+
+fn threads(pid: u32) -> Vec<u32> {
+    const THREADS: u32 = 4;
+    let look = call!("kernel32.dll", "CreateToolhelp32Snapshot", (THREADS => u32, 0 => u32) -> usize);
+    let mut it = Entry { size: 28, usage: 0, thread: 0, owner: 0, priority: 0, change: 0, flags: 0 };
+    let mut all = Vec::new();
+    let mut more = call!("kernel32.dll", "Thread32First", (look => usize, &mut it => *mut Entry) -> i32);
+    while more != 0 {
+        if it.owner == pid { all.push(it.thread); }
+        more = call!("kernel32.dll", "Thread32Next", (look => usize, &mut it => *mut Entry) -> i32);
+    }
+    shut(look);
+    all
+}
+
+/// Handles, threads, and memory in KB: what was promised to it and what it uses.
+fn count(pid: u32) {
+    let process = open(pid);
+    if process == 0 { println!("{pid} gone"); return; }
+    let mut handles = 0u32;
+    call!("kernel32.dll", "GetProcessHandleCount", (process => usize, &mut handles => *mut u32) -> i32);
+    // PROCESS_MEMORY_COUNTERS: two numbers of 32 bits, and then sizes, of which the second is the working set and the seventh the promised.
+    let mut about = [0usize; 10];
+    about[0] = 72;
+    call!("kernel32.dll", "K32GetProcessMemoryInfo", (process => usize, about.as_mut_ptr() => *mut usize, 72 => u32) -> i32);
+    println!("{pid} {handles} {} {} {}", threads(pid).len(), about[7] / 1024, about[2] / 1024);
+    shut(process);
+}
+
+fn read(process: usize, at: usize, into: &mut [u8]) -> bool {
+    let mut n = 0usize;
+    call!("kernel32.dll", "ReadProcessMemory", (process => usize, at => usize, into.as_mut_ptr() => *mut u8, into.len() => usize, &mut n => *mut usize) -> i32) != 0
+}
+
+/// How much of `from..to` was ever written, if it is written from the end down, or from the start up.
+fn touched(process: usize, from: usize, to: usize, down: bool) -> usize {
+    let mut page = vec![0u8; 4096];
+    let count = (to - from) / 4096;
+    for n in 0..count {
+        let at = if down { from + n * 4096 } else { to - (n + 1) * 4096 };
+        if read(process, at, &mut page) && page.iter().any(|it| *it != 0) { return (count - n) * 4096; }
+    }
+    0
+}
+
+/// For each thread the KB of its stack and how many it has ever used. For the tables of generic code where in the program what was
+/// never written of them begins, and how much that is.
+fn stacks(pid: u32) {
+    let process = open(pid);
+    for thread in threads(pid) {
+        const QUERY: u32 = 0x40;
+        let it = call!("kernel32.dll", "OpenThread", (QUERY => u32, 0 => i32, thread => u32) -> usize);
+        let mut basic = [0usize; 6];
+        call!("ntdll.dll", "NtQueryInformationThread", (it => usize, 0 => i32, basic.as_mut_ptr() => *mut usize, 48 => u32, 0 => usize) -> i32);
+        shut(it);
+        let mut teb = [0u8; 0x1480];
+        if !read(process, basic[1], &mut teb) { continue; }
+        let at = |place: usize| usize::from_le_bytes(teb[place..place + 8].try_into().unwrap());
+        // Its own stack may be another one than what Windows made, so it is looked for by what the thread's registers have. Here only Windows'.
+        let (top, bottom) = (at(8), at(0x1478));
+        println!("thread {thread} {} {}", (top - bottom) / 1024, touched(process, bottom, top, true) / 1024);
+    }
+    // MEMORY_BASIC_INFORMATION. What a program wrote of its own data is no longer to be copied when it is written, and the room for the
+    // tables is the last of it.
+    const TO_BE_COPIED: u32 = 8;
+    let (mut at, mut info) = (0usize, [0usize; 6]);
+    while call!("kernel32.dll", "VirtualQueryEx", (process => usize, at => usize, info.as_mut_ptr() => *mut usize, 48 => usize) -> usize) != 0 {
+        let (base, start, size, protection, kind) = (info[0], info[1], info[3], (info[4] >> 32) as u32, info[5] as u32);
+        if kind == 0x100_0000 && protection == TO_BE_COPIED && size >= 1 << 20 { println!("tables {} {}", (base - start) / 1024, size / 1024); }
+        at = base + size;
+    }
+    shut(process);
+}
+
+// ---- To the daemon, without its client
+
+fn connect() -> UnixStream { UnixStream::connect(tarae::home::socket(&tarae::home::dir().unwrap())).unwrap() }
+
+/// Sends each line of a file as it is, and says how the answer begins. A connection that is closed is made again. The last one is held for so long.
+fn ask(file: &str, held: usize) {
+    let all = std::fs::read(file).unwrap();
+    let mut stream = connect();
+    let mut answers = BufReader::new(stream.try_clone().unwrap());
+    for line in all.split(|it| *it == b'\n').filter(|it| !it.is_empty()) {
+        let _ = stream.write_all(line).and_then(|()| stream.write_all(b"\n"));
+        let mut answer = String::new();
+        let n = answers.read_line(&mut answer).unwrap_or(0);
+        println!("{}", if n == 0 { "closed".to_owned() } else { answer.trim_end().chars().take(160).collect::<String>() });
+        if n == 0 { stream = connect(); answers = BufReader::new(stream.try_clone().unwrap()); }
+    }
+    let _ = std::io::stdout().flush();
+    std::thread::sleep(std::time::Duration::from_millis(held as u64));
+}
+
+/// Attaches to a session with these parameters, then sends frames that no window would.
+fn frames(session: &str, more: &str) {
+    for kind in 0..=12u8 {
+        for payload in [&[][..], &[0; 1], &[0; 4], &[255; 4], &[255; 8], &[0; 8], &[255; 9]] {
+            let mut stream = connect();
+            let _ = stream.write_all(format!("{{\"id\":1,\"method\":\"attach\",\"params\":{{\"session\":\"{session}\"{more}}}}}\n").as_bytes());
+            let mut frame = Vec::new();
+            // Not as input, which would type it.
+            if kind != 1 { wire::frame(kind, payload, &mut frame); }
+            frame.extend_from_slice(&[kind, 255, 255, 255, 255, 1, 2, 3]);
+            let _ = stream.write_all(&frame);
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(20)));
+            let _ = stream.read(&mut [0; 4096]);
+        }
+    }
+    println!("sent");
+}
+
+// ---- Programs for a session
+
+fn mode(which: u32, set: u32) {
+    let it = call!("kernel32.dll", "GetStdHandle", (which => u32) -> usize);
+    call!("kernel32.dll", "SetConsoleMode", (it => usize, set => u32) -> i32);
+}
+/// Escape sequences are obeyed and text is UTF-8.
+fn terminal() {
+    mode(-11i32 as u32, 1 | 2 | 4 | 8);
+    call!("kernel32.dll", "SetConsoleOutputCP", (65001 => u32) -> i32);
+}
+fn put(bytes: &[u8]) { let mut out = std::io::stdout().lock(); let _ = out.write_all(bytes); let _ = out.flush(); }
+
+fn flood(mb: usize) {
+    terminal();
+    let mut n = 0usize;
+    let mut sent = 0;
+    while sent < mb << 20 {
+        let mut part = String::with_capacity(70_000);
+        while part.len() < 65_000 { n += 1; part.push_str(&format!("\x1b[3{}mline {n}\x1b[0m 가나다 the quick brown fox jumps over the lazy dog\r\n", n % 8)); }
+        put(part.as_bytes());
+        sent += part.len();
+    }
+    put(b"\r\nflood over\r\n");
+}
+
+fn line(mb: usize) {
+    terminal();
+    let part = "가x나y".repeat(8192);
+    let mut sent = 0;
+    while sent < mb << 20 { put(part.as_bytes()); sent += part.len(); }
+    put(b"\r\nline over\r\n");
+}
+
+pub struct Dice(u64);
+impl Dice {
+    pub fn new(seed: usize) -> Dice { Dice(88_172_645_463_325_252 ^ (seed as u64) << 20) }
+    pub fn next(&mut self, below: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % below as u64) as usize
+    }
+}
+
+/// Bytes of any kind, half of them escape sequences with odd numbers.
+pub fn noise_of(dice: &mut Dice, size: usize) -> Vec<u8> {
+    const NUMBERS: [&str; 9] = ["", "0", "1", "2", "80", "65535", "2147483647", "4294967296", "99999999999999999999"];
+        let mut part: Vec<u8> = Vec::with_capacity(size + 1000);
+        while part.len() < size {
+            match dice.next(12) {
+                0..=4 => {
+                    part.extend_from_slice(b"\x1b[");
+                    if dice.next(4) == 0 { part.push(b"?>=<!"[dice.next(5)]); }
+                    for _ in 0..dice.next(5) { part.extend_from_slice(NUMBERS[dice.next(9)].as_bytes()); part.push(b";:"[dice.next(2)]); }
+                    if dice.next(5) == 0 { part.push(b" !\"$'*"[dice.next(6)]); }
+                    part.push(0x40 + dice.next(0x3f) as u8);
+                }
+                5 => {
+                    part.extend_from_slice(format!("\x1b]{};", [0, 1, 2, 4, 7, 8, 9, 10, 11, 104, 133, 633, 1337, 7501, 7577][dice.next(15)]).as_bytes());
+                    for _ in 0..dice.next(300) { part.push(0x20 + dice.next(0xd0) as u8); }
+                    part.extend_from_slice(if dice.next(2) == 0 { b"\x07" } else { b"\x1b\\" });
+                }
+                6 => { part.push(0x1b); part.push(0x20 + dice.next(0x5f) as u8); }
+                7 => for _ in 0..dice.next(40) { part.push(dice.next(256) as u8); },
+                8 => part.extend_from_slice("e\u{301}\u{302}\u{303}👨\u{200d}👩\u{200d}👧\u{fe0f}한글ﷺ\u{1100}\u{1161}\u{11a8}\u{202e}".as_bytes()),
+                9 => { part.extend_from_slice(b"\x1bP"); for _ in 0..dice.next(200) { part.push(0x20 + dice.next(0x5f) as u8); } part.extend_from_slice(b"\x1b\\"); }
+                _ => for _ in 0..dice.next(200) { part.push(0x20 + dice.next(0x5f) as u8); },
+            }
+        }
+        part
+}
+
+fn noise(seed: usize, mb: usize) {
+    terminal();
+    let mut dice = Dice::new(seed);
+    for _ in 0..mb * 32 { let part = noise_of(&mut dice, 32 << 10); put(&part); }
+    put(b"\x18\x1b\\\x1bc\x1b[!p\x1b[?1049l\x1b[2J\x1b[Hnoise over\r\n");
+}
+
+/// Draws the whole screen again and again, as fast as it can.
+fn screens(count: usize) {
+    terminal();
+    put(b"\x1b[?1049h\x1b[?25l");
+    for n in 0..count {
+        let mut part = String::from("\x1b[H");
+        for row in 1..=30 {
+            part.push_str(&format!("\x1b[{row};1H"));
+            for col in 0..40usize { part.push_str(&format!("\x1b[38;2;{};{};{}m{}", (n + col) % 256, (n * 3 + row) % 256, (col * 6) % 256, if (n + col + row) % 3 == 0 { "한" } else { "ab" })); }
+        }
+        put(part.as_bytes());
+    }
+    put(b"\x1b[?25h\x1b[?1049l\x1b[0mscreens over\r\n");
+}
+
+/// Writes what is typed into a file, byte for byte, until it has so many, and then how many there are to the screen. It asks for pastes in brackets.
+fn keys(file: &str, most: usize) {
+    terminal();
+    const VIRTUAL_TERMINAL_INPUT: u32 = 0x200;
+    mode(-10i32 as u32, VIRTUAL_TERMINAL_INPUT);
+    call!("kernel32.dll", "SetConsoleCP", (65001 => u32) -> i32);
+    put(b"\x1b[?2004hready\r\n");
+    let input = call!("kernel32.dll", "GetStdHandle", (-10i32 as u32 => u32) -> usize);
+    let mut out = std::fs::File::create(file).unwrap();
+    let (mut all, mut buf, mut half) = (0usize, vec![0u16; 16 << 10], None::<u16>);
+    while all < most {
+        let mut n = 0u32;
+        // As UTF-16, since ReadFile cuts characters of more than one byte.
+        let ok = call!("kernel32.dll", "ReadConsoleW", (input => usize, buf.as_mut_ptr() => *mut u16, buf.len() as u32 => u32, &mut n => *mut u32, 0 => usize) -> i32);
+        if ok == 0 || n == 0 { break; }
+        let mut units: Vec<u16> = half.take().into_iter().collect();
+        units.extend_from_slice(&buf[..n as usize]);
+        if units.last().is_some_and(|it| (0xd800..0xdc00).contains(it)) { half = units.pop(); }
+        let text = String::from_utf16_lossy(&units);
+        let _ = out.write_all(text.as_bytes());
+        all += text.len();
+    }
+    put(format!("\x1b[?2004lkeys over {all}\r\n").as_bytes());
+}

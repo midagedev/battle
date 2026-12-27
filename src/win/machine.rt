@@ -1,0 +1,233 @@
+//! What this machine has left, and who uses most of it. The numbers are Windows' own, and when there is too little is as on the Mac
+//! (`src/load/plain.rt`).
+//!
+//! `GetSystemTimes` and the like cost nothing. A look at all processes takes some milliseconds, so there are fewer of them, and none while nobody
+//! sees the window (`foot.rt`). Only names and numbers of processes are read, never what they were started with.
+
+use crate::call;
+use crate::foot::Machine;
+use crate::load::plain::{BUSY, is_short_of_disk, stay, usual};
+use std::time::{Duration, Instant};
+use tarae_vt::lists::{self, Grow};
+
+/// Of the memory, and of what may be promised of it: with less left Windows writes to the disk all the time, or refuses.
+const FEW: f64 = 0.05;
+const DISK: Duration = Duration::from_secs(60);
+const MOST: usize = 3;
+
+/// A session, for whom the processes below its program count.
+pub struct Root { pub pid: u32, pub name: String }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Key { pid: u32, born: u64 }
+#[derive(Clone, Debug, PartialEq, Drop)]
+struct Proc { key: Key, parent: u32, name: String, /** In units of 100 ns since it began. */ spent: u64, memory: u64 }
+
+/// Keeps what was seen before, as the CPU is what was used since then.
+#[derive(Default, Drop)]
+pub struct Watch {
+    ticks: Option<(u64, u64)>,
+    cpu: Option<f64>,
+    shown: [Option<f64>; 3],
+    disk: Option<(Instant, u64, u64)>,
+    /// All ticks of the cores at that look, and what each process had spent.
+    procs: Option<(u64, Vec<(Key, u64)>)>,
+    top: Vec<(String, f64, u64)>,
+}
+
+impl Watch {
+    /// `roots` is for a look at the processes too. None at the first look, which has nothing to compare with.
+    pub fn look(&mut self, roots: Option<Vec<Root>>) -> Option<Machine> {
+        let (all, idle) = ticks()?;
+        let before = self.ticks.replace((all, idle));
+        let (memory_all, memory_free, commit_all, commit_free) = memory()?;
+        if let Some(roots) = roots {
+            let procs = table();
+            let now = procs.iter().map(|it| (it.key, it.spent)).collect();
+            let old = self.procs.replace((all, now));
+            if let Some((then, old)) = old { self.top = top(&procs, &old, all.saturating_sub(then), &roots, memory_all); }
+        }
+        let (then, rested) = before?;
+        let passed = all.saturating_sub(then);
+        if passed == 0 { return None; }
+        let cpu = 1.0 - idle.saturating_sub(rested) as f64 / passed as f64;
+        let short_cpu = cpu >= BUSY;
+        let said = usual(self.cpu, cpu, short_cpu);
+        self.cpu = Some(said);
+        if self.disk.as_ref().is_none_or(|it| it.0.elapsed() >= DISK) {
+            let (all, free) = disk().unwrap_or((0, 0));
+            self.disk = Some((Instant::now(), all, free));
+        }
+        let (disk_all, disk_free) = self.disk.as_ref().map_or((0, 0), |it| (it.1, it.2));
+        let used = memory_all.saturating_sub(memory_free);
+        let part = |free: u64, all: u64| free as f64 / all.max(1) as f64;
+        let short_memory = part(memory_free, memory_all) < FEW || part(commit_free, commit_all) < FEW || is_low();
+        for (shown, now) in self.shown.iter_mut().zip([said * 100.0, 100.0 - part(memory_free, memory_all) * 100.0, disk_free as f64 / 1e9]) { *shown = Some(stay(*shown, now)); }
+        let shown = |at: usize| self.shown[at].unwrap_or(0.0);
+        Some(Machine {
+            cpu: shown(0) / 100.0, memory: shown(1) / 100.0, memory_all, memory_used: used, disk_all, disk_free: (shown(2) * 1e9) as u64,
+            short: [short_cpu, short_memory, is_short_of_disk(disk_all, disk_free)], top: self.top.clone(),
+        })
+    }
+}
+
+/// Whether a person would see another number. The bytes of the memory change all the time.
+pub fn is_other(a: &Machine, b: &Machine) -> bool {
+    let of = |it: &Machine| (it.cpu, it.memory, it.disk_free, it.short);
+    of(a) != of(b) || a.top != b.top
+}
+
+/// All time of all cores since Windows began, and how much of it they rested.
+fn ticks() -> Option<(u64, u64)> {
+    let (mut idle, mut kernel, mut user) = (0u64, 0u64, 0u64);
+    let ok = call!("kernel32.dll", "GetSystemTimes", (&mut idle => *mut u64, &mut kernel => *mut u64, &mut user => *mut u64) -> i32);
+    // What the kernel has counts the rest, too.
+    (ok != 0).then(|| (kernel + user, idle))
+}
+
+/// All and free: of the memory, and of what Windows can promise, with its file for that.
+fn memory() -> Option<(u64, u64, u64, u64)> {
+    // MEMORYSTATUSEX: its size and a percentage, then seven numbers.
+    let mut about = [0u64; 8];
+    about[0] = 64;
+    let ok = call!("kernel32.dll", "GlobalMemoryStatusEx", (about.as_mut_ptr() => *mut u64) -> i32);
+    (ok != 0).then(|| (about[1], about[2], about[3], about[4]))
+}
+
+/// Windows' own word that there is hardly any memory left.
+fn is_low() -> bool {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NOTICE: AtomicUsize = AtomicUsize::new(0);
+    if NOTICE.load(Ordering::Relaxed) == 0 {
+        const LOW: i32 = 0;
+        NOTICE.store(call!("kernel32.dll", "CreateMemoryResourceNotification", (LOW => i32) -> usize), Ordering::Relaxed);
+    }
+    let mut is = 0i32;
+    call!("kernel32.dll", "QueryMemoryResourceNotification", (NOTICE.load(Ordering::Relaxed) => usize, &mut is => *mut i32) -> i32) != 0 && is != 0
+}
+
+/// Of the drive with the person's folder: all of it, and what they can still write.
+fn disk() -> Option<(u64, u64)> {
+    let home = std::env::var("USERPROFILE").ok()?;
+    let (mut free, mut all) = (0u64, 0u64);
+    let ok = call!("kernel32.dll", "GetDiskFreeSpaceExW", (crate::sys::wide(&home).as_ptr() => *const u16, &mut free => *mut u64, &mut all => *mut u64, 0 => usize) -> i32);
+    (ok != 0).then(|| (all, free))
+}
+
+/// `PROCESSENTRY32W`.
+#[repr(C)]
+#[derive(Drop)]
+struct Entry { size: u32, usage: u32, pid: u32, heap: usize, module: u32, threads: u32, parent: u32, priority: i32, flags: u32, name: [u16; 260] }
+
+/// Those that this person may ask about. What services of Windows use is in the numbers of the whole machine alone.
+fn table() -> Vec<Proc> {
+    const PROCESSES: u32 = 2;
+    let mut all = Vec::new();
+    let look = call!("kernel32.dll", "CreateToolhelp32Snapshot", (PROCESSES => u32, 0 => u32) -> usize);
+    if look == usize::MAX || look == 0 { return all; }
+    let mut it = Entry { size: size_of::<Entry>() as u32, usage: 0, pid: 0, heap: 0, module: 0, threads: 0, parent: 0, priority: 0, flags: 0, name: [0; 260] };
+    let mut more = call!("kernel32.dll", "Process32FirstW", (look => usize, &mut it => *mut Entry) -> i32);
+    while more != 0 {
+        if let Some((born, spent, memory)) = spent(it.pid) {
+            let end = it.name.iter().position(|it| *it == 0).unwrap_or(it.name.len());
+            all.put(Proc { key: Key { pid: it.pid, born }, parent: it.parent, name: String::from_utf16_lossy(&it.name[..end]), spent, memory });
+        }
+        more = call!("kernel32.dll", "Process32NextW", (look => usize, &mut it => *mut Entry) -> i32);
+    }
+    close(look);
+    all
+}
+
+fn close(handle: usize) { call!("kernel32.dll", "CloseHandle", (handle => usize) -> i32); }
+
+/// When it began, how long it has had a core, and its memory: what is its own alone, as the Task Manager has it, or on an older Windows
+/// what it has with others.
+fn spent(pid: u32) -> Option<(u64, u64, u64)> {
+    const ASK: u32 = 0x1000;
+    if pid == 0 { return None; }
+    let it = call!("kernel32.dll", "OpenProcess", (ASK => u32, 0 => i32, pid => u32) -> usize);
+    if it == 0 { return None; }
+    let (mut born, mut ended, mut kernel, mut user) = (0u64, 0u64, 0u64, 0u64);
+    let ok = call!("kernel32.dll", "GetProcessTimes", (it => usize, &mut born => *mut u64, &mut ended => *mut u64, &mut kernel => *mut u64, &mut user => *mut u64) -> i32);
+    // PROCESS_MEMORY_COUNTERS_EX2: its size and a count, then eleven numbers. The second is what it has, the tenth what is its own.
+    let mut about = [0u64; 12];
+    let mut ask = |size: u32| {
+        about[0] = u64::from(size);
+        call!("kernel32.dll", "K32GetProcessMemoryInfo", (it => usize, about.as_mut_ptr() => *mut u64, size => u32) -> i32) != 0
+    };
+    let is_new = ask(96);
+    if !is_new { ask(80); }
+    close(it);
+    // One that has ended is there as long as somebody has a handle.
+    (ok != 0 && ended == 0).then(|| (born, kernel + user, if is_new { about[10] } else { about[2] }))
+}
+
+/// The sessions and programs that use most. A session has all that is below its program; the others are together by their names.
+fn top(all: &[Proc], before: &[(Key, u64)], passed: u64, roots: &[Root], memory: u64) -> Vec<(String, f64, u64)> {
+    let mut sums: Vec<(Option<usize>, String, f64, u64)> = Vec::new();
+    for it in all {
+        let old = before.iter().find(|old| old.0 == it.key).map(|old| old.1);
+        // One that began since then has used all of it since.
+        let cpu = it.spent.saturating_sub(old.unwrap_or(0)) as f64 / passed.max(1) as f64;
+        let owner = owner(all, it, roots);
+        let name = match owner { Some(at) => roots[at].name.clone(), None => shown(&it.name).to_owned() };
+        match sums.iter_mut().find(|sum| sum.0 == owner && sum.1 == name) {
+            Some(sum) => { sum.2 += cpu; sum.3 += it.memory; }
+            None => sums.put((owner, name, cpu, it.memory)),
+        }
+    }
+    // All of the cores weigh as much as all of the memory. In thousandths, as numbers with a point have no order.
+    lists::sort_by_key(&mut sums, |it| u64::MAX - ((it.2 + it.3 as f64 / memory.max(1) as f64) * 1000.0) as u64);
+    sums.truncate(MOST);
+    sums.into_iter().map(|(_, name, cpu, memory)| (name, (cpu * 100.0).round() / 100.0, (memory + (5 << 20)) / (10 << 20) * (10 << 20))).collect()
+}
+
+fn shown(name: &str) -> &str { if name.to_ascii_lowercase().ends_with(".exe") { &name[..name.len() - 4] } else { name } }
+
+/// The session that it is below. A number is given again once its process is gone, so who is younger than a child isn't its parent.
+fn owner(all: &[Proc], it: &Proc, roots: &[Root]) -> Option<usize> {
+    let mut at = it;
+    for _ in 0..64 {
+        if let Some(n) = roots.iter().position(|root| root.pid == at.key.pid) { return Some(n); }
+        at = all.iter().find(|above| above.key.pid == at.parent && above.key.born <= at.key.born)?;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn who_uses_most_is_said_by_the_sessions_name() {
+        const GB: u64 = 1 << 30;
+        let one = |pid: u32, born: u64, parent: u32, name: &str, spent: u64, memory: u64| Proc { key: Key { pid, born }, parent, name: name.to_owned(), spent, memory };
+        let all = [
+            one(10, 5, 1, "node.exe", 100, GB), one(11, 6, 10, "cargo.exe", 700, GB), one(20, 1, 1, "Chrome.EXE", 0, 3 * GB), one(21, 2, 20, "Chrome.EXE", 0, 3 * GB),
+            // Its parent's number is another's now.
+            one(12, 3, 10, "other.exe", 100, 0), one(30, 1, 1, "idle.exe", 0, GB / 100),
+        ];
+        let before = [(Key { pid: 10, born: 5 }, 100), (Key { pid: 11, born: 4 }, 600)];
+        let top = top(&all, &before, 1000, &[Root { pid: 10, name: "검색 고치기".to_owned() }], 16 * GB);
+        let said: Vec<String> = top.iter().map(|it| format!("{} {} {}", it.0, it.1, (it.2 + GB / 2) / GB)).collect();
+        assert_eq!(said.join(", "), "검색 고치기 0.7 2, Chrome 0 6, other 0.1 0");
+    }
+
+    #[test]
+    fn a_machine_has_numbers_that_can_be() {
+        let mut watch = Watch::default();
+        assert!(watch.look(Some(Vec::new())).is_none());
+        std::thread::sleep(Duration::from_millis(300));
+        let it = watch.look(Some(Vec::new())).unwrap();
+        assert!((0.0..=1.0).contains(&it.cpu) && it.memory > 0.0 && it.memory < 1.0 && it.memory_used < it.memory_all && it.disk_free < it.disk_all, "{it:?}");
+        assert!(it.top.len() == MOST && it.top.iter().all(|it| !it.0.is_empty()), "{it:?}");
+        assert!(!is_other(&it, &Machine { memory_used: 1, ..it.clone() }));
+    }
+
+    #[test]
+    fn a_number_stands_still_until_it_is_another() {
+        assert_eq!([stay(None, 41.6), stay(Some(42.0), 42.8), stay(Some(42.0), 43.0), stay(Some(42.0), 41.2)], [42.0, 42.0, 43.0, 42.0]);
+        assert_eq!([usual(None, 0.5, false), usual(Some(0.5), 0.9, true), usual(Some(0.5), 0.1, false)], [0.5, 0.9, 0.4]);
+        assert!(is_short_of_disk(1_000, 99) && is_short_of_disk(100_000_000_000, 19_000_000_000) && !is_short_of_disk(1_000_000_000_000, 101_000_000_000) && !is_short_of_disk(0, 0));
+    }
+}

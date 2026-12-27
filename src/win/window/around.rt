@@ -1,0 +1,1202 @@
+//! What is around the terminal: the list, going from one session to another, a session's beginning and end, and what floats over them.
+//!
+//! The daemon is asked on threads of their own. What they bring lies in `NEWS` and `DONE` until the window has been woken.
+
+use super::*;
+use crate::card::{self, Card};
+use crate::letters::{Area, area};
+use crate::list::{self, Lines};
+use crate::sidebar::{self, Choice};
+use crate::words::tr;
+use crate::{daemon, field, finish, link, meta, options, order, provider, restore, settings, side, start, talk, thread};
+use crate::attach::Link;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tarae::client::Client;
+use tarae::json::Value;
+
+/// The person has gone from the line that they wrote in to another window.
+pub const FIELD_LEFT: u32 = 0x8002;
+/// So many sessions stay joined besides the one that is shown.
+const KEPT: usize = 8;
+/// A key that was on its way when a question came up is no answer.
+const EARLY_MS: u128 = 300;
+
+pub struct View { session: Arc<Session>, hold: Hold, pick: Option<Pick> }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Due { #[default] Nothing, List, All }
+
+/// What a thread has come back with.
+enum Done { /** What is known of the sessions or this machine. */ Foot, Ended(Ended), NotAgain(String, String), Started(Result<String, String>), NotClosed(String, String), Say(String), /** Which keys are there, and what the agents have. */ Served }
+
+static NEWS: Mutex<Option<Vec<list::Session>>> = Mutex::new(None);
+static DONE: Mutex<Vec<Done>> = Mutex::new(Vec::new());
+/// When the card came up.
+static CARD_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+pub(super) fn served() { done(Done::Served) }
+fn done(it: Done) { DONE.lock().push(it); session::wake(); }
+
+/// As the Mac's modules know a session: its program without a folder, and its folder with the other strokes.
+fn as_known(mut it: list::Session) -> list::Session {
+    let name = it.program.rsplit('\\').next().unwrap_or("").to_lowercase();
+    it.program = [".exe", ".cmd", ".bat"].iter().find_map(|end| name.strip_suffix(*end)).unwrap_or(&name).to_owned();
+    it.cwd = it.cwd.replace('\\', "/");
+    it
+}
+fn news(all: Vec<list::Session>) {
+    have(restore::with_lost(all));
+}
+fn have(all: Vec<list::Session>) {
+    *NEWS.lock() = Some(all.into_iter().map(|it| as_known(it)).collect());
+    session::wake();
+}
+
+pub(super) fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |it| it.as_millis() as u64) }
+
+/// An empty terminal. Where sessions are to come it has no cursor, as nothing can be typed there.
+pub fn nothing(size: (u16, u16), still: bool) -> Session {
+    let it = Session::still(size);
+    if !still { it.feed(b"\x1b[?25l"); }
+    it
+}
+
+fn memory_path() -> Option<String> { settings::within("list.txt") }
+
+/// Begins to follow the daemon, and starts it if there is none.
+pub fn begin(window: usize, dark: bool) {
+    let text = memory_path().and_then(|it| std::fs::read_to_string(&it).ok());
+    with(|pane| {
+        if let Some(text) = &text {
+            let mut lines = text.lines().map(|it| it.to_owned());
+            let shown = lines.next().and_then(|it| Some(it.strip_prefix("shown ")?.to_owned())).filter(|it| !it.is_empty());
+            pane.around.list.recall(Some(lines.collect()));
+            pane.around.wish = shown;
+        }
+        pane.around.list.set_away(!pane.focused && !pane.host.unseen);
+        daemon::set_colors(&pane.look.colors, dark);
+    });
+    thread::aside(|| {
+        match daemon::fit() {
+            Ok(daemon::Fit::Other { version, running }) => done(Done::Say(say!((
+                "{running} sessions run in another version of battle ({version}). The new one takes over once they have ended",
+                "세션 {running}개가 다른 판({version})에서 돌고 있습니다. 그것들이 끝나면 새 판으로 바뀝니다"
+            )))),
+            Ok(_) => {}
+            Err(why) => eprintln!("battle: {why}"),
+        }
+        daemon::watch(news);
+    });
+    crate::foot::on_change(|| done(Done::Foot));
+    refresh(window);
+}
+
+/// Something has come from another thread: output, or what the daemon says.
+pub fn woken(window: usize) {
+    let all: Vec<Done> = std::mem::take(&mut *DONE.lock());
+    let mut is_other = false;
+    for it in all {
+        match it {
+            Done::Foot => is_other = true,
+            Done::Started(Ok(id)) => { with(|pane| pane.around.opens = false); close_card(window); show(window, &id); }
+            Done::NotAgain(mark, why) => { with(|pane| (pane.around.opens, pane.around.refused) = (false, Some((mark, why)))); }
+            Done::Started(Err(why)) => {
+                let is_there = with(|pane| {
+                    pane.around.is_due = true;
+                    let Some(Card { kind: card::Kind::New(it), .. }) = &mut pane.around.card else { return false };
+                    (it.begins, it.wrong) = (false, Some(why.clone()));
+                    true
+                });
+                if is_there != Some(true) { tell(why); } else { put_field(window); }
+            }
+            Done::NotClosed(id, why) => { with(|pane| pane.around.closing.retain(|it| *it != id)); tell(why); refresh(window); }
+            Done::Say(text) => tell(text),
+            Done::Served => servers::found(window),
+            Done::Ended(new) => { with(|pane| if pane.around.ended.as_ref().is_some_and(|it| it.id == new.id) { pane.around.ended = Some(new); }); }
+        }
+    }
+    let news = NEWS.lock().take();
+    if let Some(all) = news { update(window, all); } else if is_other { refresh(window); }
+    note();
+    poke(window);
+}
+
+/// Says something over the terminal until the person goes to another session.
+pub(super) fn tell(text: String) { with(|pane| pane.around.told = text); note(); }
+
+/// The session on screen that has ended.
+#[derive(Clone, Drop)]
+pub(super) struct Ended {
+    id: String,
+    /// Of its program, once that is known.
+    code: Option<u32>,
+    /// The mark by which its conversation can be brought back, if it had one.
+    mark: Option<String>,
+}
+
+impl Around {
+    /// What of the one on screen can be brought back: the mark of its session.
+    fn offered(&self, id: &str) -> Option<String> {
+        if !id.is_empty() { return self.ended.as_ref().filter(|it| it.id == id)?.mark.clone(); }
+        restore::lost(self.list.shown()?).map(|it| it.mark)
+    }
+}
+
+/// How it is between here and the session.
+pub(super) fn note() {
+    let ended = with(|pane| {
+        if pane.session.take_dropped() > 0 {
+            pane.around.told = tr("Some of what you typed while disconnected did not arrive. Check the screen", "끊긴 사이에 친 글자 일부가 전해지지 않았습니다. 화면을 확인하세요").to_owned();
+        }
+        let text = match pane.session.link() {
+            Link::Joining | Link::Live if pane.session.id().is_empty() && pane.around.list.shown().and_then(|id| restore::lost(id)).is_some() =>
+                tr("Cut off, as when Windows restarts. The conversation is still there", "Windows를 다시 시작했거나 해서 끊겼습니다. 대화는 남아 있습니다").to_owned(),
+            Link::Joining | Link::Live => pane.around.told.clone(),
+            Link::Rejoining => tr("Reconnecting… what you type now will be thrown away soon", "다시 잇는 중… 지금 치는 글자는 곧 버려집니다").to_owned(),
+            Link::Lost(why) => say!(("Disconnected. Pick it in the list again to reconnect ({why})", "끊겼습니다. 목록에서 다시 고르면 잇습니다 ({why})")),
+            Link::Ended => how_ended(pane.around.ended.as_ref().filter(|it| it.id == pane.session.id()).and_then(|it| it.code)),
+        };
+        let offered = pane.around.offered(pane.session.id());
+        let text = match &pane.around.refused {
+            _ if offered.is_none() => text,
+            _ if pane.around.opens => tr("Opening the conversation again…", "대화를 다시 여는 중…").to_owned(),
+            Some((mark, why)) if offered.as_ref() == Some(mark) => say!(("It could not be opened again: {why}", "다시 열지 못했습니다: {why}")),
+            _ => text,
+        };
+        if text != pane.around.note { pane.around.note = text; pane.around.is_due = true; }
+        let is_new = pane.session.link() == Link::Ended && pane.around.ended.as_ref().is_none_or(|it| it.id != pane.session.id());
+        if !is_new { return None; }
+        let id = pane.session.id().to_owned();
+        pane.around.ended = Some(Ended { id: id.clone(), code: None, mark: None });
+        Some(id)
+    }).flatten();
+    if let Some(id) = ended { thread::aside(move || {
+        let mark = talk::mark(&id).filter(|it| restore::of(it).is_some());
+        done(Done::Ended(Ended { id: id.clone(), code: exit_code(&id), mark }));
+    }); }
+}
+
+fn exit_code(id: &str) -> Option<u32> {
+    let of = Client::connect_existing().ok()?.call("get", Value::object([("session", id.into())])).ok()?.ok()?;
+    of.get("exit")?.get("code").and_then(Value::as_u64).map(|it| it as u32)
+}
+
+/// Says of a program that is gone how it went, as far as that says anything to a person.
+fn how_ended(code: Option<u32>) -> String {
+    /// Ctrl+C, or its console was closed: that was somebody's wish.
+    const STOPPED: u32 = 0xc000_013a;
+    match code {
+        None | Some(0 | STOPPED) => tr("This session has ended", "끝난 세션").to_owned(),
+        Some(code) if code >= 0xc000_0000 => say!(("The program crashed ({code:#x})", "프로그램이 죽었습니다 ({code:#x})")),
+        Some(code) => say!(("This session has ended. Its program gave the code {code}, which mostly means that something went wrong", "끝난 세션. 프로그램이 코드 {code}을(를) 남겼습니다. 대개 무언가 잘못됐다는 뜻입니다")),
+    }
+}
+
+/// After that many milliseconds there may be something to tell.
+pub(super) fn look_again(window: usize, ms: Option<u32>) { match ms { Some(ms) => after(window, NOTICE, ms), None => never(window, NOTICE) } }
+
+fn watch(window: usize, sessions: &[list::Session]) {
+    let shown = with(|pane| pane.around.list.shown().map(|id| id.to_owned())).flatten();
+    look_again(window, notify::update(window, sessions, shown.as_deref()));
+}
+
+/// A notice was pressed: its session, and the window to the front.
+pub(super) fn come(window: usize, id: &str) {
+    const RESTORE: i32 = 9;
+    if with(|pane| pane.around.list.get(id).is_some()) == Some(true) { show(window, id); }
+    if with(|pane| pane.host.unseen) != Some(false) { return; }
+    if call!("user32.dll", "IsIconic", (window => usize) -> i32) != 0 { call!("user32.dll", "ShowWindow", (window => usize, RESTORE => i32) -> i32); }
+    call!("user32.dll", "SetForegroundWindow", (window => usize) -> i32);
+}
+
+/// Which row is the lead's, for the list. What a test shows says that itself.
+fn seat_lead() {
+    if with(|pane| pane.around.is_live) != Some(true) { return; }
+    let lead = restore::lead();
+    with(|pane| pane.around.list.set_lead(lead));
+}
+
+pub(super) fn is_lead(id: &str) -> bool { with(|pane| pane.around.list.lead().is_some_and(|it| it.1.id == id)) == Some(true) }
+
+impl Around {
+    /// The rows of the list. A person reads the lead's name in their own language.
+    pub(super) fn lines(&self) -> Lines {
+        let mut lines = self.list.lines();
+        lines.all.retain(|line| !self.closing.contains(&line.session.id));
+        lines.lead = lines.lead.take().filter(|line| !self.closing.contains(&line.session.id));
+        if let Some(lead) = &mut lines.lead { lead.session.label = Some(meta::name().to_owned()); }
+        lines
+    }
+}
+
+fn update(window: usize, sessions: Vec<list::Session>) {
+    seat_lead();
+    let (lead, mut named) = (restore::lead(), sessions.clone());
+    for it in &mut named { if lead.as_ref() == Some(&it.id) { it.label = Some(meta::name().to_owned()); } }
+    watch(window, &named);
+    let next = with(|pane| {
+        let it = &mut pane.around;
+        let time = it.clock.unwrap_or_else(now);
+        let was = it.list.shown().filter(|id| it.list.get(id).is_some()).map(|id| id.to_owned());
+        it.closing.retain(|id| sessions.iter().any(|s| s.id == *id));
+        it.list.set_facts(time, Vec::new());
+        it.list.update(sessions);
+        order::follow(&mut it.list, time);
+        let is_first = !std::mem::replace(&mut it.has_looked, true);
+        let wish = it.wish.take().filter(|id| it.list.get(id).is_some());
+        let is_gone = was.is_some_and(|id| it.list.get(&id).is_none());
+        let nowhere = it.list.shown().is_none() || is_gone;
+        let to = if nowhere { wish.or_else(|| it.list.instead().map(|id| id.to_owned())) } else { None };
+        (to, is_gone, is_first && it.card.is_none() && it.is_live, it.list.all().is_empty())
+    });
+    let Some((to, is_gone, is_first, is_empty)) = next else { return };
+    match to { Some(id) => show(window, &id), None if is_gone => show_nothing(window), None => {} }
+    refresh(window);
+    if is_first && !options::FIRST_SEEN.is_on() { return open_first(window); }
+    // Whoever has nothing yet wants to begin.
+    if is_first && is_empty { open_new(window, None); }
+}
+
+/// What the list has now, by the clock: its rows, the window's name, what is written down, and when to look again.
+pub fn refresh(window: usize) {
+    let is_small = call!("user32.dll", "IsIconic", (window => usize) -> i32) != 0;
+    seat_lead();
+    let made = with(|pane| {
+        let it = &mut pane.around;
+        let time = it.clock.unwrap_or_else(now);
+        it.list.set_now(time);
+        let lines = it.lines();
+        let mut facts = it.pretended.clone().unwrap_or_else(|| side::Facts::of(&lines));
+        if lines.lead.is_some() { facts.given = meta::look(&it.list).count; }
+        let rests = it.list.shelved(list::Shelf::Resting);
+        it.side.take(&lines, rests, &facts, time);
+        let waiting = lines.all.iter().chain(&lines.lead).filter(|line| line.need <= list::Need::Look).count();
+        let next = sidebar::next_age(lines.all.iter().chain(&lines.lead).filter_map(|line| line.since), time);
+        let name = lines.shown.as_ref().and_then(|id| lines.all.iter().chain(&lines.lead).find(|line| line.session.id == *id)).map(|line| sidebar::plain(&sidebar::name(&line.session)));
+        let title = name.unwrap_or_else(|| "battle".to_owned());
+        let title = if it.is_live && title != it.title { it.title = title.clone(); Some(title) } else { None };
+        let written = format!("shown {}\n{}\n", it.list.shown().unwrap_or(""), it.list.memory().join("\n"));
+        // Before the first word of the daemon there is nothing to remember, and what was is still needed.
+        let is_kept = it.is_live && it.has_looked && written != it.written;
+        if is_kept { it.written = written.clone(); }
+        (waiting, next, title, is_kept.then_some(written), it.side.due)
+    });
+    let Some((waiting, next, title, written, due)) = made else { return };
+    notify::badge(window, waiting);
+    if let Some(title) = title { set_title(window, &title); }
+    if let Some(text) = written { write_down(text); }
+    if due { put_field(window); poke(window); }
+    hover::renew(window);
+    never(window, AGES);
+    if let (Some(ms), false) = (next, is_small) { after(window, AGES, ms.clamp(1_000, 3_600_000) as u32 + 50); }
+}
+
+/// After every picture: another one follows soon if anything in the list is on its way.
+pub(super) fn go_on(window: usize) {
+    let begins = with(|pane| { let it = &mut pane.around; let is = it.side.moving.is_any() || it.hover.is_any(); is && !std::mem::replace(&mut it.ticks, is) });
+    if begins == Some(true) { after(window, MOVE, MOVE_MS); }
+}
+
+pub(super) fn step(window: usize) {
+    let goes_on = with(|pane| {
+        let it = &mut pane.around;
+        let now = crate::motion::now();
+        let (list, card) = (it.side.moving.step(now), it.hover.step(now));
+        it.side.due |= list;
+        it.is_due |= card;
+        it.ticks = list || card;
+        it.ticks
+    });
+    if goes_on == Some(true) { poke(window); } else { never(window, MOVE); }
+}
+
+/// One at a time, and the last is what stays.
+fn write_down(text: String) {
+    static LAST: Mutex<Option<String>> = Mutex::new(None);
+    static ONE: Mutex<()> = Mutex::new(());
+    *LAST.lock() = Some(text);
+    thread::aside(|| {
+        let _one = ONE.lock();
+        let text = LAST.lock().take();
+        let (Some(text), Some(path)) = (text, memory_path()) else { return };
+        if let Some(folder) = settings::folder() { let _ = std::fs::create_dir_all(&folder); }
+        settings::tell("what was seen", talk::write_private(&path, &text));
+    });
+}
+
+fn set_title(window: usize, title: &str) { call!("user32.dll", "SetWindowTextW", (window => usize, wide(title).as_ptr() => *const u16) -> i32); }
+
+/// The list has names of its own for the sessions.
+pub fn program_says(window: usize, title: &str) {
+    if with(|pane| !pane.around.is_live) == Some(true) { set_title(window, if title.is_empty() { "battle" } else { title }); }
+}
+
+// ---- Going to a session
+
+/// Puts another terminal into the window.
+fn change(window: usize, to: impl FnOnce(&mut Pane) -> Option<View> + Drop) -> bool {
+    finish_composing(window);
+    let old = with(move |pane| {
+        let Some(new) = to(pane) else { return (None, false) };
+        let tell = |session: &Session, bytes: &[u8]| { let reports = session.term().modes().focus_reporting; if reports { session.send(bytes); } };
+        if pane.focused { tell(&pane.session, b"\x1b[O"); }
+        // Its last size goes before it is left.
+        pane.tell_size();
+        pane.session.set_shown(false);
+        let old = View { session: std::mem::replace(&mut pane.session, new.session), hold: std::mem::replace(&mut pane.hold, new.hold), pick: std::mem::replace(&mut pane.pick, new.pick) };
+        if !old.session.id().is_empty() && !matches!(old.session.link(), Link::Lost(_)) { pane.around.views.push(old); }
+        let gone = if pane.around.views.len() > KEPT { Some(pane.around.views.remove(0)) } else { None };
+        pane.session.set_shown(true);
+        pane.session.here();
+        (pane.mouse, pane.hover, pane.drawing, pane.shown) = (Button::None, None, None, None);
+        (pane.blinks, pane.dark) = (0, false);
+        pane.down.clear();
+        pane.fit();
+        pane.tell_size();
+        if pane.focused { tell(&pane.session, b"\x1b[I"); }
+        pane.around.told.clear();
+        pane.around.links = links::Links::default();
+        (gone, true)
+    });
+    let Some((gone, is_done)) = old else { return false };
+    drop(gone);
+    note();
+    is_done
+}
+
+/// Opens the conversation of the session on screen again, or of that `mark`, as the person has pressed for it.
+pub fn again(window: usize, mark: Option<String>) {
+    let mark = with(|pane| {
+        if pane.around.opens { return None; }
+        let mark = mark.or_else(|| pane.around.offered(pane.session.id()))?;
+        (pane.around.opens, pane.around.refused) = (true, None);
+        Some(mark)
+    }).flatten();
+    let Some(mark) = mark else { return };
+    note();
+    poke(window);
+    thread::aside(move || match restore::start(&mark) {
+        Ok(id) => { have(restore::again()); done(Done::Started(Ok(id))); }
+        Err(why) => done(Done::NotAgain(mark.clone(), why)),
+    });
+}
+
+pub fn show(window: usize, id: &str) {
+    // Of one that was cut off there is no terminal.
+    if with(|pane| pane.around.is_live) == Some(true) && restore::lost(id).is_some() {
+        with(|pane| pane.around.list.show(id));
+        show_nothing(window);
+        return gone_to(window, id);
+    }
+    // Sessions that a test made up are only in the list.
+    let is_there = with(|pane| !pane.around.is_live || pane.session.id() == id && !matches!(pane.session.link(), Link::Lost(_))) == Some(true);
+    let mut trouble = None;
+    if !is_there {
+        let wrong = &mut trouble;
+        change(window, move |pane| {
+            pane.around.views.retain(|it| it.session.id() != id || !matches!(it.session.link(), Link::Lost(_)));
+            if let Some(at) = pane.around.views.iter().position(|it| it.session.id() == id) { return Some(pane.around.views.remove(at)); }
+            let size = pane.look.fit(pane.size.0, pane.size.1);
+            match Session::join(id, size, pane.cell()) {
+                Ok(session) => Some(View { session: Arc::new(session), hold: Hold::default(), pick: None }),
+                Err(why) => { *wrong = Some(why); None }
+            }
+        });
+    }
+    if let Some(why) = trouble { tell(why); }
+    gone_to(window, id);
+}
+
+fn gone_to(window: usize, id: &str) {
+    with(|pane| {
+        let time = pane.around.clock.unwrap_or_else(now);
+        pane.around.list.set_now(time);
+        pane.around.list.show(id);
+    });
+    refresh(window);
+    with(|pane| pane.around.side.reveal(id));
+    put_field(window);
+    poke(window);
+}
+
+fn show_nothing(window: usize) {
+    if with(|pane| pane.around.is_live) != Some(true) { return; }
+    change(window, |pane| {
+        let size = pane.look.fit(pane.size.0, pane.size.1);
+        Some(View { session: Arc::new(nothing(size, false)), hold: Hold::default(), pick: None })
+    });
+    poke(window);
+}
+
+/// What the keys for sessions do.
+pub fn serve(window: usize, own: Own) {
+    let current = with(|pane| pane.around.list.shown().map(|it| it.to_owned())).flatten();
+    match own {
+        Own::Next | Own::Previous => {
+            let by = if own == Own::Next { 1 } else { -1 };
+            let to = with(|pane| {
+                let ids = pane.around.side.ids();
+                // From the last to the first, as one can go on with the same key.
+                list::step(&ids, current.as_deref(), by).or_else(|| if by > 0 { ids.first().cloned() } else { ids.last().cloned() })
+            }).flatten();
+            if let Some(id) = to { show(window, &id); }
+        }
+        Own::Waiting => { let to = with(|pane| pane.around.list.go_on()).flatten(); if let Some(id) = to { show(window, &id); } }
+        Own::New => open_new(window, None),
+        Own::Close => if let Some(id) = current { close(window, &id, Choice::Finish); },
+        Own::Rename => if let Some(id) = current { rename(window, &id); },
+        Own::Lead => to_lead(window),
+        _ => {}
+    }
+}
+
+/// To the lead, which may have to be started, and from there back to what was on screen before.
+fn to_lead(window: usize) {
+    let is_live = with(|pane| pane.around.is_live) == Some(true);
+    // One that was cut off goes on with what it knows.
+    if let Some(it) = restore::lead().filter(|_| is_live).and_then(|id| restore::lost(&id)) { return again(window, Some(it.mark)); }
+    match with(|pane| pane.around.list.way_to_lead(true)) {
+        Some(list::Way::Show(id)) => show(window, &id),
+        Some(list::Way::Start) if is_live => thread::aside(|| done(Done::Started(meta::open()))),
+        _ => {}
+    }
+}
+
+// ---- The end of one
+
+/// Ends its program and removes it, or with `Choice::End` only ends it. Asks first if anything would be lost.
+pub(super) fn close(window: usize, id: &str, choice: Choice) {
+    finish_composing(window);
+    let is_asked = with(|pane| {
+        // Its terminal knows that before the list does.
+        if pane.session.id() == id && matches!(pane.session.link(), Link::Ended) { return false; }
+        let it = &mut pane.around;
+        let Some(session) = it.list.get(id) else { return true };
+        let Some(question) = sidebar::question(choice, session, false, None) else { return false };
+        it.card = Some(Card::new(card::Kind::Ask(card::Ask::new(id, choice, question, &mut it.letters))));
+        it.is_due = true;
+        true
+    });
+    if is_asked == Some(false) { return end(window, id, choice); }
+    *CARD_AT.lock() = Some(Instant::now());
+    poke(window);
+}
+
+fn end(window: usize, id: &str, choice: Choice) {
+    let id = id.to_owned();
+    let only_ends = choice == Choice::End;
+    let was_lead = !only_ends && is_lead(&id);
+    let next = with(|pane| {
+        let it = &mut pane.around;
+        it.list.close(&id);
+        if only_ends { return None; }
+        let ids = it.side.ids();
+        it.closing.push(id.clone());
+        if it.list.shown() != Some(id.as_str()) { return None; }
+        let at = ids.iter().position(|it| *it == id)?;
+        Some(ids.get(at + 1).or_else(|| ids.get(at.checked_sub(1)?)).cloned())
+    }).flatten();
+    match next { Some(Some(id)) => show(window, &id), Some(None) => show_nothing(window), None => {} }
+    // Nobody goes back to it.
+    if !only_ends {
+        let gone = with(|pane| { let at = pane.around.views.iter().position(|it| it.session.id() == id)?; Some(pane.around.views.remove(at)) });
+        drop(gone);
+    }
+    refresh(window);
+    // Who closed it by mistake hears the way back.
+    if was_lead { let keys = side::LEAD_KEYS; tell(say!(("The lead is closed. Its notes stay, and {keys} opens it again.", "리드를 닫았습니다. 적어 둔 것은 남아 있고, {keys} 키로 다시 엽니다."))); }
+    poke(window);
+    if with(|pane| pane.around.is_live) != Some(true) { return; }
+    if let Some(it) = restore::lost(&id) {
+        if !only_ends { restore::forget(&it.mark); have(restore::again()); }
+        return;
+    }
+    thread::aside(move || if let Err(why) = finish::end(&id, only_ends) {
+        done(Done::NotClosed(id.clone(), say!(("It could not be ended: {why}", "끝내지 못했습니다: {why}"))));
+    });
+}
+
+// ---- A new one, and another name
+
+pub fn open_new(window: usize, root: Option<&str>) {
+    const FOLDERS: usize = 5;
+    finish_composing(window);
+    close_card(window);
+    let programs = start::programs();
+    let program = start::usual(&programs);
+    let missing = start::missing(&programs);
+    let offers: Vec<(&'static str, Vec<provider::Offer>)> = programs.iter().map(|it| it.kind.word()).filter(|it| provider::takes(it)).map(|it| (it, provider::offers(it))).collect();
+    let full = options::SESSION_FULL_ACCESS.is_on();
+    let mut folders = start::recall().1;
+    folders.retain(|it| std::fs::metadata(it).is_ok_and(|it| it.is_dir()));
+    let made = with(|pane| {
+        let it = &mut pane.around;
+        for session in it.list.all() { if !folders.iter().any(|had| had.eq_ignore_ascii_case(&session.cwd)) { folders.push(session.cwd.clone()); } }
+        folders.truncate(FOLDERS);
+        let current = it.list.shown().and_then(|id| it.list.get(id)).map(|it| it.cwd.clone());
+        let folder = root.map(|it| it.to_owned()).or(current).or_else(|| folders.first().cloned())
+            .unwrap_or_else(|| std::env::var("USERPROFILE").unwrap_or_default());
+        let at = folders.iter().position(|it| it.eq_ignore_ascii_case(&folder));
+        let mut new = card::New { folders: folders.clone(), folder: at, row: start::line_up(&programs, program), programs: programs.clone(), program, missing: missing.clone(), offers: offers.clone(), offer: None, wrong: None, begins: false, full };
+        new.fit(&folder);
+        it.card = Some(Card::new(card::Kind::New(new)));
+        it.is_due = true;
+        folder
+    });
+    *CARD_AT.lock() = Some(Instant::now());
+    if let Some(folder) = made { open_field(window, &side::shown_path(&folder)); }
+    poke(window);
+}
+
+/// Asks how Claude may work, once.
+pub fn open_first(window: usize) {
+    finish_composing(window);
+    close_card(window);
+    with(|pane| {
+        let it = &mut pane.around;
+        it.card = Some(Card::new(card::Kind::First(card::First::new(&mut it.letters))));
+        it.is_due = true;
+    });
+    *CARD_AT.lock() = Some(Instant::now());
+    poke(window);
+}
+
+/// `full` is what the person has chosen, or nothing if they skipped it: then it asks.
+fn first_done(window: usize, full: Option<bool>) {
+    close_card(window);
+    settings::tell("that it was asked", options::FIRST_SEEN.set(true));
+    if let Some(Err(why)) = full.map(|full| options::SESSION_FULL_ACCESS.set(full)) { tell(say!(("Your choice could not be saved, so Claude asks: {why}", "고른 것을 저장하지 못해 Claude가 묻습니다: {why}"))); }
+    if with(|pane| pane.around.is_live && pane.around.list.all().is_empty()) == Some(true) { open_new(window, None); }
+}
+
+/// The person wants none of what the card offers.
+fn leave_card(window: usize) {
+    if servers::leave(window) { return; }
+    if with(|pane| matches!(&pane.around.card, Some(Card { kind: card::Kind::First(_), .. }))) == Some(true) { first_done(window, None) } else { close_card(window) }
+}
+
+pub(super) fn rename(window: usize, id: &str) {
+    if is_lead(id) { return; }
+    close_card(window);
+    let name = with(|pane| {
+        let it = &mut pane.around;
+        it.side.reveal(id);
+        let name = sidebar::plain(&sidebar::name(it.list.get(id)?));
+        it.side.editing = Some(id.to_owned());
+        it.side.due = true;
+        Some(name)
+    }).flatten();
+    if let Some(name) = name { open_field(window, &name); }
+    poke(window);
+}
+
+/// Takes the name that is written, unless it is the one that it has.
+fn renamed(window: usize) {
+    let text = field::text();
+    let made = with(|pane| {
+        let id = pane.around.side.editing.take()?;
+        let is_new = pane.around.list.get(&id).is_some_and(|it| sidebar::plain(&sidebar::name(it)) != text.trim());
+        pane.around.side.due = true;
+        is_new.then_some(id)
+    }).flatten();
+    close_field(window);
+    if let (Some(id), Some(true)) = (made, with(|pane| pane.around.is_live)) {
+        thread::aside(move || if let Err(why) = daemon::rename(&id, &text) { done(Done::Say(why)); });
+    }
+    poke(window);
+}
+
+/// The person is done with the card in some way, or with the name.
+pub(super) fn close_card(window: usize) {
+    with(|pane| {
+        pane.around.is_due |= pane.around.card.take().is_some();
+        pane.around.side.due |= pane.around.side.editing.take().is_some();
+    });
+    close_field(window);
+    poke(window);
+}
+
+/// Where the field goes and how it looks: pixels, the size of its letters, and the colours of those and of the ground.
+fn field_look() -> Option<([i32; 4], f64, theme::Rgb, theme::Rgb)> {
+    with(|pane| {
+        let scale = f64::from(pane.scale());
+        let size = pane.points_size();
+        let it = &mut pane.around;
+        let at = match (&it.card, &it.side.editing) {
+            (Some(card), _) => card.field(&mut it.letters, it.side.edge(), size)?,
+            (None, Some(id)) => card::within(it.side.name_area(id)?),
+            _ => return None,
+        };
+        Some((at.pixels(scale), theme::Face::Name.size() * scale, it.colors[theme::Role::Name as usize], it.colors[theme::Role::Field as usize]))
+    }).flatten()
+}
+
+pub(super) fn open_field(window: usize, text: &str) {
+    let Some((at, size, fore, back)) = field_look() else { return };
+    let takes_keys = with(|pane| !pane.host.unseen) == Some(true);
+    field::open(window, at, text, size, fore, back, takes_keys);
+}
+/// The window has another size, scale or colours, or the list has moved.
+pub fn put_field(_window: usize) {
+    if !field::is_open() { return; }
+    if let Some((at, size, fore, back)) = field_look() { field::place(at); field::dress(size, fore, back); }
+}
+pub(super) fn close_field(window: usize) {
+    if !field::is_open() { return; }
+    let has_keys = call!("user32.dll", "GetFocus", () -> usize) == field::handle();
+    field::close();
+    if has_keys { call!("user32.dll", "SetFocus", (window => usize) -> usize); }
+}
+
+/// The keyboard comes to the window while there is a line to write in.
+pub fn hand_on_focus(_window: usize) -> bool {
+    if !field::is_open() || with(|pane| pane.host.unseen) == Some(true) { return false; }
+    call!("user32.dll", "SetFocus", (field::handle() => usize) -> usize);
+    true
+}
+
+pub fn field_says(window: usize, what: usize, from: usize) {
+    if from == 0 || from != field::handle() { return; }
+    match what {
+        field::CHANGED => {
+            with(|pane| if let Some(Card { kind: card::Kind::New(it), .. }) = &mut pane.around.card {
+                (it.folder, it.wrong) = (None, None);
+                pane.around.is_due = true;
+            });
+            servers::changed();
+            put_field(window);
+            poke(window);
+        }
+        // It must not be closed while it says so.
+        field::LEFT => { call!("user32.dll", "PostMessageW", (window => usize, FIELD_LEFT => u32, 0 => usize, 0 => isize) -> i32); }
+        _ => {}
+    }
+}
+pub fn field_left(window: usize) {
+    if with(|pane| pane.around.side.editing.is_some()) == Some(true) && call!("user32.dll", "GetFocus", () -> usize) != field::handle() { renamed(window); }
+}
+
+/// Before the field gets a key. True if it isn't for it.
+pub fn field_key(message: u32, w: usize, l: isize) -> bool {
+    if message != WM_KEYDOWN { return false; }
+    let window = call!("user32.dll", "GetParent", (field::handle() => usize) -> usize);
+    // While a menu is open every key is for that.
+    if choices::is_open() { return card_key(window, Key::of(w, l)); }
+    card_key(window, Key::of(w, l)) && matches!((w & 0xffff) as u16, input::RETURN | input::ESCAPE | input::TAB | input::UP | input::DOWN | F1 | F2 | F3 | F4 | O)
+        && ((w & 0xffff) as u16 != O || held().ctrl)
+}
+pub(super) const O: u16 = 0x4f;
+const F1: u16 = 0x70;
+const F2: u16 = 0x71;
+const F3: u16 = 0x72;
+const F4: u16 = 0x73;
+
+pub fn has_card() -> bool { with(|pane| pane.around.card.is_some() || pane.around.menu.is_some() || pane.around.side.editing.is_some()) == Some(true) }
+
+/// Keys while something floats over the terminal or a name is written. False if there is nothing of that.
+pub fn card_key(window: usize, key: Key) -> bool {
+    if !has_card() { return false; }
+    if key.kind == Kind::Up { return true; }
+    if choices::is_open() { choices::key(window, key.vk); return true; }
+    let is_name = with(|pane| pane.around.side.editing.is_some()) == Some(true);
+    let is_early = key.kind == Kind::Repeat || CARD_AT.lock().is_some_and(|it| it.elapsed().as_millis() < EARLY_MS);
+    let mods = held();
+    if setup::key(window, key.vk) || servers::key(window, key.vk, is_early) { return true; }
+    match key.vk {
+        input::RETURN if is_name => renamed(window),
+        input::RETURN if !is_early => go(window),
+        input::ESCAPE => leave_card(window),
+        input::TAB | input::UP | input::DOWN | input::LEFT | input::RIGHT if turn_first(window) => {}
+        input::TAB if !is_name => {
+            let to = in_new(|it| {
+                let (count, at) = (it.row.len().max(1), it.row.iter().position(|own| *own == it.program).unwrap_or(0));
+                it.row.get((at + if mods.shift { count - 1 } else { 1 }) % count).copied()
+            }).flatten();
+            if let Some(to) = to { choose_program(window, to); }
+        }
+        F2 if !is_name => choices::open_for(window, card::Spot::More),
+        F3 if !is_name => choices::open_for(window, card::Spot::Provider),
+        F4 if !is_name => choices::open_for(window, card::Spot::Model),
+        input::UP | input::DOWN if !is_name => {
+            let to = with(|pane| {
+                let Some(Card { kind: card::Kind::New(it), .. }) = &pane.around.card else { return None };
+                let last = it.folders.len().checked_sub(1)?;
+                Some(match it.folder { None => if key.vk == input::DOWN { 0 } else { last }, Some(at) => if key.vk == input::DOWN { (at + 1).min(last) } else { at.saturating_sub(1) } })
+            }).flatten();
+            if let Some(at) = to { choose_folder(window, at); }
+        }
+        O if mods.ctrl && !is_name => browse(window),
+        F1 if with(|pane| matches!(&pane.around.card, Some(Card { kind: card::Kind::New(_), .. }))) == Some(true) => open_page(window, start::INSTALLING.to_owned()),
+        _ => {}
+    }
+    true
+}
+
+/// The panel for a new session, if it is open.
+pub(super) fn in_new<R: Drop>(f: impl FnOnce(&mut card::New) -> R + Drop) -> Option<R> {
+    with(|pane| {
+        pane.around.is_due = true;
+        match &mut pane.around.card { Some(Card { kind: card::Kind::New(it), .. }) => Some(f(it)), _ => None }
+    }).flatten()
+}
+
+pub(super) fn choose_program(window: usize, at: usize) {
+    let folder = start::folder(&field::text()).unwrap_or_default();
+    in_new(|it| it.choose(at, &folder));
+    // The panel may be higher now.
+    put_field(window);
+    poke(window);
+}
+
+/// The other one of the two, if that is what is asked.
+fn turn_first(window: usize) -> bool {
+    let is_there = with(|pane| {
+        let Some(Card { kind: card::Kind::First(it), .. }) = &mut pane.around.card else { return false };
+        it.full = !it.full;
+        pane.around.is_due = true;
+        true
+    }) == Some(true);
+    if is_there { poke(window); }
+    is_there
+}
+
+fn choose_folder(window: usize, at: usize) {
+    let path = with(|pane| if let Some(Card { kind: card::Kind::New(it), .. }) = &pane.around.card { it.folders.get(at).cloned() } else { None }).flatten();
+    let Some(path) = path else { return };
+    // The field says that it has changed, and then none of them is chosen.
+    field::set_text(&side::shown_path(&path));
+    with(|pane| if let Some(Card { kind: card::Kind::New(it), .. }) = &mut pane.around.card { (it.folder, it.wrong) = (Some(at), None); it.fit(&path); pane.around.is_due = true; });
+    put_field(window);
+    poke(window);
+}
+
+/// Opens a page of ours in the browser, as the person has pressed for it.
+pub(super) fn open_page(_window: usize, url: String) { thread::aside(move || if let Err(why) = link::launch(&url) { done(Done::Say(why)); }); }
+
+fn browse(window: usize) {
+    let is_new = with(|pane| matches!(&pane.around.card, Some(Card { kind: card::Kind::New(_), .. })) && !pane.host.unseen) == Some(true);
+    if !is_new { return; }
+    if let Some(path) = start::browse(window) { if field::is_open() { field::set_text(&path); } }
+    hand_on_focus(window);
+}
+
+/// What the button that Return stands for does.
+fn go(window: usize) {
+    enum What { Start(start::Program, Option<provider::Choice>), End(String, Choice), First(bool), Nothing }
+    let what = with(|pane| match &pane.around.card {
+        Some(Card { kind: card::Kind::New(it), .. }) if !it.begins => it.programs.get(it.program).cloned().map_or(What::Nothing, |own| What::Start(own, it.wanted())),
+        Some(Card { kind: card::Kind::Ask(it), .. }) => What::End(it.id.clone(), it.choice),
+        Some(Card { kind: card::Kind::First(it), .. }) => What::First(it.full),
+        _ => What::Nothing,
+    });
+    match what {
+        Some(What::End(id, choice)) => { close_card(window); end(window, &id, choice); }
+        Some(What::First(full)) => first_done(window, Some(full)),
+        Some(What::Start(program, choice)) => {
+            let folder = start::folder(&field::text());
+            let is_live = with(|pane| {
+                if let Some(Card { kind: card::Kind::New(it), .. }) = &mut pane.around.card {
+                    (it.wrong, it.begins) = (folder.as_ref().err().cloned(), folder.is_ok());
+                }
+                pane.around.is_due = true;
+                pane.around.is_live
+            }) == Some(true);
+            put_field(window);
+            poke(window);
+            let Ok(folder) = folder else { return };
+            if is_live { thread::aside(move || done(Done::Started(start::session(&program, &folder, choice.as_ref())))); }
+        }
+        _ => {}
+    }
+}
+
+// ---- The mouse
+
+impl Pane {
+    pub(super) fn in_points(&self, (x, y): (i32, i32)) -> (f64, f64) { let scale = f64::from(self.scale()); (f64::from(x) / scale, f64::from(y) / scale) }
+    pub(super) fn points_size(&self) -> (f64, f64) { let scale = f64::from(self.scale()); (f64::from(self.size.0) / scale, f64::from(self.size.1) / scale) }
+
+    /// Whether a place in points is in the list, or in what the strips stand out into.
+    fn is_side(&self, x: f64) -> bool { self.around.side.wide > 0.0 && x < self.around.side.edge() }
+
+    pub(super) fn tell_size(&mut self) {
+        let cell = self.cell();
+        if let Some((cols, rows)) = self.due.take() { self.session.resize(cols, rows, cell); }
+    }
+
+    /// The least window: the narrowest list, and a terminal that is of some use.
+    pub(super) fn least(&self) -> (i32, i32) {
+        let (w, h) = self.look.inside(20, 4);
+        let spare = (self.around.side.wide - theme::LIST_LEAST).max(0.0) * f64::from(self.scale());
+        (w - spare as i32, h)
+    }
+
+    /// What of this has to be drawn, and whether anything lies over the terminal.
+    pub(super) fn around_due(&mut self) -> (Due, bool) {
+        let it = &mut self.around;
+        let (all, list) = (std::mem::take(&mut it.is_due), std::mem::take(&mut it.side.due) | std::mem::take(&mut it.caption.due));
+        (if all { Due::All } else if list { Due::List } else { Due::Nothing }, it.card.is_some() || !it.note.is_empty() || it.links.over.is_some() || it.hover.is_up() || it.menu.is_some())
+    }
+
+    fn note_area(&self) -> Area {
+        let size = self.points_size();
+        let left = self.around.side.edge();
+        // Not over what was said last. Where there is nothing at all it is read first.
+        let is_low = { let term = self.session.term(); term.cursor().row * 2 < term.rows() } && !self.session.id().is_empty();
+        area(left, if is_low { size.1 - theme::HEAD } else { theme::BAND }, size.0 - left, theme::HEAD)
+    }
+
+    /// The button that brings the conversation back, in the line that says how the session ended.
+    fn again_area(&mut self) -> Option<Area> {
+        if self.around.note.is_empty() || self.around.opens { return None; }
+        self.around.offered(self.session.id())?;
+        let at = self.note_area();
+        let wide = self.around.letters.width(&again_words(), theme::Face::Small).ceil() + theme::NEAR * 2.0;
+        Some(area(at.right() - wide, at.y, wide, at.h))
+    }
+    fn is_again(&mut self, at: (f64, f64)) -> bool { self.around.card.is_none() && self.again_area().is_some_and(|it| it.has(at)) }
+
+    /// `list` and `over` say which of both to draw. `written` is what is in the field, for a picture, where Windows doesn't draw it.
+    pub(super) fn draw_around(&mut self, canvas: &Canvas, list: bool, over: bool, written: Option<&str>) {
+        let size = self.points_size();
+        let button = if over { self.again_area() } else { None };
+        let note = self.note_area();
+        let link = if over { self.link_marks() } else { None };
+        let caption = self.around.caption;
+        let it = &mut self.around;
+        let left = it.side.edge();
+        let mut pen = Pen { canvas, letters: &mut it.letters, colors: &it.colors, dark: it.is_dark };
+        pen.begin();
+        if list && left > 0.0 {
+            it.side.draw(&mut pen);
+            if let Some(at) = it.side.editing.as_ref().and_then(|id| it.side.name_area(id)) {
+                pen.fill(theme::Role::Field, at, theme::ROUND);
+                pen.outline(theme::Role::Focus, at, theme::ROUND, 1.0);
+                if let Some(text) = written {
+                    let inside = card::within(at);
+                    pen.words(text, theme::Face::Name, theme::Role::Name, crate::letters::From::Left, inside.x, theme::base(inside.y, inside.h, theme::Face::Name), inside.w);
+                }
+            }
+        }
+        caption.draw(&mut pen, size.0);
+        if !over { return; }
+        if !it.note.is_empty() {
+            let at = note;
+            pen.fill(theme::Role::Control, at, 0.0);
+            let base = theme::base(at.y, at.h, theme::Face::Small);
+            if let Some(button) = button {
+                pen.fill(theme::Role::Marked, button, theme::ROUND);
+                if it.on_again { pen.lift(button, theme::ROUND, theme::Role::Marked, it.presses_again, 1.0); }
+                pen.words(&again_words(), theme::Face::Small, theme::Role::Name, crate::letters::From::Middle, button.x + button.w / 2.0, base, button.w);
+            }
+            let end = button.map_or(at.right(), |it| it.x);
+            pen.words(&it.note, theme::Face::Small, theme::Role::Name, crate::letters::From::Left, at.x + theme::NEAR, base, end - at.x - theme::NEAR * 2.0);
+        }
+        if let Some(link) = &link { links::draw(&mut pen, link, left, size, (!it.note.is_empty()).then_some(note)); }
+        if let Some(card) = &it.card { card.draw(&mut pen, left, size, written); }
+        it.hover.draw(&mut pen);
+        if let Some(menu) = &it.menu { menu.draw(&mut pen, size); }
+    }
+
+    fn card_spot(&mut self, at: (f64, f64)) -> Option<card::Spot> {
+        let size = self.points_size();
+        let it = &mut self.around;
+        it.card.as_ref()?.spot(&mut it.letters, it.side.edge(), size, at)
+    }
+}
+
+/// Whether that place is not the terminal's.
+pub fn is_over(at: [i32; 2]) -> bool {
+    with(|pane| pane.around.card.is_some() || pane.around.menu.is_some() || { let at = pane.in_points((at[0], at[1])); pane.is_side(at.0) || pane.is_again(at) }) == Some(true)
+}
+
+fn again_words() -> String { format!("{}  Ctrl+Shift+O", tr("Open Again", "다시 열기")) }
+
+fn hold_mouse(window: usize) { call!("user32.dll", "SetCapture", (window => usize) -> usize); }
+
+pub fn mouse_down(window: usize, button: u32, l: isize) -> bool {
+    if choices::is_open() { choices::pressed(window, point(l)); return true; }
+    hover::dismiss(window);
+    enum What { Not, Taken, Leave, Hold, Fold, Show(String), Menu(String) }
+    if with(|pane| pane.around.side.editing.is_some()) == Some(true) { renamed(window); }
+    let what = with(|pane| {
+        // The button of the terminal is still down.
+        if !matches!(pane.mouse, Button::None) { return What::Not; }
+        let at = pane.in_points(point(l));
+        let size = pane.points_size();
+        if pane.around.card.is_some() {
+            let spot = pane.card_spot(at);
+            let it = &mut pane.around;
+            let Some(card) = &mut it.card else { return What::Taken };
+            if !card.has(&mut it.letters, it.side.edge(), size, at) { return What::Leave; }
+            if button != 0 { return What::Taken; }
+            (card.pressed, card.hover) = (spot, spot);
+            it.is_due = true;
+            return What::Hold;
+        }
+        if pane.is_again(at) {
+            if button != 0 { return What::Taken; }
+            (pane.around.presses_again, pane.around.on_again, pane.around.is_due) = (true, true, true);
+            return What::Hold;
+        }
+        if !pane.is_side(at.0) { return What::Not; }
+        pane.focusing = false;
+        let side = &mut pane.around.side;
+        let spot = side.spot(at);
+        match (button, &spot) {
+            (2, Some(side::Spot::Row(id) | side::Spot::Close(id))) => What::Menu(id.clone()),
+            (0, Some(side::Spot::Row(id))) => What::Show(id.clone()),
+            (0, Some(side::Spot::Resting)) => { side.fold(); What::Fold }
+            (0, Some(side::Spot::Head(_) | side::Spot::Meter(_))) => What::Taken,
+            (0, Some(_)) => { side.pressed = spot; side.due = true; What::Hold }
+            _ => What::Taken,
+        }
+    });
+    match what {
+        Some(What::Not) | None => return false,
+        Some(What::Taken) => {}
+        // What was written on a sheet doesn't go by a press beside it.
+        Some(What::Leave) if servers::is_sheet() => {}
+        Some(What::Leave) if servers::is_list() => close_card(window),
+        Some(What::Leave) => leave_card(window),
+        Some(What::Hold) => hold_mouse(window),
+        Some(What::Show(id)) => show(window, &id),
+        Some(What::Fold) => refresh(window),
+        Some(What::Menu(id)) => choices::open(window, &id, point(l)),
+    }
+    poke(window);
+    true
+}
+
+pub fn mouse_up(window: usize, button: u32, l: isize) -> bool {
+    if choices::is_open() { choices::released(window, point(l)); return true; }
+    enum What { Not, Taken, Again, Card(card::Spot), Side(side::Spot) }
+    let what = with(|pane| {
+        if !matches!(pane.mouse, Button::None) { return What::Not; }
+        let at = pane.in_points(point(l));
+        let spot = pane.card_spot(at);
+        if button == 0 && std::mem::take(&mut pane.around.presses_again) {
+            pane.around.is_due = true;
+            return if pane.is_again(at) { What::Again } else { What::Taken };
+        }
+        let is_side = pane.is_side(at.0);
+        let it = &mut pane.around;
+        if let Some(card) = &mut it.card {
+            let pressed = if button == 0 { card.pressed.take() } else { None };
+            it.is_due = true;
+            return match pressed { Some(pressed) if spot == Some(pressed) => What::Card(pressed), _ => What::Taken };
+        }
+        if button == 0 { if let Some(pressed) = it.side.pressed.take() {
+            it.side.due = true;
+            return if it.side.spot(at).as_ref() == Some(&pressed) { What::Side(pressed) } else { What::Taken };
+        } }
+        if is_side { What::Taken } else { What::Not }
+    });
+    let what = match what { Some(What::Not) | None => return false, Some(what) => what };
+    call!("user32.dll", "ReleaseCapture", () -> i32);
+    match what {
+        What::Again => again(window, None),
+        What::Card(card::Spot::Go) => if !servers::submit(window) { go(window) },
+        What::Card(spot @ (card::Spot::Server(_) | card::Spot::ServerMore(_) | card::Spot::AddServer | card::Spot::Sample | card::Spot::Speaks | card::Spot::Field(_))) => servers::pressed(window, spot),
+        What::Card(card::Spot::Set(line, n)) => setup::set(window, line, n),
+        What::Card(card::Spot::Leave) => leave_card(window),
+        What::Card(card::Spot::Access(full)) => { with(|pane| if let Some(Card { kind: card::Kind::First(it), .. }) = &mut pane.around.card { it.full = full; }); }
+        What::Card(card::Spot::Browse) => browse(window),
+        What::Card(card::Spot::Install) => open_page(window, start::INSTALLING.to_owned()),
+        What::Card(card::Spot::Folder(at)) => choose_folder(window, at),
+        What::Card(card::Spot::Program(at)) => choose_program(window, at),
+        What::Card(spot @ (card::Spot::More | card::Spot::Provider | card::Spot::Model)) => choices::open_for(window, spot),
+        What::Side(side::Spot::New) => open_new(window, None),
+        What::Side(side::Spot::Lead) => to_lead(window),
+        What::Side(side::Spot::Setup) => setup::open(window),
+        What::Side(side::Spot::NewIn(root)) => open_new(window, Some(&root)),
+        What::Side(side::Spot::Close(id)) => close(window, &id, Choice::Finish),
+        What::Side(side::Spot::Beyond(up)) => { with(|pane| pane.around.side.go_beyond(up)); }
+        _ => {}
+    }
+    poke(window);
+    true
+}
+
+pub fn mouse_moved(window: usize, l: isize) -> bool {
+    if choices::is_open() { choices::point(window, point(l)); return true; }
+    let made = with(|pane| {
+        if !matches!(pane.mouse, Button::None) { return None; }
+        let at = pane.in_points(point(l));
+        let spot = pane.card_spot(at);
+        let is_side = pane.is_side(at.0) || pane.around.side.pressed.is_some();
+        let on_again = pane.is_again(at);
+        if on_again != pane.around.on_again { (pane.around.on_again, pane.around.is_due) = (on_again, true); }
+        if on_again || pane.around.presses_again { pane.around.side.point(None); return Some((true, true)); }
+        let it = &mut pane.around;
+        if let Some(card) = &mut it.card {
+            if card.hover != spot { card.hover = spot; it.is_due = true; }
+            it.side.point(None);
+            return Some((true, true));
+        }
+        it.side.point(if is_side { it.side.spot(at) } else { None });
+        Some((is_side, it.side.due || it.is_due))
+    }).flatten();
+    let Some((is_ours, is_due)) = made else { return false };
+    if is_ours { track(window); }
+    let spot = with(|pane| pane.around.side.hover.clone()).flatten();
+    hover::aim(window, point(l), spot);
+    if is_due { poke(window); }
+    is_ours
+}
+
+/// Asks to hear when the mouse leaves the inside of the window, or its buttons.
+pub(super) fn track(window: usize) { track_part(window, 0); }
+pub(super) fn track_band(window: usize) { const NOT_INSIDE: u32 = 0x10; track_part(window, NOT_INSIDE); }
+fn track_part(window: usize, part: u32) {
+    // The pointer that a test has isn't the real one, which would be outside.
+    if with(|pane| pane.host.unseen) != Some(true) {
+        // TRACKMOUSEEVENT: its size, what to say, the window. Asked again each time, as it is said once.
+        #[repr(C)]
+        struct Track { size: u32, what: u32, window: usize, hover: u32, pad: u32 }
+        const LEAVE: u32 = 2;
+        call!("user32.dll", "TrackMouseEvent", (&Track { size: 24, what: LEAVE | part, window, hover: 0, pad: 0 } => *const Track) -> i32);
+    }
+}
+
+/// The mouse has left the window.
+pub fn left(window: usize) {
+    hover::left(window);
+    links::clear(window);
+    with(|pane| {
+        pane.around.side.point(None);
+        if std::mem::take(&mut pane.around.on_again) { pane.around.is_due = true; }
+        if let Some(card) = &mut pane.around.card { if card.hover.take().is_some() { pane.around.is_due = true; } }
+    });
+    poke(window);
+}
+
+pub fn wheel(window: usize, (x, y): (i32, i32), lines: f64) -> bool {
+    choices::close(window);
+    hover::dismiss(window);
+    let made = with(|pane| {
+        if pane.around.card.is_some() { return (true, false); }
+        if !pane.is_side(pane.in_points((x, y)).0) { return (false, false); }
+        (true, pane.around.side.scroll_by(-lines * theme::strip_high() / 2.0))
+    });
+    let Some((is_ours, is_moved)) = made else { return false };
+    if is_moved { put_field(window); poke(window); }
+    is_ours
+}
+
+/// The window comes to the front, or another does.
+pub fn active(window: usize, is_front: bool) {
+    if !is_front { choices::close(window); hover::dismiss(window); }
+    with(|pane| {
+        let time = pane.around.clock.unwrap_or_else(now);
+        pane.around.list.set_now(time);
+        pane.around.list.set_away(!is_front);
+        let it = &mut pane.around.caption;
+        it.due |= std::mem::replace(&mut it.is_front, is_front) != is_front;
+    });
+    look_again(window, notify::front(window, is_front));
+    refresh(window);
+}
+
+// ---- For tests
+
+/// Shows these sessions as the daemon would say them, at that time, without any daemon.
+pub fn practise(window: usize, sessions: Vec<list::Session>, time: u64) {
+    watch(window, &sessions);
+    let is_new = with(|pane| {
+        pane.around.clock = Some(time);
+        let is_new = pane.around.side.wide == 0.0;
+        if is_new { pane.around.side.set_size(theme::LIST * 4.0, theme::LIST); pane.lay(); }
+        is_new
+    });
+    if is_new == Some(true) { restyle(window, |_| {}); }
+    with(|pane| {
+        let it = &mut pane.around;
+        it.list.set_facts(time, Vec::new());
+        it.list.update(sessions);
+        order::follow(&mut it.list, time);
+    });
+    refresh(window);
+}
+/// The panel for a new session as it is where there is Claude Code, and as it is when that didn't start.
+pub fn practise_claude(window: usize) { practise_programs(window, &["claude"], Vec::new()); }
+/// The same with these agents, the first of them chosen, and with these servers for some.
+pub fn practise_programs(window: usize, names: &[&str], offers: Vec<(&'static str, Vec<provider::Offer>)>) {
+    in_new(|it| {
+        it.programs.retain(|it| it.kind.is_shell());
+        for (at, name) in names.iter().enumerate() { if let Some(kind) = start::Kind::of_agent(name) { it.programs.insert(at, start::Program { kind, path: String::new() }); } }
+        (it.program, it.row, it.missing, it.offers) = (0, start::line_up(&it.programs, 0), start::missing(&it.programs), offers);
+        it.choose(0, "");
+    });
+    put_field(window);
+}
+pub fn practise_wrong(why: &str) {
+    with(|pane| if let Some(Card { kind: card::Kind::New(it), .. }) = &mut pane.around.card { it.wrong = Some(why.to_owned()); });
+    put_field(0);
+}
+/// What is known of the sessions, and which of them is the lead.
+pub fn practise_facts(window: usize, facts: side::Facts, lead: Option<&str>) {
+    with(|pane| { pane.around.pretended = Some(facts); pane.around.list.set_lead(lead.map(|it| it.to_owned())); });
+    refresh(window);
+}
+/// Has what moves in the list move, as in a window that somebody sees.
+pub fn practise_motion(window: usize, is_on: bool) { with(|pane| pane.around.side.moving.is_on = is_on); refresh(window); }
+pub fn is_moving() -> bool { with(|pane| pane.around.side.moving.is_any()) == Some(true) }
+/// The middle of something in the list, in pixels, and the folder of a project by one of its sessions.
+pub fn spot_in(spot: &side::Spot) -> Option<(i32, i32)> {
+    with(|pane| {
+        let side = &pane.around.side;
+        let at = match spot { side::Spot::Setup => side.setup_at(), _ => side.area_at(spot)? };
+        let scale = f64::from(pane.scale());
+        Some((((at.x + at.w / 2.0) * scale) as i32, ((at.y + at.h / 2.0) * scale) as i32))
+    }).flatten()
+}
+pub fn folder_of(id: &str) -> String { with(|pane| pane.around.list.get(id).map(|it| list::place(&it.cwd).root)).flatten().unwrap_or_default() }
+/// The middle of the line of those that rest, in pixels.
+pub fn resting_at() -> Option<(i32, i32)> {
+    with(|pane| {
+        let (at, scale) = (pane.around.side.resting_area()?, f64::from(pane.scale()));
+        Some((((at.x + at.w / 2.0) * scale) as i32, ((at.y + at.h / 2.0) * scale) as i32))
+    }).flatten()
+}
+/// Only says which one is shown.
+pub fn practise_show(window: usize, id: &str) { with(|pane| { pane.around.list.show(id); }); refresh(window); with(|pane| pane.around.side.reveal(id)); }
+pub fn ids() -> Vec<String> { with(|pane| pane.around.side.ids()).unwrap_or_default() }
+pub fn said(id: &str) -> String { with(|pane| pane.around.side.said(id)).flatten().unwrap_or_default() }
+pub fn shown() -> String { with(|pane| pane.session.id().to_owned()).unwrap_or_default() }
+pub fn noted() -> String { with(|pane| pane.around.note.clone()).unwrap_or_default() }
+/// The middle of a row, or of the × in it, in pixels.
+pub fn row_at(id: &str, cross: bool) -> Option<(i32, i32)> {
+    with(|pane| {
+        let it = if cross { pane.around.side.cross_area(id)? } else { pane.around.side.area_of(id)? };
+        let scale = f64::from(pane.scale());
+        Some((((it.x + it.w / 2.0) * scale) as i32, ((it.y + it.h / 2.0) * scale) as i32))
+    }).flatten()
+}
+/// The middle of something on the card, and of the word for the settings in the list, in pixels.
+pub fn spot_at(spot: Option<card::Spot>) -> Option<(i32, i32)> {
+    with(|pane| {
+        let (size, scale) = (pane.points_size(), f64::from(pane.scale()));
+        let it = &mut pane.around;
+        let left = it.side.edge();
+        let at = match spot { Some(spot) => it.card.as_ref()?.area_of(&mut it.letters, left, size, spot)?, None => it.side.setup_at() };
+        Some((((at.x + at.w / 2.0) * scale) as i32, ((at.y + at.h / 2.0) * scale) as i32))
+    }).flatten()
+}
+/// The middle of the button that brings a conversation back, in pixels.
+pub fn again_at() -> Option<(i32, i32)> {
+    with(|pane| {
+        let (at, scale) = (pane.again_area()?, f64::from(pane.scale()));
+        Some((((at.x + at.w / 2.0) * scale) as i32, ((at.y + at.h / 2.0) * scale) as i32))
+    }).flatten()
+}
+pub fn card_said() -> String {
+    with(|pane| match &pane.around.card {
+        None => String::new(),
+        Some(Card { kind: card::Kind::New(it), .. }) => format!("new {} {:?} {}{}", it.programs.get(it.program).map_or("", |it| it.name()), it.folder, it.wrong.as_deref().unwrap_or(""), it.wanted().map_or(String::new(), |it| format!(" {}/{}", it.provider, it.model.as_deref().unwrap_or("")))),
+        Some(Card { kind: card::Kind::Ask(it), .. }) => format!("ask {}", it.question.title),
+        Some(Card { kind: card::Kind::Setup(it), .. }) => format!("settings {:?} {:?}", it.at.map(|at| card::LINES[at]), it.values),
+        Some(Card { kind: card::Kind::First(it), .. }) => format!("first {}", if it.full { "full" } else { "asks" }),
+        Some(Card { kind: card::Kind::Servers(_) | card::Kind::Sheet(_), .. }) => String::new(),
+    }).filter(|it| !it.is_empty()).or_else(|| servers::said()).unwrap_or_default()
+}

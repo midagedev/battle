@@ -1,0 +1,868 @@
+//! The tab of the other machines in the settings: those that the person added, with how the line to each is, adding one, another name, on and
+//! off, and taking one away. It is made and speaks as the tabs of the accounts and the providers.
+//!
+//! Adding is one press: the machines that this Mac knows of are there, from `~/.ssh/config` and from Tailscale, and so is a field for what
+//! one writes after `ssh`. It is tried at once, and what answers is in the list. What doesn't is told with the one thing to do next, and with the command for it where there is one ([`trouble_words`]).
+//!
+//! The sheet for a new session and the phone ask [`ways`] too. `docs/WHY.md` 179 has the reasons.
+//!
+//! AppKit calls back into this file while a call to it is under way, so `UI` is never locked across one.
+
+use crate::hosts::{self, Found, Host, Link, There, Trouble};
+use crate::knob::{self, Kind};
+use crate::mac::objc::*;
+use crate::rows::{self, Press, Rows};
+use crate::theme::{self, BUTTON, EDGE, Face, HAIR, NEAR, ROUND, Role, TIGHT};
+use crate::words::{is_korean, tr};
+use crate::{clipboard, history, quota, say, settings_view};
+use std::lang::rust::native::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Instant;
+use tarae::json::Value;
+use tarae_vt::lists::{self, Grow, ToList};
+
+/// What the screens ask of `hosts.rt`, for a test to give its own.
+#[derive(Clone, Copy)]
+pub struct Ways {
+    pub all: fn() -> Vec<Host>,
+    pub add: fn(Host) -> Result<(), String>,
+    pub change: fn(&str, Host) -> Result<(), String>,
+    pub remove: fn(&str) -> Result<(), String>,
+    pub link: fn(&str) -> Link,
+    /// What is in the way, if that is `Refused`.
+    pub trouble: fn(&str) -> Trouble,
+    pub again: fn(&str),
+    /// What can't be used of what was written by hand, and why.
+    pub troubles: fn() -> Vec<String>,
+    /// How many sessions it has in the list.
+    pub count: fn(&str) -> usize,
+    pub known: fn() -> Vec<Found>,
+    /// These not on the main thread.
+    pub of_tailscale: fn() -> Vec<Found>,
+    pub trial: fn(&Host) -> Result<There, Trouble>,
+    pub ask: fn(&str, &str, Value) -> Result<Value, String>,
+}
+
+/// None stands for the real ones.
+static WAYS: Mutex<Option<Ways>> = Mutex::new(None);
+/// For tests; there is no other way to change them.
+pub fn pretend(ways: Ways) { *WAYS.lock() = Some(ways); }
+pub fn ways() -> Ways {
+    (*WAYS.lock()).unwrap_or(Ways {
+        all: hosts::all, add: hosts::add, change: hosts::change, remove: hosts::remove, link: hosts::link, trouble: hosts::trouble, troubles: hosts::troubles, again: hosts::again, known: hosts::known, of_tailscale: hosts::of_tailscale, count, trial: hosts::trial, ask: hosts::ask,
+    })
+}
+
+fn count(name: &str) -> usize { hosts::sessions().iter().filter(|it| hosts::apart(&it.id).0 == Some(name)).count() }
+
+// ---- What a person writes, and reads ----
+
+/// Where battle is to be had, for a machine that has none.
+pub const GET: &str = "https://github.com/midagedev/battle/releases/latest";
+
+/// What was written as `ssh` takes it: also with `ssh` in front, as it is copied from somewhere, and with a port.
+fn read(written: &str) -> Result<String, &'static str> {
+    let mut words: Vec<&str> = written.split_whitespace().listed();
+    if words.first() == Some(&"ssh") { words.remove(0); }
+    let mut port = None;
+    if let Some(at) = words.iter().position(|it| it.starts_with("-p")) {
+        let own = words.remove(at);
+        port = if own.len() > 2 { Some(&own[2..]) } else if at < words.len() { Some(words.remove(at)) } else { Some("") };
+    }
+    let one = match words.as_slice() {
+        [] => return Err(tr("Write the machine's address", "기계의 주소를 적으세요")),
+        [one] => *one,
+        _ => return Err(tr("Write only the address, such as me@pc. Anything else belongs into ~/.ssh/config", "me@pc 같은 주소만 적으세요. 나머지는 ~/.ssh/config에 적어 두면 됩니다")),
+    };
+    let one = one.strip_prefix("ssh://").unwrap_or(one).trim_end_matches('/');
+    let is_plain = |it: &str| !it.is_empty() && !it.starts_with('-') && it.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '@' | '+' | '%'));
+    let (one, port) = match one.rsplit_once(':') { Some((host, own)) if port.is_none() && !host.contains(':') => (host, Some(own)), _ => (one, port) };
+    let host = one.rsplit('@').next().unwrap_or("");
+    if !is_plain(one) || host.is_empty() || host.starts_with('-') || one.starts_with('@') { return Err(tr("This can't be an address. It is written as me@pc, or as a name in ~/.ssh/config", "주소로 쓸 수 없습니다. me@pc나 ~/.ssh/config에 있는 이름처럼 적습니다")); }
+    match port {
+        None => Ok(one.to_owned()),
+        Some(port) if port.parse::<u16>().is_ok_and(|it| it > 0) => Ok(if port == "22" { one.to_owned() } else { format!("ssh://{one}:{port}") }),
+        Some(_) => Err(tr("The port has to be a number", "포트는 숫자여야 합니다")),
+    }
+}
+
+/// An address as a person writes it.
+fn plain(to: &str) -> &str { to.strip_prefix("ssh://").unwrap_or(to) }
+
+/// What a machine is called at first: its name in the address, or what it calls itself if that is only a number. None of `taken`.
+fn name_for(to: &str, there: &There, taken: &[Host]) -> String {
+    let host = plain(to).rsplit('@').next().unwrap_or("").split(':').next().unwrap_or("");
+    let is_number = host.chars().all(|c| c.is_ascii_digit() || c == '.');
+    let name = if is_number { there.name.as_str() } else { host }.split('.').next().unwrap_or("");
+    let clean: String = name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') { c } else { '-' }).collect();
+    let clean = clean.trim_matches('-');
+    let base = if clean.is_empty() { "machine" } else { clean };
+    let is_free = |name: &str| !taken.iter().any(|it| it.name == name);
+    if is_free(base) { return base.to_owned(); }
+    (2..).map(|n| format!("{base}-{n}")).find(|it| is_free(it)).unwrap_or_default()
+}
+
+/// As it says it itself, for a person.
+fn system_words(system: &str) -> &str { match system { "macos" => "Mac", "windows" => "Windows", "linux" => "Linux", other => other } }
+
+/// What is wrong, what to do about it, and the command to paste for that, if there is one. The machine is called as its address is until it
+/// has a name.
+pub fn trouble_words(host: &Host, what: &Trouble) -> (String, String, Option<String>) {
+    let to = plain(&host.to);
+    let name = if host.name.is_empty() { to } else { host.name.as_str() };
+    // It is of letters that no shell takes for anything else.
+    let quoted = &host.to;
+    match what {
+        Trouble::NoAnswer => (say!(("No answer from “{name}”", "‘{name}’ 대답 없음")),
+            tr("Is it on and awake, and in the same network as this Mac?", "켜져 있고 잠들지 않았는지, 이 Mac과 같은 네트워크인지 보세요.").to_owned(), None),
+        Trouble::NoName => (say!(("No machine is called “{to}”", "‘{to}’라는 기계를 찾지 못함")),
+            tr("Is it written right? A name works if it is in ~/.ssh/config, or if this network or Tailscale knows it.", "맞게 적었는지 보세요. 이름은 ~/.ssh/config에 있거나 이 네트워크나 Tailscale이 아는 것이어야 합니다.").to_owned(), None),
+        Trouble::NoSsh => (say!(("“{name}” is there, but takes no ssh", "‘{name}’ 기계가 ssh를 받지 않음")),
+            tr("Turn it on over there: on a Mac in System Settings > General > Sharing > Remote Login; on Windows it is the OpenSSH Server, in Optional features.", "그 기계에서 켜세요. Mac이면 시스템 설정 > 일반 > 공유 > 원격 로그인, Windows면 선택적 기능의 OpenSSH 서버입니다.").to_owned(), None),
+        Trouble::Key => (say!(("“{name}” doesn't know this Mac's key", "‘{name}’에 이 Mac의 키가 없음")),
+            tr("battle signs in with an ssh key and never asks for a password. Paste this into a terminal once: it takes the key there and asks for that machine's password. On Windows the key is added by hand.", "battle은 ssh 키로만 들어가고 암호는 묻지 않습니다. 터미널에 한 번 붙여 넣으면 저쪽의 암호를 묻고 키를 옮겨 둡니다. Windows에는 키를 직접 적어 넣어야 합니다.").to_owned(),
+            Some(format!("ls ~/.ssh | grep -q '^id_.*pub$' || ssh-keygen -t ed25519; ssh-copy-id {quoted}"))),
+        Trouble::NewHost => (say!(("This Mac meets “{name}” for the first time", "‘{name}’ 기계는 이 Mac이 처음 만남")),
+            tr("Only you can say that it is the right one. Paste this into a terminal, answer yes, and try again here.", "맞는 기계인지는 사람만 압니다. 터미널에 붙여 넣고 yes라고 답한 뒤 여기서 다시 해 보세요.").to_owned(), Some(format!("ssh {quoted} exit"))),
+        Trouble::ChangedHost => (say!(("“{name}” isn't the machine it was", "‘{name}’ 기계가 전과 다름")),
+            tr("Its key is another one than before. If it was set up anew, that is why; if not, don't go on. This says which line of ~/.ssh/known_hosts to take away.", "저쪽의 키가 바뀌었습니다. 새로 설치했다면 그 때문이고, 아니라면 그만두세요. 이 명령이 ~/.ssh/known_hosts의 어느 줄을 지울지 알려 줍니다.").to_owned(), Some(format!("ssh {quoted} exit"))),
+        Trouble::NoBattle => (say!(("There is no battle on “{name}”", "‘{name}’에 battle이 없음")),
+            say!(("The line is good. Get battle on that machine, open it once, and try again here.\n\n{GET}", "연결은 됩니다. 그 기계에서 battle을 내려받아 한 번 연 뒤 여기서 다시 해 보세요.\n\n{GET}")), None),
+        Trouble::Old => (say!(("The battle on “{name}” is too old", "‘{name}’의 battle이 너무 옛것")),
+            say!(("Get the newest one on that machine, and try again here.\n\n{GET}", "그 기계에서 새것을 받은 뒤 여기서 다시 해 보세요.\n\n{GET}")), None),
+        Trouble::Already(own) => (say!(("“{name}” is in the list already, as “{own}”", "‘{name}’ 기계는 이미 ‘{own}’ 이름으로 있음")),
+            tr("It is the same machine at another address, so there is nothing to add.", "주소만 다른 같은 기계라 더할 것이 없습니다.").to_owned(), None),
+        Trouble::Other(said) => (say!(("Couldn't connect to “{name}”", "‘{name}’에 연결하지 못했습니다")), if said.is_empty() { tr("ssh didn't say why.", "ssh가 까닭을 말하지 않았습니다.").to_owned() } else { say!(("ssh says: {}", "ssh의 말: {}"), said_by_ssh(said)) }, None),
+    }
+}
+
+/// What `ssh` said, without its own name in front.
+fn said_by_ssh(it: &str) -> &str { it.trim().trim_start_matches("ssh: ") }
+
+/// Without a name for the person, `ssh` takes that of this Mac.
+fn who_there(to: &str) -> String {
+    if to.contains('@') { return String::new(); }
+    say!(("\n\nIf you are called something else over there, write it as Address: name@{to}", "\n\n저쪽의 사용자 이름이 이 Mac과 다르면 아래 ‘주소’에 이름@{to} 꼴로 적으세요."))
+}
+
+/// How the line is, in a few words. With the time, if it is cut.
+pub fn link_words(it: &Link) -> String {
+    match it {
+        Link::Off => tr("Off", "꺼짐").to_owned(),
+        Link::Joining => tr("Connecting…", "연결하는 중…").to_owned(),
+        Link::Up => tr("Connected", "연결됨").to_owned(),
+        Link::Down { since, .. } => { let at = quota::clock(*since / 1000, history::now()); say!(("Cut off since {at}. It comes back by itself", "{at}부터 끊김. 저절로 다시 이어집니다")) }
+        Link::Refused(_) => tr("Not connected", "연결 안 됨").to_owned(),
+    }
+}
+
+// ---- What it knows ----
+
+const RENAME: usize = 0;
+const AGAIN: usize = 1;
+const REMOVE: usize = 2;
+fn action_words(what: usize) -> &'static str {
+    match what { RENAME => tr("Rename…", "이름 바꾸기…"), AGAIN => tr("Try again now", "지금 다시 잇기"), _ => tr("Remove…", "빼기…") }
+}
+
+/// The address, or the name when that is changed; and where battle is on the other machine, which is asked for only if it wasn't found.
+const FIRST: usize = 0;
+const PROGRAM: usize = 1;
+
+/// What a control does. `More` is the menu of a row.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+enum Act { Do(usize, String), Turn(String), /** Whether agents may give work there. */ Lead(String), More(String), New, Connect(String), Whole, Again, Field(usize), Never, Yes, Copy(String) }
+
+/// The question that is open.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+enum Ask { New, Rename(String), Remove(String) }
+
+/// One that is being tried, or that was in vain. It goes on when the settings are closed, and is still there when they are opened again.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+struct Try { host: Host, turn: usize, began: Instant, failed: Option<Trouble> }
+static TRY: Mutex<Option<Try>> = Mutex::new(None);
+static TURN: AtomicUsize = AtomicUsize::new(0);
+
+/// A machine with how its line is, who answered there, and how many sessions it has.
+type Row = (Host, Link, Option<There>, usize);
+
+/// All that is shown. It is made anew when this changes. `drawn` counts what is to be shown anew though the person writes.
+#[derive(Clone, PartialEq, Drop)]
+struct Page {
+    is_korean: bool, rows: Vec<Row>, troubles: Vec<String>, known: Vec<Found>, is_whole: bool,
+    /// With the seconds since it began.
+    trying: Option<(Host, u64)>, failed: Option<(Host, Trouble)>,
+    asked: Option<Ask>, wrong: String, copied: Option<String>, drawn: usize,
+    /// What battle can't use of the file, which a person may have written by hand.
+}
+
+#[derive(Drop)]
+struct Ui {
+    root: usize,
+    timer: usize,
+    settled: fn(),
+    /// The left edge and the width that it has, and the height that came of it.
+    place: (f64, f64),
+    high: f64,
+    page: Option<Page>,
+    acts: Vec<Act>,
+    buttons: Vec<usize>,
+    /// Those of the rows before these. One may be held down while the rows are made anew.
+    before: Vec<(usize, Act)>,
+    /// What the menus have, by their tags.
+    picks: Vec<Act>,
+    /// The fields that are written in, or 0, and the areas that they are on.
+    fields: [usize; 2],
+    grounds: [usize; 2],
+    written: [String; 2],
+    /// What `~/.ssh/config` has, and what Tailscale knows.
+    known: Vec<Found>,
+    tailscale: Vec<Found>,
+    is_whole: bool,
+    asked: Option<Ask>,
+    wrong: String,
+    /// The command that was copied last.
+    copied: Option<String>,
+    drawn: usize,
+    next: Option<Act>,
+}
+
+#[derive(Drop)]
+enum News { Found(Vec<Found>), Tried(usize, Result<There, Trouble>), There(String, There) }
+
+static UI: Mutex<Option<Ui>> = Mutex::new(None);
+/// The object that all the controls and the other threads call.
+static HELPER: AtomicUsize = AtomicUsize::new(0);
+static NEWS: Mutex<Vec<News>> = Mutex::new(Vec::new());
+/// Who answered on which machine, by the names here, and who is being asked now.
+static THERE: Mutex<Vec<(String, Option<There>)>> = Mutex::new(Vec::new());
+/// While the rows are made anew.
+static BUILDING: AtomicBool = AtomicBool::new(false);
+
+/// `f` must not call AppKit.
+fn with<R>(f: impl FnOnce(&mut Ui) -> R + Drop) -> Option<R> { UI.lock().as_mut().map(f) }
+
+/// What [`open`] gave, while it is open.
+pub fn view() -> Option<Id> { with(|ui| ui.root as Id) }
+
+fn page() -> Option<Page> {
+    let ways = ways();
+    let (rows, troubles) = ((ways.all)(), (ways.troubles)());
+    let there = THERE.lock().clone();
+    let rows = rows.into_iter().map(|it| { let (link, who) = ((ways.link)(&it.name), there.iter().find(|own| own.0 == it.name).and_then(|own| own.1.clone())); let many = if link == Link::Up { (ways.count)(&it.name) } else { 0 }; (it, link, who, many) }).listed();
+    let now = TRY.lock().clone();
+    let trying = now.as_ref().filter(|it| it.failed.is_none()).map(|it| (it.host.clone(), it.began.elapsed().as_secs()));
+    let failed = now.and_then(|it| it.failed.clone().map(|why| (it.host.clone(), why)));
+    with(|ui| {
+        let known = hosts::merged(ui.known.clone(), &ui.tailscale, &rows.iter().map(|it: &Row| it.0.clone()).listed());
+        Page { is_korean: is_korean(), troubles, known, is_whole: ui.is_whole, trying, failed, asked: ui.asked.clone(), wrong: ui.wrong.clone(), copied: ui.copied.clone(), drawn: ui.drawn, rows }
+    })
+}
+
+/// Asks those that are connected who they are, once each.
+fn look(rows: &[Row]) {
+    for (host, link, who, _) in rows {
+        if *link != Link::Up || who.is_some() { continue; }
+        {
+            let mut there = THERE.lock();
+            if there.iter().any(|it| it.0 == host.name) { continue; }
+            there.put((host.name.clone(), None));
+        }
+        let (name, ask) = (host.name.clone(), ways().ask);
+        crate::thread::aside(move || {
+            // What it doesn't say isn't shown, and not asked for again until the settings are opened anew.
+            if let Ok(it) = ask(&name, "about", Value::object([])) { tell(News::There(name.clone(), there_of(&it))); }
+        });
+    }
+}
+
+fn there_of(it: &Value) -> There {
+    let word = |key: &str| it.get(key).and_then(Value::as_str).unwrap_or("").to_owned();
+    There { battle: word("battle"), system: word("system"), name: word("name"), id: word("id") }
+}
+
+fn tell(news: News) {
+    NEWS.lock().put(news);
+    let to = HELPER.load(Ordering::Acquire);
+    if to != 0 { later(to as Id, "battleHostNews:\0"); }
+}
+
+fn is_now(it: &Try, turn: usize) -> bool { it.turn == turn }
+
+fn news(_: Id, _: Id) {
+    let all = std::mem::take(&mut *NEWS.lock());
+    for one in all {
+        match one {
+            News::There(name, it) => { let mut there = THERE.lock(); lists::keep(&mut there, |own| own.0 != name); there.put((name, Some(it))); }
+            News::Tried(turn, came) => tried(turn, came),
+            // What was tried is a row now, and nothing that was written.
+            News::Found(all) => { let to = TRY.lock().as_ref().map(|it| it.host.to.clone()); with(|ui| {
+                if to.is_some_and(|to| ui.written[FIRST] == plain(&to) && all.iter().any(|it| it.to == to)) { ui.written[FIRST] = String::new(); }
+                ui.tailscale = all;
+            }); }
+        }
+    }
+    refresh();
+}
+
+/// What answered is added, also when nobody looks any more. One that was given up is not.
+fn tried(turn: usize, came: Result<There, Trouble>) {
+    let Some(host) = TRY.lock().as_ref().filter(|it| is_now(it, turn)).map(|it| it.host.clone()) else { return };
+    let ways = ways();
+    let done = came.and_then(|there| {
+        let host = Host { name: name_for(&host.to, &there, &(ways.all)()), ..host.clone() };
+        Ok(((ways.add)(host.clone()).map(|_| host.name.clone()), there))
+    });
+    match done {
+        // Nothing is wrong with the machine.
+        Ok((Err(why), _)) => { *TRY.lock() = None; with(|ui| { ui.wrong = why; ui.drawn += 1; ui.next = Some(Act::Field(FIRST)); }); }
+        Ok((Ok(name), there)) => {
+            *TRY.lock() = None;
+            { let mut all = THERE.lock(); lists::keep(&mut all, |own| own.0 != name); all.put((name.clone(), Some(there))); }
+            // The others that are known stay, for one more press each.
+            let added = (ways.all)();
+            with(|ui| {
+                ui.drawn += 1;
+                // The person is at another question by now, and may be writing.
+                if matches!(ui.asked, Some(Ask::Rename(_) | Ask::Remove(_))) { return; }
+                ui.asked = Some(Ask::New).filter(|_| !hosts::merged(ui.known.clone(), &ui.tailscale, &added).is_empty()); ui.written = Default::default(); ui.wrong = String::new(); ui.next = Some(Act::Do(RENAME, name));
+            });
+        }
+        Err(why) => {
+            if let Some(it) = TRY.lock().as_mut() { it.failed = Some(why); }
+            with(|ui| { ui.next = Some(Act::Again); ui.drawn += 1; });
+        }
+    }
+}
+
+/// Tries one, on a thread of its own.
+fn try_one(to: String, program: Option<String>) {
+    let host = Host { name: String::new(), to, program, is_on: true, lead: false };
+    let turn = TURN.fetch_add(1, Ordering::AcqRel) + 1;
+    *TRY.lock() = Some(Try { host: host.clone(), turn, began: Instant::now(), failed: None });
+    with(|ui| { ui.wrong = String::new(); ui.copied = None; ui.drawn += 1; ui.next = Some(Act::Never); });
+    let trial = ways().trial;
+    crate::thread::aside(move || tell(News::Tried(turn, trial(&host))));
+}
+
+/// Asks Tailscale's program on this Mac, on a thread of its own.
+fn look_for() {
+    let of = ways().of_tailscale;
+    crate::thread::aside(move || tell(News::Found(of())));
+}
+
+fn is_found(to: &str) -> bool { with(|ui| ui.page.as_ref().is_some_and(|it| it.known.iter().any(|own| own.to == to))) == Some(true) }
+
+// ---- What the person does ----
+
+/// Opens a question, or ends the one that is open.
+fn ask(what: Option<Ask>, written: &str, next: Act) {
+    let written = written.to_owned();
+    with(|ui| { ui.asked = what; ui.written = [written, String::new()]; ui.wrong = String::new(); ui.copied = None; ui.next = Some(next); ui.drawn += 1; });
+}
+
+/// Back to what asked. One that is being tried is given up, and what was written stays for another try.
+fn never() {
+    // Not while the person is at another question, which is then the one to end.
+    let is_other = with(|ui| matches!(ui.asked, Some(Ask::Rename(_) | Ask::Remove(_)))) == Some(true);
+    let was = if is_other { None } else { std::mem::take(&mut *TRY.lock()) };
+    if let Some(was) = was.filter(|it| it.failed.is_none()) {
+        return if is_found(&was.host.to) { ask(Some(Ask::New), "", Act::Connect(was.host.to.clone())) } else { ask(Some(Ask::New), plain(&was.host.to), Act::Field(FIRST)) };
+    }
+    let Some(was) = with(|ui| ui.asked.clone()).flatten() else { return };
+    ask(None, "", match was { Ask::New => Act::New, Ask::Rename(name) => Act::Do(RENAME, name), Ask::Remove(name) => Act::More(name) });
+}
+
+fn act(what: Act, from: Id) {
+    let ways = ways();
+    let find = |name: &str| (ways.all)().into_iter().find(|it| it.name == name);
+    match what {
+        Act::New => { let known = (ways.known)(); with(|ui| ui.known = known); ask(Some(Ask::New), "", Act::Field(FIRST)); look_for(); }
+        Act::Connect(to) => { ask(Some(Ask::New), "", Act::Never); try_one(to, None); }
+        Act::Whole => { with(|ui| { ui.is_whole = true; ui.next = ui.page.as_ref().and_then(|it| it.known.get(MOST).map(|it| Act::Connect(it.to.clone()))); }); }
+        Act::Again => again(),
+        Act::Never => never(),
+        Act::Yes => submit(),
+        Act::More(_) | Act::Field(_) => return,
+        Act::Copy(words) => { clipboard::copy(&words); with(|ui| { ui.copied = Some(words.clone()); ui.next = Some(Act::Copy(words)); }); }
+        Act::Turn(name) => if let Some(it) = find(&name) {
+            let is_on = !it.is_on;
+            if let Err(why) = (ways.change)(&name, Host { is_on, ..it }) { with(|ui| ui.wrong = why); }
+        },
+        Act::Lead(name) => if let Some(it) = find(&name) {
+            let lead = !it.lead;
+            if let Err(why) = (ways.change)(&name, Host { lead, ..it }) { with(|ui| ui.wrong = why); }
+        },
+        Act::Do(what, name) => {
+            if find(&name).is_none() { return refresh(); }
+            match what {
+                RENAME => ask(Some(Ask::Rename(name.clone())), &name, Act::Field(FIRST)),
+                REMOVE => ask(Some(Ask::Remove(name)), "", Act::Never),
+                _ => (ways.again)(&name),
+            }
+        }
+    }
+    refresh();
+}
+
+/// Tries the one again that was in vain, with where battle is there if that was written.
+fn again() {
+    let to = TRY.lock().as_ref().map(|it| it.host.to.clone());
+    match to.filter(|it| is_found(it)) {
+        Some(to) => { let program = with(|ui| ui.written[PROGRAM].trim().to_owned()); try_one(to, program.filter(|it| !it.is_empty())); }
+        None => submit(),
+    }
+}
+
+/// Does what the open question asks for.
+fn submit() {
+    let Some((asked, written)) = with(|ui| (ui.asked.clone(), ui.written.clone())) else { return };
+    let ways = ways();
+    let done = match &asked {
+        // Without a machine yet, the form is there without being asked for.
+        None | Some(Ask::New) => match read(&written[FIRST]) {
+            Ok(to) if (ways.all)().iter().any(|it| it.to == to) => Err(tr("This machine is there already", "이미 있는 기계입니다").to_owned()),
+            Ok(to) => { with(|ui| ui.asked = Some(Ask::New)); return try_one(to, Some(written[PROGRAM].trim().to_owned()).filter(|it| !it.is_empty())) }
+            Err(why) => Err(why.to_owned()),
+        },
+        Some(Ask::Rename(old)) => {
+            let new = written[FIRST].trim();
+            if new == old { return never(); }
+            if !tarae::hosts::is_name(new) { Err(tr("A name has only English letters, digits, . _ and -", "이름에는 영어 글자, 숫자, . _ -만 쓸 수 있습니다").to_owned()) }
+            else if (ways.all)().iter().any(|it| it.name == new) { Err(tr("Another machine is called so", "같은 이름의 기계가 있습니다").to_owned()) }
+            else { (ways.all)().into_iter().find(|it| it.name == *old).map_or(Ok(()), |it| (ways.change)(old, Host { name: new.to_owned(), ..it })).map(|_| {
+                for it in THERE.lock().iter_mut() { if it.0 == *old { it.0 = new.to_owned(); } }
+                Act::Do(RENAME, new.to_owned())
+            }) }
+        }
+        Some(Ask::Remove(name)) => (ways.remove)(name).map(|_| { lists::keep(&mut THERE.lock(), |it| it.0 != *name); Act::New }),
+    };
+    match done {
+        Ok(next) => ask(None, "", next),
+        Err(why) => { *TRY.lock() = None; with(|ui| { ui.wrong = why; ui.drawn += 1; ui.next = Some(if matches!(ui.asked, Some(Ask::Remove(_))) { Act::Never } else { Act::Field(FIRST) }); }); }
+    }
+}
+
+// ---- What AppKit calls ----
+
+unsafe extern "C" {
+    #[link_name = "class_addMethod"]
+    fn add_ask(class: Id, sel: Sel, f: extern "C" fn(Id, Sel, Id, Id, Sel) -> bool, types: *const u8) -> bool;
+    /// `scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:`.
+    #[link_name = "objc_msgSend"]
+    fn new_timer(to: Id, sel: Sel, seconds: f64, target: Id, what: Sel, info: Id, again: bool) -> Id;
+    #[link_name = "objc_msgSend"]
+    fn get_range(to: Id, sel: Sel) -> Range;
+    #[link_name = "objc_msgSend"]
+    fn send_range(to: Id, sel: Sel, range: Range) -> Id;
+}
+
+fn helper() -> Id {
+    let before = HELPER.load(Ordering::Acquire);
+    if before != 0 { return before as Id; }
+    // SAFETY: each function has the shape that AppKit's headers give the method. The object is never released.
+    unsafe {
+        let it = subclass("NSObject\0", "BattleHosts\0");
+        let mut ok = true;
+        let actions: [(&str, fn(Id, Id)); 5] = [("battleHostNews:\0", news), ("battleHostTick:\0", tick), ("battleHostPress:\0", pressed), ("battleHostPick:\0", picked), ("controlTextDidChange:\0", text_changed)];
+        for (name, f) in actions { ok &= add_action(it, name, f); }
+        ok &= add_ask(it, sel("control:textView:doCommandBySelector:\0"), command, "B@:@@:\0".as_ptr());
+        assert!(ok, "a method was not added");
+        objc_registerClassPair(it);
+        let made = send(send(it, sel("alloc\0")), sel("init\0"));
+        HELPER.store(made as usize, Ordering::Release);
+        made
+    }
+}
+
+/// The line comes and goes by itself, and whoever waits sees the seconds.
+fn tick(_: Id, _: Id) { refresh(); }
+
+fn pressed(_: Id, button: Id) {
+    let what = with(|ui| ui.buttons.iter().copied().zip(ui.acts.iter().cloned()).chain(ui.before.iter().cloned()).find(|it| it.0 == button as usize).map(|it| it.1)).flatten();
+    if let Some(what) = what { act(what, button); }
+}
+
+fn picked(_: Id, item: Id) {
+    // SAFETY: an item of a menu of ours.
+    let at = unsafe { get_int(item, sel("tag\0")) } as usize;
+    if let Some(what) = with(|ui| ui.picks.get(at).cloned()).flatten() { act(what, NIL); }
+}
+
+fn text_changed(_: Id, _: Id) {
+    let Some(fields) = with(|ui| ui.fields) else { return };
+    for (at, field) in fields.into_iter().enumerate().filter(|it| it.1 != 0) {
+        // SAFETY: a field of ours.
+        let text = text_of(unsafe { send(field as Id, sel("stringValue\0")) });
+        with(|ui| ui.written[at] = text);
+    }
+}
+
+extern "C" fn command(_: Id, _: Sel, field: Id, editor: Id, what: Sel) -> bool {
+    let what = name_of(what);
+    if what != "insertNewline:" && what != "cancelOperation:" { return false; }
+    // SAFETY: the editor of our field. A syllable that is being put together is ended first, and nothing else.
+    unsafe { if get_flag(editor, sel("hasMarkedText\0")) { send(editor, sel("unmarkText\0")); return true; } }
+    text_changed(NIL, NIL);
+    if what == "insertNewline:" { if with(|ui| ui.fields[PROGRAM] == field as usize) == Some(true) { again(); } else { submit(); } } else if !escape() { return false; }
+    refresh();
+    true
+}
+
+/// The view with all of it, for a page to put in its place. `settled` is called whenever it has another height or other buttons, but not
+/// from [`lay`]. The same view for as long as it is open.
+pub fn open(settled: fn()) -> Id {
+    if let Some(root) = view() { return root; }
+    let help = helper();
+    // One that didn't say who it is may do so now.
+    lists::keep(&mut THERE.lock(), |it| it.1.is_some());
+    let known = (ways().known)();
+    // What was tried meanwhile in vain is still to be read.
+    let left = TRY.lock().as_ref().map(|it| it.host.to.clone()).map(|to| if known.iter().any(|it| it.to == to) { String::new() } else { plain(&to).to_owned() });
+    // SAFETY: a new view, which is ours until `close`, and a timer that the run loop keeps.
+    unsafe {
+        let root = send(rows::made(rows::body(), Rect::default()), sel("retain\0"));
+        let timer = new_timer(class("NSTimer\0"), sel("scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:\0"), 0.5, help, sel("battleHostTick:\0"), NIL, true);
+        *UI.lock() = Some(Ui {
+            root: root as usize, timer: timer as usize, settled, place: (0.0, 0.0), high: 0.0, page: None, acts: Vec::new(), buttons: Vec::new(), before: Vec::new(), picks: Vec::new(),
+            fields: [0; 2], grounds: [0; 2], asked: left.as_ref().map(|_| Ask::New), written: [left.unwrap_or_default(), String::new()], known, tailscale: Vec::new(), is_whole: false, wrong: String::new(), copied: None, drawn: 0, next: None,
+        });
+        look_for();
+        root
+    }
+}
+
+/// It is no longer seen.
+pub fn close() {
+    let Some(ui) = UI.lock().take() else { return };
+    // SAFETY: the view goes with the pool of the event under way, as one of its buttons may have been pressed for this.
+    unsafe {
+        send(ui.timer as Id, sel("invalidate\0"));
+        send(ui.root as Id, sel("removeFromSuperview\0"));
+        send(ui.root as Id, sel("autorelease\0"));
+    }
+}
+
+/// Lays it out in a column of this width that begins at `x`, and gives its height.
+pub fn lay(x: f64, wide: f64) -> f64 {
+    let Some((was, page)) = with(|ui| (std::mem::replace(&mut ui.place, (x, wide)), ui.page.clone())) else { return 0.0 };
+    let page = page.filter(|it| it.is_korean == is_korean());
+    if (was != (x, wide) || page.is_none()) && let Some(page) = page.or_else(self::page) { build(&page); }
+    with(|ui| ui.high).unwrap_or(0.0)
+}
+
+/// What the Tab key gets to, in order.
+pub fn keys() -> Vec<usize> { with(|ui| ui.buttons.clone()).unwrap_or_default() }
+
+/// Escape: a question is taken back first. Whether there was one.
+pub fn escape() -> bool {
+    if with(|ui| ui.asked.is_some()) != Some(true) && TRY.lock().is_none() { return false; }
+    never();
+    refresh();
+    true
+}
+
+/// This control of the settings has the keyboard now: a field that has it has a line around it.
+pub fn reached(control: usize) {
+    let Some((fields, grounds)) = with(|ui| (ui.fields, ui.grounds)) else { return };
+    for (field, ground) in fields.into_iter().zip(grounds).filter(|it| it.0 != 0) {
+        // SAFETY: the area of a field, which is there as long as it is.
+        unsafe {
+            send_id(ground as Id, sel("setBorderColor:\0"), theme::color(Role::Focus));
+            send_real(ground as Id, sel("setBorderWidth:\0"), if field == control { 1.0 } else { 0.0 });
+        }
+    }
+}
+
+/// The editor of the field that has the keyboard, by its number, whether a syllable is being put together there, and what is chosen.
+fn editor(fields: [usize; 2]) -> Option<(usize, bool, Range)> {
+    // SAFETY: fields of ours, on the main thread.
+    fields.into_iter().enumerate().filter(|it| it.1 != 0).find_map(|(at, it)| unsafe {
+        let editor = send(it as Id, sel("currentEditor\0"));
+        (!editor.is_null()).then(|| (at, get_flag(editor, sel("hasMarkedText\0")), get_range(editor, sel("selectedRange\0"))))
+    })
+}
+
+/// Makes it anew if what it shows has changed.
+fn refresh() {
+    if BUILDING.load(Ordering::Acquire) { return; }
+    let Some(page) = page() else { return };
+    look(&page.rows);
+    let Some((old, settled, fields, has_place)) = with(|ui| (ui.page.clone(), ui.settled, ui.fields, ui.place.1 > 0.0)) else { return };
+    // Nothing that is found out meanwhile takes a syllable away that is being put together. It is shown after that.
+    let is_same = old.as_ref().is_some_and(|it| *it == page || it.asked == page.asked && it.wrong == page.wrong && it.copied == page.copied && it.drawn == page.drawn && editor(fields).is_some_and(|it| it.1));
+    if has_place && !is_same { build(&page); settled(); }
+}
+
+// ---- The rows ----
+
+fn row(b: &mut Rows<Act>, (it, link, who, many): &Row, copied: Option<&str>, picks: &mut Vec<Act>) {
+    let switch = theme::switch();
+    let room = b.wide - BUTTON - NEAR - switch.w - EDGE;
+    let there = who.as_ref().map(|it| {
+        let system = system_words(&it.system);
+        [if it.battle.is_empty() { String::new() } else { format!("battle {}", it.battle) }, system.to_owned()].into_iter().filter(|it| !it.is_empty()).listed().join(", ")
+    }).filter(|it| !it.is_empty() && *link == Link::Up);
+    let many = (*link == Link::Up).then(|| if *many == 1 { tr("1 session", "세션 1개").to_owned() } else { say!(("{many} sessions", "세션 {many}개")) });
+    let state = [Some(link_words(link)), many, there].into_iter().flatten().listed().join(" · ");
+    let is_wrong = matches!(link, Link::Down { .. } | Link::Refused(_));
+    let mut words = vec![(state, if is_wrong { Role::Name } else { Role::Quiet })];
+    if plain(&it.to) != it.name { words.insert(0, (plain(&it.to).to_owned(), Role::Quiet)); }
+    if let Link::Down { why, .. } = link && !why.is_empty() { words.put((why.clone(), Role::Quiet)); }
+    let line = Face::Name.line();
+    let below: f64 = words.iter().map(|(words, role)| theme::height(theme::paragraph(words, Face::Small, *role), room + HAIR * 2.0)).sum();
+    let (top, high) = (b.y + theme::page_air(), line + below + theme::page_air() * 2.0);
+    let name = knob::button(Kind::Word, &it.name, helper(), "battleHostPress:\0");
+    let size = knob::size(name);
+    // SAFETY: the button just made.
+    unsafe {
+        send_id(name, sel("setToolTip:\0"), string(tr("Press to rename it", "눌러서 이름 바꾸기")));
+        send_id(name, sel("setAccessibilityLabel:\0"), string(&say!(("Rename {}", "{} 이름 바꾸기"), it.name)));
+    }
+    b.add(name, Act::Do(RENAME, it.name.clone()), rect(b.x - TIGHT, top + ((line - size.h) / 2.0).round(), size.w.min(room + TIGHT * 2.0), size.h));
+    let mut y = top + line;
+    for (words, role) in &words { y += b.text(words, (b.x, y, room), Face::Small, *role).1; }
+    let on = knob::button(Kind::Switch, "", helper(), "battleHostPress:\0");
+    knob::turn(on, it.is_on);
+    // SAFETY: as above.
+    unsafe { send_id(on, sel("setAccessibilityLabel:\0"), string(&say!(("Sessions of {} in the list", "{} 세션을 목록에 두기"), it.name))); }
+    b.add(on, Act::Turn(it.name.clone()), rect(b.x + b.wide - BUTTON - NEAR - switch.w, b.y + ((high - switch.h) / 2.0).round(), switch.w, switch.h));
+    let menu = knob::more(&say!(("More for {}", "{} 더 보기"), it.name));
+    for what in [RENAME, AGAIN, REMOVE] {
+        if what == AGAIN && matches!(link, Link::Off | Link::Up | Link::Joining) { continue; }
+        knob::add_to(menu, action_words(what), what == REMOVE, helper(), "battleHostPick:\0", picks.len() as isize);
+        picks.put(Act::Do(what, it.name.clone()));
+    }
+    b.add(menu, Act::More(it.name.clone()), rect(b.x + b.wide - BUTTON, b.y + ((high - BUTTON) / 2.0).round(), BUTTON, BUTTON));
+    b.y += high;
+    if it.is_on {
+        let words = tr("Agents may give work to this machine", "리드가 여기에 일을 맡겨도 됨");
+        b.line(words, (b.x, theme::base(b.y, BUTTON, Face::Small), room), Face::Small, Role::Quiet);
+        let may = knob::button(Kind::Switch, "", helper(), "battleHostPress:\0");
+        knob::turn(may, it.lead);
+        // SAFETY: as above.
+        unsafe { send_id(may, sel("setAccessibilityLabel:\0"), string(&say!(("Agents may give work to {}", "리드가 {}에 일을 맡겨도 됨"), it.name))); }
+        b.add(may, Act::Lead(it.name.clone()), rect(b.x + b.wide - BUTTON - NEAR - switch.w, b.y + ((BUTTON - switch.h) / 2.0).round(), switch.w, switch.h));
+        b.y += BUTTON + theme::page_air();
+    }
+    if let Link::Refused(_) = link { trouble(b, it, &(ways().trouble)(&it.name), copied, Act::Do(AGAIN, it.name.clone())); }
+}
+
+/// What is wrong and what to do about it, on an area of its own, with what is to be pasted elsewhere.
+fn trouble(b: &mut Rows<Act>, host: &Host, why: &Trouble, copied: Option<&str>, again: Act) {
+    let (title, words, command) = trouble_words(host, why);
+    // Only where that field is.
+    let words = if matches!((why, &again), (Trouble::Key, Act::Again)) { words + &who_there(&host.to) } else { words };
+    let words = match &command { Some(it) => format!("{words}\n\n{it}"), None => words };
+    let paste = command.or_else(|| matches!(why, Trouble::NoBattle | Trouble::Old).then(|| GET.to_owned()));
+    let is_copied = paste.is_some() && paste.as_deref() == copied;
+    let copy = if is_copied { tr("Copied", "복사함") } else if paste.as_deref() == Some(GET) { tr("Copy address", "주소 복사") } else { tr("Copy command", "명령 복사") };
+    let mut all: Vec<Press<Act>> = Vec::new();
+    if let Some(it) = paste { all.put((copy, Act::Copy(it), Kind::Button, String::new())); }
+    all.put((tr("Try again", "다시 해 보기"), again, Kind::First, String::new()));
+    b.asks(&title, &words, Role::Control, Role::Name, &all);
+}
+
+/// What went wrong, where it was asked for.
+fn wrong(b: &mut Rows<Act>, page: &Page) {
+    if !page.wrong.is_empty() { b.y += b.text(&page.wrong, (b.x, b.y, b.wide), Face::Name, Role::Fail).1 + NEAR; }
+}
+
+fn field(b: &mut Rows<Act>, at: usize, name: &str, hint: &str, wide: f64) {
+    let side = theme::page_least();
+    b.line(name, (b.x, theme::base(b.y, BUTTON, Face::Name), side), Face::Name, Role::Quiet);
+    let place = rect(b.x + side + NEAR, b.y, wide, BUTTON);
+    let ground = theme::area(b.on, Role::Control, place, ROUND);
+    let written = with(|ui| ui.written[at].clone()).unwrap_or_default();
+    // SAFETY: a field of the settings, on the area just made.
+    unsafe {
+        let field = settings_view::field(name, helper());
+        theme::hint_in(field, hint, Face::Name, Role::Faint);
+        send_id(field, sel("setStringValue:\0"), string(&written));
+        theme::put(field, place.origin.x + NEAR, theme::base(b.y, BUTTON, Face::Name), wide - NEAR * 2.0, None);
+        send_id(b.on, sel("addSubview:\0"), field);
+        b.acts.put(Act::Field(at));
+        b.buttons.put(field as usize);
+        with(|ui| { ui.fields[at] = field as usize; ui.grounds[at] = ground as usize; });
+    }
+    b.y += BUTTON + TIGHT;
+}
+
+/// More of them are folded away.
+const MOST: usize = 6;
+
+/// One that this Mac knows of. A press tries it, and what comes of it is said in its place.
+fn found(b: &mut Rows<Act>, page: &Page, it: &Found) {
+    let connect = Act::Connect(it.to.clone());
+    if let Some((_, seconds)) = page.trying.as_ref().filter(|own| own.0.to == it.to) {
+        b.row(&it.name, &say!(("Connecting… {seconds} s", "연결해 보는 중… {seconds}초")), &[(tr("Cancel", "취소"), Act::Never, Kind::Quiet, String::new())]);
+        return;
+    }
+    let from = if it.is_tailscale { "Tailscale" } else { tr("From your ssh settings", "ssh 설정에 있음") };
+    let words = [system_words(&it.system), from, if it.is_on == Some(false) { tr("Off now", "지금 꺼져 있음") } else { "" }].into_iter().filter(|it| !it.is_empty()).listed().join(" · ");
+    let why = page.failed.as_ref().filter(|own| own.0.to == it.to);
+    // The one below that says what was wrong has a button to try again.
+    let all: Vec<Press<Act>> = if why.is_some() { Vec::new() } else { vec![(tr("Connect", "연결"), connect, Kind::Button, say!(("Connect to {}", "{} 연결"), it.name))] };
+    b.row(&it.name, &words, &all);
+    if let Some((host, why)) = why { failed(b, page, host, why, (b.wide - theme::page_least() - NEAR).min(theme::field_wide() + theme::page_least())); }
+}
+
+/// What was in the way of the one that was tried, with where battle is there if that is what wasn't found.
+fn failed(b: &mut Rows<Act>, page: &Page, host: &Host, why: &Trouble, wide: f64) {
+    if *why == Trouble::NoBattle {
+        field(b, PROGRAM, tr("battle there", "저쪽의 battle"), "C:\\Users\\me\\battle\\battle.exe", wide);
+        b.y += b.text(tr("Only if you have put it in a place of its own.", "다른 곳에 두었을 때만 적습니다."), (b.x + theme::page_least() + NEAR, b.y, wide), Face::Small, Role::Quiet).1 + NEAR;
+    }
+    trouble(b, host, why, page.copied.as_deref(), Act::Again);
+}
+
+/// Choosing one, or writing where it is. `can_leave` is whether there is anything to go back to.
+fn form(b: &mut Rows<Act>, page: &Page, can_leave: bool) {
+    let side = theme::page_least();
+    let wide = (b.wide - side - NEAR).min(theme::field_wide() + side);
+    b.y += theme::page_air();
+    let is_found = |it: &Host| page.known.iter().any(|own| own.to == it.to);
+    if !page.known.is_empty() {
+        let shown = if page.is_whole || page.known.len() <= MOST { page.known.len() } else { MOST };
+        for it in &page.known[..shown] { found(b, page, it); }
+        if shown < page.known.len() {
+            let more = say!(("{} more", "{}개 더 보기"), page.known.len() - shown);
+            let all: [Press<Act>; 1] = [(&more, Act::Whole, Kind::Quiet, String::new())];
+            let (end, y) = (b.x + b.wide, b.y);
+            b.press(&all, end, y, BUTTON);
+            b.y += BUTTON;
+        }
+        b.y += NEAR;
+        b.line(tr("Or write where it is", "또는 직접 적기"), (b.x, theme::base(b.y, BUTTON, Face::Name), b.wide), Face::Name, Role::Name);
+        b.y += BUTTON + TIGHT;
+    }
+    if let Some((host, seconds)) = page.trying.as_ref().filter(|it| !is_found(&it.0)) {
+        let name = plain(&host.to);
+        let words = say!(("Connecting to “{name}”… {seconds} s", "‘{name}’ 연결해 보는 중… {seconds}초"));
+        b.asks(&words, tr("Looking whether it answers and has battle. It can take ten seconds.", "대답하는지, battle이 있는지 봅니다. 10초쯤 걸릴 수 있습니다."), Role::Control, Role::Name, &[(tr("Cancel", "취소"), Act::Never, Kind::Quiet, String::new())]);
+        return;
+    }
+    field(b, FIRST, tr("Address", "주소"), "me@pc", wide);
+    b.y += b.text(tr("As you write it after ssh in a terminal.", "터미널에서 ssh 뒤에 적는 그대로입니다."), (b.x + side + NEAR, b.y, wide), Face::Small, Role::Quiet).1 + NEAR;
+    wrong(b, page);
+    let own = page.failed.as_ref().filter(|it| !is_found(&it.0));
+    let end = b.x + side + NEAR + wide;
+    let mut all: Vec<Press<Act>> = Vec::new();
+    if can_leave { all.put((tr("Close", "닫기"), Act::Never, Kind::Quiet, String::new())); }
+    if own.is_none() { all.put((tr("Connect", "연결"), Act::Yes, Kind::First, String::new())); }
+    if !all.is_empty() { let y = b.y; b.press(&all, end, y, BUTTON); b.y += BUTTON + theme::page_air(); }
+    if let Some((host, why)) = own { failed(b, page, host, why, wide); }
+}
+
+fn build(page: &Page) {
+    let Some((root, (x, wide), before, acts, next, was)) = with(|ui| {
+        let was = ui.fields;
+        (ui.fields, ui.grounds) = ([0; 2], [0; 2]);
+        (ui.root as Id, ui.place, ui.buttons.clone(), ui.acts.clone(), ui.next.take(), was)
+    }) else { return };
+    BUILDING.store(true, Ordering::Release);
+    let keys = rows::keys(root, &before, &acts);
+    // A field that is written in has its editor for the keyboard.
+    let writes = editor(was);
+    let mut b: Rows<Act> = Rows::new(x, wide, false, helper(), "battleHostPress:\0");
+    let mut picks = Vec::new();
+    b.head(tr("Your other machines", "내 다른 기계"));
+    if page.rows.is_empty() {
+        b.y += b.text(tr("The sessions of another Mac or a PC stand in the same list as those here: you watch them, type into them and start new ones. That machine needs battle too, and ssh.", "다른 Mac이나 PC에서 도는 세션을 여기 것과 한 목록에서 보고, 치고, 새로 엽니다. 그 기계에도 battle이 있고 ssh를 받아야 합니다."),
+            (x, b.y, wide), Face::Name, Role::Quiet).1 + NEAR;
+    }
+    for it in &page.rows {
+        if page.asked == Some(Ask::Rename(it.0.name.clone())) {
+            b.y += theme::page_air();
+            let wide = (b.wide - theme::page_least() - NEAR).min(theme::field_wide() + theme::page_least());
+            field(&mut b, FIRST, tr("Name", "이름"), &it.0.name, wide);
+            b.y += TIGHT;
+            wrong(&mut b, page);
+            let (y, end) = (b.y, x + theme::page_least() + NEAR + wide);
+            b.press(&[(tr("Cancel", "취소"), Act::Never, Kind::Quiet, String::new()), (tr("Save", "저장"), Act::Yes, Kind::First, String::new())], end, y, BUTTON);
+            b.y += BUTTON + theme::page_air();
+            continue;
+        }
+        row(&mut b, it, page.copied.as_deref(), &mut picks);
+        if page.asked == Some(Ask::Remove(it.0.name.clone())) {
+            b.asks(&say!(("Remove “{}”?", "‘{}’ 기계를 뺄까요?"), it.0.name),
+                tr("Its sessions leave this list and go on over there. Nothing is changed on that machine.", "그 기계의 세션은 이 목록에서만 없어지고 저쪽에서 계속 돕니다. 저쪽은 아무것도 바뀌지 않습니다."), Role::Control, Role::Name,
+                &[(tr("Cancel", "취소"), Act::Never, Kind::Quiet, String::new()), (tr("Remove", "빼기"), Act::Yes, Kind::First, String::new())]);
+            wrong(&mut b, page);
+        }
+    }
+    b.troubles(hosts::FILE, &page.troubles);
+    let is_first = page.rows.is_empty();
+    if page.asked == Some(Ask::New) || is_first { form(&mut b, page, !is_first); } else {
+        b.y += TIGHT;
+        let all: [Press<Act>; 1] = [(tr("Add a machine…", "기계 더하기…"), Act::New, Kind::Button, String::new())];
+        let (end, y) = (x + b.wide_of(&all), b.y);
+        b.press(&all, end, y, BUTTON);
+        b.y += BUTTON + NEAR;
+    }
+    if page.asked.is_none() && !is_first { wrong(&mut b, page); }
+    b.y += theme::page_group() - NEAR;
+    b.y += b.text(tr("battle uses your ssh and its keys, and reads neither keys nor passwords. You sign in to Claude and the others on each machine by yourself.", "battle은 내 ssh와 그 키를 쓰되 키와 암호를 읽지 않습니다. Claude 같은 에이전트의 로그인은 기계마다 직접 합니다."), (x, b.y, wide), Face::Small, Role::Quiet).1;
+
+    let place = writes.filter(|it| next.is_none() || next == Some(Act::Field(it.0))).map(|it| it.2);
+    let to = next.or_else(|| writes.map(|it| Act::Field(it.0))).or_else(|| keys.at.clone()).and_then(|act| b.acts.iter().position(|it| *it == act)).map(|at| b.buttons[at]);
+    // SAFETY: views of the page, on the main thread.
+    unsafe {
+        send_rect(b.on, sel("setFrame:\0"), rect(0.0, 0.0, x + wide, b.y));
+        send_id(root, sel("addSubview:\0"), b.on);
+    }
+    let fields = with(|ui| {
+        ui.page = Some(page.clone());
+        ui.before = before.iter().copied().zip(acts.iter().cloned()).listed();
+        ui.acts = b.acts.clone();
+        ui.buttons = b.buttons.clone();
+        ui.picks = picks;
+        ui.high = b.y;
+        ui.fields
+    }).unwrap_or([0; 2]);
+    keys.give(root, to);
+    if let Some(field) = to.filter(|it| fields.contains(it)) {
+        // SAFETY: the editor of the field that has the keyboard now. What is written goes on where it was, or at its end.
+        unsafe { let editor = send(field as Id, sel("currentEditor\0")); if !editor.is_null() { match place { Some(it) => { send_range(editor, sel("setSelectedRange:\0"), it); } None => { send_id(editor, sel("moveToEndOfDocument:\0"), NIL); } } } }
+    }
+    BUILDING.store(false, Ordering::Release);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hosts_are_read_as_ssh_takes_them() {
+        for (written, to) in [("pc", "pc"), (" me@pc.lan ", "me@pc.lan"), ("ssh me@pc", "me@pc"), ("me@192.0.2.7:2222", "ssh://me@192.0.2.7:2222"), ("ssh -p 2222 me@pc", "ssh://me@pc:2222"), ("ssh me@pc -p2222", "ssh://me@pc:2222"),
+            ("me@pc:22", "me@pc"), ("ssh://me@pc:2200/", "ssh://me@pc:2200")] {
+            assert!(read(written).as_deref() == Ok(to), "{written}: {:?}", read(written));
+        }
+        // Nothing that `ssh` or a shell would take for something else.
+        for bad in ["", "ssh", "-oProxyCommand=x", "me@-oX", "@pc", "me@", "a b", "pc;ls", "$(ls)", "me@pc:x", "me@pc:0", "ssh -p", "`x`", "a'b", "a\\b"] { assert!(read(bad).is_err(), "{bad}"); }
+    }
+
+    #[test]
+    fn hosts_get_a_name_that_is_free() {
+        let of = |to: &str, name: &str, taken: &[&str]| {
+            let taken: Vec<Host> = taken.iter().map(|it| Host { name: (*it).to_owned(), to: String::new(), program: None, is_on: true, lead: false }).collect();
+            name_for(to, &There { name: name.to_owned(), ..There::default() }, &taken)
+        };
+        for (to, name, is) in [("me@PC.lan", "X", "pc"), ("ssh://me@192.0.2.7:2222", "DORM", "dorm"), ("me@192.0.2.7", "", "machine"), ("me@192.0.2.7", "내 PC", "pc"), ("studio", "", "studio"), ("ssh://box:2200", "", "box")] {
+            assert_eq!(of(to, name, &[]), is);
+            assert!(tarae::hosts::is_name(is));
+        }
+        assert_eq!(of("me@pc", "", &["pc", "pc-2"]), "pc-3");
+    }
+
+    #[test]
+    fn hosts_say_what_to_do() {
+        crate::words::set_korean(false);
+        let host = Host { name: String::new(), to: "ssh://me@pc:2200".to_owned(), program: None, is_on: true, lead: false };
+        let of = |it: Trouble| trouble_words(&host, &it);
+        assert!(of(Trouble::NewHost).2.as_deref() == Some("ssh ssh://me@pc:2200 exit") && of(Trouble::NewHost).0.contains("“me@pc:2200”"));
+        assert!(of(Trouble::Key).2.is_some_and(|it| it.ends_with("ssh-copy-id ssh://me@pc:2200")));
+        assert!(of(Trouble::NoBattle).1.contains(GET) && of(Trouble::Old).1.contains(GET));
+        assert!(of(Trouble::Other("kex failed".to_owned())).1.contains("kex failed"));
+    }
+}

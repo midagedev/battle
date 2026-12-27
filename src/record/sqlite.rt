@@ -1,0 +1,177 @@
+//! Reads the database of another program while that program writes to it, through the SQLite that macOS has. It only ever reads: the file is
+//! opened so, each question is one short statement, and with its write-ahead log nobody waits for a reader.
+//!
+//! Without the files of that log beside it, as when it came back from a backup, SQLite wants to make them, and may not. Then nobody has it
+//! open either, or they would be there, and it is read as a file that doesn't change.
+//!
+//! The library is only loaded once there is such a database. Whatever goes wrong, also a table that is another than expected, gives `None`.
+
+use std::ffi::{c_int, c_void};
+use std::lang::rust::native::sync::OnceLock;
+
+type Handle = *mut c_void;
+
+#[derive(Clone, Copy)]
+struct Library {
+    open: unsafe extern "C" fn(*const u8, *mut Handle, c_int, *const u8) -> c_int,
+    close: unsafe extern "C" fn(Handle) -> c_int,
+    patience: unsafe extern "C" fn(Handle, c_int) -> c_int,
+    prepare: unsafe extern "C" fn(Handle, *const u8, c_int, *mut Handle, *mut *const u8) -> c_int,
+    text: unsafe extern "C" fn(Handle, c_int, *const u8, c_int, isize) -> c_int,
+    number: unsafe extern "C" fn(Handle, c_int, i64) -> c_int,
+    step: unsafe extern "C" fn(Handle) -> c_int,
+    drop: unsafe extern "C" fn(Handle) -> c_int,
+    text_at: unsafe extern "C" fn(Handle, c_int) -> *const u8,
+    size_at: unsafe extern "C" fn(Handle, c_int) -> c_int,
+    number_at: unsafe extern "C" fn(Handle, c_int) -> i64,
+}
+
+fn library() -> Option<Library> {
+    unsafe extern "C" {
+        fn dlopen(path: *const u8, how: c_int) -> Handle;
+        fn dlsym(library: Handle, name: *const u8) -> Handle;
+    }
+    static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
+    *LIBRARY.get_or_init(|| {
+        // SAFETY: names that end with 0; 1 is RTLD_LAZY. Each function has the type that `sqlite3.h` gives it.
+        unsafe {
+            let library = dlopen("/usr/lib/libsqlite3.dylib\0".as_ptr(), 1);
+            if library.is_null() { return None; }
+            let find = |name: &str| { let at = dlsym(library, name.as_ptr()); if at.is_null() { None } else { Some(at) } };
+            Some(Library {
+                open: std::mem::transmute(find("sqlite3_open_v2\0")?), close: std::mem::transmute(find("sqlite3_close_v2\0")?),
+                patience: std::mem::transmute(find("sqlite3_busy_timeout\0")?), prepare: std::mem::transmute(find("sqlite3_prepare_v2\0")?),
+                text: std::mem::transmute(find("sqlite3_bind_text\0")?), number: std::mem::transmute(find("sqlite3_bind_int64\0")?),
+                step: std::mem::transmute(find("sqlite3_step\0")?), drop: std::mem::transmute(find("sqlite3_finalize\0")?),
+                text_at: std::mem::transmute(find("sqlite3_column_text\0")?), size_at: std::mem::transmute(find("sqlite3_column_bytes\0")?),
+                number_at: std::mem::transmute(find("sqlite3_column_int64\0")?),
+            })
+        }
+    })
+}
+
+pub struct Database { library: Library, handle: Handle }
+
+/// What stands for a `?` in a statement.
+#[derive(Clone, Copy)]
+pub enum Arg<'a> { Text(&'a str), Number(i64) }
+
+/// One row of an answer, while it is looked at.
+pub struct Row { library: Library, statement: Handle }
+
+impl Row {
+    /// 0 for none.
+    pub fn number(&self, at: usize) -> i64 {
+        // SAFETY: the statement stands on a row. A column that isn't there gives 0.
+        unsafe { (self.library.number_at)(self.statement, at as c_int) }
+    }
+    pub fn text(&self, at: usize) -> Vec<u8> {
+        // SAFETY: as above. The text is there until the next step, and is copied.
+        unsafe {
+            let (from, size) = ((self.library.text_at)(self.statement, at as c_int), (self.library.size_at)(self.statement, at as c_int));
+            if from.is_null() || size <= 0 { Vec::new() } else { std::slice::from_raw_parts(from, size as usize).to_vec() }
+        }
+    }
+}
+
+/// Whether it is one with a write-ahead log, by its head, whose log isn't there.
+fn is_at_rest(path: &str) -> bool {
+    use std::io::Read;
+    if std::fs::metadata(format!("{path}-wal")).is_ok() { return false; }
+    let mut head = Vec::new();
+    std::fs::File::open(path).is_ok_and(|it| it.take(20).read_to_end(&mut head).is_ok()) && head.get(18..20) == Some(&[2u8, 2][..])
+}
+
+/// A path as a part of an address.
+fn escaped(path: &str) -> String {
+    path.bytes().map(|it| if it.is_ascii_alphanumeric() || b"/-_.~".contains(&it) { char::from(it).to_string() } else { format!("%{it:02X}") }).collect()
+}
+
+impl Database {
+    pub fn open(path: &str) -> Option<Database> {
+        if path.contains('\0') || !std::fs::metadata(path).ok()?.is_file() { return None; }
+        let library = library()?;
+        let mut handle = std::ptr::null_mut();
+        // SQLITE_OPEN_READONLY, and SQLITE_OPEN_URI for the other way to name a file.
+        let (name, how) = if is_at_rest(path) { (format!("file:{}?immutable=1\0", escaped(path)), 0x41) } else { (format!("{path}\0"), 1) };
+        // SAFETY: a name that ends with 0. Also one that couldn't be opened is to be closed.
+        let status = unsafe { (library.open)(name.as_ptr(), &mut handle, how, std::ptr::null()) };
+        let it = Database { library, handle };
+        if status != 0 { return None; }
+        // SAFETY: an open one.
+        unsafe { (library.patience)(handle, 200); }
+        Some(it)
+    }
+
+    /// The rows of one statement, until `each` says that it is enough.
+    pub fn rows(&self, statement: &str, args: &[Arg<'_>], each: &mut dyn FnMut(&Row) -> bool) -> Option<()> {
+        let library = self.library;
+        let mut made = std::ptr::null_mut();
+        // SAFETY: the texts are given with their sizes, and SQLite makes copies (-1). The statement is dropped below.
+        unsafe {
+            if (library.prepare)(self.handle, statement.as_ptr(), statement.len() as c_int, &mut made, std::ptr::null_mut()) != 0 || made.is_null() { return None; }
+            for (n, arg) in args.iter().enumerate() {
+                match arg {
+                    Arg::Text(it) => (library.text)(made, n as c_int + 1, it.as_ptr(), it.len() as c_int, -1),
+                    Arg::Number(it) => (library.number)(made, n as c_int + 1, *it),
+                };
+            }
+            let row = Row { library, statement: made };
+            let end = loop {
+                let status = (library.step)(made);
+                // SQLITE_ROW, and else SQLITE_DONE or an error.
+                if status != 100 || !each(&row) { break status; }
+            };
+            (library.drop)(made);
+            if matches!(end, 100 | 101) { Some(()) } else { None }
+        }
+    }
+}
+
+impl Drop for Database {
+    fn drop(&mut self) {
+        // SAFETY: ours, and closed once.
+        unsafe { (self.library.close)(self.handle); }
+    }
+}
+
+/// For tests, which need one to read.
+#[cfg(test)]
+pub(crate) fn make(path: &str, statements: &str) {
+    use std::io::Write;
+    let mut it = std::os::darwin::process::Command::new("/usr/bin/sqlite3").arg(path).stdin(std::os::darwin::process::Stdio::piped()).stdout(std::os::darwin::process::Stdio::null()).spawn().unwrap();
+    it.stdin.take().unwrap().write_all(statements.as_bytes()).unwrap();
+    assert!(it.wait().unwrap().success());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_come_and_nothing_is_written() {
+        let path = format!("{}/a.db", tarae::home::dir().unwrap().to_str().unwrap());
+        make(&path, "pragma journal_mode=wal; create table t(a integer, b text); insert into t values(1,'하나'),(2,null),(3,'셋');");
+        let it = Database::open(&path).unwrap();
+        let mut out = Vec::new();
+        let ok = it.rows("select a, b from t where a > ? and b is not ?", &[Arg::Number(0), Arg::Text("셋")], &mut |row| { out.push(format!("{}{}", row.number(0), String::from_utf8(row.text(1)).unwrap())); true });
+        assert!(ok.is_some());
+        assert_eq!(out.join(" "), "1하나 2");
+        assert!(it.rows("select c from t", &[], &mut |_| true).is_none() && it.rows("insert into t values(4,'')", &[], &mut |_| true).is_none());
+        // Somebody else writes meanwhile.
+        make(&path, "insert into t values(5,'다섯');");
+        let mut last = 0;
+        it.rows("select max(a) from t", &[], &mut |row| { last = row.number(0); true }).unwrap();
+        assert_eq!(last, 5);
+        assert!(Database::open(&format!("{path}.no")).is_none());
+        // As it comes back from a backup: without the files beside it.
+        let alone = format!("{path} 100%?하나#.db");
+        make(&path, "pragma wal_checkpoint(truncate);");
+        std::fs::copy(&path, &alone).unwrap();
+        let mut last = 0;
+        Database::open(&alone).unwrap().rows("select max(a) from t", &[], &mut |row| { last = row.number(0); true }).unwrap();
+        assert!(last == 5 && std::fs::metadata(format!("{alone}-wal")).is_err());
+        std::fs::write(format!("{path}.txt"), "no database at all, but long enough to look at").unwrap();
+        assert!(Database::open(&format!("{path}.txt")).is_none_or(|it| it.rows("select 1 from sqlite_master", &[], &mut |_| true).is_none()));
+    }
+}

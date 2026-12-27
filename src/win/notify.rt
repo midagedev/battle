@@ -1,0 +1,264 @@
+//! What a person sees of battle while they look at another window: a number on its button in the taskbar, the button's flashing, and a
+//! notification.
+//!
+//! When there is something to tell is decided where the Mac decides it too (`src/notify/watch.rt`). The notification is that of an icon beside
+//! the clock, which Windows shows as any other: those of apps want a package or an entry in the registry, and battle writes none. The icon is
+//! there only as long as there is something that nobody has looked at.
+//!
+//! All of it on the window's thread, and never while the window's state is held: Windows may call the window meanwhile.
+
+mod watch;
+
+use crate::call;
+use crate::com::{Guid, made};
+use crate::draw::{Canvas, Factory};
+use crate::letters::{From, Letters, Pen, area};
+use crate::list::Session;
+use crate::options::{NOTIFY_BADGE, NOTIFY_BELL, NOTIFY_DONE, NOTIFY_QUESTION};
+use crate::send;
+use crate::sys::wide;
+use crate::theme::{self, Face, Role};
+pub use watch::*;
+use std::lang::rust::native::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Instant;
+use tarae_vt::lists::ToList;
+
+/// What the window hears from the icon beside the clock.
+pub const WM_ICON: u32 = 0x8000 + 0x71;
+
+static WATCH: Mutex<Watch> = Mutex::new(Watch::new());
+static SHOWN: Mutex<Option<String>> = Mutex::new(None);
+/// The window is the one in front.
+static FRONT: AtomicBool = AtomicBool::new(false);
+/// How many wait, as the taskbar says it.
+static COUNT: AtomicUsize = AtomicUsize::new(0);
+/// The session of the last notice that stands, which a press on it goes to.
+static STANDS: Mutex<Option<String>> = Mutex::new(None);
+/// What a test would have shown.
+static NOTED: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+pub fn pretend() { *NOTED.lock() = Some(Vec::new()); }
+pub fn pretended() -> Vec<String> { NOTED.lock().as_mut().map(std::mem::take).unwrap_or_default() }
+fn noted(what: impl FnOnce() -> String + Drop) -> bool {
+    let mut noted = NOTED.lock();
+    let Some(all) = noted.as_mut() else { return false };
+    all.push(what());
+    true
+}
+
+impl Choice {
+    pub fn now() -> Choice { Choice { question: NOTIFY_QUESTION.is_on(), done: NOTIFY_DONE.is_on(), bell: NOTIFY_BELL.is_on() } }
+}
+
+fn now() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// The sessions as they are now, and the one on the screen. Gives in how many milliseconds to `look`.
+pub fn update(window: usize, sessions: &[Session], shown: Option<&str>) -> Option<u32> {
+    *SHOWN.lock() = shown.map(|id| id.to_owned());
+    let view = View { front: FRONT.load(Ordering::Relaxed), shown };
+    // What is shared names the folder of a session as on the Mac.
+    let sessions: Vec<Session> = sessions.iter().map(|it| Session { cwd: it.cwd.replace('\\', "/"), ..it.clone() }).collect();
+    let news = WATCH.lock().update(now(), &sessions, view, Choice::now());
+    deliver(window, news);
+    next()
+}
+
+pub fn bell(window: usize, id: &str) -> Option<u32> {
+    WATCH.lock().bell(now(), id);
+    look(window)
+}
+
+/// What is due by now.
+pub fn look(window: usize) -> Option<u32> {
+    let shown = SHOWN.lock().clone();
+    let view = View { front: FRONT.load(Ordering::Relaxed), shown: shown.as_deref() };
+    let news = WATCH.lock().look(now(), view, Choice::now());
+    deliver(window, news);
+    next()
+}
+
+fn next() -> Option<u32> { WATCH.lock().next().map(|at| at.saturating_sub(now()).clamp(10, 60_000) as u32) }
+
+/// The window comes to the front, or another does.
+pub fn front(window: usize, is_front: bool) -> Option<u32> {
+    FRONT.store(is_front, Ordering::Relaxed);
+    // Who is here sees the list, which says it all.
+    if is_front { withdraw(window); }
+    look(window)
+}
+
+fn deliver(window: usize, news: News) {
+    let stands = STANDS.lock().clone();
+    if stands.is_some_and(|id| news.withdraw.iter().any(|it| *it == id)) { withdraw(window); }
+    // In front there is the list, and nothing has to call.
+    if FRONT.load(Ordering::Relaxed) { return; }
+    let Some(last) = news.tell.last() else { return };
+    if !noted(|| "flash".to_owned()) { crate::window::flash(window); }
+    // Of several at once the last stays before the eyes, and the number says that there are more.
+    show(window, last);
+}
+
+// ---- The icon beside the clock
+
+/// NOTIFYICONDATAW.
+#[repr(C)]
+struct IconData {
+    size: u32, window: usize, id: u32, flags: u32, message: u32, icon: usize, tip: [u16; 128], state: u32, mask: u32, info: [u16; 256], version: u32,
+    title: [u16; 64], info_flags: u32, guid: [u32; 4], large: usize,
+}
+const ADD: u32 = 0;
+const CHANGE: u32 = 1;
+const REMOVE: u32 = 2;
+const SET_VERSION: u32 = 4;
+
+fn data(window: usize) -> IconData {
+    IconData { size: size_of::<IconData>() as u32, window, id: 1, flags: 0, message: WM_ICON, icon: 0, tip: [0; 128], state: 0, mask: 0, info: [0; 256], version: 4,
+        title: [0; 64], info_flags: 0, guid: [0; 4], large: 0 }
+}
+
+/// As much of a text as there is room for, never half a letter, and a zero.
+fn put(room: &mut [u16], text: &str) {
+    let mut at = 0;
+    for c in text.chars() {
+        let mut two = [0u16; 2];
+        let units = c.encode_utf16(&mut two);
+        if at + units.len() >= room.len() { break; }
+        for unit in units.iter() { room[at] = *unit; at += 1; }
+    }
+    room[at] = 0;
+}
+
+fn tray(what: u32, data: &IconData) -> bool { call!("shell32.dll", "Shell_NotifyIconW", (what => u32, data => *const IconData) -> i32) != 0 }
+
+fn show(window: usize, notice: &Notice) {
+    let had = STANDS.lock().replace(notice.session.clone()).is_some();
+    if noted(|| format!("tell {} | {}", notice.title, notice.body)) { return; }
+    const MESSAGE_ICON_TIP_INFO: u32 = 0x97;
+    const OUR_ICON_NO_SOUND: u32 = 0x14;
+    let side = call!("user32.dll", "GetSystemMetrics", (49 => i32) -> i32).max(16) as u32;
+    let icon = icon(COUNT.load(Ordering::Relaxed), side * 2);
+    let mut it = data(window);
+    (it.flags, it.info_flags, it.icon, it.large) = (MESSAGE_ICON_TIP_INFO, if icon != 0 { OUR_ICON_NO_SOUND } else { 0x10 }, icon, icon);
+    put(&mut it.tip, "battle");
+    // The name of the session is what tells one from another.
+    put(&mut it.title, &notice.body);
+    put(&mut it.info, &notice.title);
+    let is_there = had && tray(CHANGE, &it);
+    if !is_there && tray(ADD, &it) { tray(SET_VERSION, &it); }
+    drop_icon(icon);
+}
+
+/// Nothing is left that nobody has looked at, or the window goes.
+pub fn withdraw(window: usize) {
+    if STANDS.lock().take().is_none() { return; }
+    if noted(|| "withdraw".to_owned()) { return; }
+    tray(REMOVE, &data(window));
+}
+
+/// What the icon says. Gives the session to go to, if it was pressed.
+pub fn pressed(l: isize) -> Option<String> {
+    const SELECT: u32 = 0x400;
+    const KEY_SELECT: u32 = 0x401;
+    const NOTICE_PRESSED: u32 = 0x405;
+    if !matches!(l as u32 & 0xffff, SELECT | KEY_SELECT | NOTICE_PRESSED) { return None; }
+    STANDS.lock().clone()
+}
+
+// ---- The number on the button in the taskbar
+
+/// How many sessions wait.
+pub fn badge(window: usize, waiting: usize) {
+    let count = if NOTIFY_BADGE.is_on() { waiting } else { 0 };
+    if COUNT.swap(count, Ordering::Relaxed) != count { put_badge(window); }
+}
+
+/// The button is new, as when the taskbar began anew: it has no number yet.
+pub fn put_badge(window: usize) {
+    let count = COUNT.load(Ordering::Relaxed);
+    if noted(|| format!("badge {}", badge_text(count))) { return; }
+    const TASKBAR: Guid = Guid(0x56fd_f344, 0xfd6d, 0x11d0, [0x95, 0x8a, 0x00, 0x60, 0x97, 0xc9, 0xa0, 0x90]);
+    const TASKBAR_3: Guid = Guid(0xea1a_fb91, 0x9e28, 0x4b86, [0x90, 0xe9, 0x9e, 0x9f, 0x8a, 0x5e, 0xef, 0xaf]);
+    call!("ole32.dll", "CoInitializeEx", (0 => usize, 2 => u32) -> i32);
+    let mut at = 0usize;
+    let r = call!("ole32.dll", "CoCreateInstance", (&TASKBAR => *const Guid, 0 => usize, 1 => u32, &TASKBAR_3 => *const Guid, &mut at => *mut usize) -> i32);
+    // There may be no taskbar, as in Windows without its shell.
+    let Ok(taskbar) = made("the taskbar", r, at) else { return };
+    if send!(taskbar, 3, () -> i32) < 0 { return; }
+    let side = call!("user32.dll", "GetSystemMetrics", (49 => i32) -> i32).max(16) as u32;
+    let icon = if count == 0 { 0 } else { icon(count, side) };
+    let words = say!(("{count} waiting", "{count}개가 기다림"));
+    send!(taskbar, 18, (window => usize, icon => usize, wide(&words).as_ptr() => *const u16) -> i32);
+    drop_icon(icon);
+}
+
+fn drop_icon(icon: usize) { if icon != 0 { call!("user32.dll", "DestroyIcon", (icon => usize) -> i32); } }
+
+/// A disc in the colour of a question with the number on it, as blue, green, red and alpha.
+pub fn mark(count: usize, side: u32) -> Result<Vec<u8>, String> {
+    /// The points that the disc is wide; the letters are as in the list.
+    const WIDE: f64 = 16.0;
+    let mut letters = Letters::new(f64::from(side) / WIDE)?;
+    let canvas = Canvas::picture(&Factory::new()?, (side, side))?;
+    canvas.begin();
+    let colors = theme::colors(false, false);
+    let mut pen = Pen { canvas: &canvas, letters: &mut letters, colors: &colors, dark: false };
+    pen.fill(Role::Ask, area(0.0, 0.0, WIDE, WIDE), WIDE / 2.0);
+    // Three digits have no room.
+    let text = match count { 0 => String::new(), 1..=99 => count.to_string(), _ => "…".to_owned() };
+    pen.words(&text, Face::SmallStrong, Role::OnAsk, From::Middle, WIDE / 2.0, theme::base(0.0, WIDE, Face::SmallStrong), WIDE * 2.0);
+    canvas.end().map_err(|why| format!("{why:?}"))?;
+    let mut all = canvas.pixels().ok_or_else(|| "no pixels".to_owned())?;
+    // Direct2D has the colours multiplied by the alpha, and an icon doesn't.
+    for it in all.chunks_exact_mut(4) {
+        let alpha = u32::from(it[3]);
+        if alpha != 0 { for v in &mut it[..3] { *v = (u32::from(*v) * 255 / alpha).min(255) as u8; } }
+    }
+    Ok(all)
+}
+
+/// 0 if there is none: a notice without a picture is one too.
+fn icon(count: usize, side: u32) -> usize {
+    let pixels = match mark(count, side) { Ok(it) => it, Err(why) => { eprintln!("battle: no icon: {why}"); return 0; } };
+    let clear = vec![0u8; side as usize * side as usize];
+    #[repr(C)]
+    struct About { is_icon: i32, x: u32, y: u32, mask: usize, color: usize }
+    let bitmap = |bits: u32, from: *const u8| call!("gdi32.dll", "CreateBitmap", (side as i32 => i32, side as i32 => i32, 1 => u32, bits => u32, from => *const u8) -> usize);
+    let about = About { is_icon: 1, x: 0, y: 0, mask: bitmap(1, clear.as_ptr()), color: bitmap(32, pixels.as_ptr()) };
+    let icon = call!("user32.dll", "CreateIconIndirect", (&about => *const About) -> usize);
+    for it in [about.mask, about.color] { call!("gdi32.dll", "DeleteObject", (it => usize) -> i32); }
+    icon
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+
+    #[test]
+    fn windows_gets_what_it_asks_for() {
+        assert_eq!(size_of::<IconData>(), 976);
+        let mut room = [7u16; 4];
+        put(&mut room, "가나다라");
+        assert_eq!(String::from_utf16_lossy(&room[..3]), "가나다");
+        assert_eq!(room[3], 0);
+        // A letter of two units that has no room stays out as a whole.
+        let mut room = [7u16; 4];
+        put(&mut room, "ab😀");
+        assert_eq!((room[1], room[2]), (0x62, 0));
+    }
+
+    #[test]
+    fn the_number_becomes_an_icon() {
+        for count in [0, 3, 42, 100] {
+            let it = icon(count, 16);
+            assert!(it != 0);
+            drop_icon(it);
+        }
+        let all = mark(3, 32).unwrap();
+        // Clear in the corner, and full in the disc.
+        assert_eq!((all[3], all[(16 * 32 + 2) * 4 + 3]), (0, 255));
+    }
+}

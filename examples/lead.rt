@@ -1,0 +1,310 @@
+//! What the lead runs on: read beside its name, and changed there. The model alone, another agent, one that can't start, one at work, a change that
+//! another program of battle makes, and what is left of one that was broken off. `claude`, `pi` and `opencode` are scripts here, in a home folder
+//! made up for this. Pictures go to OUT, or with a second word only the pictures: `1`, `12` or `40` for so many sessions.
+//! It takes longer than the others: `SECONDS_MAX=200 tools/drive.sh lead`.
+#![dialect(Rust)]
+use battle::charge::{self, Book};
+use battle::drive::{self, Driver};
+use battle::lead::{self, Pick};
+use battle::list::Session;
+use battle::mac::objc::*;
+use battle::options::{LANGUAGE, META_AGENT, META_MODEL, META_MODEL_PI, SETTINGS_TAB};
+use battle::talk::{self, Party};
+use battle::{account, app, ask, daemon, lead_card, meta, settings, settings_view, sidebar, switch, theme};
+use std::lang::rust::native::sync::Mutex;
+use std::os::darwin::process::Command;
+use std::os::unix::fs::PermissionsExt;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tarae::client::Client;
+use tarae::json::Value;
+
+const CLAUDE: &str = r#"#!/bin/sh
+cfg=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
+if [ "$1" = auth ]; then echo '{}'; exit 0; fi
+mkdir -p "$cfg/sessions"
+before= id=
+for word in "$@"; do [ "$before" = --resume ] && id=$word; before=$word; done
+[ -n "$id" ] || id=$(uuidgen | tr A-Z a-z)
+printf 'claude %s %s %s\n' "$id" "$cfg" "$(printf '%s' "$*" | tr '\n' ' ')" >> "$HOME/log"
+file=$cfg/sessions/$$.json
+printf '{"pid":%s,"sessionId":"%s","cwd":"%s","startedAt":%s}' $$ "$id" "$PWD" "$(date +%s)000" > "$file"
+trap 'rm -f "$file"; exit 129' HUP TERM
+at=$cfg/projects/$(pwd -P | LC_ALL=C sed 's/[^A-Za-z0-9]/-/g'); mkdir -p "$at"; echo '{}' >> "$at/$id.jsonl"
+say() { printf '\033]7501;state=%s\007' "$1"; }
+say idle; echo "claude is ready"
+while read -r line; do case $line in work) say working ;; ask) say 'blocked:kind=question' ;; rest) say idle ;; esac; echo "did $line"; done
+rm -f "$file"; exit 129
+"#;
+const OTHER: &str = r#"#!/bin/sh
+name=${0##*/}
+[ "$1" = --version ] && { echo 2.6.7; exit 0; }
+printf '%s %s\n' "$name" "$(printf '%s' "$*" | tr '\n' ' ')" >> "$HOME/log"
+[ -e "$HOME/broken-$name" ] && { echo "$name: the settings can't be read"; exit 1; }
+trap 'exit 129' HUP TERM
+say() { printf '\033]7501;state=%s\007' "$1"; }
+say idle; echo "$name is ready"
+while read -r line; do case $line in work) say working ;; rest) say idle ;; esac; echo "did $line"; done
+"#;
+
+static BAD: AtomicBool = AtomicBool::new(false);
+static MODAL: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+unsafe extern "C" {
+    #[link_name = "objc_msgSend"]
+    fn new_mouse(to: Id, sel: Sel, kind: usize, at: Point, flags: usize, time: f64, window: isize, context: Id, number: isize, clicks: isize, pressure: f32) -> Id;
+}
+
+fn main() -> ExitCode { drive::main(body) }
+fn modal(what: &str, why: &str) { println!("a dialog: {what}: {why}"); MODAL.lock().push(format!("{what}: {why}")); }
+fn check(what: &str, is: bool) {
+    println!("{} {what}", if is { "ok    " } else { "FAILED" });
+    if !is { BAD.store(true, Ordering::Relaxed); }
+}
+fn home() -> String { std::env::var("HOME").unwrap() }
+fn sh(script: &str) { assert!(Command::new("/bin/sh").args(&["-ec", script]).current_dir(&home()).status().is_ok_and(|it| it.success()), "{script}"); }
+fn all() -> Vec<Session> { daemon::list().unwrap_or_default() }
+fn leads() -> Vec<Session> { all().into_iter().filter(|it| it.label.as_deref() == Some(meta::NAME) && !it.exited).collect() }
+fn lead_now() -> Session { leads().into_iter().next().expect("a lead") }
+fn log() -> String { std::fs::read_to_string(format!("{}/log", home())).unwrap_or_default() }
+fn last() -> String { log().lines().last().unwrap_or("").to_owned() }
+fn runs() -> String { sidebar::runs().unwrap_or_default() }
+fn rows() -> usize { sidebar::looks().len() }
+fn say(id: &str, line: &str) { let _ = Client::connect().and_then(|mut it| it.call("type", Value::object([("session", id.into()), ("text", format!("{line}\n").into())]))); }
+fn party(id: &str, name: &str) -> Party { Party { id: id.to_owned(), mark: talk::mark(id).unwrap(), name: name.to_owned() } }
+
+#[derive(Drop)]
+struct Try { on: Driver, side: Id, out: String }
+
+impl Try {
+    fn card(&self) -> Option<Driver> { ask::panel().map(|window| Driver { app: self.on.app, window }) }
+    fn shown(&self) -> String { unsafe { text_of(send(self.on.window, sel("title\0"))) } }
+    fn mouse(&self, kind: usize, at: Point) {
+        // SAFETY: an event of our own for our own window.
+        unsafe {
+            let event = new_mouse(class("NSEvent\0"), sel("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:\0"),
+                kind, at, 0, 0.0, get_int(self.on.window, sel("windowNumber\0")), NIL, 0, 1, 1.0);
+            if kind == 5 { send_id(self.side, sel("mouseMoved:\0"), event); } else { send_id(self.on.app, sel("sendEvent:\0"), event); }
+        }
+    }
+    fn middle(&self) -> Option<Point> { sidebar::runs_area().map(|at| Point { x: at.origin.x + at.size.w / 2.0, y: at.origin.y + at.size.h / 2.0 }) }
+    /// A click on what it runs on.
+    fn open(&self) -> bool {
+        let Some(at) = self.middle() else { return false };
+        for kind in [5, 1, 2] { self.mouse(kind, at); }
+        self.on.until(8.0, || lead_card::is_open()) && { self.on.wait(0.4); true }
+    }
+    fn press(&self, text: &str, code: u16) { if let Some(card) = self.card() { card.key(text, code, 0); } }
+    fn both(&self, name: &str) {
+        for (is_dark, word) in [(false, "light"), (true, "dark")] {
+            self.on.wear(is_dark);
+            self.on.wait(0.2);
+            self.on.picture(&format!("{}/lead-{name}-{word}.png", self.out));
+            let Some(card) = self.card() else { continue };
+            // SAFETY: our panel, whose look is that of its window from when it opened.
+            unsafe { send_id(card.window, sel("setAppearance:\0"), send(self.on.window, sel("appearance\0"))); }
+            self.on.wait(0.2);
+            drive::save(drive::image_of(unsafe { send(card.window, sel("contentView\0")) }, 2.0), &format!("{}/lead-{name}-card-{word}.png", self.out));
+        }
+    }
+    /// It runs on that, there is one lead, and nothing is left to do.
+    fn went(&self, words: &str) -> bool {
+        let is = self.on.until(25.0, || runs() == words && leads().len() == 1 && switch::all().is_empty() && !marker());
+        if !is { println!("it runs on “{}”, {} leads, {} jobs, {}", runs(), leads().len(), switch::all().len(), marker()); }
+        is
+    }
+}
+fn marker() -> bool { settings::folder().is_some_and(|it| it.join("lead-next").exists()) }
+
+fn body(given: &[String]) -> bool {
+    let test = std::env::var("TARAE_HOME").unwrap();
+    let own = format!("{test}/home");
+    let out = given.first().cloned().unwrap_or_else(|| ".".to_owned());
+    if home() != own {
+        std::fs::create_dir_all(&format!("{own}/bin")).unwrap();
+        for (name, text) in [("claude", CLAUDE), ("pi", OTHER), ("opencode", OTHER)] {
+            std::fs::write(&format!("{own}/bin/{name}"), text).unwrap();
+            std::fs::set_permissions(format!("{own}/bin/{name}").as_str(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for file in [".zprofile", ".bash_profile", ".profile"] { std::fs::write(&format!("{own}/{file}"), "PATH=\"$HOME/bin:/usr/bin:/bin\"; export PATH\n").unwrap(); }
+        std::fs::create_dir_all(&format!("{own}/.pi/agent")).unwrap();
+        std::fs::write(&format!("{own}/.pi/agent/models.json"), "{\"providers\": {\"home\": {\"name\": \"Home server\", \"baseUrl\": \"http://127.0.0.1:1/v1\", \"api\": \"openai-completions\", \"apiKey\": \"none\", \"models\": [{\"id\": \"qwen3-coder\"}, {\"id\": \"gpt-oss-120b\"}]}}}").unwrap();
+        let me = std::env::args_os().next().and_then(|it| it.into_string().ok()).unwrap();
+        let words: Vec<&str> = std::iter::once(out.as_str()).chain(given.iter().skip(1).map(|it| it.as_str())).collect();
+        return Command::new(&me).args(&words).env("HOME", &own).env("SHELL", "/bin/zsh").status().is_ok_and(|it| it.success());
+    }
+    // As the phone's program does it, which is another one than the app.
+    if given.get(1).is_some_and(|it| it == "elsewhere") {
+        let done = lead::start_anew(&lead_now(), &Pick { program: "claude".to_owned(), model: "haiku".to_owned(), account: account::usual("claude") }, true);
+        println!("elsewhere: {done:?}");
+        return done.is_ok();
+    }
+    app::complain_to(modal);
+    LANGUAGE.set("ko");
+    sh("mkdir -p .claude; echo {} > .claude/.credentials.json; mkdir -p r/shop r/api");
+    let count = given.get(1).and_then(|it| it.parse::<usize>().ok());
+    let shop = format!("{own}/r/shop");
+    let names = ["장바구니", "검색 순위", "이미지 올리기", "offline mode", "release notes", "csv export"];
+    let mut first = String::new();
+    for at in 0..count.unwrap_or(2) {
+        let folder = if at % 3 == 2 { format!("{own}/r/api") } else { shop.clone() };
+        let id = daemon::run(&["/bin/cat".to_owned()], &folder, Some(&format!("{}{}", names[at % names.len()], if at < names.len() { String::new() } else { format!(" {at}") })), &battle::env::for_sessions()).unwrap();
+        if at == 0 { first = id; }
+    }
+    let one = lead::open().expect("the lead starts");
+    let on = Driver::open();
+    let side = side_of(on.window);
+    let t = Try { on, side, out };
+    t.on.resize(1100.0, 720.0);
+    t.on.until(10.0, || runs() == "Claude · Sonnet");
+    if let Some(count) = count {
+        account::make("회사").unwrap();
+        t.on.wait(1.0);
+        app::show(&one);
+        t.on.wait(1.0);
+        t.both(&format!("{count}"));
+        return true;
+    }
+    everything(&t, &one, &first);
+    !BAD.load(Ordering::Relaxed)
+}
+
+/// The view with the list in it.
+fn side_of(window: Id) -> Id {
+    // SAFETY: the views of our window.
+    unsafe {
+        let views = send(send(window, sel("contentView\0")), sel("subviews\0"));
+        (0..get_int(views, sel("count\0"))).map(|at| send_int(views, sel("objectAtIndex:\0"), at)).find(|it| get_flag_sel(*it, sel("respondsToSelector:\0"), sel("battleTidied:\0"))).unwrap()
+    }
+}
+
+fn everything(t: &Try, one: &str, first: &str) {
+    let on = &t.on;
+    check("the lead's row says what it runs on, without an account as there is only one", runs() == "Claude · Sonnet" && rows() == 3);
+    app::show(one);
+    on.wait(0.6);
+    t.both("rest");
+    // What it has given to do.
+    let _ = talk::Mailbox::open();
+    let mut book = Book::default();
+    book.add(&party(one, meta::NAME), &party(first, "장바구니"), true, 0);
+    charge::save(&book).unwrap();
+
+    // ---- The model only
+    check("a press on it opens the card", t.open());
+    check("which says at first that this is how it runs", ask::question().is_some());
+    lead_card::choose(1, "opus");
+    on.wait(0.2);
+    t.both("model");
+    let talk = last().split(' ').nth(1).unwrap_or("").to_owned();
+    t.press("\u{1b}", 53);
+    check("Escape changes nothing", ask::panel().is_none() && runs() == "Claude · Sonnet" && lead_now().id == one);
+    t.open();
+    lead_card::choose(1, "opus");
+    t.press("\r", 36);
+    check("Return changes the model", t.went("Claude · Opus"));
+    check("in the same conversation, with its role", last().contains(&format!("--resume {talk}")) && last().contains("--model=opus") && last().contains("You are the lead session"));
+    check("and the next lead has it too", META_MODEL.get().as_deref() == Some("opus"));
+    check("it is still on screen", t.shown() == meta::NAME || t.shown() == "리드");
+
+    // ---- Another agent
+    account::make("회사").unwrap();
+    // The list is drawn anew with whatever happens next.
+    for line in ["work", "rest"] { say(&lead_now().id, line); on.wait(0.5); }
+    check("with a second account it says which one", on.until(5.0, || runs().split(" · ").count() == 3));
+    println!("       {}", runs());
+    let before = lead_now();
+    t.open();
+    t.both("same");
+    lead_card::choose(0, "pi");
+    lead_card::choose(1, "pi:home/qwen3-coder");
+    on.wait(0.2);
+    t.both("agent");
+    let count = Mutex::new(0usize);
+    t.press("\r", 36);
+    on.wait(1.0);
+    t.both("changing");
+    check("another agent stands in its place", { let is = t.went("pi · qwen3-coder"); let most = leads().len(); *count.lock() = most; is && most == 1 });
+    check("told what a lead is, and with that model", last().starts_with("pi ") && last().contains("battle-lead.md") && last().contains("qwen3-coder"));
+    let now = lead_now();
+    check("the old one is over, and the row is one", now.id != before.id && on.until(5.0, || rows() == 3) && meta::id().as_deref() == Some(&now.id));
+    check("the work it gave is the new one's", charge::load().given.iter().any(|it| it.by.id == now.id && it.session.id == first));
+    check("each agent keeps its own model", META_AGENT.get() == "pi" && META_MODEL_PI.get().as_deref() == Some("pi:home/qwen3-coder") && META_MODEL.get().as_deref() == Some("opus"));
+    on.wait(0.6);
+    t.both("pi");
+
+    // ---- One that can't start
+    sh("touch broken-opencode");
+    t.open();
+    lead_card::choose(0, "opencode");
+    t.press("\r", 36);
+    check("one that can't start leaves the lead as it was", on.until(20.0, || sidebar::says_of(&now.id).is_some_and(|it| it.contains("뜨지 못해"))) && t.went("pi · qwen3-coder") && lead_now().id == now.id && META_AGENT.get() == "pi");
+    println!("       {:?}", sidebar::says_of(&now.id));
+    t.both("failed");
+
+    // ---- At work
+    say(&now.id, "work");
+    on.until(5.0, || sidebar::looks().iter().any(|it| it.0 == now.id && it.1 == theme::State::Working));
+    LANGUAGE.set("en");
+    on.wait(0.3);
+    t.open();
+    lead_card::choose(0, "claude");
+    on.wait(0.2);
+    t.both("english");
+    t.press("\r", 36);
+    check("one at work is asked about once", on.until(3.0, || ask::question().is_some_and(|it| it.title.contains("still working"))));
+    on.wait(0.4);
+    t.both("working");
+    t.press("\u{1b}", 53);
+    check("Escape leaves it", ask::panel().is_none() && lead_now().id == now.id);
+    t.open();
+    lead_card::choose(0, "claude");
+    t.press("\r", 36);
+    on.until(3.0, || ask::question().is_some_and(|it| it.title.contains("still working")));
+    on.wait(0.4);
+    t.press("\r", 36);
+    check("Return there changes it, with the model that Claude had last", on.until(25.0, || runs().starts_with("Claude · Opus")) && t.went(&runs()));
+    LANGUAGE.set("ko");
+
+    // ---- From another program, as the phone's is
+    let before = lead_now();
+    app::show(&before.id);
+    on.wait(0.4);
+    let me = std::env::args_os().next().and_then(|it| it.into_string().ok()).unwrap();
+    let mut child = Command::new(&me).args(&[".", "elsewhere"]).spawn().unwrap();
+    let most = Mutex::new(0usize);
+    check("a change from elsewhere is followed", on.until(25.0, || { let now = rows(); let mut it = most.lock(); if now > *it { *it = now; } runs().starts_with("Claude · Haiku") }) && t.went(&runs()));
+    let most = *most.lock();
+    println!("       at most {most} rows, on screen “{}”", t.shown());
+    check("without a second lead in the list, and it is on screen", most == 3 && lead_now().id != before.id && matches!(t.shown().as_str(), "Lead" | "리드"));
+    check("the other one is done", child.wait().is_ok_and(|it| it.success()));
+
+    // ---- The settings
+    SETTINGS_TAB.set("Sessions");
+    // SAFETY: the app's own delegate, as the menu has it.
+    unsafe { send_id(send(on.app, sel("delegate\0")), sel("openSettings:\0"), NIL); }
+    on.wait(0.6);
+    check("in the settings there is nothing to do as long as both are the same", settings_view::is_open() && settings_view::go_on().is_none());
+    META_AGENT.set("pi");
+    check("with another agent set, a button leads to the card", on.until(5.0, || settings_view::go_on().is_some()));
+    // SAFETY: a button of ours in the page.
+    if let Some(it) = settings_view::go_on() { unsafe { send_rect(it, sel("scrollRectToVisible:\0"), get_rect(it, sel("bounds\0"))); } }
+    t.both("settings");
+    // SAFETY: as a click does.
+    if let Some(it) = settings_view::go_on() { unsafe { send_id(it, sel("performClick:\0"), NIL); } }
+    check("where it is chosen already", on.until(8.0, || lead_card::is_open()));
+    on.wait(0.4);
+    t.press("\u{1b}", 53);
+    settings_view::close();
+    META_AGENT.set("claude");
+
+    // ---- What is left of one that was broken off
+    let stays = lead_now();
+    std::fs::write(settings::folder().unwrap().join("lead-next"), "").unwrap();
+    let left = daemon::run(&[format!("{}/bin/pi", home())], &meta::place().unwrap(), Some(meta::NAME), &battle::env::for_sessions()).unwrap();
+    on.wait(1.0);
+    check("one that was left isn't in the list", rows() == 3 && !sidebar::looks().iter().any(|it| it.0 == left));
+    lead::go_on();
+    check("and is ended the next time, not the lead", leads().len() == 1 && lead_now().id == stays.id && !marker());
+    check("no dialog came up", MODAL.lock().is_empty());
+}

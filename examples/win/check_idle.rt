@@ -1,0 +1,143 @@
+//! What a window costs that somebody sees and nobody uses, with six real sessions. What moves by itself and what is measured are in it.
+
+use crate::{processor, say_memory};
+use battle_win::window::{self, Host, Options, around};
+use battle_win::{call, daemon, options, session, start};
+use tarae::client::Client;
+use tarae::json::Value;
+
+/// How long each thread of this process has had a core, in milliseconds, by its number.
+fn threads() -> Vec<(u32, f64)> {
+    let (me, mut all) = (std::process::id(), Vec::new());
+    let look = call!("kernel32.dll", "CreateToolhelp32Snapshot", (4 => u32, 0 => u32) -> usize);
+    // THREADENTRY32: its size, a count, its number, that of its process, and three more.
+    let mut it = [28u32, 0, 0, 0, 0, 0, 0];
+    let mut more = call!("kernel32.dll", "Thread32First", (look => usize, it.as_mut_ptr() => *mut u32) -> i32);
+    while more != 0 {
+        if it[3] == me {
+            let thread = call!("kernel32.dll", "OpenThread", (0x40 => u32, 0 => i32, it[2] => u32) -> usize);
+            let mut times = [0u64; 4];
+            let at = |n: usize| &times[n] as *const u64 as usize;
+            call!("kernel32.dll", "GetThreadTimes", (thread => usize, at(0) => usize, at(1) => usize, at(2) => usize, at(3) => usize) -> i32);
+            call!("kernel32.dll", "CloseHandle", (thread => usize) -> i32);
+            all.push((it[2], (times[2] + times[3]) as f64 / 10_000.0));
+        }
+        more = call!("kernel32.dll", "Thread32Next", (look => usize, it.as_mut_ptr() => *mut u32) -> i32);
+    }
+    call!("kernel32.dll", "CloseHandle", (look => usize) -> i32);
+    all
+}
+
+static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+fn told() -> u32 { TOLD.load(std::sync::atomic::Ordering::Relaxed) }
+
+fn minute(what: &str) {
+    let news = told();
+    let (before, seen, old) = (processor(), window::seen(), threads());
+    window::run_for(60_000);
+    let now = window::seen();
+    println!("{what}: {:.0} ms of a processor in a minute, {} draws of the terminal, {} of the list, {} words of the daemon", processor() - before, now.draws - seen.draws, now.lists - seen.lists, told() - news);
+    let me = call!("kernel32.dll", "GetCurrentThreadId", () -> u32);
+    let of = |it: &(u32, f64)| it.1 - old.iter().find(|old| old.0 == it.0).map_or(0.0, |it| it.1);
+    let all = threads();
+    println!("    of {} threads: {}", all.len(), all.iter().filter(|it| of(it) > 0.0).map(|it| format!("{} {:.0}", if it.0 == me { "the window's".to_owned() } else { it.0.to_string() }, of(it))).collect::<Vec<String>>().join(", "));
+}
+
+fn report(id: &str, state: &str) {
+    let what = Value::object([("session", id.into()), ("state", state.into())]);
+    if let Ok(mut it) = Client::connect_existing() { if let Ok(Err(why)) = it.call("report", what) { println!("note    {}", why.message); } }
+}
+
+/// What the process has for itself alone, by the kind and the size of the pieces: those of 1 MB and more, and how much the others are together.
+fn pieces(when: &str) {
+    // MEMORY_BASIC_INFORMATION: where, where it was asked for, how it was, its size, its state, how it is, and its kind.
+    let (mut at, mut all): (usize, Vec<(usize, usize, u32)>) = (0, Vec::new());
+    loop {
+        let mut it = [0u64; 6];
+        if call!("kernel32.dll", "VirtualQuery", (at => usize, it.as_mut_ptr() => *mut u64, 48 => usize) -> usize) == 0 { break; }
+        let (base, from, size, state, how, kind) = (it[0] as usize, it[1] as usize, it[3] as usize, it[4] as u32, (it[4] >> 32) as u32, it[5] as u32);
+        const COMMITTED: u32 = 0x1000;
+        const PRIVATE: u32 = 0x2_0000;
+        if state == COMMITTED && kind == PRIVATE {
+            match all.last_mut() { Some(last) if last.0 == from => last.1 += size, _ => all.push((from, size, how)) }
+        }
+        at = base + size;
+    }
+    let sum = |it: &mut dyn Iterator<Item = usize>| it.sum::<usize>() as f64 / 1048576.0;
+    let mut sizes: Vec<(String, usize)> = Vec::new();
+    for (_, size, how) in all.iter().filter(|it| it.1 >= 1 << 20) {
+        let name = format!("{:.1} MB{}", *size as f64 / 1048576.0, if how & 0x100 != 0 { " guarded" } else { "" });
+        match sizes.iter_mut().find(|it| it.0 == name) { Some(it) => it.1 += 1, None => sizes.push((name, 1)) }
+    }
+    println!("pieces {when}: {:.1} MB in all, {:.1} MB in {} small ones, and {}", sum(&mut all.iter().map(|it| it.1)), sum(&mut all.iter().filter(|it| it.1 < 1 << 20).map(|it| it.1)),
+        all.iter().filter(|it| it.1 < 1 << 20).count(), sizes.iter().map(|(name, n)| format!("{n} x {name}")).collect::<Vec<String>>().join(", "));
+}
+
+/// The names of the threads, as far as those who made them gave any, and whether Windows draws without a graphics card.
+fn names() {
+    let mut all: Vec<(String, usize)> = Vec::new();
+    for (id, _) in threads() {
+        let thread = call!("kernel32.dll", "OpenThread", (0x800 => u32, 0 => i32, id => u32) -> usize);
+        let mut at = 0usize;
+        call!("kernel32.dll", "GetThreadDescription", (thread => usize, &mut at => *mut usize) -> i32);
+        let mut name = String::new();
+        if at != 0 {
+            let words = at as *const u16;
+            // SAFETY: Windows gave it, with a 0 at its end.
+            let long = (0..).take_while(|n| unsafe { *words.add(*n) } != 0).count();
+            name = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(words, long) });
+            call!("kernel32.dll", "LocalFree", (at => usize) -> usize);
+        }
+        call!("kernel32.dll", "CloseHandle", (thread => usize) -> i32);
+        if name.is_empty() { name = "no name".to_owned(); }
+        match all.iter_mut().find(|it| it.0 == name) { Some(it) => it.1 += 1, None => all.push((name, 1)) }
+    }
+    let is_warp = call!("kernel32.dll", "GetModuleHandleW", (battle_win::sys::wide("d3d10warp.dll").as_ptr() => *const u16) -> usize) != 0;
+    println!("threads: {}; drawn without a card: {is_warp}", all.iter().map(|(name, n)| format!("{n} x {name}")).collect::<Vec<String>>().join(", "));
+}
+
+pub fn run(folder: &str) {
+    assert!(std::env::var_os("TARAE_HOME").is_some() && std::env::var_os("BATTLE_HOME").is_some());
+    let path = format!("{}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", std::env::var("SystemRoot").unwrap());
+    let program = start::Program { kind: start::Kind::PowerShell, path };
+    let folder = std::path::absolute(folder).unwrap().to_string_lossy().into_owned();
+    let ids: Vec<String> = (0..6).map(|_| start::session(&program, &folder, None).unwrap()).collect();
+    // Or a card is over the terminal.
+    options::FIRST_SEEN.set(true).unwrap();
+    pieces("before the window");
+    let window = window::open(Options { still: false, size: (110, 32), dark: Some(true), host: Host::test() }).unwrap();
+    daemon::watch(|_| { TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed); });
+    pieces("with the window");
+    say_memory("with the window");
+    window::run_for(15_000);
+    println!("{} rows, the picture is copied: {}", around::ids().len(), window::is_copied());
+    // At another time than what measures by itself.
+    let took = |f: &dyn Fn()| { let before = processor(); let began = std::time::Instant::now(); for _ in 0..200 { f(); } (began.elapsed().as_secs_f64() * 5.0, (processor() - before) / 200.0) };
+    for (what, f) in [("a whole redraw", &(|| { window::redraw(window); }) as &dyn Fn()), ("a look at the list", &|| around::refresh(window)), ("reading the branch", &|| { battle_win::list::place(&folder); }), ("asking the daemon", &|| { let _ = daemon::list(); }),
+        ("the processes", &|| { battle_win::machine::Watch::default().look(Some(Vec::new())); }), ("the machine alone", &|| { battle_win::machine::Watch::default().look(None); }), ("the limits", &|| { battle_win::quota::views(); }),
+        ("what they did", &|| { battle_win::pace::Watch::default().look(&ids.iter().filter_map(|id| Some((battle_win::talk::mark(id)?, id.clone()))).collect::<Vec<(String, String)>>()); })] {
+        let (ms, cpu) = took(f);
+        println!("{what}: {ms:.2} ms, {cpu:.2} ms of a processor");
+    }
+    say_memory("with six sessions");
+    pieces("with six sessions");
+    names();
+    minute("nobody sees it    ");
+    session::pretend_seen();
+    window::run_for(10_000);
+    minute("all at rest       ");
+    report(&ids[1], "working");
+    report(&ids[2], "blocked");
+    window::run_for(2_000);
+    minute("one at work       ");
+    window::send(window, window::WM_SETFOCUS, 0, 0);
+    minute("and with the focus");
+    say_memory("at the end");
+    window::lose_canvas(window);
+    window::run_for(500);
+    pieces("with a new target");
+    for id in &ids { let _ = daemon::end(id); }
+    window::run_for(3_000);
+    // Its keeper stays until then.
+    for id in &ids { if let Err(why) = daemon::forget(id) { crate::holds(&format!("session {id} goes: {why}"), false); } }
+}

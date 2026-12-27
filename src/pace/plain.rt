@@ -1,0 +1,411 @@
+//! How much was done in a conversation, by Claude Code's record of it, and when one has come to a stand. No system is in here, so that Windows
+//! counts in the same way.
+
+use crate::record::{find, time, Json};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::time::UNIX_EPOCH;
+use tarae_vt::lists::{self, Grow, ToList};
+
+pub const PARTS: usize = 12;
+/// One part, in milliseconds.
+pub const PART: u64 = 120_000;
+/// How long nothing may happen until a session has come to a stand.
+pub const STILL: u64 = 660_000;
+/// Descendants that use more, in cores, are at work. Servers that wait to be asked use less.
+pub const BUSY: f32 = 0.1;
+/// What [`Pace::per_minute`] is taken over.
+const RECENT: u64 = 300_000;
+
+/// Where the numbers come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// The record of the conversation.
+    Record,
+    /// Only the time of the last output is known. The counts are 0 and mean nothing.
+    Terminal,
+    /// A `claude` whose conversation isn't known, such as one that was started with `--settings`. The same as `Terminal`, but its
+    /// output says nothing either, as it draws a clock while it waits.
+    Unknown,
+}
+
+#[derive(Clone, PartialEq, Drop)]
+pub struct Pace {
+    pub session: String,
+    pub source: Source,
+    /// Tokens that the model wrote, thoughts included.
+    pub tokens: [u32; PARTS],
+    /// Tools that it called.
+    pub calls: [u32; PARTS],
+    /// Tokens in a minute, over the last five.
+    pub per_minute: u32,
+    /// Since the last sign of work, in milliseconds.
+    pub silent: u64,
+    /// The same, if it says that it works and nothing shows it.
+    pub still: Option<u64>,
+}
+
+// ---- Whether it has come to a stand.
+
+/// What is known of a session at one look.
+#[derive(Clone, Copy, Drop)]
+pub struct Signs {
+    /// tarae's word is `working`, and not only for commands that go on after the turn.
+    pub works: bool,
+    pub source: Source,
+    /// A tool was called and hasn't answered.
+    pub in_tool: bool,
+    /// Since the last sign of work: a record, or descendants that were busy; without a record, output.
+    pub silent: u64,
+    /// What its descendants use now, without the agent itself.
+    pub cores: Option<f32>,
+}
+
+/// For how long nothing has happened, if that is worth telling. One that waits for a person or rests doesn't work, and one whose
+/// command may be busy without anybody knowing is let be.
+pub fn stand(it: &Signs) -> Option<u64> {
+    let can_tell = match it.source {
+        Source::Unknown => false,
+        Source::Record => !it.in_tool || it.cores.is_some(),
+        Source::Terminal => it.cores.is_some(),
+    };
+    (it.works && can_tell && it.silent >= STILL && it.cores.is_none_or(|it| it < BUSY)).then_some(it.silent)
+}
+
+/// Heights from 0 to 8 for one session's parts. Only an empty part is 0. They say nothing beside those of another session.
+pub fn bars(parts: &[u32; PARTS]) -> [u8; PARTS] {
+    let most = u64::from(parts.iter().copied().max().unwrap_or(0)).max(1);
+    let mut out = [0; PARTS];
+    for (to, part) in out.iter_mut().zip(parts) { *to = (u64::from(*part) * 8).div_ceil(most) as u8; }
+    out
+}
+
+/// The same for the last `N` parts alone, the highest of which is as high as can be.
+pub fn last_bars<const N: usize>(parts: &[u32; PARTS]) -> [u8; N] {
+    let first = PARTS - N;
+    let mut last = *parts;
+    last[..first].fill(0);
+    let all = bars(&last);
+    std::array::from_fn(|at| all[first + at])
+}
+
+// ---- Counting.
+
+/// A message, or the call of a tool, which has no tokens of its own.
+#[derive(Clone, Copy, Drop)]
+pub(super) struct Done { pub id: u64, pub at: u64, pub tokens: u32, pub is_call: bool }
+
+/// What was done in one conversation after the other, of which each look reads only what is new.
+#[derive(Default, Drop)]
+pub struct Tally {
+    pub(super) transcript: String,
+    pub(super) tails: Vec<Tail>,
+    /// Each once, though a message is there for each of its parts, and again in the record of an agent that began as a copy.
+    pub(super) done: Vec<Done>,
+    /// When something was written.
+    pub(super) wrote: u64,
+}
+
+/// In milliseconds since 1970.
+pub(super) fn changed(meta: &fs::Metadata) -> u64 { meta.modified().ok().and_then(|it| it.duration_since(UNIX_EPOCH).ok()).map_or(0, |it| it.as_millis() as u64) }
+
+impl Tally {
+    /// Reads what is new, with `row` for a line. False if there is no such file. Claude Code's agents have records of their own beside it.
+    pub(super) fn read(&mut self, transcript: &str, has_agents: bool, now: u64, row: &dyn Fn(&[u8]) -> Option<Row>) -> bool {
+        let since = now.saturating_sub(PART * PARTS as u64);
+        if self.transcript != transcript {
+            // After `/clear` or another conversation: what was done stays done.
+            self.transcript = transcript.to_owned();
+            self.tails.clear();
+        }
+        let there = self.follow(transcript, true, since, now, row);
+        if has_agents && let Some(folder) = transcript.strip_suffix(".jsonl") {
+            for entry in fs::read_dir(format!("{folder}/subagents").as_str()).into_iter().flatten().filter_map(|it| it.ok()) {
+                if let Some(path) = entry.path().to_str().filter(|it| it.ends_with(".jsonl")) { self.follow(path, false, since, now, row); }
+            }
+        }
+        lists::keep(&mut self.done, |it| it.at >= since);
+        there
+    }
+
+    fn follow(&mut self, path: &str, is_main: bool, since: u64, now: u64, row: &dyn Fn(&[u8]) -> Option<Row>) -> bool {
+        let Ok(meta) = fs::metadata(path) else { return false };
+        if !meta.is_file() { return false; }
+        let file = super::identity(path, &meta);
+        let at = match self.tails.iter().position(|it| it.path == path) {
+            Some(at) => at,
+            None => { self.tails.put(Tail { path: path.to_owned(), ..Tail::default() }); self.tails.len() - 1 }
+        };
+        let Some(mut tail) = self.tails.get_mut(at).map(std::mem::take) else { return false };
+        if tail.file != file || meta.len() < tail.at {
+            tail = Tail { path: path.to_owned(), file, ..Tail::default() };
+            let changed = changed(&meta);
+            // An agent that ended long ago, of which there can be hundreds.
+            tail.at = if !is_main && changed < since { tail.wrote = changed; meta.len() } else { start(path, meta.len(), since, row) };
+        }
+        if meta.len() > tail.at { self.take(&mut tail, now, row); }
+        self.wrote = self.wrote.max(tail.wrote);
+        if let Some(place) = self.tails.get_mut(at) { *place = tail; }
+        true
+    }
+
+    fn take(&mut self, tail: &mut Tail, now: u64, row: &dyn Fn(&[u8]) -> Option<Row>) {
+        let Some(mut lines) = Lines::open(&tail.path, tail.at) else { return };
+        while let Some(line) = lines.next() {
+            let Some(row) = row(line) else { continue };
+            let at = row.at.min(now);
+            tail.wrote = tail.wrote.max(at);
+            match row.kind {
+                Kind::Said => {
+                    if row.message != tail.message { tail.open.clear(); tail.message = row.message; }
+                    tail.open.put_all(row.calls.iter().filter(|(_, is_agent)| !is_agent).map(|(id, _)| (*id, at)));
+                    // Brought along from another conversation, which has counted it.
+                    if row.is_copy { continue; }
+                    self.add(Done { id: row.message, at, tokens: row.tokens, is_call: false });
+                    for (id, _) in &row.calls { self.add(Done { id: *id, at, tokens: 0, is_call: true }); }
+                }
+                Kind::Answered => lists::keep(&mut tail.open, |(id, _)| !row.answers.contains(id)),
+                Kind::Asked => tail.open.clear(),
+                Kind::Counted => self.add(Done { id: row.message, at, tokens: row.tokens, is_call: false }),
+                Kind::Called => for (id, _) in &row.calls {
+                    tail.open.put((*id, at));
+                    self.add(Done { id: *id, at, tokens: 0, is_call: true });
+                },
+                Kind::Other => {}
+            }
+        }
+        tail.at = lines.at;
+    }
+
+    fn add(&mut self, new: Done) {
+        // As a rule it is one of the last.
+        match self.done.iter_mut().rev().find(|it| it.id == new.id) {
+            Some(old) => old.at = old.at.max(new.at),
+            None => self.done.put(new),
+        }
+    }
+
+    /// A row that can have been read before it was finished: what it has now counts.
+    pub(super) fn done_again(&mut self, new: Done) {
+        match self.done.iter_mut().find(|it| it.id == new.id) { Some(old) => *old = new, None => self.done.put(new) }
+    }
+
+    /// Whether one of the last things was a tool. What an agent left open that was ended is older.
+    pub fn in_tool(&self) -> bool {
+        self.tails.iter().any(|it| it.open.iter().any(|(_, at)| at + 2 * STILL >= self.wrote))
+    }
+
+    pub(super) fn count(&self, out: &mut Pace, now: u64) {
+        let part = |at: u64| (PARTS - 1).checked_sub((now / PART).saturating_sub(at / PART) as usize);
+        let mut recent = 0u64;
+        for it in &self.done {
+            if it.at + RECENT > now { recent += u64::from(it.tokens); }
+            let Some(to) = part(it.at) else { continue };
+            if let Some(tokens) = out.tokens.get_mut(to) { *tokens = tokens.saturating_add(it.tokens); }
+            if let Some(calls) = out.calls.get_mut(to) { *calls += u32::from(it.is_call); }
+        }
+        out.per_minute = (recent.saturating_mul(60_000) / RECENT).min(u64::from(u32::MAX)) as u32;
+    }
+}
+
+// ---- Claude Code's record.
+
+/// How far one file has been read.
+#[derive(Default, Drop)]
+pub(super) struct Tail {
+    path: String,
+    file: (u64, u64),
+    at: u64,
+    /// When the last row was written.
+    wrote: u64,
+    /// The message that came last, and which of its tools haven't answered, with the time of the call. Not those that only start
+    /// an agent, whose own record tells of it.
+    message: u64,
+    open: Vec<(u64, u64)>,
+}
+
+pub(super) const CHUNK: usize = 1 << 18;
+/// A longer line is skipped, and no more than the last of these is read of a file.
+pub(super) const LONGEST: usize = 1 << 26;
+pub(super) const FARTHEST: u64 = 1 << 28;
+
+/// Where to begin to read, so that nothing since that time is missed: a file can have a hundred megabytes, and a day.
+pub(super) fn start(path: &str, len: u64, since: u64, row: &dyn Fn(&[u8]) -> Option<Row>) -> u64 {
+    let mut back = CHUNK as u64;
+    loop {
+        if back >= len { return 0; }
+        let from = len - back;
+        let Some(mut lines) = Lines::open(path, from) else { return len };
+        // The rest of a line that began before.
+        if lines.next().is_none() { back *= 4; continue; }
+        let begin = lines.at;
+        let mut first = None;
+        while first.is_none() && let Some(line) = lines.next() { first = row(line).map(|it| it.at); }
+        if first.is_some_and(|it| it < since) || back >= FARTHEST { return begin; }
+        back *= 4;
+    }
+}
+
+/// The whole lines of a file from some place on.
+#[derive(Drop)]
+pub(super) struct Lines {
+    pub(super) file: File,
+    /// Where the next line begins.
+    pub(super) at: u64,
+    pub(super) held: Vec<u8>,
+    pub(super) from: usize,
+}
+
+impl Lines {
+    pub(super) fn open(path: &str, at: u64) -> Option<Lines> {
+        let mut file = File::open(path).ok()?;
+        file.seek(SeekFrom::Start(at)).ok()?;
+        Some(Lines { file, at, held: Vec::new(), from: 0 })
+    }
+
+    /// `None` at the end, and for a line that isn't whole yet, which is read again next time.
+    pub(super) fn next(&mut self) -> Option<&[u8]> {
+        let mut seen = self.from;
+        loop {
+            if let Some(end) = find(b'\n', self.held.get(seen..)?) {
+                let (from, to) = (self.from, seen + end);
+                self.from = to + 1;
+                self.at += (to + 1 - from) as u64;
+                return self.held.get(from..to);
+            }
+            self.held.drain(..self.from);
+            self.from = 0;
+            if self.held.len() > LONGEST {
+                // Its rest is no row either.
+                self.at += self.held.len() as u64;
+                self.held.clear();
+            }
+            seen = self.held.len();
+            self.held.resize(seen + CHUNK, 0);
+            let read = self.held.get_mut(seen..).and_then(|it| self.file.read(it).ok()).unwrap_or(0);
+            self.held.truncate(seen + read);
+            if read == 0 { return None; }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    /// A part of a message of the model.
+    Said,
+    /// What tools gave.
+    Answered,
+    /// A request.
+    Asked,
+    /// Codex writes down tokens and calls each by itself.
+    Counted,
+    Called,
+    Other,
+}
+
+#[derive(Drop)]
+pub(super) struct Row {
+    pub(super) kind: Kind,
+    pub(super) at: u64,
+    pub(super) is_copy: bool,
+    pub(super) message: u64,
+    pub(super) tokens: u32,
+    /// Each with whether it only starts an agent.
+    pub(super) calls: Vec<(u64, bool)>,
+    pub(super) answers: Vec<u64>,
+}
+
+/// What a line says about work. `None` for the many that say nothing, or aren't understood.
+pub(super) fn row(line: &[u8]) -> Option<Row> {
+    let mut it = Json { text: line, at: 0 };
+    let mut out = Row { kind: Kind::Other, at: 0, is_copy: false, message: 0, tokens: 0, calls: Vec::new(), answers: Vec::new() };
+    let mut kind: &[u8] = b"";
+    let (mut is_request, mut is_meta) = (false, false);
+    it.begin(b'{')?;
+    while let Some(key) = it.key() {
+        match key {
+            b"type" => {
+                kind = it.string()?;
+                if !matches!(kind, b"assistant" | b"user" | b"system" | b"attachment" | b"api-request" | b"call-started") { return None; }
+            }
+            b"timestamp" => out.at = time(it.string()?)?,
+            b"forkedFrom" => { out.is_copy = it.peek() == b'{'; it.skip()?; }
+            b"isMeta" => { is_meta = it.peek() == b't'; it.skip()?; }
+            b"message" => message(&mut it, &mut out, &mut is_request)?,
+            _ => it.skip()?,
+        }
+        // The rest of these is long, and nothing in it is needed.
+        if out.at > 0 && matches!(kind, b"system" | b"attachment" | b"api-request" | b"call-started") { break; }
+    }
+    if out.at == 0 { return None; }
+    out.kind = match kind {
+        b"assistant" if out.message != 0 => Kind::Said,
+        b"user" if !out.answers.is_empty() => Kind::Answered,
+        b"user" if is_request && !is_meta => Kind::Asked,
+        _ => Kind::Other,
+    };
+    Some(out)
+}
+
+pub(super) fn message(it: &mut Json, out: &mut Row, is_request: &mut bool) -> Option<()> {
+    if it.peek() != b'{' { return it.skip(); }
+    it.begin(b'{')?;
+    while let Some(key) = it.key() {
+        match key {
+            b"id" => out.message = it.id()?,
+            b"usage" if it.peek() == b'{' => {
+                it.begin(b'{')?;
+                while let Some(key) = it.key() {
+                    if key == b"output_tokens" { out.tokens = it.number()?; } else { it.skip()?; }
+                }
+            }
+            b"content" if it.peek() == b'[' => {
+                it.begin(b'[')?;
+                while it.item() {
+                    if it.peek() != b'{' { it.skip()?; continue; }
+                    let (mut kind, mut id, mut of, mut is_agent): (&[u8], u64, u64, bool) = (b"", 0, 0, false);
+                    it.begin(b'{')?;
+                    while let Some(key) = it.key() {
+                        match key {
+                            b"type" => kind = it.string()?,
+                            b"id" => id = it.id()?,
+                            b"tool_use_id" => of = it.id()?,
+                            b"name" if it.peek() == b'"' => is_agent = matches!(it.string()?, b"Agent" | b"Task"),
+                            _ => it.skip()?,
+                        }
+                    }
+                    match kind {
+                        b"tool_use" => out.calls.put((id, is_agent)),
+                        b"tool_result" => out.answers.put(of),
+                        _ => *is_request = true,
+                    }
+                }
+            }
+            b"content" => { *is_request = true; it.skip()?; }
+            _ => it.skip()?,
+        }
+    }
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_one_that_works_and_shows_nothing_stands() {
+        let it = Signs { works: true, source: Source::Record, in_tool: false, silent: 14 * 60_000, cores: Some(0.0) };
+        assert_eq!(stand(&it), Some(14 * 60_000));
+        // Waits for the model: nobody else has to be asked.
+        assert!(stand(&Signs { cores: None, ..it }).is_some());
+        // A command, of which nothing is known, or which builds.
+        assert!(stand(&Signs { cores: None, in_tool: true, ..it }).is_none() && stand(&Signs { cores: Some(3.0), in_tool: true, ..it }).is_none());
+        assert!(stand(&Signs { in_tool: true, ..it }).is_some());
+        // At rest, or at a question.
+        assert!(stand(&Signs { works: false, ..it }).is_none());
+        assert!(stand(&Signs { silent: 10 * 60_000, ..it }).is_none());
+        let other = Signs { source: Source::Terminal, ..it };
+        assert!(stand(&other).is_some() && stand(&Signs { cores: None, ..other }).is_none());
+        assert!(stand(&Signs { source: Source::Unknown, ..it }).is_none());
+    }
+}

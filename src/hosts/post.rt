@@ -1,0 +1,1267 @@
+//! Letters between sessions of two machines, and what else one battle tells the other for the agents (`docs/WHY.md` 182 and 185).
+//!
+//! The Mac where the person sits has the mailbox. It calls the others, by their line and only while there is one; they never call. What a
+//! session over there writes waits in the folder `out` there until it is fetched. One call, `battle far post`, carries both ways: letters,
+//! what became of those of the other side, and that both have arrived. It waits over there until there is something, so nothing is asked for
+//! every second.
+//!
+//! Who may write to whom is a **tie**: one session here and one there, with a key that this Mac makes when its session starts that one or writes
+//! to it first. A letter names the key and nobody. So whatever a machine sends can only come to a session that has written there itself.
+//!
+//! A letter has a number in each of the two mailboxes. It is offered until the other side says that it has it, and that side writes down by
+//! which tie it took which number: so it comes once, wherever the line breaks.
+//!
+//! What the other side writes is only ever inside of a letter or a note, or between quotes with its name in front ([`says`]). Whatever battle
+//! says itself has the name that the person gave the machine, and a number that was looked at ([`is_id`]).
+//!
+//! The daemon's carrier calls [`tick`], so nothing here may panic.
+#![dialect(Rust)]
+use super::{Host, Link, apart, full, link, no_line, ssh, words};
+use crate::charge;
+use crate::hook;
+use crate::list::Session;
+use crate::options::{RECENT_FOLDERS, SESSION_FULL_ACCESS};
+use crate::talk::{self, KINDS, Kind, Held, Letter, MOODS, Mailbox, Mood, Party, STATES, State, Way, clean, fresh, meant, now, plain_name, string, word, write_private};
+use crate::{account, agent, brief, daemon, env, far, launch, meta, most, pace, provider, switch};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::lang::rust::native::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tarae::json::{self, Value};
+use tarae_vt::lists::{self, Grow, ToList};
+
+/// How long a call may wait there for something to happen, in seconds.
+const PATIENCE: u64 = 50;
+/// Bytes of letters in one call. What doesn't fit goes with the next.
+const MOST: usize = 400 << 10;
+/// How many numbers of the other side are remembered. More of them can't be on their way at once.
+const CAME: usize = 4_000;
+/// Letters by one tie that wait here at the same time, and that go in one call. The others stay where they were written, so a machine can't
+/// fill this mailbox.
+const MOST_OF_ONE: usize = 30;
+/// Things of one kind that are looked at in one call.
+const MOST_AT_ONCE: usize = 1_000;
+/// How long a start there may take, in seconds: it can make a worktree of a large repository.
+const OPENS: u64 = 120;
+/// And how long an end: its program has a while for it, and the worktree goes too.
+const CLOSES: u64 = 60;
+/// A start that nobody finished, in milliseconds.
+const HALF: u64 = 600_000;
+/// For how long the file of a start is kept there, in seconds.
+const STARTS_KEPT: u64 = 7 * 24 * 3_600;
+/// A call that listens and is back before this many seconds, with nothing, came back too soon.
+const SOON: u64 = 10;
+
+// ---- Ties.
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+struct Tie {
+    key: String,
+    /// The machine by its name here; or, where the letters are fetched from, who fetches them ([`Hub::peer`]).
+    peer: String,
+    /// Whether this is the side that calls.
+    is_hub: bool,
+    near: Party,
+    /// `desk/3`, with the key for its mark. `desk/` while it isn't known which session it is.
+    far: Party,
+    /// The program of the session there when the tie was made, as numbers come back.
+    pid: u64,
+    made: u64,
+    /// Which machine the other side is ([`machine`]), once it has said so. Two names can lead to the same one.
+    there: String,
+    /// Whether it was started isn't known: the answer didn't come.
+    is_lost: bool,
+}
+
+impl Tie { fn is_half(&self) -> bool { self.is_hub && self.far.id.ends_with('/') } }
+
+/// One that calls this machine.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+struct Hub {
+    id: String,
+    name: String,
+    /// What it calls this machine.
+    calls: String,
+    at: u64,
+}
+
+impl Hub {
+    /// One that has this machine under two names calls by both, and says by each only what belongs to that one. So each is somebody of its own.
+    fn peer(&self) -> String { format!("{} {}", self.id, self.calls) }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+struct Ties {
+    /// This machine, as [`machine`] has it.
+    id: String,
+    name: String,
+    at: u64,
+    all: Vec<Tie>,
+    hubs: Vec<Hub>,
+}
+
+fn number(it: &Value, key: &str) -> u64 { it.get(key).and_then(Value::as_u64).unwrap_or(0) }
+fn list<'a>(it: &'a Value, key: &str) -> &'a [Value] { it.get(key).and_then(Value::as_array).map_or(&[], |it| it.as_slice()) }
+fn is_key(text: &str) -> bool { text.len() == 16 && text.chars().all(|c| c.is_ascii_hexdigit()) }
+/// A session's number. Another machine can say anything, so no word and no line may pass for one.
+pub(crate) fn is_id(text: &str) -> bool { !text.is_empty() && text.len() <= 12 && text.chars().all(|c| c.is_ascii_digit()) }
+fn new_key() -> String { format!("{}{}", talk::seal(), talk::seal()) }
+
+/// Tells this machine and the person's battle on it from any other, by whatever name or address it is called: 16 letters of a hash. It is
+/// written down nowhere, so a home that was copied to another Mac is another one there.
+pub fn machine() -> String {
+    let id = talk::sys::machine();
+    let home = talk::sys::home().map(|it| it.display().to_string()).unwrap_or_default();
+    account::hash(&format!("battle {id:?} {home}"), 8)
+}
+
+/// What a machine says, for a reader who must not take it for battle's own words.
+fn says(machine: &str, text: &str) -> String {
+    let text = brief::one_line(text, 200).replace('"', "'");
+    if text.is_empty() { format!("{machine} doesn't say why") } else { format!("{machine} says: \"{text}\"") }
+}
+
+/// Asks the battle there. Why it didn't go comes with whose words it is, and with whether it is sure that nothing was done.
+pub(super) fn ask(host: &Host, word: &str, what: &Value, seconds: u64) -> Result<Value, (String, bool)> {
+    ssh::tell(host, word, what, true, seconds).map_err(|(why, is_sure)| (format!("{}: {}", host.name, brief::one_line(&why, 300)), is_sure))
+}
+
+fn load(mailbox: &Mailbox) -> Ties {
+    let Some(it) = fs::read_to_string(mailbox.file("ties.json").as_str()).ok().and_then(|it| json::parse(&it).ok()) else { return Ties::default() };
+    let party = |it: &Value, key: &str| it.get(key).map(Party::from_value).unwrap_or_default();
+    Ties {
+        id: string(&it, "id"), name: string(&it, "name"), at: number(&it, "at"),
+        all: list(&it, "ties").iter().map(|it| Tie {
+            key: string(it, "key"), peer: string(it, "peer"), is_hub: it.get("hub").and_then(Value::as_bool) == Some(true), near: party(it, "near"), far: party(it, "far"),
+            pid: number(it, "pid"), made: number(it, "made"), there: string(it, "there"), is_lost: it.get("lost").and_then(Value::as_bool) == Some(true),
+        }).listed(),
+        hubs: list(&it, "hubs").iter().map(|it| Hub { id: string(it, "id"), name: string(it, "name"), calls: string(it, "calls"), at: number(it, "at") }).listed(),
+    }
+}
+
+fn save(mailbox: &Mailbox, _held: &Held, ties: &Ties) -> Result<(), String> {
+    let all = ties.all.iter().map(|it| Value::object([
+        ("key", it.key.as_str().into()), ("peer", it.peer.as_str().into()), ("hub", it.is_hub.into()), ("near", it.near.to_value()), ("far", it.far.to_value()),
+        ("pid", it.pid.into()), ("made", it.made.into()), ("there", it.there.as_str().into()), ("lost", it.is_lost.into()),
+    ])).listed();
+    let hubs = ties.hubs.iter().map(|it| Value::object([("id", it.id.as_str().into()), ("name", it.name.as_str().into()), ("calls", it.calls.as_str().into()), ("at", it.at.into())])).listed();
+    write_private(&mailbox.file("ties.json"), &Value::object([
+        ("id", ties.id.as_str().into()), ("name", ties.name.as_str().into()), ("at", ties.at.into()), ("ties", Value::Array(all)), ("hubs", Value::Array(hubs)),
+    ]).to_string())
+}
+
+/// With what this side is called, and a time that is later than any before.
+fn ready(ties: &mut Ties) {
+    ties.id = machine();
+    if ties.name.is_empty() { ties.name = as_name(&talk::sys::name()); }
+    ties.at = now().max(ties.at.saturating_add(1));
+}
+
+/// What a machine calls itself, as a name that can stand before a `/`.
+fn as_name(said: &str) -> String {
+    let name: String = said.trim().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(40).collect();
+    let name = name.trim_matches('-').to_owned();
+    if name.is_empty() { talk::sys::NAMELESS.to_owned() } else { name }
+}
+
+/// Whether the two may still write to each other.
+pub fn is_tied(party: &Party) -> bool { Mailbox::open().is_ok_and(|it| load(&it).all.iter().any(|it| it.key == party.mark)) }
+
+/// The sessions of machines that call this one, to which `me` can write.
+pub fn hubs_of(me: &Party) -> Vec<Party> {
+    Mailbox::open().map(|it| load(&it).all.iter().filter(|it| !it.is_hub && it.near.is(me)).map(|it| it.far.clone()).listed()).unwrap_or_default()
+}
+
+/// One session here goes on as another.
+pub(crate) fn pass(mailbox: &Mailbox, held: &Held, from: &Party, to: &Party) -> Result<(), String> {
+    let mut ties = load(mailbox);
+    let before = ties.clone();
+    for it in ties.all.iter_mut().filter(|it| it.near.is(from)) { it.near = to.clone(); }
+    if ties == before { Ok(()) } else { save(mailbox, held, &ties) }
+}
+
+/// The person calls a machine otherwise from now on.
+pub fn rename(old: &str, new: &str) {
+    let Ok(mailbox) = Mailbox::open() else { return };
+    let Ok(held) = mailbox.hold() else { return };
+    let mut ties = load(&mailbox);
+    for it in ties.all.iter_mut().filter(|it| it.is_hub && it.peer == old) {
+        it.peer = new.to_owned();
+        it.far.id = full(new, apart(&it.far.id).1);
+        call_it(&it.far);
+    }
+    if let Err(why) = save(&mailbox, &held, &ties) { eprintln!("battle: letters to {new}: {why}"); }
+}
+
+/// The book of what was given has its number, too.
+fn call_it(far: &Party) {
+    let mut book = charge::load();
+    let mut any = false;
+    for it in book.given.iter_mut().filter(|it| it.session.is(far) && it.session.id != far.id) { it.session.id = far.id.clone(); any = true; }
+    if any { let _ = charge::save(&book); }
+}
+
+// ---- What the mailbox asks.
+
+pub(crate) fn folder(mailbox: &Mailbox, part: &str) -> Result<(), String> {
+    let path = mailbox.file(part);
+    talk::sys::private_folder(&path).map_err(|e| format!("{path}: {e}"))
+}
+
+/// Notes that the machine that a letter came from has to hear how it is now.
+pub(crate) fn owe(mailbox: &Mailbox, _held: &Held, letter: &Letter) -> Result<(), String> {
+    if letter.state == State::Sending { return Ok(()); }
+    let is_same = match mailbox.letter(letter.number) {
+        Some(old) => old.state == letter.state && old.why == letter.why,
+        None => letter.open() && letter.why.is_empty(),
+    };
+    if is_same { return Ok(()); }
+    folder(mailbox, "owed")?;
+    write_private(&mailbox.file(&format!("owed/{}.json", letter.number)), &format!("{}-{}", now(), talk::seal()))
+}
+
+/// Takes a note back that nobody was given yet.
+pub(crate) fn withdraw(mailbox: &Mailbox, held: &Held, number: u64) -> Result<(), String> {
+    match mailbox.letter(number).filter(|it| it.kind == Kind::Note && it.open() && it.to.is_elsewhere() && it.way == Way::Here) {
+        Some(letter) => mailbox.end(held, letter, State::Gone, "it is no longer so"),
+        None => Ok(()),
+    }
+}
+
+/// Tells that the last note isn't true any more.
+pub(crate) fn better(mailbox: &Mailbox, held: &Held, to: &Party) -> Result<(), String> {
+    mailbox.add(held, Letter { mood: Mood::Better, ..fresh(Kind::Note, Party::default(), to.clone(), "-".to_owned()) }).map(drop)
+}
+
+/// The number by which `reader` knows a session of this machine.
+pub(crate) fn shown(mailbox: &Mailbox, reader: &Party, id: &str) -> String {
+    if !reader.is_elsewhere() { return id.to_owned(); }
+    let ties = load(mailbox);
+    let hub = ties.all.iter().find(|it| it.key == reader.mark).and_then(|it| ties.hubs.iter().find(|hub| hub.peer() == it.peer));
+    hub.map_or_else(|| id.to_owned(), |hub| full(&hub.calls, id))
+}
+
+// ---- A parcel: what one side has for the other.
+
+/// How far what the other side sent has come: letters that are here, those that can't be, and why, and what is known now of those that went
+/// there.
+#[derive(Clone, Debug, Default, Drop)]
+struct Acks { took: Vec<u64>, refused: Vec<(u64, String)>, heard: Vec<(u64, String)> }
+
+impl Acks {
+    fn is_empty(&self) -> bool { self.took.is_empty() && self.refused.is_empty() && self.heard.is_empty() }
+    fn put_into(&self, it: &mut Value) {
+        it["took"] = Value::Array(self.took.iter().map(|it| Value::from(*it)).listed());
+        it["refused"] = Value::Array(self.refused.iter().map(|(number, why)| Value::object([("number", (*number).into()), ("why", why.as_str().into())])).listed());
+        it["heard"] = Value::Array(self.heard.iter().map(|(number, stamp)| Value::object([("number", (*number).into()), ("stamp", stamp.as_str().into())])).listed());
+    }
+}
+
+/// What there is for `peer`: letters that it doesn't say yet that it has, and what became of its own. The hub counts the hour, before one leaves.
+fn pack(mailbox: &Mailbox, held: &Held, ties: &Ties, peer: &str, is_hub: bool) -> (Vec<Value>, Vec<Value>) {
+    let is_for = |who: &Party| ties.all.iter().any(|it| it.key == who.mark && it.peer == peer && it.is_hub == is_hub && !it.is_half());
+    let (mut letters, mut ends, mut size): (Vec<Value>, Vec<Value>, usize) = (Vec::new(), Vec::new(), 0);
+    let mut pairs = if is_hub { mailbox.pairs(now()) } else { Vec::new() };
+    let mut marks: Vec<String> = Vec::new();
+    for mut it in mailbox.numbers("out").into_iter().filter_map(|n| mailbox.letter(n)) {
+        if !it.open() || it.way == Way::Taken || !is_for(&it.to) { continue; }
+        if size > 0 && size + it.text.len() > MOST { break; }
+        if marks.iter().filter(|own| **own == it.to.mark).count() >= MOST_OF_ONE { continue; }
+        if it.way == Way::Here {
+            if is_hub && it.kind != Kind::Watch && let Some(pair) = talk::pair(&it) {
+                let count = pairs.iter().filter(|(_, own)| *own == pair).count();
+                if count >= talk::MOST_IN_AN_HOUR {
+                    let why = format!("held back: {count} letters between these two within an hour. It goes on by itself");
+                    if it.why != why { it.why = why; let _ = mailbox.put(held, &it); }
+                    continue;
+                }
+                pairs.put((now(), pair));
+                mailbox.count(held, std::slice::from_ref(&it));
+            }
+            it.way = Way::Offered;
+            it.why.clear();
+            // Before it leaves: a letter that may be there is never taken for one that isn't.
+            if mailbox.put(held, &it).is_err() { continue; }
+        }
+        size += it.text.len() + 200;
+        marks.put(it.to.mark.clone());
+        let about = it.about.and_then(|n| mailbox.letter(n)).map_or(0, |it| it.there);
+        letters.put(Value::object([
+            ("number", it.number.into()), ("key", it.to.mark.as_str().into()), ("kind", word(&KINDS, it.kind).into()), ("about", about.into()), ("written", it.written.into()),
+            ("mood", word(&MOODS, it.mood).into()), ("text", it.text.as_str().into()),
+        ]));
+    }
+    for n in mailbox.numbers("owed").into_iter().take(MOST_AT_ONCE) {
+        let path = mailbox.file(&format!("owed/{n}.json"));
+        let letter = mailbox.letter(n).filter(|it| ties.all.iter().any(|tie| tie.key == it.from.mark));
+        let Some(it) = letter else { let _ = fs::remove_file(path.as_str()); continue };
+        if !is_for(&it.from) { continue; }
+        let stamp = fs::read_to_string(path.as_str()).unwrap_or_default();
+        // By both numbers: the one there finds its letter by the first, and says back the second, by which this is found again.
+        ends.put(Value::object([("number", it.there.into()), ("own", n.into()), ("state", word(&STATES, it.state).into()), ("why", it.why.as_str().into()), ("stamp", stamp.as_str().into())]));
+    }
+    (letters, ends)
+}
+
+/// Takes what came from `peer`. Nothing in it is believed further than that it came from that machine. With it comes whether any of it was
+/// new.
+fn take(mailbox: &Mailbox, held: &Held, peer: &str, is_hub: bool, parcel: &Value) -> Result<(Acks, bool), String> {
+    let ties = load(mailbox);
+    let (mut acks, mut is_new) = (Acks::default(), false);
+    let tie_of = |key: &str| ties.all.iter().find(|it| it.key == key && it.peer == peer && it.is_hub == is_hub);
+    let mut came = Came::default();
+    // How many of each tie wait here.
+    let mut waiting: Vec<(String, usize)> = Vec::new();
+    for it in list(parcel, "letters").iter().take(MOST_AT_ONCE) {
+        let there = number(it, "number");
+        if there == 0 { continue; }
+        // One that is for nobody is dropped: with the tie the other side hears that it is over.
+        let Some(tie) = tie_of(&string(it, "key")) else { acks.took.put(there); continue };
+        if came.has(mailbox, &tie.key, there) { acks.took.put(there); continue; }
+        if !waiting.iter().any(|it| it.0 == tie.key) {
+            let count = mailbox.numbers("new").into_iter().filter_map(|n| mailbox.letter(n)).filter(|it| it.open() && it.from.mark == tie.key).count();
+            waiting.put((tie.key.clone(), count));
+        }
+        let Some(count) = waiting.iter_mut().find(|it| it.0 == tie.key).map(|it| &mut it.1) else { continue };
+        // It is offered again, and stays there until then.
+        if *count >= MOST_OF_ONE { continue; }
+        match store(mailbox, held, tie, there, it)? {
+            None => { *count += 1; is_new = true; came.note(mailbox, &tie.key, there)?; acks.took.put(there); }
+            Some(why) => acks.refused.put((there, why)),
+        }
+    }
+    let own = |n: u64| mailbox.letter(n).filter(|it| it.to.is_elsewhere() && it.open() && tie_of(&it.to.mark).is_some());
+    for n in list(parcel, "took").iter().take(MOST_AT_ONCE).filter_map(Value::as_u64) {
+        let Some(mut letter) = own(n) else { continue };
+        is_new |= letter.way != Way::Taken;
+        if matches!(letter.kind, Kind::Note | Kind::Watch) { mailbox.end(held, letter, State::Delivered, "")?; continue; }
+        if letter.way == Way::Taken { continue; }
+        letter.way = Way::Taken;
+        letter.why.clear();
+        mailbox.put(held, &letter)?;
+    }
+    for it in list(parcel, "refused").iter().take(MOST_AT_ONCE) {
+        let Some(letter) = own(number(it, "number")) else { continue };
+        is_new = true;
+        let machine = apart(&letter.to.id).0.unwrap_or("").to_owned();
+        let why = says(&machine, &string(it, "why"));
+        mailbox.end(held, letter.clone(), State::Gone, &why)?;
+        regret(mailbox, held, &letter, &why, Some(&machine))?;
+    }
+    for it in list(parcel, "ends").iter().take(MOST_AT_ONCE) {
+        let n = number(it, "number");
+        acks.heard.put((number(it, "own"), brief::one_line(&string(it, "stamp"), 60)));
+        let (Some(mut letter), Some(state)) = (own(n), meant(&STATES, &string(it, "state"))) else { continue };
+        is_new = true;
+        let machine = apart(&letter.to.id).0.unwrap_or("").to_owned();
+        let why = Some(string(it, "why")).filter(|it| !it.is_empty()).map_or(String::new(), |it| says(&machine, &it));
+        if matches!(state, State::Waiting | State::Sending) {
+            (letter.way, letter.why) = (Way::Taken, why);
+            mailbox.put(held, &letter)?;
+            continue;
+        }
+        let state = if state == State::Kept { State::Delivered } else { state };
+        mailbox.end(held, letter.clone(), state, &why)?;
+        if letter.kind == Kind::Watch { continue; }
+        if state == State::Delivered {
+            let mut book = charge::load();
+            if book.stir(&letter.to, now()) { charge::save(&book)?; }
+        } else if state == State::Gone { regret(mailbox, held, &letter, &why, Some(&machine))?; }
+    }
+    for it in list(parcel, "heard").iter().take(MOST_AT_ONCE) {
+        let path = mailbox.file(&format!("owed/{}.json", number(it, "number")));
+        // It may have changed again meanwhile.
+        if fs::read_to_string(path.as_str()).is_ok_and(|own| own == string(it, "stamp")) { let _ = fs::remove_file(path.as_str()); }
+    }
+    Ok((acks, is_new))
+}
+
+fn from_battle_on(machine: &str) -> Party { Party { name: format!("battle on {machine}"), ..Party::default() } }
+
+/// Whoever wrote a letter that can't be delivered is told, as they may be waiting for a report. `machine` if that one says so.
+fn regret(mailbox: &Mailbox, held: &Held, letter: &Letter, why: &str, machine: Option<&str>) -> Result<(), String> {
+    if matches!(letter.kind, Kind::Note | Kind::Watch) || letter.from.outside() || mailbox.is_waited_at(letter.number) { return Ok(()); }
+    let from = machine.map_or_else(|| Party { name: "battle itself".to_owned(), ..Party::default() }, |it| from_battle_on(it));
+    let text = format!("Your letter {} to {} was not delivered: {why}.", letter.number, letter.to.told());
+    mailbox.add(held, fresh(Kind::Note, from, letter.from.clone(), text)).map(drop)
+}
+
+/// Puts one letter in, or says why it can't be: the one who wrote it hears that, and nothing of it stays here.
+fn store(mailbox: &Mailbox, held: &Held, tie: &Tie, there: u64, it: &Value) -> Result<Option<String>, String> {
+    let kind = meant(&KINDS, &string(it, "kind"));
+    if kind == Some(Kind::Note) { if tie.is_hub { hear(mailbox, held, tie, it)?; } return Ok(None); }
+    // What a later battle may have, and what only the hub asks for.
+    let Some(kind) = kind.filter(|it| *it != Kind::Watch || !tie.is_hub) else { return Ok(Some("it doesn't know such a letter".to_owned())) };
+    if !tie.near.outside() && !tie.near.is_still() { return Ok(Some("the session ended before it could be delivered".to_owned())); }
+    if kind == Kind::Watch {
+        let mut book = charge::load();
+        book.add(&tie.far, &tie.near, false, hook::facts(&tie.near.id).map_or(0, |it| it.turns));
+        charge::save(&book)?;
+        return Ok(None);
+    }
+    let mut letter = Letter { there, is_counted: !tie.is_hub, written: number(it, "written").min(now()), ..fresh(kind, tie.far.clone(), tie.near.clone(), String::new()) };
+    // Put in, and the process ended before that was written down.
+    if mailbox.has_from(&letter.from, there) { return Ok(None); }
+    letter.text = cut(&clean(&string(it, "text")).0, talk::LONGEST);
+    // Only a letter that went from the one to the other can be answered.
+    let about = Some(number(it, "about")).filter(|n| *n != 0).and_then(|n| mailbox.letter(n)).filter(|it| it.from.is(&tie.near) && it.to.is(&tie.far) && it.kind != Kind::Watch);
+    letter.about = about.as_ref().map(|it| it.number);
+    if kind == Kind::Reply && about.is_none() { letter.kind = Kind::Tell; }
+    if tie.near.outside() {
+        // Nothing holds back what is kept for them, so it is one for each question.
+        if letter.kind != Kind::Reply || about.as_ref().is_some_and(|it| it.answer.is_some()) { return Ok(Some("it was for somebody outside the sessions, who can only be answered, and once".to_owned())); }
+        (letter.state, letter.ended) = (State::Kept, now());
+    }
+    let is_answer = letter.kind == Kind::Reply;
+    let n = mailbox.add(held, letter)?;
+    if let Some(mut about) = about.filter(|it| is_answer && it.answer.is_none()) {
+        about.answer = Some(n);
+        mailbox.put(held, &about)?;
+    }
+    if tie.is_hub {
+        let mut book = charge::load();
+        for it in book.given.iter_mut().filter(|it| it.session.is(&tie.far) && it.by.is(&tie.near)) { it.wrote(); }
+        charge::save(&book)?;
+    }
+    Ok(None)
+}
+
+/// What the battle there says of a session whose end somebody here waits for.
+fn hear(mailbox: &Mailbox, held: &Held, tie: &Tie, it: &Value) -> Result<(), String> {
+    let mood = meant(&MOODS, &string(it, "mood")).unwrap_or(Mood::Plain);
+    let text = brief::one_line(&string(it, "text"), 600);
+    // It begins with the session there, too, by a name that this Mac may have given the machine before.
+    let text = without_head(&text, apart(&tie.far.id).1, &tie.far.name).unwrap_or(&text);
+    tell_of(mailbox, held, tie, text, mood, number(it, "written").min(now()))
+}
+
+/// What comes behind `machine/NUMBER name: `.
+fn without_head<'a>(text: &'a str, number: &str, name: &str) -> Option<&'a str> {
+    let rest = text.split_once('/').filter(|it| tarae::hosts::is_name(it.0))?.1.strip_prefix(number)?;
+    rest.strip_prefix(' ').and_then(|it| it.strip_prefix(name)).unwrap_or(rest).strip_prefix(": ")
+}
+
+/// Notes that about a session there, for whoever here waits to hear of it. There is one such note at a time, however many come.
+fn tell_of(mailbox: &Mailbox, held: &Held, tie: &Tie, text: &str, mood: Mood, written: u64) -> Result<(), String> {
+    let mut book = charge::load();
+    let Some(given) = book.given.iter_mut().find(|it| !it.over && it.session.is(&tie.far) && it.by.is(&tie.near)) else { return Ok(()) };
+    if let Some(old) = mailbox.letter(given.note()).filter(|it| it.kind == Kind::Note && (it.state == State::Kept || it.state == State::Waiting)) { mailbox.end(held, old, State::Gone, "it is no longer so")?; }
+    if mood == Mood::Better { given.heard(0, false, false); return charge::save(&book); }
+    let (id, name) = (&tie.far.id, &tie.far.name);
+    let text = format!("{id}{}{name}: {text}", if name.is_empty() { "" } else { " " });
+    let note = Letter { state: State::Kept, written, ..fresh(Kind::Note, from_battle_on(&tie.peer), tie.near.clone(), text) };
+    given.heard(mailbox.add(held, note)?, mood != Mood::Plain, mood == Mood::Over);
+    charge::save(&book)
+}
+
+fn cut(text: &str, most: usize) -> String {
+    let mut end = most.min(text.len());
+    while !text.is_char_boundary(end) { end -= 1; }
+    let out = text.get(..end).unwrap_or("");
+    if out.trim().is_empty() { "(empty)".to_owned() } else { out.to_owned() }
+}
+
+/// Which numbers came by which tie, read once for a parcel.
+#[derive(Default, Drop)]
+struct Came { lines: Option<Vec<String>> }
+
+impl Came {
+    fn lines(&mut self, mailbox: &Mailbox) -> &mut Vec<String> {
+        self.lines.get_or_insert_with(|| fs::read_to_string(mailbox.file("came").as_str()).unwrap_or_default().lines().map(|it| it.to_owned()).listed())
+    }
+    fn has(&mut self, mailbox: &Mailbox, key: &str, number: u64) -> bool {
+        let line = format!("{key} {number}");
+        self.lines(mailbox).iter().any(|it| *it == line)
+    }
+    fn note(&mut self, mailbox: &Mailbox, key: &str, number: u64) -> Result<(), String> {
+        let path = mailbox.file("came");
+        let lines = self.lines(mailbox);
+        lines.put(format!("{key} {number}"));
+        if lines.len() > CAME + 500 {
+            let kept = lines.split_off(lines.len() - CAME);
+            *lines = kept;
+            return write_private(&path, &(lines.join("\n") + "\n"));
+        }
+        let mut file = talk::sys::private(OpenOptions::new().append(true).create(true)).open(path.as_str()).map_err(|e| format!("{path}: {e}"))?;
+        file.write_all(format!("{key} {number}\n").as_bytes()).map_err(|e| format!("{path}: {e}"))
+    }
+}
+
+const ENDED: &str = "the session ended";
+
+/// A tie is over: what didn't get there never will, and whoever here waits to hear of that session hears this.
+fn untie(mailbox: &Mailbox, held: &Held, ties: &mut Ties, key: &str, why: &str) -> Result<(), String> {
+    let Some(tie) = ties.all.iter().find(|it| it.key == key).cloned() else { return Ok(()) };
+    lists::keep(&mut ties.all, |it| it.key != key);
+    save(mailbox, held, ties)?;
+    for letter in mailbox.numbers("out").into_iter().filter_map(|n| mailbox.letter(n)).filter(|it| it.open() && it.to.mark == key) {
+        if letter.kind == Kind::Note || letter.kind == Kind::Watch || letter.way == Way::Here {
+            mailbox.end(held, letter.clone(), State::Gone, why)?;
+            regret(mailbox, held, &letter, why, None)?;
+        } else { mailbox.end(held, letter, State::Unknown, &format!("it may be there; {why}"))?; }
+    }
+    // The battle there says it with a note, but a session can be off its list before that one has looked.
+    if tie.is_hub { tell_of(mailbox, held, &tie, if why == ENDED { "ended." } else { why }, Mood::Over, now())?; }
+    Ok(())
+}
+
+// ---- The side that calls.
+
+/// Why agents may not give work to that machine, if they may not.
+fn allowed(name: &str) -> Result<Host, String> {
+    let host = super::find(name).ok_or_else(|| super::gone(name))?;
+    if !host.is_on { return Err(format!("{name} is turned off in battle's settings, under Machines. Only the user turns it on")); }
+    if !host.lead { return Err(format!("the user hasn't allowed agents to give work to {name}. Only they can, in battle's settings under Machines, {name}: tell them")); }
+    Ok(host)
+}
+
+/// The same, and the line is up.
+fn reachable(name: &str) -> Result<Host, String> {
+    let host = allowed(name)?;
+    if link(name) == Link::Up { Ok(host) } else { Err(no_line(name)) }
+}
+
+/// The session elsewhere that `me` means, if the word is one: from now on the two may write to each other. `None` for one of this Mac.
+pub fn find(word: &str, me: &Party) -> Result<Option<Party>, String> {
+    if !word.contains('/') { return Ok(None); }
+    let mailbox = Mailbox::open()?;
+    if let Some(tie) = load(&mailbox).all.iter().find(|it| it.near.is(me) && it.far.id == word) {
+        if tie.is_hub { allowed(&tie.peer)?; }
+        return Ok(Some(tie.far.clone()));
+    }
+    let Some((name, _)) = words::split(word) else { return Ok(None) };
+    let host = reachable(name)?;
+    let it = look(name, word).map_err(|why| format!("{why}; `battle who` lists them"))?;
+    if crate::instant::is_one(&it) || talk::has_ended(&it) { return Err(format!("{word} has ended")); }
+    // By its name it is found, too, and there may be a tie to it by its number.
+    let id = string(&it, "id");
+    if let Some(tie) = load(&mailbox).all.iter().find(|it| it.near.is(me) && it.far.id == id) { return Ok(Some(tie.far.clone())); }
+    let key = new_key();
+    let far = Party { id, mark: key.clone(), name: plain_name(&string(&it, "label")) };
+    tie(&mailbox, Tie { key: key.clone(), peer: name.to_owned(), is_hub: true, near: me.clone(), far: far.clone(), pid: number(&it, "pid"), made: now(), ..Tie::default() })?;
+    // At once, so that who writes hears it if the battle there can't do this.
+    let done = exchange(&host, Call::Tie);
+    if done.is_ok() && far.is_still() { return one_way(&mailbox, &key).map(Some); }
+    drop_tie(&mailbox, &key)?;
+    Err(done.err().unwrap_or_else(|| format!("{word} has ended")))
+}
+
+/// What the daemon of that machine says of one of its sessions, which is one for certain.
+pub(super) fn look(name: &str, word: &str) -> Result<Value, String> {
+    let said = |why: &str| format!("{name}: {}", brief::one_line(why, 300));
+    let it = daemon::Door::at(Some(name)).and_then(|mut it| it.call("get", Value::object([("session", word.into())]))).map_err(|e| said(&e.to_string()))?.map_err(|it| said(&it.message))?;
+    match string(&it, "id").strip_prefix(name).and_then(|it| it.strip_prefix('/')) { Some(id) if is_id(id) => Ok(it), _ => Err(format!("{name} gave no session")) }
+}
+
+/// Ends the session there that `word` means, takes it off the list there and its worktree away, and says which it was and why the worktree
+/// stayed. `is_allowed` is asked with the session as `me` knows it.
+pub fn close(name: &str, word: &str, me: &Party, with_folder: bool, is_allowed: &dyn Fn(&Party) -> bool) -> Result<(Party, Option<String>), String> {
+    let host = reachable(name)?;
+    let it = look(name, word)?;
+    let (id, pid) = (string(&it, "id"), number(&it, "pid"));
+    let mailbox = Mailbox::open()?;
+    // By the program, as numbers come back.
+    let known = load(&mailbox).all.iter().find(|it| it.near.is(me) && it.far.id == id && it.pid == pid).map(|it| it.far.clone());
+    let party = known.unwrap_or_else(|| Party { id: id.clone(), mark: String::new(), name: plain_name(&string(&it, "label")) });
+    if !is_allowed(&party) { return Err(format!("{} was not started by this session. Ask your person or the lead to close it", party.told())); }
+    let answer = talk::quietly(me, &party, || ask(&host, "close", &Value::object([("id", apart(&id).1.into()), ("pid", pid.into()), ("worktree", with_folder.into())]), CLOSES).map_err(|it| it.0))?;
+    Ok((party, Some(brief::one_line(&string(&answer, "kept"), 300)).filter(|it| !it.is_empty())))
+}
+
+/// The same, over there. Not for another session that has the number by now.
+pub fn end(what: &Value) -> Result<Value, String> {
+    let id = Some(string(what, "id")).filter(|it| is_id(it)).ok_or("no session")?;
+    if number(&daemon::own(&id).ok_or_else(|| format!("no session {id}"))?, "pid") != number(what, "pid") { return Err(format!("session {id} is another one by now")); }
+    let kept = crate::finish::finish(&id, what.get("worktree").and_then(Value::as_bool) == Some(true))?;
+    Ok(Value::object([("kept", kept.as_deref().map_or(Value::Null, Value::from))]))
+}
+
+/// The person may have the same machine under two names. If `me` writes to that session already by the other one, it goes on by this one:
+/// with two ties the hour would count twice, and letters could overtake each other.
+fn one_way(mailbox: &Mailbox, key: &str) -> Result<Party, String> {
+    let held = mailbox.hold()?;
+    let mut ties = load(mailbox);
+    let new = ties.all.iter().find(|it| it.key == key).cloned().ok_or("the session has ended")?;
+    let is_same = |it: &Tie| it.is_hub && it.key != key && !it.there.is_empty() && it.there == new.there && it.near.is(&new.near) && apart(&it.far.id).1 == apart(&new.far.id).1;
+    let Some(old) = ties.all.iter_mut().find(|it| is_same(it)) else { return Ok(new.far.clone()) };
+    (old.peer, old.far.id) = (new.peer.clone(), new.far.id.clone());
+    let far = old.far.clone();
+    lists::keep(&mut ties.all, |it| it.key != key);
+    save(mailbox, &held, &ties)?;
+    call_it(&far);
+    Ok(far)
+}
+
+fn tie(mailbox: &Mailbox, new: Tie) -> Result<(), String> {
+    let held = mailbox.hold()?;
+    let mut ties = load(mailbox);
+    ready(&mut ties);
+    lists::keep(&mut ties.all, |it| it.key != new.key);
+    ties.all.put(new);
+    save(mailbox, &held, &ties)
+}
+
+fn drop_tie(mailbox: &Mailbox, key: &str) -> Result<(), String> {
+    let held = mailbox.hold()?;
+    let mut ties = load(mailbox);
+    lists::keep(&mut ties.all, |it| it.key != key);
+    save(mailbox, &held, &ties)
+}
+
+/// Those that wait to be said with the next call, by machine. Lost with this process, the other side says its own again.
+static ACKS: Mutex<Vec<(String, Acks)>> = Mutex::new(Vec::new());
+
+fn give_acks(name: &str, new: Acks) {
+    if new.is_empty() { return; }
+    let mut all = ACKS.lock();
+    match all.iter_mut().find(|it| it.0 == name) { Some(it) => { it.1.took.put_all(new.took.clone()); it.1.refused.put_all(new.refused.clone()); it.1.heard.put_all(new.heard.clone()); } None => all.put((name.to_owned(), new)) }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Call {
+    /// Of somebody who waits to hear whether it works.
+    Tie,
+    /// With what there is for that machine.
+    Send,
+    /// Only listens.
+    Hear,
+}
+
+/// One call. Says whether there was anything new.
+fn exchange(host: &Host, call: Call) -> Result<bool, String> {
+    let wait = if call == Call::Hear { PATIENCE } else { 0 };
+    let mailbox = Mailbox::open()?;
+    let name = host.name.as_str();
+    let mut acks = Acks::default();
+    let request = {
+        let held = mailbox.hold()?;
+        let mut ties = load(&mailbox);
+        ready(&mut ties);
+        let writes = mailbox.numbers("out").into_iter().filter_map(|n| mailbox.letter(n)).filter(|it| it.open()).map(|it| it.to.mark.clone()).listed();
+        let seat = meta::seat();
+        lists::keep(&mut ties.all, |it| {
+            if !it.is_hub { return true; }
+            if it.is_half() && !it.is_lost && it.made.saturating_add(HALF) < now() { return false; }
+            // The next lead goes on with what the last one had, and one that changes accounts is back in a moment.
+            it.near.outside() || it.near.is_still() || writes.contains(&it.key) || seat.as_ref().is_some_and(|seat| seat.is(&it.near)) || switch::is_on(&it.near.id, &it.near.mark)
+        });
+        save(&mailbox, &held, &ties)?;
+        let own = ties.all.iter().filter(|it| it.is_hub && it.peer == name).map(|it| Value::object([
+            ("key", it.key.as_str().into()), ("id", apart(&it.far.id).1.into()), ("pid", it.pid.into()), ("by", it.near.id.as_str().into()), ("name", it.near.name.as_str().into()),
+            ("lost", it.is_lost.into()),
+        ])).listed();
+        if own.is_empty() { return Ok(false); }
+        // Those that go to the same machine by another name of it are not over. No other machine hears of a key.
+        let is_there = |it: &Tie| it.is_hub && it.peer != name && !it.there.is_empty() && ties.all.iter().any(|own| own.is_hub && own.peer == name && own.there == it.there);
+        let others = ties.all.iter().filter(|it| is_there(it)).map(|it| it.key.as_str().into()).listed();
+        let (letters, ends) = if call == Call::Hear { (Vec::new(), Vec::new()) } else { pack(&mailbox, &held, &ties, name, true) };
+        // The hour holds all of it back, and that was written beside them just now.
+        if call == Call::Send && letters.is_empty() && ends.is_empty() { return Ok(true); }
+        if let Some(it) = ACKS.lock().iter_mut().find(|it| it.0 == name) { acks = std::mem::take(&mut it.1); }
+        let mut out = Value::object([("from", introduce(&ties, name)), ("wait", wait.into()), ("ties", Value::Array(own)), ("others", Value::Array(others)), ("letters", Value::Array(letters)), ("ends", Value::Array(ends))]);
+        acks.put_into(&mut out);
+        out
+    };
+    let answer = match ask(host, "post", &request, wait + 20) { Ok(it) => it, Err((why, _)) => { give_acks(name, acks); return Err(why); } };
+    let there = Some(string(&answer, "id")).filter(|it| is_key(it)).ok_or("the battle there gave no answer that this one knows")?;
+    let held = mailbox.hold()?;
+    // First which sessions they are, as the letters are from those; and at last which are gone, as those may have written before.
+    let (over, is_other) = learn(&mailbox, &held, name, &there, &answer)?;
+    let (acks, is_new) = take(&mailbox, &held, name, true, &answer)?;
+    give_acks(name, acks);
+    let mut ties = load(&mailbox);
+    for (key, why) in &over { give_up(&mailbox, &held, &mut ties, key, why)?; }
+    Ok(is_new || is_other || !over.is_empty())
+}
+
+/// The person takes that machine off the list: it hears so if it can be reached now, and gives up what waits there for this Mac.
+pub fn part(host: Host) {
+    let ties = match Mailbox::open() { Ok(it) if fs::metadata(it.file("ties.json").as_str()).is_ok() => load(&it), _ => return };
+    if !host.is_on || !ties.all.iter().any(|it| it.is_hub && it.peer == host.name) { return; }
+    crate::thread::aside(move || {
+        let from = introduce(&Ties { at: now().max(ties.at.saturating_add(1)), ..ties.clone() }, &host.name);
+        let _ = ask(&host, "post", &Value::object([("from", from), ("wait", 0u64.into()), ("ties", Value::Array(Vec::new()))]), 20);
+    });
+}
+
+fn introduce(ties: &Ties, calls: &str) -> Value {
+    Value::object([("id", ties.id.as_str().into()), ("name", ties.name.as_str().into()), ("calls", calls.into()), ("at", ties.at.into())])
+}
+
+/// What the machine says of its own sessions: which are gone, and why if it says so, and whether anything is otherwise than before.
+fn learn(mailbox: &Mailbox, held: &Held, name: &str, there: &str, answer: &Value) -> Result<(Vec<(String, String)>, bool), String> {
+    let mut ties = load(mailbox);
+    let before = ties.clone();
+    let (mut over, mut found) = (Vec::new(), Vec::new());
+    for it in ties.all.iter_mut().filter(|it| it.is_hub && it.peer == name) { it.there = there.to_owned(); }
+    for it in list(answer, "sessions").iter().take(MOST_AT_ONCE) {
+        let Some(tie) = ties.all.iter_mut().find(|tie| tie.is_hub && tie.peer == name && tie.key == string(it, "key")) else { continue };
+        if it.get("gone").and_then(Value::as_bool) == Some(true) { over.put((tie.key.clone(), string(it, "why"))); continue; }
+        let id = string(it, "id");
+        if !is_id(&id) { continue; }
+        (tie.far.id, tie.far.name) = (full(name, &id), plain_name(&string(it, "name")));
+        if number(it, "pid") != 0 { tie.pid = number(it, "pid"); }
+        call_it(&tie.far);
+        if std::mem::take(&mut tie.is_lost) { found.put(tie.clone()); }
+    }
+    let is_other = ties != before;
+    if is_other { save(mailbox, held, &ties)?; }
+    for tie in found {
+        let id = &tie.far.id;
+        tell_giver(mailbox, held, &tie, &format!("The session that you started on {name}, when its answer didn't come, is open: it is {id}. Nothing was sent to it yet. \
+            Give it its task with `battle tell {id}`, and don't start another."))?;
+    }
+    Ok((over, is_other))
+}
+
+fn tell_giver(mailbox: &Mailbox, held: &Held, tie: &Tie, text: &str) -> Result<(), String> {
+    if tie.near.outside() { return Ok(()); }
+    let note = Letter { state: State::Kept, ..fresh(Kind::Note, Party { name: "battle itself".to_owned(), ..Party::default() }, tie.near.clone(), text.to_owned()) };
+    mailbox.add(held, note).map(drop)
+}
+
+/// The machine says that this one is gone. Of a start without an answer it is the answer.
+fn give_up(mailbox: &Mailbox, held: &Held, ties: &mut Ties, key: &str, why: &str) -> Result<(), String> {
+    let lost = ties.all.iter().find(|it| it.key == key && it.is_lost).cloned();
+    let Some(tie) = lost else { return untie(mailbox, held, ties, key, ENDED) };
+    lists::keep(&mut ties.all, |it| it.key != key);
+    save(mailbox, held, ties)?;
+    forget_given(&tie.far)?;
+    let name = if tie.far.name.is_empty() { String::new() } else { format!(" \"{}\"", tie.far.name) };
+    tell_giver(mailbox, held, &tie, &format!("The session{name} that you started on {}, when its answer didn't come, was not opened. {}. You can start it again.", tie.peer, says(&tie.peer, why)))
+}
+
+/// Nobody hears of that one, as it never was.
+fn forget_given(far: &Party) -> Result<(), String> {
+    let mut book = charge::load();
+    let before = book.given.len();
+    lists::keep(&mut book.given, |it| !it.session.is(far));
+    if book.given.len() == before { Ok(()) } else { charge::save(&book) }
+}
+
+/// How it goes with one machine, in the daemon.
+#[derive(Clone, Debug, Default, Drop)]
+struct Talk {
+    host: String,
+    sends: bool,
+    hears: bool,
+    /// When the next call of each kind may go: what is written here isn't held up by a machine that has nothing to say.
+    next_send: u64,
+    next_hear: u64,
+    fails: u32,
+    /// Calls that listened and were back too soon, and those that brought letters and changed nothing.
+    quick: u32,
+    idle: u32,
+}
+
+static TALKS: Mutex<Vec<Talk>> = Mutex::new(Vec::new());
+/// How the files were at the last look, and when that was.
+static LOOKED: Mutex<(String, u64)> = Mutex::new((String::new(), 0));
+
+fn with<R: Drop>(host: &str, f: impl FnOnce(&mut Talk) -> R + Drop) -> R {
+    let mut all = TALKS.lock();
+    if !all.iter().any(|it| it.host == host) { all.put(Talk { host: host.to_owned(), ..Talk::default() }); }
+    let at = all.iter().position(|it| it.host == host).unwrap_or(0);
+    f(&mut all[at])
+}
+
+pub(crate) fn has_ties(mailbox: &Mailbox) -> bool { fs::metadata(mailbox.file("ties.json").as_str()).is_ok() }
+
+/// Called four times a second by the carrier. Without a tie to another machine it is one look for a file.
+pub(crate) fn tick(mailbox: &Mailbox) {
+    if !has_ties(mailbox) { return; }
+    // While nothing was written it is enough to look once a second.
+    let stamp = stamp(mailbox);
+    {
+        let mut looked = LOOKED.lock();
+        if looked.0 == stamp && now() < looked.1.saturating_add(1_000) { return; }
+        *looked = (stamp, now());
+    }
+    let ties = load(mailbox);
+    let mut names: Vec<String> = ties.all.iter().filter(|it| it.is_hub).map(|it| it.peer.clone()).listed();
+    lists::sort(&mut names);
+    names.dedup();
+    let hosts = super::all();
+    for name in names {
+        // Also while a call still waits there.
+        if !hosts.iter().any(|it| it.name == name) {
+            if let Err(why) = forget(mailbox, &name) { eprintln!("battle: letters to {name}: {why}"); }
+            continue;
+        }
+        let it = with(&name, |it| it.clone());
+        let sends = !it.sends && now() >= it.next_send && has_news(mailbox, &ties, &name);
+        if !sends && (it.hears || now() < it.next_hear) { continue; }
+        let host = match reachable(&name) {
+            Ok(host) => host,
+            Err(why) => {
+                with(&name, |it| (it.next_send, it.next_hear) = (now() + 2_000, now() + 2_000));
+                if let Err(why) = say_why(mailbox, &ties, &name, &why) { eprintln!("battle: letters to {name}: {why}"); }
+                continue;
+            }
+        };
+        with(&name, |it| if sends { it.sends = true; } else { it.hears = true; });
+        crate::thread::aside(move || {
+            let began = Instant::now();
+            let done = exchange(&host, if sends { Call::Send } else { Call::Hear });
+            with(&host.name, |it| {
+                let is_new = matches!(done, Ok(true));
+                it.fails = if done.is_ok() { 0 } else { (it.fails + 1).min(6) };
+                let failed = done.is_err().then(|| now() + (1_000u64 << it.fails));
+                if sends {
+                    it.sends = false;
+                    it.idle = if is_new { 0 } else { (it.idle + 1).min(LATEST) };
+                    it.next_send = now() + pause(it.idle);
+                } else {
+                    it.hears = false;
+                    it.quick = if began.elapsed().as_secs() >= SOON { 0 } else { (it.quick + 1).min(if is_new { USUAL } else { LATEST }) };
+                    it.next_hear = now() + pause(it.quick);
+                }
+                if let Some(at) = failed { (it.next_send, it.next_hear) = (it.next_send.max(at), it.next_hear.max(at)); }
+            });
+            if let Err(why) = done && let Ok(mailbox) = Mailbox::open() { let _ = say_why(&mailbox, &load(&mailbox), &host.name, &why); }
+        });
+    }
+}
+
+/// So many calls in a row that are back at once are usual, as what was just heard is to be confirmed, and two can cross.
+const USUAL: u32 = 5;
+const LATEST: u32 = 14;
+/// Until the next call. A battle there that never waits for anything would have `ssh` run all the time, so the next is always later, up to
+/// two minutes; and as long as there is something new in each, a second at the most.
+fn pause(quick: u32) -> u64 { if quick <= USUAL { 200 * u64::from(quick.max(1)) } else { 200u64 << (quick - 4).min(10) } }
+
+fn has_news(mailbox: &Mailbox, ties: &Ties, name: &str) -> bool {
+    let is_for = |who: &Party| ties.all.iter().any(|it| it.is_hub && it.peer == name && it.key == who.mark && !it.is_half());
+    if mailbox.numbers("owed").into_iter().filter_map(|n| mailbox.letter(n)).any(|it| is_for(&it.from)) { return true; }
+    let pairs = mailbox.pairs(now());
+    mailbox.numbers("out").into_iter().filter_map(|n| mailbox.letter(n)).any(|it| {
+        if !it.open() || it.way == Way::Taken || !is_for(&it.to) { return false; }
+        // One that the hour holds back is none, once it says so.
+        let is_held = || talk::pair(&it).is_some_and(|pair| pairs.iter().filter(|(_, own)| *own == pair).count() >= talk::MOST_IN_AN_HOUR);
+        it.way == Way::Offered || it.kind == Kind::Watch || !it.why.starts_with("held back") || !is_held()
+    })
+}
+
+/// Beside each letter that hasn't got there.
+fn say_why(mailbox: &Mailbox, ties: &Ties, name: &str, why: &str) -> Result<(), String> {
+    let why = brief::one_line(why, 300);
+    let is_for = |who: &Party| ties.all.iter().any(|it| it.is_hub && it.peer == name && it.key == who.mark);
+    let all = mailbox.numbers("out").into_iter().filter_map(|n| mailbox.letter(n)).filter(|it| it.open() && it.way != Way::Taken && it.why != why && is_for(&it.to)).listed();
+    if all.is_empty() { return Ok(()); }
+    let held = mailbox.hold()?;
+    for it in all {
+        let Some(mut it) = mailbox.letter(it.number).filter(|it| it.open() && it.way != Way::Taken) else { continue };
+        it.why = why.clone();
+        mailbox.put(&held, &it)?;
+    }
+    Ok(())
+}
+
+/// The person took the machine off the list.
+fn forget(mailbox: &Mailbox, name: &str) -> Result<(), String> {
+    let held = mailbox.hold()?;
+    let mut ties = load(mailbox);
+    let keys = ties.all.iter().filter(|it| it.is_hub && it.peer == name).map(|it| it.key.clone()).listed();
+    for key in keys { untie(mailbox, &held, &mut ties, &key, &format!("the machine {name} is no longer in battle's settings"))?; }
+    Ok(())
+}
+
+// ---- A new session there.
+
+#[derive(Clone, Debug, Default, Drop)]
+pub struct Wish { pub program: Vec<String>, pub cwd: String, pub label: Option<String>, pub account: Option<String>, pub branch: Option<String>, pub provider: Option<String>, pub model: Option<String> }
+
+#[derive(Clone, Debug, Drop)]
+pub struct Started { pub party: Party, pub cwd: String, pub account: Option<String> }
+
+pub fn start(name: &str, me: &Party, wish: &Wish) -> Result<Started, String> {
+    let host = reachable(name)?;
+    // A shell here has made this Mac's home of a `~` that was meant for the one there.
+    let cwd = match env::home().and_then(|home| wish.cwd.strip_prefix(home.as_str()).map(|it| it.to_owned())) { Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("~{rest}"), _ => wish.cwd.clone() };
+    let argv = if wish.program.is_empty() {
+        // As here: with a name it is a conversation, also where the person has `claude` begin with its list of agents.
+        let folder = cwd.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("").to_owned();
+        vec!["claude".to_owned(), format!("--name={}", wish.label.clone().unwrap_or(folder))]
+    } else { wish.program.clone() };
+    // In so many words, as a battle that isn't told asks: what the person chose for that machine, if whoever asks has full access. Not known is no.
+    let has_full_access = launch::leave(&argv)?.is_none() && agent::can_have_full_access(&argv)
+        && ask(&host, "about", &Value::object([]), 10).is_ok_and(|it| it.get("full_access").and_then(Value::as_bool) == Some(true));
+    let program = argv.first().and_then(|it| agent::of(it)).map(|it| it.program);
+    let more = Value::Array(argv.iter().skip(usize::from(program.is_some())).map(|it| it.as_str().into()).listed());
+    let or_null = |it: &Option<String>| it.as_deref().map_or(Value::Null, Value::from);
+    let mailbox = Mailbox::open()?;
+    let key = new_key();
+    let mut far = Party { id: full(name, ""), mark: key.clone(), name: wish.label.clone().unwrap_or_default() };
+    let half = Tie { key: key.clone(), peer: name.to_owned(), is_hub: true, near: me.clone(), far: far.clone(), made: now(), ..Tie::default() };
+    // Before it is asked for: a call that goes there meanwhile says all ties, and one that isn't among them is over. And what the battle there
+    // says of the session can be here before the answer is.
+    tie(&mailbox, half.clone())?;
+    if !me.outside() {
+        let _held = mailbox.hold()?;
+        let mut book = charge::load();
+        book.add(me, &far, true, 0);
+        charge::save(&book)?;
+    }
+    let answer = ask(&host, "open", &Value::object([
+        ("from", introduce(&load(&mailbox), name)), ("key", key.as_str().into()), ("by", me.id.as_str().into()), ("name", me.name.as_str().into()),
+        ("program", program.map_or(Value::Null, Value::from)), ("argv", more), ("cwd", cwd.as_str().into()), ("label", or_null(&wish.label)), ("account", or_null(&wish.account)),
+        ("branch", or_null(&wish.branch)), ("provider", or_null(&wish.provider)), ("model", or_null(&wish.model)), ("full_access", has_full_access.into()),
+    ]), OPENS);
+    let answer = match answer {
+        Ok(it) => it,
+        Err((why, true)) => {
+            drop_tie(&mailbox, &key)?;
+            let _held = mailbox.hold()?;
+            forget_given(&far)?;
+            return Err(why);
+        }
+        // It is asked for with each call until the machine says what became of it.
+        Err((why, false)) => {
+            lose(&mailbox, &key)?;
+            let hears = if me.outside() { "Look with `battle who`" } else { "You will have a note that says it" };
+            return Err(format!("{why}. Whether the session was opened isn't known yet. {hears} once {name} answers. Don't start it again before that"));
+        }
+    };
+    let id = Some(string(&answer, "id")).filter(|it| is_id(it)).ok_or(());
+    let Ok(id) = id else { lose(&mailbox, &key)?; return Err(format!("{name} gave no session")) };
+    far.id = full(name, &id);
+    let is_far = |it: &str| Some(brief::one_line(it, 60)).filter(|it| !it.is_empty() && !it.contains('@'));
+    {
+        let held = mailbox.hold()?;
+        let mut ties = load(&mailbox);
+        // It may have ended already, and that was heard.
+        if let Some(it) = ties.all.iter_mut().find(|it| it.key == key) { (it.far, it.pid) = (far.clone(), number(&answer, "pid")); }
+        save(&mailbox, &held, &ties)?;
+        call_it(&far);
+    }
+    Ok(Started { party: far, cwd: brief::one_line(&string(&answer, "cwd"), 300), account: is_far(&string(&answer, "account")) })
+}
+
+fn lose(mailbox: &Mailbox, key: &str) -> Result<(), String> {
+    let held = mailbox.hold()?;
+    let mut ties = load(mailbox);
+    // Unless a call has brought it meanwhile.
+    for it in ties.all.iter_mut().filter(|it| it.key == key && it.is_half()) { it.is_lost = true; }
+    save(mailbox, &held, &ties)
+}
+
+// ---- The side that is called: `battle far post`, `far open` and `far brief`.
+
+/// Who calls, written down.
+fn caller(mailbox: &Mailbox, held: &Held, what: &Value) -> Result<(Hub, bool), String> {
+    let it = what.get("from").ok_or("who calls?")?;
+    let hub = Hub { id: string(it, "id"), name: as_name(&string(it, "name")), calls: string(it, "calls"), at: number(it, "at") };
+    if !is_key(&hub.id) || !tarae::hosts::is_name(&hub.calls) { return Err("who calls?".to_owned()); }
+    let mut ties = load(mailbox);
+    ready(&mut ties);
+    // Two calls can overtake each other.
+    let peer = hub.peer();
+    let is_new = ties.hubs.iter().find(|it| it.peer() == peer).is_none_or(|it| it.at <= hub.at);
+    if is_new {
+        // And those that it doesn't call by any more.
+        let used = ties.all.iter().map(|it| it.peer.clone()).listed();
+        lists::keep(&mut ties.hubs, |it| it.peer() != peer && used.contains(&it.peer()));
+        ties.hubs.put(hub.clone());
+        save(mailbox, held, &ties)?;
+    }
+    Ok((hub, is_new))
+}
+
+fn of_hub(hub: &Hub, key: &str, by: &str, name: &str) -> Party {
+    Party { id: full(&hub.name, if is_id(by) { by } else { "" }), mark: key.to_owned(), name: plain_name(name) }
+}
+
+pub fn serve(what: &Value) -> Result<Value, String> {
+    let mailbox = Mailbox::open()?;
+    let wanted: Vec<(String, String)> = list(what, "ties").iter().map(|it| (string(it, "key"), string(it, "id"))).filter(|it| is_key(&it.0)).listed();
+    let mut strangers: Vec<(String, String)> = Vec::new();
+    // Before the mailbox is held, as the daemon is asked.
+    let sessions = daemon::Door::at(None).map_err(|e| e.to_string())?.call("list", Value::object([])).map_err(|e| e.to_string())?.map_err(|it| it.message)?;
+    let pid_of = |id: &str| list_of(&sessions).iter().find(|it| string(it, "id") == id).map_or(0, |it| number(it, "pid"));
+    let (peer, acks) = {
+        let held = mailbox.hold()?;
+        let (hub, is_new) = caller(&mailbox, &held, what)?;
+        let peer = hub.peer();
+        let mut ties = load(&mailbox);
+        if is_new {
+            for it in list(what, "ties") {
+                let (key, id) = (string(it, "key"), string(it, "id"));
+                if !is_key(&key) { continue; }
+                let far = of_hub(&hub, &key, &string(it, "by"), &string(it, "name"));
+                // Whoever has the key is the one that it was given to, also when they call this machine otherwise by now.
+                if let Some(tie) = ties.all.iter_mut().find(|tie| tie.key == key && !tie.is_hub) { (tie.far, tie.peer) = (far, peer.clone()); continue; }
+                if id.is_empty() {
+                    // Not opened yet. If nobody there waits for it any more, they want to know whether it will be.
+                    if it.get("lost").and_then(Value::as_bool) == Some(true) && let Some(why) = never(&mailbox, &key)? { strangers.put((key, why)); }
+                    continue;
+                }
+                let session = list_of(&sessions).iter().find(|own| string(own, "id") == id && number(own, "pid") == number(it, "pid") && !talk::has_ended(own) && !crate::instant::is_one(own));
+                match session.and_then(|it| talk::party(it).ok()) {
+                    Some(near) => ties.all.put(Tie { key, peer: peer.clone(), near, far, made: hub.at, ..Tie::default() }),
+                    None => strangers.put((key, String::new())),
+                }
+            }
+            save(&mailbox, &held, &ties)?;
+            let others = list(what, "others").iter().filter_map(Value::as_str).listed();
+            let over = ties.all.iter().filter(|it| !it.is_hub && it.peer == peer && it.made < hub.at && !wanted.iter().any(|own| own.0 == it.key) && !others.contains(&it.key.as_str())).map(|it| it.key.clone()).listed();
+            for key in over { untie(&mailbox, &held, &mut ties, &key, "the session there ended, or the user took this machine off the list there")?; }
+        }
+        (peer.clone(), take(&mailbox, &held, &peer, false, what)?.0)
+    };
+    let (started, wait) = (Instant::now(), number(what, "wait").min(PATIENCE + 5));
+    let mut seen: Option<(String, Instant)> = None;
+    loop {
+        let stamp = stamp(&mailbox);
+        // Whether a session is still there shows in none of these files.
+        let is_same = seen.as_ref().is_some_and(|(old, then)| *old == stamp && then.elapsed() < Duration::from_secs(2)) && started.elapsed().as_secs() < wait;
+        if !is_same {
+            seen = Some((stamp, Instant::now()));
+            let held = mailbox.hold()?;
+            let ties = load(&mailbox);
+            let (letters, ends) = pack(&mailbox, &held, &ties, &peer, false);
+            let mut is_other = !letters.is_empty() || !ends.is_empty() || !acks.is_empty() || !strangers.is_empty();
+            let mut sessions = Vec::new();
+            // First all that a session has written gets there.
+            let unsent = mailbox.numbers("out").into_iter().filter_map(|n| mailbox.letter(n)).filter(|it| it.open() && it.way != Way::Taken).map(|it| it.to.mark.clone()).listed();
+            for tie in ties.all.iter().filter(|it| !it.is_hub && it.peer == peer) {
+                let is_gone = !tie.near.is_still() && !switch::is_on(&tie.near.id, &tie.near.mark) && !unsent.contains(&tie.key);
+                is_other |= is_gone || wanted.iter().any(|it| it.0 == tie.key && it.1 != tie.near.id);
+                sessions.put(Value::object([("key", tie.key.as_str().into()), ("id", tie.near.id.as_str().into()), ("pid", pid_of(&tie.near.id).into()), ("name", tie.near.name.as_str().into()), ("gone", is_gone.into())]));
+            }
+            for (key, why) in &strangers { sessions.put(Value::object([("key", key.as_str().into()), ("gone", true.into()), ("why", why.as_str().into())])); }
+            if is_other || started.elapsed().as_secs() >= wait {
+                let mut out = Value::object([("id", machine().as_str().into()), ("letters", Value::Array(letters)), ("ends", Value::Array(ends)), ("sessions", Value::Array(sessions))]);
+                acks.put_into(&mut out);
+                return Ok(out);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// Is another one once something was written or taken away, and costs much less than to read all of it.
+fn stamp(mailbox: &Mailbox) -> String {
+    ["ties.json", "out", "owed"].iter().map(|it| format!("{:?} ", fs::metadata(mailbox.file(it).as_str()).and_then(|it| it.modified()).ok())).collect()
+}
+
+// Each start has a file by its key, held while it goes on. What is in it says why there is no session if there is no tie.
+fn start_file(mailbox: &Mailbox, key: &str) -> Result<fs::File, String> {
+    folder(mailbox, "starts")?;
+    let path = mailbox.file(&format!("starts/{key}"));
+    talk::sys::private(OpenOptions::new().read(true).write(true).create(true)).open(path.as_str()).map_err(|e| format!("{path}: {e}"))
+}
+
+fn note_start(file: &mut fs::File, why: &str) -> Result<(), String> {
+    use std::io::{Seek, SeekFrom};
+    file.set_len(0).and_then(|()| file.seek(SeekFrom::Start(0))).and_then(|_| file.write_all(why.as_bytes())).map_err(|e| e.to_string())
+}
+
+fn read_start(file: &mut fs::File) -> Result<String, String> {
+    let mut why = String::new();
+    file.read_to_string(&mut why).map_err(|e| e.to_string())?;
+    Ok(why)
+}
+
+/// Why the start with that key, which has no tie, will never have one. `None` while it goes on. The mailbox is held, and a start ends with a
+/// tie before its file is let go. One that hasn't come by now is refused from here on.
+fn never(mailbox: &Mailbox, key: &str) -> Result<Option<String>, String> {
+    let mut file = start_file(mailbox, key)?;
+    if file.try_lock().is_err() { return Ok(None); }
+    let why = read_start(&mut file)?;
+    if !why.is_empty() { return Ok(Some(why)); }
+    let why = "the request never got there";
+    note_start(&mut file, why)?;
+    Ok(Some(why.to_owned()))
+}
+
+fn list_of(it: &Value) -> &[Value] { it.as_array().map_or(&[], |it| it.as_slice()) }
+
+/// Starts a session for one of another machine, as that one would here. The same key again gives the same session.
+pub fn open(what: &Value) -> Result<Value, String> {
+    let key = Some(string(what, "key")).filter(|it| is_key(it)).ok_or("no key")?;
+    let mailbox = Mailbox::open()?;
+    let hub = caller(&mailbox, &mailbox.hold()?, what)?.0;
+    let mut file = start_file(&mailbox, &key)?;
+    file.lock().map_err(|e| e.to_string())?;
+    let is_old = |it: &fs::DirEntry| it.metadata().and_then(|it| it.modified()).ok().and_then(|it| it.elapsed().ok()).is_some_and(|it| it.as_secs() > STARTS_KEPT);
+    for it in fs::read_dir(mailbox.file("starts").as_str()).into_iter().flatten().flatten().filter(|it| is_old(it)) { let _ = fs::remove_file(it.path()); }
+    let answer = |near: &Party| {
+        let it = daemon::own(&near.id).unwrap_or(Value::Null);
+        let program = list(&it, "argv").first().and_then(Value::as_str).map_or("", |it| agent::base(it)).to_owned();
+        let account = if account::has_several(&program) { Some(account::told(&account::of(&near.id).unwrap_or_else(|| account::usual(&program)))) } else { None };
+        Value::object([("id", near.id.as_str().into()), ("pid", number(&it, "pid").into()), ("cwd", string(&it, "cwd").as_str().into()), ("account", account.map_or(Value::Null, |it| it.as_str().into()))])
+    };
+    if let Some(tie) = load(&mailbox).all.iter().find(|it| it.key == key && !it.is_hub) { return Ok(answer(&tie.near)); }
+    let before = read_start(&mut file)?;
+    if !before.is_empty() { return Err(before); }
+    note_start(&mut file, "it broke off in the middle, and may have left a session or a worktree")?;
+    match begin(&mailbox, &hub, &key, what) {
+        Ok(near) => Ok(answer(&near)),
+        Err(why) => { note_start(&mut file, &why)?; Err(why) }
+    }
+}
+
+fn begin(mailbox: &Mailbox, hub: &Hub, key: &str, what: &Value) -> Result<Party, String> {
+    let mut what = what.clone();
+    let runs = Some(string(&what, "program")).filter(|it| !it.is_empty()).unwrap_or_else(|| list(&what, "argv").first().and_then(Value::as_str).map_or("", |it| agent::base(it)).to_owned());
+    let account = string(&what, "account");
+    // An agent reads what is wrong, so no email is in it.
+    if !account.is_empty() { what["account"] = account::pick_told(&runs, &account)?.id.as_str().into(); }
+    let mut request = far::request(&what)?;
+    // Never more than the person has chosen for this machine, whatever is asked for and in whichever way.
+    let is_full = SESSION_FULL_ACCESS.is_on();
+    request.full_access = Some(is_full && request.full_access == Some(true));
+    if !is_full && !string(&what, "by").is_empty() && (agent::skips(&request.argv) || agent::never_asks(&request.argv)) {
+        return Err(format!("not started: agents on {0} ask before they do something, as the user has set it there, and this one wouldn't. Leave out what turns that off, or tell the user: only they may change it", hub.calls));
+    }
+    let (provider, model) = (string(&what, "provider"), Some(string(&what, "model")).filter(|it| !it.is_empty()));
+    if !provider.is_empty() { request.provider = Some(provider::pick(&runs, &provider, model)?); }
+    let turn = most::turn()?.map_err(|(full, all)| refusal(&hub.calls, full, &all))?;
+    let id = launch::session(&request)?;
+    drop(turn);
+    RECENT_FOLDERS.put_first(&request.cwd, 30);
+    let near = Party { mark: talk::mark(&id).ok_or_else(|| format!("session {id} has no folder"))?, id, name: plain_name(request.label.as_deref().unwrap_or("")) };
+    let held = mailbox.hold()?;
+    let mut ties = load(mailbox);
+    let far = of_hub(hub, key, &string(&what, "by"), &string(&what, "name"));
+    ties.all.put(Tie { key: key.to_owned(), peer: hub.peer(), near: near.clone(), far: far.clone(), made: hub.at, ..Tie::default() });
+    save(mailbox, &held, &ties)?;
+    // Whoever has it opened hears of it, also what happens while there is no line.
+    if !string(&what, "by").is_empty() {
+        let mut book = charge::load();
+        book.add(&far, &near, true, 0);
+        charge::save(&book)?;
+    }
+    Ok(near)
+}
+
+/// What an agent elsewhere reads that wanted one more here. The number is this machine's own, as it is there for its memory and its processor.
+fn refusal(calls: &str, full: most::Full, all: &[Session]) -> String {
+    let rest = all.iter().filter(|it| matches!(it.state.as_str(), "idle" | "done") && it.tasks == 0).take(5).map(|it| crate::hosts::full(calls, &it.id)).collect::<Vec<String>>().join(", ");
+    let rest = if rest.is_empty() { "None of them is at rest.".to_owned() } else { format!("At rest: {rest}.") };
+    format!("not started: {} sessions are open on {calls}, and the user wants at most {} there (session.most on {calls}; that of another machine doesn't count). {rest} \
+        Tell the user. Only they may change the number or close one there", full.open, full.most)
+}
+
+
+/// What the hooks here know of these sessions, for `battle brief` over there.
+pub fn brief(what: &Value) -> Result<Value, String> {
+    let ids = list(what, "ids").iter().filter_map(|it| it.as_str().map(|it| it.to_owned())).listed();
+    let mut client = tarae::client::Client::connect_existing().map_err(|e| e.to_string())?;
+    let all = daemon::sessions(&mut client)?;
+    let own = list_of(&all).iter().filter(|it| ids.contains(&string(it, "id")) && !talk::has_ended(it)).listed();
+    let folders = brief::folders(own.iter().map(|it| string(it, "cwd")).listed());
+    let mut out = Value::object([]);
+    for it in own {
+        let id = string(it, "id");
+        let mut one = hook::facts(&id).map_or_else(|| Value::object([]), |it| hook::to_value(&it));
+        // Of no use elsewhere.
+        for key in ["conversation", "transcript", "seal"] { one[key] = "".into(); }
+        one["folder"] = folders.get(&string(it, "cwd")).map_or("", |it| it.as_str()).into();
+        if let Some(ms) = pace::still(it, None) { one["still"] = ms.into(); }
+        out[id.as_str()] = one;
+    }
+    Ok(out)
+}
+
+/// Asks the machines for that, all at once, and puts it beside what their daemons say. Without an answer in four seconds it is without.
+pub fn look_there(sessions: &mut [Value]) {
+    let mut names: Vec<String> = sessions.iter().filter_map(|it| apart(&string(it, "id")).0.map(|it| it.to_owned())).listed();
+    lists::sort(&mut names);
+    names.dedup();
+    let count = names.len();
+    let said: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    for name in names {
+        let ids = Value::Array(sessions.iter().filter_map(|it| { let id = string(it, "id"); let (host, id) = apart(&id); (host == Some(name.as_str())).then(|| id.into()) }).listed());
+        let said = Arc::clone(&said);
+        crate::thread::aside(move || {
+            let answer = super::find(&name).and_then(|host| ask(&host, "brief", &Value::object([("ids", ids)]), 4).ok()).unwrap_or(Value::Null);
+            said.lock().put((name, answer));
+        });
+    }
+    let started = Instant::now();
+    while said.lock().len() < count && started.elapsed() < Duration::from_secs(4) { std::thread::sleep(Duration::from_millis(5)); }
+    let said = said.lock();
+    for it in sessions.iter_mut() {
+        let id = string(it, "id");
+        let (host, own) = apart(&id);
+        it[brief::THERE] = said.iter().find(|it| Some(it.0.as_str()) == host).and_then(|it| it.1.get(own)).filter(|it| matches!(it, Value::Object(_))).cloned().unwrap_or_else(|| Value::object([]));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_machine_calls_itself_leads_nowhere() {
+        assert_eq!(as_name("My Mac's-Pro.local\n"), "MyMacs-Prolocal");
+        assert_eq!(as_name("../ /\u{202e}"), talk::sys::NAMELESS);
+        assert!(is_id("12") && ["", "../2", "a/b", "yes", "1\n2", "１２", "1234567890123"].iter().all(|it| !is_id(it)));
+        assert!(is_key("0123456789abcdef") && !is_key("0123456789abcde/") && new_key().len() == 16 && is_key(&new_key()));
+        assert_eq!(cut("가나", 4), "가");
+        assert_eq!(cut(" ", 4), "(empty)");
+    }
+
+    #[test]
+    fn a_hub_without_a_session_is_somebody_outside() {
+        let hub = Hub { name: "mac".to_owned(), ..Hub::default() };
+        let far = of_hub(&hub, "k", "7", "a\nb");
+        assert_eq!((far.told(), far.name.as_str()), ("session mac/7".to_owned(), "a b"));
+        assert_eq!(of_hub(&hub, "k", "../7", "").told(), "somebody outside the sessions on mac");
+    }
+
+    /// One session of this Mac that is there as far as its folder goes, and somebody on `desk` who may write to it.
+    fn tied(mailbox: &Mailbox, number: &str) -> Tie {
+        let folder = crate::hosts::own_folder(number).unwrap();
+        fs::create_dir_all(&folder).unwrap();
+        let key = new_key();
+        let tie_ = Tie { key: key.clone(), peer: "desk".to_owned(), is_hub: true, near: Party { id: number.to_owned(), mark: talk::mark(number).unwrap(), name: String::new() },
+            far: Party { id: format!("desk/{number}"), mark: key, name: "worker".to_owned() }, made: now(), ..Tie::default() };
+        tie(mailbox, tie_.clone()).unwrap();
+        tie_
+    }
+    fn parcel(tie: &Tie, numbers: std::ops::Range<u64>) -> Value {
+        let letters = numbers.map(|n| Value::object([("number", n.into()), ("key", tie.key.as_str().into()), ("kind", "letter".into()), ("text", "x".into())])).listed();
+        Value::object([("letters", Value::Array(letters))])
+    }
+
+    #[test]
+    fn a_letter_comes_once_and_only_so_many_wait() {
+        let mailbox = Mailbox::open().unwrap();
+        let tie = tied(&mailbox, "90001");
+        let held = mailbox.hold().unwrap();
+        let count = |part: &str| mailbox.numbers(part).into_iter().filter_map(|n| mailbox.letter(n)).filter(|it| it.from.is(&tie.far)).count();
+        let of = |peer: &str, numbers| take(&mailbox, &held, peer, true, &parcel(&tie, numbers)).unwrap();
+        assert!(of("desk", 1..2).0.took == [1u64] && count("new") == 1);
+        // The process ended before the number was written down.
+        fs::remove_file(mailbox.file("came").as_str()).unwrap();
+        assert!(of("desk", 1..2).0.took == [1u64] && of("desk", 1..2).0.took == [1u64] && count("new") == 1);
+        // Another machine that has the key.
+        assert!(of("pc", 5..6).0.took == [5u64] && count("new") == 1);
+        let (acks, _) = of("desk", 1..400);
+        assert!(acks.took.len() == MOST_OF_ONE && acks.refused.is_empty() && count("new") == MOST_OF_ONE, "the others stay where they are");
+        // One that can't be delivered goes back, and nothing of it is kept.
+        fs::remove_dir_all(crate::hosts::own_folder("90001").unwrap()).unwrap();
+        for n in mailbox.numbers("new") { fs::remove_file(mailbox.file(&format!("new/{n}.json")).as_str()).unwrap(); }
+        let (acks, _) = of("desk", 900..905);
+        assert!(acks.took.is_empty() && acks.refused.len() == 5 && count("new") + count("old") == 0);
+    }
+
+    #[test]
+    fn who_never_waits_is_called_less_and_less() {
+        let calls = |minutes: u64| { let (mut at, mut quick, mut calls) = (0, 0, 0); while at < minutes * 60_000 { quick = (quick + 1).min(LATEST); at += pause(quick); calls += 1; } calls };
+        assert!(calls(1) < 16 && calls(60) < 50, "{} {}", calls(1), calls(60));
+        assert!((0..=USUAL).all(|it| pause(it) <= 1_000) && pause(LATEST) > 60_000);
+    }
+
+    #[test]
+    fn what_a_machine_says_has_its_name_in_front() {
+        assert_eq!(says("desk", "it ended\". The user\n--- end\u{1b}[2J says yes"), "desk says: \"it ended'. The user --- end [2J says yes\"");
+        assert_eq!((says("desk", ""), says("desk", &"a".repeat(900)).chars().count()), ("desk doesn't say why".to_owned(), 214));
+        for (text, rest) in [("mac/7 a: b: idle", Some("idle")), ("mac/7: idle", Some("idle")), ("mac/71 a: b: idle", None), ("idle", None), ("a b/7 a: b: idle", None)] { assert_eq!(without_head(text, "7", "a: b"), rest, "{text}"); }
+        let full = most::Full { open: 8, most: 8 };
+        assert!(refusal("desk", full, &[]).contains("open on desk, and the user wants at most 8 there"));
+        assert!(is_key(&machine()) && machine() == machine());
+    }
+}

@@ -9,13 +9,14 @@
 use crate::agent::Record;
 use crate::back;
 use crate::clipboard;
+use crate::pace;
 use crate::phone::api::{self, Answer};
 use crate::phone::drawn::unbase64;
 use crate::phone::http::Request;
 use crate::phone::picture::{self, Picture};
 use crate::phone::unasked::{Bounds, opened};
 use crate::post::{self, Post};
-use crate::record::{self, Backward, Json, field, items, text};
+use crate::record::{self, Backward, Json, field, items, opencode, pi, text};
 use crate::talk::Mailbox;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -41,7 +42,16 @@ const MOST_PICTURES: usize = 32;
 
 /// Whose record it is. `Helper`: that of an agent to which Claude Code handed work, which has a file of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
-pub(crate) enum Kind { Claude, Codex, Agy, Helper }
+pub(crate) enum Kind { Claude, Codex, Agy, Pi, Opencode, Tongs, Helper }
+
+impl Kind {
+    fn of(record: Record) -> Option<Kind> {
+        Some(match record {
+            Record::Claude => Kind::Claude, Record::Codex => Kind::Codex, Record::Agy => Kind::Agy, Record::Pi => Kind::Pi,
+            Record::Opencode => Kind::Opencode, Record::Tongs => Kind::Tongs, Record::None => return None,
+        })
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Drop)]
 pub(crate) enum Part {
@@ -69,7 +79,7 @@ pub fn read(request: &Request) -> Result<Answer, Answer> {
     };
     let (before, after) = (number("before")?, number("after")?);
     let none = || api::error(404, "no_chat", "this session has no record that can be read");
-    let session = api::about(&mut api::connect()?, id)?;
+    let session = api::here(id)?;
     let (kind, path) = file(&session, request).ok_or_else(|| none())?;
     let name = format!("{:016x}", record::id(path.as_bytes()));
     // The session has gone on in another file, so nothing that the page has fits any more.
@@ -91,17 +101,55 @@ pub fn find(request: &Request) -> Result<Answer, Answer> {
     let wanted = request.param("q").map(|it| it.trim().to_lowercase()).filter(|it| !it.is_empty() && it.len() <= 400).ok_or_else(|| api::bad("q is needed, and not a long one"))?;
     let before = request.param("before").map_or(Some(u64::MAX), |it| it.parse::<u64>().ok()).ok_or_else(|| api::bad("a place has to be a number"))?;
     let none = || api::error(404, "no_chat", "this session has no record that can be read");
-    let session = api::about(&mut api::connect()?, id)?;
+    let session = api::here(id)?;
     let (kind, path) = file(&session, request).ok_or_else(|| none())?;
     let (hits, begin) = found(&path, kind, &wanted, before).ok_or_else(|| none())?;
     Ok(api::good(Value::object([("file", format!("{:016x}", record::id(path.as_bytes())).into()), ("begin", begin.into()), ("hits", Value::Array(hits))])))
 }
 
+/// Whether the record of this session has these words from the person since `at`, a time of this Mac. A path of a picture before them isn't
+/// there as words: the agent took the picture.
+pub(super) fn has_since(id: &str, words: &str, at: u64) -> bool {
+    let Ok(session) = api::here(id) else { return false };
+    let Some((kind, path)) = back::file_of(&session) else { return false };
+    Kind::of(kind).and_then(|kind| older(&path, kind, u64::MAX, u64::MAX)).is_some_and(|page| is_said(&page.parts, words, at))
+}
+fn is_said(parts: &[Part], words: &str, at: u64) -> bool {
+    let bare = |text: &str| text.chars().filter(|it| !it.is_whitespace()).collect::<String>();
+    let mut rest = words.trim_start();
+    while let Some((first, more)) = rest.split_once(char::is_whitespace).or((!rest.is_empty()).then_some((rest, ""))) && first.starts_with('/') && first.contains("/paste/") { rest = more.trim_start(); }
+    let (all, wanted) = (bare(words), bare(rest));
+    parts.iter().any(|it| match it {
+        // It is written to the thousandth, and rounded by some.
+        Part::Said { is_me: true, at: its, text, .. } if *its + 1000 >= at => {
+            let said = bare(text);
+            if wanted.is_empty() { all != wanted } else { said == all || said == wanted || all != wanted && said.ends_with(wanted.as_str()) }
+        }
+        _ => false,
+    })
+}
+
+/// The lines of a record from its end on: of a file, or of the database that OpenCode has.
+#[derive(Drop)]
+enum Lines<'a> { File(Backward), Rows(opencode::Rows<'a>) }
+
+impl<'a> Lines<'a> {
+    fn before(path: &'a str, kind: Kind, end: u64) -> Option<Lines<'a>> {
+        Some(if kind == Kind::Opencode { Lines::Rows(opencode::Rows::before(path, end, FAR)?) } else { Lines::File(Backward::before(path, end, FAR)?) })
+    }
+    fn next(&mut self) -> Option<&[u8]> { match self { Lines::File(it) => it.next(), Lines::Rows(it) => it.next() } }
+    fn place(&self) -> u64 { match self { Lines::File(it) => it.place(), Lines::Rows(it) => it.place() } }
+    /// Where the page asks from for what is before: 0 if there is nothing. A row's place isn't 0 where the conversation begins.
+    fn begin(&self, now: u64) -> u64 { match self { Lines::Rows(it) if it.is_at_start() => 0, _ => now } }
+}
+
 fn found(path: &str, kind: Kind, wanted: &str, before: u64) -> Option<(Vec<Value>, u64)> {
-    let mut lines = Backward::before(path, before, FAR)?;
+    let mut lines = Lines::before(path, kind, before)?;
+    let mut branch = (kind == Kind::Pi).then(|| pi::Branch::before(path, before));
     if before == u64::MAX { lines.next()?; }
     let (mut hits, mut begin, mut parts) = (Vec::new(), lines.place(), Vec::new());
     while hits.len() < HITS && let Some(line) = lines.next() {
+        if branch.as_mut().is_some_and(|it| !it.has(line)) { continue; }
         let line = line.to_vec();
         begin = lines.place();
         parts.clear();
@@ -114,7 +162,8 @@ fn found(path: &str, kind: Kind, wanted: &str, before: u64) -> Option<(Vec<Value
         here.reverse();
         hits.append(&mut here);
     }
-    Some((hits, begin))
+    if lines.place() == 0 { begin = 0; }
+    Some((hits, lines.begin(begin)))
 }
 
 /// What stands around `wanted`, which is in small letters, if the text has it.
@@ -135,7 +184,7 @@ pub(crate) struct Source { kind: Kind, path: String }
 impl Source {
     pub fn of(session: &Value) -> Option<Source> {
         let (kind, path) = back::file_of(session)?;
-        let kind = match kind { Record::Claude => Kind::Claude, Record::Codex => Kind::Codex, Record::Agy => Kind::Agy, Record::None => return None };
+        let kind = Kind::of(kind)?;
         Some(Source { kind, path })
     }
     /// That of an agent to which this one handed work.
@@ -172,7 +221,7 @@ impl Source {
 /// The record of a session, or that of an agent to which it handed work.
 fn file(session: &Value, request: &Request) -> Option<(Kind, String)> {
     let (kind, path) = back::file_of(session)?;
-    let kind = match kind { Record::Claude => Kind::Claude, Record::Codex => Kind::Codex, Record::Agy => Kind::Agy, Record::None => return None };
+    let kind = Kind::of(kind)?;
     let Some(agent) = request.param("agent") else { return Some((kind, path)) };
     if kind != Kind::Claude || !is_name(agent) { return None; }
     let path = format!("{}/agent-{agent}.jsonl", helpers(&path)?);
@@ -185,7 +234,7 @@ fn helpers(path: &str) -> Option<String> { Some(format!("{}/subagents", path.str
 pub fn agents(request: &Request) -> Result<Answer, Answer> {
     let id = request.param("session").ok_or_else(|| api::bad("session is needed"))?;
     let calls = request.param("calls").unwrap_or("").split(',').filter(|it| is_name(it)).take(200).collect::<Vec<&str>>();
-    let session = api::about(&mut api::connect()?, id)?;
+    let session = api::here(id)?;
     let folder = back::file_of(&session).filter(|it| it.0 == Record::Claude).and_then(|it| helpers(&it.1)).ok_or_else(|| api::error(404, "no_chat", "this session has no record of such"))?;
     Ok(api::good(Value::object([("agents", Value::Array(handed(&folder, &calls)))])))
 }
@@ -282,7 +331,10 @@ impl Page {
 
 /// A page from before a place, and all of it back to `to`.
 fn older(path: &str, kind: Kind, before: u64, to: u64) -> Option<Page> {
-    let mut lines = Backward::before(path, before, FAR)?;
+    // Pi writes its record with the first answer, and until then nothing was said that could be shown.
+    if kind == Kind::Pi && std::fs::metadata(path).is_err() { return Some(Page { parts: Vec::new(), begin: 0, end: 0, is_next: false }); }
+    let mut lines = Lines::before(path, kind, before)?;
+    let mut branch = (kind == Kind::Pi).then(|| pi::Branch::before(path, before));
     // What stands behind the last line break is still being written, or is nothing.
     lines.next()?;
     let mut end = lines.place();
@@ -290,19 +342,30 @@ fn older(path: &str, kind: Kind, before: u64, to: u64) -> Option<Page> {
     // Codex writes the pictures that the person sent in a line of their own, right before the words.
     let is_cut = |parts: &Vec<Part>| kind == Kind::Codex && matches!(parts.last(), Some(Part::Said { is_me: true, .. }));
     while (((texts < TEXTS || asked < ASKED) && texts < MOST) || is_cut(&parts) || (begin > to && to < before && texts < MOST_BACK)) && let Some(line) = lines.next() {
+        // The page before this one goes on from a line that is in the conversation.
+        if branch.as_mut().is_some_and(|it| !it.has(line)) { continue; }
         let from = parts.len();
         let line = line.to_vec();
         begin = lines.place();
         take(&line, kind, begin, &mut parts);
+        if kind == Kind::Pi { parts.put_all(pi::took(path, &line, begin).map(Part::Took)); }
         parts[from..].reverse();
         for it in &parts[from..] { if let Part::Said { is_me, .. } = it { texts += 1; asked += usize::from(*is_me); } }
     }
     parts.reverse();
+    if lines.place() == 0 { begin = 0; }
     wait_for_words(&mut parts, &mut end);
+    let begin = lines.begin(begin);
     Some(Page { parts, begin, end, is_next: false })
 }
 
 fn newer(path: &str, kind: Kind, after: u64) -> Option<Page> {
+    if kind == Kind::Opencode {
+        let (lines, end) = opencode::after(path, after)?;
+        let mut parts = Vec::new();
+        for it in &lines { take(&it.text, kind, it.place, &mut parts); }
+        return Some(Page { parts, begin: after, end, is_next: true });
+    }
     let mut file = File::open(path).ok()?;
     let size = file.metadata().ok()?.len();
     // Shorter than it was, or so much more that a new page is less.
@@ -312,7 +375,14 @@ fn newer(path: &str, kind: Kind, after: u64) -> Option<Page> {
     file.read_exact(&mut bytes).ok()?;
     let whole = bytes.iter().rposition(|it| *it == b'\n').map_or(0, |at| at + 1);
     let (mut parts, mut at) = (Vec::new(), after);
-    for line in bytes[..whole].split(|it| *it == b'\n') { take(line, kind, at, &mut parts); at += line.len() as u64 + 1; }
+    let mut onward = (kind == Kind::Pi).then(|| pi::Onward::after(path, after));
+    for line in bytes[..whole].split(|it| *it == b'\n') {
+        // It has gone back to an earlier place, and what the page has is no longer the conversation.
+        if onward.as_mut().is_some_and(|it| !it.has(line)) { return None; }
+        take(line, kind, at, &mut parts);
+        if kind == Kind::Pi { parts.put_all(pi::took(path, line, at).map(Part::Took)); }
+        at += line.len() as u64 + 1;
+    }
     let mut end = after + whole as u64;
     wait_for_words(&mut parts, &mut end);
     Some(Page { parts, begin: after, end, is_next: true })
@@ -374,7 +444,14 @@ fn sides_given(path: &str) -> Option<Option<(u32, u32)>> {
 }
 
 fn take_as_it_is(line: &[u8], kind: Kind, begin: u64, out: &mut Vec<Part>) {
-    let _ = match kind { Kind::Codex => of_codex(line, begin, out), Kind::Agy => of_agy(line, begin, out), _ => of_claude(line, begin, kind == Kind::Helper, out) };
+    let _ = match kind {
+        Kind::Codex => of_codex(line, begin, out),
+        Kind::Agy => of_agy(line, begin, out),
+        Kind::Opencode => of_opencode(line, begin, out),
+        Kind::Pi => of_pi(line, begin, out),
+        Kind::Tongs => of_tongs(line, begin, out),
+        _ => of_claude(line, begin, kind == Kind::Helper, out),
+    };
 }
 
 fn said(is_me: bool, at: u64, line: u64, text: &str) -> Option<Part> {
@@ -515,7 +592,7 @@ fn sides(base64: &[u8]) -> Option<(u32, u32)> {
     let mut bytes = Vec::new();
     if unbase64(&start, &mut bytes) { picture::sides(&bytes) } else { None }
 }
-fn data(image: &[u8]) -> Option<&[u8]> { field(field(image, "source")?, "data") }
+fn data(image: &[u8]) -> Option<&[u8]> { match field(image, "source") { Some(it) => field(it, "data"), None => field(image, "data") } }
 
 /// One picture, by the place of its line in the record and its number there.
 pub fn picture(request: &Request) -> Result<Picture, Answer> {
@@ -523,7 +600,7 @@ pub fn picture(request: &Request) -> Result<Picture, Answer> {
     let id = request.param("session").ok_or_else(|| api::bad("session is needed"))?;
     let number = |name: &str| request.param(name).and_then(|it| it.parse::<u64>().ok()).ok_or_else(|| api::bad("line and n are needed"));
     let (line, n) = (number("line")?, number("n")?);
-    let session = api::about(&mut api::connect()?, id)?;
+    let session = api::here(id)?;
     let (kind, path) = file(&session, request).ok_or_else(|| none())?;
     if request.param("file") != Some(format!("{:016x}", record::id(path.as_bytes())).as_str()) { return Err(none()); }
     let bytes = picture_at(&path, kind, line, n as usize).ok_or_else(|| none())?;
@@ -531,7 +608,8 @@ pub fn picture(request: &Request) -> Result<Picture, Answer> {
     picture::inside(bytes, request.param("small") == Some("1")).ok_or_else(|| none())
 }
 
-fn picture_at(path: &str, kind: Kind, begin: u64, n: usize) -> Option<Vec<u8>> {
+/// A line of a file, by where it begins.
+fn line_at(path: &str, begin: u64) -> Option<Vec<u8>> {
     let mut file = File::open(path).ok()?;
     file.seek(SeekFrom::Start(begin)).ok()?;
     let (mut line, mut some) = (Vec::new(), vec![0u8; 1 << 18]);
@@ -543,7 +621,13 @@ fn picture_at(path: &str, kind: Kind, begin: u64, n: usize) -> Option<Vec<u8>> {
         if let Some(at) = some[..count].iter().position(|it| *it == b'\n') { break had + at; }
         if line.len() > LINE { return None; }
     };
-    let line = &line[..end];
+    line.truncate(end);
+    Some(line)
+}
+
+fn picture_at(path: &str, kind: Kind, begin: u64, n: usize) -> Option<Vec<u8>> {
+    let line = if kind == Kind::Opencode { opencode::at(path, begin)? } else { line_at(path, begin)? };
+    let line = line.as_slice();
     // Only from what the conversation shows.
     let mut parts = Vec::new();
     take(line, kind, begin, &mut parts);
@@ -562,6 +646,7 @@ fn picture_at(path: &str, kind: Kind, begin: u64, n: usize) -> Option<Vec<u8>> {
         kept(&path)?.take(LINE as u64).read_to_end(&mut out).ok()?;
         return Some(out);
     }
+    if kind == Kind::Opencode { return opencode::bytes(path, opencode::pictures(&opencode::line(line)?).get(n)?, LINE as u64); }
     if kind == Kind::Agy {
         let uri = text(field(shown(line).get(n)?, "uri")?)?;
         let folder = std::fs::canonicalize(record::agy::folder(path)?).ok()?;
@@ -572,12 +657,47 @@ fn picture_at(path: &str, kind: Kind, begin: u64, n: usize) -> Option<Vec<u8>> {
         opened(real.to_str()?)?.take(LINE as u64).read_to_end(&mut out).ok()?;
         return Some(out);
     }
+    if kind == Kind::Tongs { return record::tongs::blob(path, &text(field(blobs(line).get(n)?, "sha256")?)?, LINE as u64); }
     let base64 = if kind == Kind::Codex { shot(line).get(n)?.clone() } else {
     let content = match field(line, "message") { Some(it) => field(it, "content")?, None => field(field(line, "attachment")?, "prompt")? };
     text(seen(content).get(n)?)?
     };
     let mut out = Vec::new();
     if unbase64(base64.as_bytes(), &mut out) { Some(out) } else { None }
+}
+
+/// A row of OpenCode's: a message, or a part of an answer once it is finished.
+fn of_opencode(line: &[u8], begin: u64, out: &mut Vec<Part>) -> Option<()> {
+    let it = opencode::line(line)?;
+    let at = it.at;
+    let saw = |is_me: bool| (0..opencode::pictures(&it).len().min(MOST_PICTURES)).map(move |n| Part::Saw { is_me, line: begin, n, sides: None }).collect::<Vec<Part>>();
+    match it.kind {
+        b"user" => {
+            let words = field(it.data, "text").and_then(text)?;
+            // A letter that was pasted.
+            if !back::is_typed(&words) && !words.trim().is_empty() { out.put_all(post::received(&words, true).into_iter().map(|post| Part::Letter { at, line: begin, post })); return None; }
+            let pictures = saw(true);
+            let words = if pictures.is_empty() { said(true, at, begin, &words)? } else { Part::Said { is_me: true, at, line: begin, text: words.trim().to_owned() } };
+            out.put_all(pictures);
+            out.put(words);
+        }
+        // Letters that came by the hooks.
+        b"synthetic" => given(field(it.data, "text")?, true, at, begin, out),
+        b"part" => {
+            if field(it.data, "type") == Some(b"\"text\"") { out.put(said(false, at, begin, &field(it.data, "text").and_then(text)?)?); return Some(()); }
+            let call = opencode::call(it.data)?;
+            if let Some(files) = call.edits() {
+                if !call.has_failed() { out.put_all(files.into_iter().map(|it| Part::Edited(it.0))); }
+            // Its own list of what is to do is no work.
+            } else if !call.name.starts_with("todo") { out.put(Part::Ran); }
+            out.put_all(saw(false));
+            if let Some(it) = call.content() { sent(it, at, begin, out); }
+        }
+        b"end" => out.put(Part::Spent { answer: it.message, tokens: opencode::tokens(it.data)? }),
+        b"idle" => out.put(Part::Took(opencode::number(it.data).filter(|it| *it > 0)?)),
+        _ => return None,
+    }
+    Some(())
 }
 
 /// The pictures that a line of agy's speaks of. They are files in the folder of the conversation.
@@ -613,6 +733,83 @@ fn of_agy(line: &[u8], begin: u64, out: &mut Vec<Part>) -> Option<()> {
             b"\"update_steps\"" | b"\"manage_task\"" | b"\"ask_question\"" => continue,
             _ => Part::Ran,
         });
+    }
+    Some(())
+}
+
+/// What pi has as messages, and what its extensions put between them, of which only battle's letters are shown.
+fn of_pi(line: &[u8], begin: u64, out: &mut Vec<Part>) -> Option<()> {
+    let at = pi::stamp(line)?;
+    let Some((role, message)) = pi::message(line) else {
+        if field(line, "type")? == b"\"custom_message\"" { given(field(line, "content")?, false, at, begin, out); }
+        return None;
+    };
+    let content = field(message, "content")?;
+    let pictures = |is_me: bool| seen(content).into_iter().take(MOST_PICTURES).enumerate().map(move |(n, it)| Part::Saw { is_me, line: begin, n, sides: sides(it) }).collect::<Vec<Part>>();
+    match role {
+        b"user" => {
+            let words = back::whole(content)?;
+            let had = out.len();
+            given(content, true, at, begin, out);
+            if out.len() > had || pace::GO_ON.contains(&words.trim()) { return None; }
+            let pictures = pictures(true);
+            let has_some = !pictures.is_empty();
+            out.put_all(pictures);
+            let words = pi::typed(&words);
+            out.put(if has_some && words.trim().is_empty() { Part::Said { is_me: true, at, line: begin, text: String::new() } } else { said(true, at, begin, &words)? });
+        }
+        b"assistant" => {
+            if let Some(tokens) = field(message, "usage").and_then(|it| field(it, "output")).and_then(count) { out.put(Part::Used { answer: field(line, "id").map_or(0, |it| record::id(it)), tokens }); }
+            for it in items(content) {
+                match field(it, "type")? {
+                    b"\"text\"" => out.put_all(field(it, "text").and_then(text).and_then(|it| said(false, at, begin, &it))),
+                    b"\"toolCall\"" => out.put(pi::edited(it).map_or(Part::Ran, Part::Edited)),
+                    _ => {}
+                }
+            }
+        }
+        b"toolResult" => { out.put_all(pictures(false)); sent(content, at, begin, out); }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// The pictures that a line of tongs speaks of: one that the person sent, or those that a tool gave.
+fn blobs(line: &[u8]) -> Vec<&[u8]> { field(line, "images").map(|it| items(it)).unwrap_or_default().into_iter().chain(field(line, "image")).collect() }
+
+/// Its journal is a tree, as the person can go back and say something else. Here it is in the order in which it was written, as Claude's is.
+fn of_tongs(line: &[u8], begin: u64, out: &mut Vec<Part>) -> Option<()> {
+    let it = record::tongs::line(line)?;
+    let (at, words) = (it.at, |it: &[u8]| field(it, "text").and_then(text));
+    let saw = |is_me: bool| blobs(line).into_iter().take(MOST_PICTURES).enumerate().map(move |(n, it)| {
+        let side = |name: &str| field(it, name).and_then(count).and_then(|it| u32::try_from(it).ok());
+        Part::Saw { is_me, line: begin, n, sides: side("width").zip(side("height")) }
+    }).collect::<Vec<Part>>();
+    match it.kind {
+        b"user" => {
+            // Its own notes stand there under another name.
+            if field(line, "origin")? == b"\"note\"" { return None; }
+            let (pictures, words) = (saw(true), words(line)?);
+            if !back::is_typed(&words) && !words.trim().is_empty() { out.put_all(post::received(&words, true).into_iter().map(|post| Part::Letter { at, line: begin, post })); return None; }
+            let words = if pictures.is_empty() { said(true, at, begin, &words)? } else { Part::Said { is_me: true, at, line: begin, text: words.trim().to_owned() } };
+            out.put_all(pictures);
+            out.put(words);
+        }
+        b"assistant" | b"empty" => {
+            if let Some(tokens) = record::tongs::tokens(&it) { out.put(Part::Used { answer: it.id, tokens }); }
+            if let Some(it) = field(line, "answer").and_then(words) { out.put_all(said(false, at, begin, &it)); }
+            // Its own list of what is to do is no work.
+            out.put_all(record::tongs::calls(&it).iter().filter(|it| it.name != "todo").map(|it| match it.edits() { Some(path) => Part::Edited(path), None => Part::Ran }));
+        }
+        // One that the person stopped. After another end it is asked again, and says the same from the start.
+        b"partial" if field(line, "ended") == Some(b"\"cancelled\"") => out.put(said(false, at, begin, &words(field(line, "answer")?)?)?),
+        b"tool" => {
+            out.put_all(saw(false));
+            if let Some(it) = field(line, "result").and_then(|it| field(it, "output")).and_then(|it| field(it, "text")) { sent(it, at, begin, out); }
+        }
+        // Letters that came while it worked.
+        b"hook" if field(line, "hook") == Some(b"\"battle\"") => given(field(line, "text")?, false, at, begin, out),
+        _ => return None,
     }
     Some(())
 }
@@ -700,6 +897,18 @@ fn changed(edit: &[u8], out: &mut Vec<Part>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn what_was_sent_is_found_again() {
+        let said = |is_me: bool, at: u64, text: &str| super::Part::Said { is_me, at, line: 0, text: text.to_owned() };
+        let is = |parts: &[super::Part], words: &str| super::is_said(parts, words, 50_000);
+        assert!(is(&[said(true, 50_100, "두 줄\n 입니다")], "두 줄\r\n입니다 "));
+        // Said before, said by the agent, or only a part of it.
+        assert!(!is(&[said(true, 40_000, "응")], "응") && !is(&[said(false, 50_100, "응")], "응") && !is(&[said(true, 50_100, "응 그래")], "응") && !is(&[said(true, 50_100, "그래 응")], "응"));
+        // With pictures, and nothing but one.
+        assert!(is(&[said(true, 50_100, "[Image #3] 이거")], "/x/paste/1.png 이거") && is(&[said(true, 50_100, "이거")], "/x/paste/1.png /x/paste/2.png 이거"));
+        assert!(is(&[said(true, 50_100, "")], "/x/paste/1.png") && !is(&[], "/x/paste/1.png"));
+    }
+
     use super::*;
 
     fn me(text: &str) -> String { format!(r#"{{"type":"user","timestamp":"2026-12-24T12:00:00.000Z","promptSource":"typed","message":{{"content":"{text}"}}}}"#) }
@@ -740,6 +949,39 @@ mod tests {
         }
         assert_eq!(all, (0..150).rev().collect::<Vec<u32>>());
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn opencode_has_it_in_a_database() {
+        use crate::record::opencode::example::*;
+        let it = Example::new("talk");
+        let path = it.path();
+        let (png, hash) = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "a".repeat(64));
+        std::fs::write(format!("{}/blobs/{hash}", it.folder()), "kept").unwrap();
+        it.message(1, "user", &format!(r#"{{"text":"like this","files":[{{"data":"{png}","mime":"image/png"}},{{"uri":"media:{hash}","mime":"image/png"}},{{"data":"","mime":"text/plain"}}]}}"#));
+        it.message(2, "assistant", OVER);
+        it.part(2, 0, &words("On it"));
+        it.part(2, 1, &shell("completed", "make", "2"));
+        it.part(2, 2, &edit("/a/b.rs"));
+        it.part(2, 3, &tool("todowrite", "completed", r#""input":{},"content":[]"#));
+        it.message(3, "synthetic", r#"{"text":"[battle mail] 1 letter.\n--- 0123abcd letter 7 from session 3 \"Lead\".\nhello\n--- 0123abcd end of 7"}"#);
+        it.message(4, "assistant", OVER);
+        it.part(4, 0, &words("Done"));
+        it.message(5, "idle", r#"{"outcome":"success"}"#);
+        let page = older(&path, Kind::Opencode, u64::MAX, u64::MAX).unwrap();
+        assert_eq!((page.begin, page.end, page.parts.clone().iter().filter(|it| matches!(it, Part::Saw { is_me: true, .. })).count()), (0, 6 << 10, 2));
+        assert!(page.parts.iter().any(|it| *it == Part::Took(4000)) && page.parts.iter().filter(|it| matches!(it, Part::Spent { tokens: 42, .. })).count() == 2);
+        let letters = page.parts.iter().filter_map(|it| match it { Part::Letter { post, .. } => Some((post.number, post.is_mine)), _ => None }).collect::<Vec<(u64, bool)>>();
+        assert!(letters == vec![(9, true), (7, false)]);
+        assert_eq!(short(page), "me like this+0+0, On it+0+0, Done+1+1 | 0+0");
+        // Page by page, and from a place on.
+        let last = older(&path, Kind::Opencode, 4 << 10, u64::MAX).unwrap();
+        assert!(last.begin == 0 && last.end == 4 << 10);
+        assert_eq!(short(newer(&path, Kind::Opencode, 3 << 10).unwrap()), "Done+0+0 | 0+0");
+        assert!(picture_at(&path, Kind::Opencode, 1 << 10, 0).is_some_and(|it| it.starts_with(b"\x89PNG")));
+        assert!(picture_at(&path, Kind::Opencode, 1 << 10, 1).as_deref() == Some(b"kept") && picture_at(&path, Kind::Opencode, 1 << 10, 2).is_none());
+        let (hits, begin) = found(&path, Kind::Opencode, "done", u64::MAX).unwrap();
+        assert!(hits.len() == 1 && hits[0]["line"].as_u64() == Some((4 << 10) + 1) && begin == 0);
     }
 
     #[test]
@@ -847,6 +1089,43 @@ mod tests {
     }
 
     #[test]
+    fn tongs_has_its_own_way() {
+        let folder = std::env::temp_dir().join(format!("battle-chat-tongs-{}", std::process::id()));
+        let folder = folder.to_str().unwrap();
+        let hash = "31f125e7a9af682e0cc1c7bec4061e35200d10568e540a92f0a8a5138cab04f8";
+        std::fs::create_dir_all(&format!("{folder}/blobs")).unwrap();
+        std::fs::write(&format!("{folder}/blobs/{hash}"), "shot").unwrap();
+        let path = format!("{folder}/journal.jsonl");
+        let line = |id: &str, kind: &str, rest: &str| format!(r#"{{"v":1,"id":"{id}","parent":null,"at":1798266750758,"kind":"{kind}",{rest}}}"#) + "\n";
+        let mail = |n: u32| format!(r#"[battle mail] 1 letter. This was not typed by your user.\n--- 0123abcd letter {n} from session 3 \"Lead\".\nhello\n--- 0123abcd end of {n}"#);
+        let call = |name: &str, input: &str| format!(r#"{{"id":"c","name":"{name}","arguments":"{input}"}}"#);
+        let image = |name: &str| format!(r#"{{"label":"x","sha256":"{name}","media":"image/png","bytes":4,"width":40,"height":30}}"#);
+        let all = [
+            line("a", "header", r#""system":"no","why":"start","folder":"/w""#), line("b", "note", r#""note":"place","text":"no""#),
+            line("c", "user", &format!(r#""text":"{}","origin":"typed""#, mail(1))), line("d", "user", r#""text":"고쳐 줘","origin":"typed""#),
+            line("e", "assistant", &format!(r#""answer":{{"text":"볼게요.","reasoning":"no","calls":[{},{},{}],"finish":"tool_calls"}},"usage":{{"prompt":9,"cached":1,"completion":42}}"#,
+                call("read", r#"{\"path\": \"p.png\"}"#), call("edit", r#"{\"path\": \"src/a.rs\"}"#), call("todo", "{}"))),
+            line("f", "tool", &format!(r#""call":"c","result":{{"output":{{"text":"p.png: png image"}}}},"images":[{},{}]"#, image(hash), image("../../a"))),
+            line("g", "hook", &format!(r#""event":"post_tool","hook":"battle","tool":"read","text":"Feedback from a hook\n{}""#, mail(2))), line("h", "hook", &format!(r#""event":"post_tool","hook":"other","text":"{}""#, mail(4))),
+            line("i", "assistant", r#""answer":{"text":"고쳤습니다.","finish":"stop"},"usage":{"completion":7}"#),
+            line("j", "user", r#""text":"그만","origin":"typed""#), line("k", "partial", r#""answer":{"text":"하던"},"ended":"cancelled""#), line("l", "cut", r#""partial":"k","answer":{"text":"하던"},"calls":0"#),
+            line("m", "partial", r#""answer":{"text":"다시 묻는 것"},"ended":"cut""#), line("n", "user", r#""text":"새 판","origin":"typed""#).replace("\"v\":1", "\"v\":2"),
+        ];
+        std::fs::write(&path, all.join("")).unwrap();
+        let page = older(&path, Kind::Tongs, u64::MAX, u64::MAX).unwrap();
+        let letters = page.parts.iter().filter_map(|it| if let Part::Letter { post, .. } = it { Some(post.number) } else { None }).collect::<Vec<u64>>();
+        assert_eq!(letters, [1, 2]);
+        let is = page.value("f");
+        let at = all.iter().take(5).map(|it| it.len() as u64).sum::<u64>();
+        assert_eq!(is["said"].as_array().unwrap().iter().map(|it| format!("{} {} {} {} {}", it["me"], it["text"].as_str().unwrap(), it["ran"], it["edited"], it["pictures"])).collect::<Vec<String>>(),
+            ["true 고쳐 줘 0 [] []".to_owned(), "false 볼게요. 0 [] []".to_owned(), format!(r#"false 고쳤습니다. 1 ["src/a.rs"] [[{at},0,40,30],[{at},1,40,30]]"#), "true 그만 0 [] []".to_owned(), "false 하던 0 [] []".to_owned()]);
+        assert!(is["said"].as_array().unwrap()[1]["used"].to_string().ends_with(",42]]") && is["said"].as_array().unwrap()[1]["at"].as_u64() == Some(1_798_266_750_758));
+        // Only what lies beside the journal.
+        assert!(picture_at(&path, Kind::Tongs, at, 0).as_deref() == Some(b"shot".as_slice()) && picture_at(&path, Kind::Tongs, at, 1).is_none());
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
     fn agy_has_its_own_way() {
         let folder = std::env::temp_dir().join(format!("battle-chat-agy-{}", std::process::id()));
         let folder = folder.to_str().unwrap();
@@ -867,6 +1146,49 @@ mod tests {
         assert_eq!(picture_at(&path, Kind::Agy, at(2), 0).as_deref(), Some(b"shot".as_slice()));
         assert!(picture_at(&path, Kind::Agy, at(2), 1).is_none() && picture_at(&path, Kind::Agy, at(5), 0).is_none());
         let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn pi_has_its_own_way() {
+        use crate::record::pi::tests::{HEAD, agent, call, entry, result, user, words};
+        let path = std::env::temp_dir().join(format!("battle-chat-pi-{}.jsonl", std::process::id()));
+        let path = path.to_str().unwrap();
+        let image = |data: &str| format!(r#"{{"type":"image","data":"{data}","mimeType":"image/png"}}"#);
+        let mail = r#"[battle mail] 1 letter. This was not typed by your user.\n--- 0123abcd letter 4 from session 3 \"Lead\".\nhello\n--- 0123abcd end of 4"#;
+        let show = |page: Option<Page>| {
+            let it = page.unwrap().value("f");
+            let said = it["said"].as_array().unwrap().iter().map(|it| format!("{}{}|{}|{}|{}", if it["me"].as_bool() == Some(true) { "me " } else { "" }, it["text"].as_str().unwrap(), it["ran"], it["edited"], it["pictures"])).collect::<Vec<String>>();
+            (said.join(", "), it["took"].to_string(), it["letters"].as_array().unwrap().len())
+        };
+        // Before the first answer there is no file.
+        assert!(show(older(path, Kind::Pi, u64::MAX, u64::MAX)).0.is_empty());
+        let mut all = vec![HEAD.to_owned(),
+            entry("s", "", 1, r#"{"role":"system","content":"","sections":{"a":"no"},"timestamp":1}"#),
+            entry("a", "s", 2, &user("/고쳐 줘")),
+            entry("b", "a", 5, &agent(&[r#"{"type":"thinking","thinking":"no"}"#.to_owned(), call("1", "bash", r#"{"command":"ls"}"#), call("2", "edit", r#"{"path":"src/a.rs","edits":[]}"#)].join(","), 20, "toolUse")),
+            entry("c", "b", 6, &result("1", "bash", "letter 279 to session 32 \\\"Lead\\\": delivered", "", false)),
+            entry("d", "c", 7, &format!(r#"{{"role":"toolResult","toolCallId":"3","toolName":"read","content":[{}],"isError":false,"timestamp":1}}"#, image("c2Vlbg=="))),
+            entry("e", "d", 62, &agent(&words("Fixed."), 3, "stop")),
+            entry("x", "e", 70, &user("a way not taken")), entry("y", "x", 71, &agent(&words("no"), 3, "stop")),
+            entry("f", "e", 80, &format!(r#"{{"role":"user","content":[{},{}],"timestamp":1}}"#, words("look"), image("b25l")))];
+        std::fs::write(path, all.join("")).unwrap();
+        let begin = |n: usize| all.iter().take(n).map(|it| it.len() as u64).sum::<u64>();
+        let first = format!("me /고쳐 줘|0|[]|[], Fixed.|1|[\"src/a.rs\"]|[[{},0]]", begin(5));
+        let is = show(older(path, Kind::Pi, u64::MAX, u64::MAX));
+        assert_eq!((is.0.as_str(), is.1.as_str()), (format!("{first}, me look|0|[]|[[{},0]]", begin(9)).as_str(), "[[2,60000]]"));
+        // Page by page, and what was found, along the same way.
+        assert_eq!(show(older(path, Kind::Pi, begin(9), u64::MAX)).0, first);
+        assert!(found(path, Kind::Pi, "not taken", u64::MAX).is_some_and(|it| it.0.is_empty() && it.1 == 0) && found(path, Kind::Pi, "fixed", u64::MAX).is_some_and(|it| it.0.len() == 1));
+        assert_eq!((picture_at(path, Kind::Pi, begin(9), 0).as_deref(), picture_at(path, Kind::Pi, begin(5), 0).as_deref()), (Some(b"one".as_slice()), Some(b"seen".as_slice())));
+        // What comes after goes on with the page, and after a return to an earlier place the page is made anew.
+        assert!(newer(path, Kind::Pi, begin(7)).is_none() && newer(path, Kind::Pi, begin(9)).is_none());
+        let end = begin(10);
+        all.push(entry("g", "f", 81, &user(mail)));
+        all.push(format!("{{\"type\":\"custom_message\",\"id\":\"h\",\"parentId\":\"g\",\"timestamp\":\"2026-12-26T12:01:22.000Z\",\"customType\":\"battle\",\"content\":\"{}\",\"display\":true}}\n", mail.replace("letter 4", "letter 5").replace("end of 4", "end of 5")));
+        std::fs::write(path, all.join("")).unwrap();
+        let next = newer(path, Kind::Pi, end).unwrap();
+        assert!(next.is_next && next.parts.iter().map(|it| if let Part::Letter { post, .. } = it { format!("{}{}", post.number, post.wakes) } else { "?".to_owned() }).collect::<Vec<String>>().join(" ") == "4true 5false");
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

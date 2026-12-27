@@ -1,9 +1,9 @@
 # battle
 
-**Many agents. One place to look.**
+**Keep small delays small.**
 
-A native Mac app for working with several coding agents at once. Each runs in a real terminal, and the list tells you which
-one needs you.
+For people who find it hard to do things on time: a native Mac app that runs several coding agents, each in a real terminal, and
+shows you one thing to answer at a time.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="docs/pictures/waiting-dark.png">
@@ -15,7 +15,9 @@ one needs you.
 brew install --cask midagedev/tap/battle
 ```
 
-**[Download for Mac](https://github.com/midagedev/battle/releases/latest/download/battle-arm64.dmg)** · Apple silicon, macOS 15 or newer · [battle.midagedev.com](https://battle.midagedev.com) · [한국어](README.ko.md)
+**[Download for Mac](https://github.com/midagedev/battle/releases/latest/download/battle-arm64.dmg)** · Apple silicon, macOS 15 or newer · **[Windows 11 beta](https://github.com/midagedev/battle/releases/latest/download/battle-windows-x64.zip)**, x64 ([if Windows holds it back](https://github.com/midagedev/battle/blob/main/docs/INSTALL.md#on-windows)) · [battle.midagedev.com](https://battle.midagedev.com) · [한국어](README.ko.md)
+
+One person makes battle. If you like it, a ☆ star at the top of this page helps others find it.
 
 ### Using Orca? Say this to a session there
 
@@ -43,8 +45,9 @@ battle keeps track of that for you.
 - **Close a session, and it is gone at once**, with its worktree. Open it again, and it is back, uncommitted work and all.
 - **Eight at once, unless you say otherwise.** Before a ninth, battle asks which one you are done with.
 - **Answer from your phone**, in the same terminal, over your own Tailscale network.
-- **Your agents, as they are.** Claude Code, Codex, or anything else that runs in a terminal, with its own interface.
-- **Small and private.** 8 MB, no web view, no telemetry, no account.
+- **One list for all your machines.** The sessions of your other Macs are in it too, and go on when the line is cut.
+- **Your agents, as they are.** Claude Code, Codex, OpenCode, pi, tongs, `agy`, or anything else that runs in a terminal, with its own interface.
+- **Small and private.** 9 MB, no web view, no telemetry, no account.
 
 ## Made for minds that wander
 
@@ -124,6 +127,28 @@ Menu *battle → Connect a Phone…*, point the camera at the code, and allow th
 page is an app of its own. A device that you allow can type into your terminals, so it can do whatever you can do on that Mac;
 you can remove it in the same place.
 
+Speak instead of typing: one press on the microphone, and *send it* after a pause sends it. Your Mac does the listening, and no sound leaves the two.
+
+## Your other machines
+
+Do you have a second Mac, at a desk or in a closet? Its sessions stand in the same list. You read them, type into them, answer them and start new ones as if
+they were here, on the phone too.
+
+- **One press adds a machine.** *Settings, Machines* lists those that this Mac knows, from your ssh configuration and from Tailscale. If something is in the
+  way, it says what, and what to do.
+- **The work isn't tied to the line.** The sessions live on that machine. When the line is cut they go on, and come back by themselves with what they did meanwhile.
+- **You see what you type at once**, also when that machine is far away. A password never shows.
+- **It stays clear whose subscription is used.** Each session, account and provider says on which machine it is.
+- **One lead for all.** Allow it for a machine, and "do this on desk" starts a session there, with that machine's folders and logins. `battle fetch` brings back its branch.
+
+It goes through your own `ssh`, and needs battle on both. Each machine keeps its own logins and keys: battle copies none of them.
+
+## Your agents, your models
+
+battle knows of Claude Code, Codex, OpenCode 2, pi, tongs and `agy` whether they work, ask or are done, because they say so. For OpenCode, pi and tongs you
+choose whose models they use: write down Ollama, [bloomery](https://github.com/midagedev/bloomery), OpenRouter or any other that speaks as they do once, in *Settings, Providers*, and pick it in a new
+session. battle keeps the name of the variable that has the key, and never the key.
+
 ## What makes the Mac slow?
 
 Click the numbers at the bottom left. battle says which session it was, and when, and which worktrees fill the disk. It asks
@@ -148,9 +173,9 @@ Memory with ten sessions open, all processes of the app added up, 30 seconds aft
 What runs in the sessions isn't counted, and an agent takes hundreds of megabytes by itself. Orca goes down to 681 MB when it is left alone for five
 minutes. This is one Mac on one day, and the apps don't all do the same: [docs/COMPARE.md](docs/COMPARE.md) says how it was
 measured, has more apps, and what speaks against battle. battle was measured there shortly before the release; the released one has
-128 MB in [our own test](docs/SIZE.md), which gives it more to hold.
+133 MB in [our own test](docs/SIZE.md), which gives it more to hold.
 
-The app is 8.7 MB on disk and 3.4 MB to download. It is AppKit and CoreText, without a web view or a package. The terminal
+The app is 9.1 MB on disk and 4 MB to download. It is AppKit and CoreText, without a web view or a package. The terminal
 engine is [yeoul](https://github.com/midagedev/yeoul), and [tarae](https://github.com/midagedev/tarae) keeps the sessions.
 
 ## Install
@@ -228,7 +253,7 @@ mistake, or a text that it reads and obeys, takes effect at once.
 
 Nothing. There is no telemetry, no crash report, no account and no check for updates.
 
-**Two exceptions, which you turn on.** If you allow notifications on an iPhone, battle sends a push through Apple's server
+**Three exceptions, which you turn on.** To the machines that you add it speaks through your own `ssh`, and to nobody else about them. If you allow notifications on an iPhone, battle sends a push through Apple's server
 when a session waits. It has no content. And if you press *Draw* on a diagram on your phone, the
 phone loads Mermaid from cdn.jsdelivr.net, once. The diagram stays on the phone. The agents, `git` and `tailscale` are programs of their own, and talk to whom they
 always do. That includes `agy usage`: if you have `agy`, battle runs that command to show what you have used, and `agy` asks Google. It
@@ -240,8 +265,8 @@ For new versions, watch this repository's releases on GitHub (*Watch → Custom 
 ## What isn't there yet
 
 - It is young. One person has built it and used it, on one Mac with macOS 27.
-- No diff view, no file editor, no browser, and no hosts to add: it runs on the Mac where your agents run. [Others do that well](#goes-well-with).
-- Agents other than Claude Code run, but battle knows less of what they are doing.
+- No diff view, no file editor and no browser. [Others do that well](#goes-well-with).
+- An agent that isn't named above runs too, but battle knows less of what it is doing.
 - The app speaks English and Korean. Most of the documents are in Korean only.
 - Nobody has worked with it in VoiceOver yet. [What is known](docs/ACCESS.md).
 

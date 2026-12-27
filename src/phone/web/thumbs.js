@@ -362,7 +362,8 @@ const battleThumbs = (() => {
   // ---- What term.js calls.
 
   function show(session) {
-    id = session || "";
+    // A name on another machine isn't one of a file on the Mac.
+    id = session && !session.includes("/") ? session : "";
     clearTimeout(timer);
     timer = moved = asked = tired = 0;
     for (const it of [...all]) drop(it);

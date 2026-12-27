@@ -1,0 +1,308 @@
+//! DirectWrite: which glyph of which font a character is, how big, and where in its cells. As `Faces` of the Mac's `src/mac/text.rt`.
+//!
+//! Glyphs of the font itself and of the one for Korean go to Direct2D as numbers, which is quick. Everything else, such as emoji and letters
+//! with marks, is a text that DirectWrite lays out with whatever font it finds, once.
+
+use crate::com::{Com, Guid, made};
+use crate::sys::wide;
+use crate::{call, send};
+use std::collections::HashMap;
+
+const DWRITE_FACTORY: Guid = Guid(0xb859_ee5a, 0xd838, 0x4b5b, [0xa2, 0xe8, 0x1a, 0xdc, 0x7d, 0x93, 0xdb, 0x48]);
+
+/// The first of these that the machine has. Windows itself comes with Consolas, and Cascadia Mono comes with its terminal.
+const FONTS: [&str; 4] = ["Cascadia Mono", "Consolas", "Lucida Console", "Courier New"];
+const KOREAN: [&str; 3] = ["Malgun Gothic", "Gulim", "Yu Gothic"];
+/// For signs that the font hasn't. It is asked itself, as its signs are wide and most of that is room, which only their ink says.
+const SIGNS: &str = "Segoe UI Symbol";
+/// As `docs/WHY.md` 17 has them: the height of a row, by the font's own, and how much of its two columns a Korean character has, which is a little more
+/// here, as Malgun Gothic has more room around its letters.
+const LEADING: f32 = 1.24;
+const FILL: f32 = 0.95;
+/// Malgun Gothic is thinner than the fonts that terminals have, and has nothing between that and bold. So its letters are drawn twice, the second time so
+/// much to the right, by their size: `docs/WHY.md` W163.
+pub const FULLER: f32 = 0.02;
+/// How much a narrow character of another font is made bigger at most to fill its two cells.
+const WIDEST: f32 = 1.15;
+
+/// The size of a cell in pixels, and where in it the baseline is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cell { pub w: f32, pub h: f32, pub base: f32 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GlyphMetrics { left: i32, wide: u32, right: i32, top: i32, high: u32, bottom: i32, origin: i32 }
+
+/// One font in one style.
+struct Face { it: Com, units: f32 }
+
+/// Where the ink of a glyph is, by its size: from the baseline up and down, and from its corner.
+#[derive(Clone, Copy)]
+struct Extent { wide: f32, above: f32, below: f32, left: f32, ink: f32 }
+
+impl Face {
+    fn index(&self, c: char) -> u16 {
+        let (code, mut glyph) = (u32::from(c), 0u16);
+        send!(self.it, 11, (&code => *const u32, 1 => u32, &mut glyph => *mut u16) -> i32);
+        glyph
+    }
+
+    fn extent(&self, glyph: u16) -> Extent {
+        let mut m = GlyphMetrics::default();
+        send!(self.it, 10, (&glyph => *const u16, 1 => u32, &mut m => *mut GlyphMetrics, 0 => i32) -> i32);
+        let part = |units: i32| units as f32 / self.units;
+        Extent {
+            wide: part(m.wide as i32), above: part(m.origin - m.top), below: part(m.high as i32 - m.bottom - m.origin), left: part(m.left),
+            ink: part(m.wide as i32 - m.left - m.right),
+        }
+    }
+}
+
+/// A glyph of the font with this number, how big, and how far from the corner of its cell and below the baseline.
+#[derive(Clone, Copy, Debug)]
+pub struct Glyph { pub face: u16, pub glyph: u16, pub size: f32, pub dx: f32, pub dy: f32 }
+
+const NO_GLYPH: Glyph = Glyph { face: 0, glyph: 0, size: 0.0, dx: 0.0, dy: 0.0 };
+
+/// A text that is drawn as one. `dy` is from the top of the cell.
+pub struct Laid { pub it: Com, pub dx: f32, pub dy: f32, pub colored: bool }
+
+/// Places for glyphs. A new one takes the place of whichever was there.
+const GLYPHS: usize = 8192;
+const LAID: usize = 1024;
+
+/// Characters that a font for Korean draws: Hangul, Chinese characters, kana, and what is written among them.
+fn is_korean(c: char) -> bool { matches!(u32::from(c), 0x1100..=0x11ff | 0x2e80..=0xd7ff | 0xf900..=0xfaff | 0xff00..=0xffe6) }
+
+/// A style is 1 for bold and 2 for italic, added up.
+pub struct Faces {
+    pub cell: Cell,
+    pub family: &'static str,
+    /// The size of the font in pixels.
+    size: f32,
+    /// Where a line through text is, from the top of a cell.
+    pub strike: f32,
+    fonts: Com,
+    /// The four styles of the font, and then those of the one for Korean if there is any.
+    faces: Vec<Face>,
+    /// Where among them the four of the one for signs are, or the end.
+    signs: usize,
+    /// The same as DirectWrite takes them for a text.
+    formats: Vec<Com>,
+    /// The middle of a capital, up from the baseline.
+    pub middle: f32,
+    /// How much bigger a Korean character can be before the row cuts it off.
+    tallest: f32,
+    ascii: Vec<u16>,
+    glyphs: Vec<(u32, Glyph)>,
+    laid: HashMap<String, Laid>,
+}
+
+fn family_of(all: &Com, name: &str) -> Option<Com> {
+    let name = wide(name);
+    let (mut index, mut there, mut at) = (0u32, 0i32, 0usize);
+    send!(all, 5, (name.as_ptr() => *const u16, &mut index => *mut u32, &mut there => *mut i32) -> i32);
+    if there == 0 { return None; }
+    let r = send!(all, 4, (index => u32, &mut at => *mut usize) -> i32);
+    made("a font's family", r, at).ok()
+}
+
+/// Whether the machine has a font of this name.
+pub fn has_font(fonts: &Com, name: &str) -> bool {
+    let mut at = 0usize;
+    let r = send!(fonts, 3, (&mut at => *mut usize, 0 => i32) -> i32);
+    made("the system's fonts", r, at).is_ok_and(|all| family_of(&all, name).is_some())
+}
+
+/// The weight and the slant of a style, as DirectWrite has them.
+fn weight(style: usize) -> u32 { if style & 1 != 0 { 700 } else { 400 } }
+fn slant(style: usize) -> u32 { if style & 2 != 0 { 2 } else { 0 } }
+
+fn face_of(family: &Com, style: usize) -> Result<(Face, [u16; 10]), String> {
+    let mut at = 0usize;
+    let r = send!(family, 7, (weight(style) => u32, 5 => u32, slant(style) => u32, &mut at => *mut usize) -> i32);
+    let font = made("a font", r, at)?;
+    let mut at = 0usize;
+    let r = send!(font, 13, (&mut at => *mut usize) -> i32);
+    let it = made("a font's face", r, at)?;
+    // DWRITE_FONT_METRICS: units, ascent, descent, gap, capital, small letter, and the lines.
+    let mut m = [0u16; 10];
+    send!(it, 8, (m.as_mut_ptr() => *mut u16) -> ());
+    Ok((Face { it, units: f32::from(m[0].max(1)) }, m))
+}
+
+fn format_of(fonts: &Com, family: &str, style: usize, size: f32) -> Result<Com, String> {
+    let (family, locale) = (wide(family), wide("ko-kr"));
+    let mut at = 0usize;
+    let r = send!(fonts, 15, (family.as_ptr() => *const u16, 0 => usize, weight(style) => u32, slant(style) => u32, 5 => u32, size => f32,
+        locale.as_ptr() => *const u16, &mut at => *mut usize) -> i32);
+    let format = made("a text's format", r, at)?;
+    send!(format, 5, (1 => u32) -> i32); // no wrapping
+    Ok(format)
+}
+
+impl Faces {
+    /// `size` is in pixels.
+    pub fn new(size: f32) -> Result<Faces, String> { Faces::of(&FONTS, size) }
+
+    /// With the first of these fonts that there is.
+    pub fn of(names: &[&'static str], size: f32) -> Result<Faces, String> {
+        let mut at = 0usize;
+        let r = call!("dwrite.dll", "DWriteCreateFactory", (0 => u32, &DWRITE_FACTORY => *const Guid, &mut at => *mut usize) -> i32);
+        let fonts = made("the text factory", r, at)?;
+        let mut at = 0usize;
+        let r = send!(fonts, 3, (&mut at => *mut usize, 0 => i32) -> i32);
+        let all = made("the system's fonts", r, at)?;
+        let first = |names: &[&'static str]| {
+            for name in names { if let Some(it) = family_of(&all, name) { return Some((*name, it)); } }
+            None
+        };
+        let (family, own) = first(names).ok_or_else(|| "no font to write with".to_owned())?;
+        let (mut faces, mut formats, mut metrics) = (Vec::new(), Vec::new(), [0u16; 10]);
+        for style in 0..4 {
+            let (face, m) = face_of(&own, style)?;
+            if style == 0 { metrics = m; }
+            faces.push(face);
+            formats.push(format_of(&fonts, family, style, size)?);
+        }
+        if let Some((name, korean)) = first(&KOREAN) {
+            for style in 0..4 {
+                faces.push(face_of(&korean, style)?.0);
+                formats.push(format_of(&fonts, name, style, size)?);
+            }
+        }
+        let signs = faces.len();
+        if let Some(it) = family_of(&all, SIGNS) { for style in 0..4 { faces.push(face_of(&it, style)?.0); } }
+        let part = |units: u16| f32::from(units) / f32::from(metrics[0].max(1)) * size;
+        let (up, down) = (part(metrics[1]), part(metrics[2]));
+        let w = (faces[0].extent(faces[0].index('M')).wide * size).round().max(1.0);
+        let h = ((up + down) * LEADING).round().max(1.0);
+        let base = ((h - up - down) / 2.0 + up).round();
+        let cell = Cell { w, h, base };
+        let middle = part(metrics[4]) / 2.0;
+        // Tall characters must not be cut off at the top or the bottom of the row. They grow from the middle of a capital.
+        let mut tallest = 2.0f32;
+        for c in ['\u{9df9}', '\u{756b}', '\u{d55c}'] {
+            if signs == 4 { break; }
+            let korean = &faces[4];
+            let it = korean.extent(korean.index(c));
+            let (above, below) = (it.above * size, it.below * size);
+            tallest = tallest.min((base - middle) / (above - middle).max(0.1)).min((h - base + middle) / (below + middle).max(0.1));
+        }
+        let mut ascii = vec![0u16; 4 * 128];
+        for (at, glyph) in ascii.iter_mut().enumerate() {
+            if at % 128 > 32 && at % 128 < 127 { *glyph = faces[at / 128].index((at % 128) as u8 as char); }
+        }
+        Ok(Faces {
+            cell, family, size, strike: base - (middle * 0.96).round(), fonts, faces, signs, formats, middle, tallest: tallest.max(0.5), ascii,
+            glyphs: vec![(0, NO_GLYPH); GLYPHS], laid: HashMap::new(),
+        })
+    }
+
+    /// How far to the right the letters of this font are drawn a second time.
+    pub fn fuller(&self, number: u16, size: f32) -> Option<f32> {
+        let number = usize::from(number);
+        (self.signs > 4 && (4..self.signs).contains(&number) && number & 1 == 0).then_some(size * FULLER)
+    }
+    pub fn face(&self, number: u16) -> &Com { &self.faces[usize::from(number)].it }
+    pub fn size(&self) -> f32 { self.size }
+
+    /// The glyph of a character of ASCII, whose font has the number of the style. 0 if there is none.
+    pub fn ascii(&self, c: char, style: usize) -> u16 { self.ascii[style * 128 + c as usize] }
+
+    /// The glyph for `c` in so many `columns`. None if it takes a text of its own.
+    pub fn glyph(&mut self, c: char, style: usize, columns: usize) -> Option<Glyph> {
+        // No character needs more than 21 bits.
+        let key = u32::from(c) | (style as u32) << 24 | (columns as u32) << 28;
+        let place = (u32::from(c) as usize ^ style << 11) % GLYPHS;
+        let (known, mut glyph) = self.glyphs[place];
+        if known != key {
+            glyph = self.search(c, style, columns);
+            self.glyphs[place] = (key, glyph);
+        }
+        if glyph.glyph == 0 { None } else { Some(glyph) }
+    }
+
+    fn search(&self, c: char, style: usize, columns: usize) -> Glyph {
+        for first in [0, 4, self.signs] {
+            if first == 4 && self.signs > 4 && !is_korean(c) || first == self.signs && columns > 1 { continue; }
+            let Some(face) = self.faces.get(first + style) else { break };
+            let glyph = face.index(c);
+            if glyph == 0 { continue; }
+            let it = face.extent(glyph);
+            let (scale, dx, dy) = if first == 0 && columns == 1 && it.wide * self.size < self.cell.w + 1.0 { (1.0, 0.0, 0.0) }
+                else { self.fit(it, columns, is_korean(c)) };
+            return Glyph { face: (first + style) as u16, glyph, size: self.size * scale, dx, dy };
+        }
+        NO_GLYPH
+    }
+
+    /// How much bigger something is drawn, and how far to the right and down.
+    fn fit(&self, it: Extent, columns: usize, korean: bool) -> (f32, f32, f32) {
+        let room = columns as f32 * self.cell.w;
+        let wide = it.wide * self.size;
+        if columns > 1 {
+            let scale = if wide <= 0.0 { 1.0 } else if korean { (room * FILL / wide).min(self.tallest) } else { (room / wide).min(WIDEST) };
+            // Bigger, but in the middle of the letters around it, and the same for all: a line must not dance.
+            return (scale, ((room - wide * scale) / 2.0).round(), (self.middle * (scale - 1.0).max(0.0)).round());
+        }
+        let (left, ink) = (it.left * self.size, it.ink * self.size);
+        if wide <= room && left > -1.0 && left + ink < room + 1.0 { return (1.0, ((room - wide) / 2.0).round(), 0.0); }
+        // A symbol from a font with wider ones. It keeps its middle where it was, or it would look like a footnote.
+        let scale = (room / ink.max(0.1)).min(1.0);
+        let middle = (it.above - it.below) * self.size / 2.0;
+        (scale, ((room - ink * scale) / 2.0 - left * scale).round(), -(middle * (1.0 - scale)).round())
+    }
+
+    /// Lets go of the texts if they are many. Not while a picture is drawn.
+    pub fn trim(&mut self) { if self.laid.len() > LAID { self.laid = HashMap::new(); } }
+
+    /// Characters that share a cell, or two, and those that neither font has.
+    pub fn laid(&mut self, text: &str, style: usize, columns: usize) -> Option<&Laid> {
+        let mut key = String::with_capacity(text.len() + 1);
+        key.push((b'0' + (style * 4 + columns) as u8) as char);
+        key.push_str(text);
+        if !self.laid.contains_key(&key) {
+            let made = self.lay(text, style, columns).ok()?;
+            self.laid.insert(key.clone(), made);
+        }
+        self.laid.get(&key)
+    }
+
+    fn lay(&self, text: &str, style: usize, columns: usize) -> Result<Laid, String> {
+        let first = text.chars().next().unwrap_or(' ');
+        let korean = is_korean(first) && self.formats.len() > 4;
+        let mut units: Vec<u16> = text.encode_utf16().collect();
+        // One column is for the form as text, if any font has it.
+        let plain = columns == 1 && units.len() == first.len_utf16();
+        if plain { units.push(0xfe0e); }
+        let mut at = 0usize;
+        let format = &self.formats[if korean { 4 + style } else { style }];
+        let r = send!(self.fonts, 18, (units.as_ptr() => *const u16, units.len() as u32 => u32, format.raw() => usize,
+            10000.0 => f32, 10000.0 => f32, &mut at => *mut usize) -> i32);
+        let it = made("a text", r, at)?;
+        let room = columns as f32 * self.cell.w;
+        let (wide, _) = measure(&it);
+        let scale = if wide <= 0.0 { 1.0 } else if korean && columns > 1 { (room * FILL / wide).min(self.tallest) }
+            else if columns > 1 { (room / wide).min(WIDEST) } else { (room / wide).min(1.0) };
+        if scale != 1.0 {
+            // From the first unit, as many as there are.
+            let all = (units.len() as u64) << 32;
+            send!(it, 35, (self.size * scale => f32, all => u64) -> i32);
+        }
+        let (wide, base) = measure(&it);
+        let down = (self.middle * (scale - 1.0)).round();
+        Ok(Laid { it, dx: ((room - wide) / 2.0).round(), dy: (self.cell.base + down - base).round(), colored: !plain })
+    }
+}
+
+/// How wide a text on one line is, and how far its baseline is from its top.
+pub fn measure(it: &Com) -> (f32, f32) {
+    // DWRITE_TEXT_METRICS: left, top, width, width with spaces, height, the layout's two, depth, lines
+    let mut m = [0f32; 9];
+    send!(it, 60, (m.as_mut_ptr() => *mut f32) -> i32);
+    // DWRITE_LINE_METRICS: length, spaces, line's end, height, baseline, trimmed. Room for more lines than there can be.
+    let (mut lines, mut count) = ([0u32; 6 * 4], 0u32);
+    send!(it, 59, (lines.as_mut_ptr() => *mut u32, 4 => u32, &mut count => *mut u32) -> i32);
+    (m[3], f32::from_bits(lines[4]))
+}

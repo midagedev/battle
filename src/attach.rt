@@ -8,6 +8,9 @@
 //! being written reached the program. It isn't sent again: a prompt or a "yes" given twice does harm, and one that is
 //! missing is seen and typed again. What had not been begun waits for the next daemon, for [`BLIND`] at most. After that
 //! the person has been typing at a picture that stands still, and Enter could land on a question never seen.
+//!
+//! A session of another machine is joined over the line to it (`hosts.rt`), however long that takes to come back. A line can be dead for
+//! seconds before anybody knows, so of what was typed since the program last showed anything it is said that it may be lost.
 
 use crate::image;
 use std::collections::VecDeque;
@@ -18,7 +21,10 @@ use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::lang::rust::native::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use tarae::client::Client;
+use crate::daemon::{self, Door};
+use crate::hosts;
+use crate::list::{Session, is_other};
+use crate::words::tr;
 use tarae::json::Value;
 use tarae::sys::c;
 use tarae::wire::{self, from_client, to_client};
@@ -68,6 +74,8 @@ struct Out {
     cut: Option<Instant>,
     /// Bytes typed that did not go, or may not have.
     dropped: usize,
+    /// Bytes that went since the program last wrote anything. Only for another machine.
+    unsure: usize,
     /// A paste was cut short. The program would take all that follows for more of it, so its end goes out first.
     unclosed: bool,
     over: bool,
@@ -90,6 +98,11 @@ struct Shared {
     link: Mutex<Link>,
     out: Mutex<Out>,
     more: Condvar,
+    is_far: bool,
+    /// What tells the session from a later one of the same number, as [`crate::list::Session::mark`]. None until that is known.
+    mark: Mutex<Option<String>>,
+    /// As the daemon says when it is joined: whether a larger window takes nothing back from the scrollback. One that says nothing doesn't.
+    stays: AtomicBool,
     wake: fn(),
 }
 
@@ -144,6 +157,7 @@ impl Shared {
     fn blank(&self, cols: usize, rows: usize) -> Term {
         let cell = *self.cell.lock();
         let mut term = Term::new(cols, rows, SCROLLBACK);
+        term.set_scrollback_stays(self.stays.load(Ordering::Acquire));
         image::enable(&mut term, cell);
         term
     }
@@ -196,6 +210,7 @@ impl Shared {
         if out.stream.as_ref().is_some_and(|now| Arc::ptr_eq(now, stream)) {
             out.stream = None;
             out.cut = Some(Instant::now());
+            out.dropped += std::mem::take(&mut out.unsure);
         }
         drop(out);
         // For the other thread to notice.
@@ -212,6 +227,7 @@ impl Shared {
         if let Some(stream) = out.stream.take() { let _ = stream.shutdown(Shutdown::Both); }
         drop(out);
         self.more.notify_all();
+        if self.is_far { hosts::stir(); }
     }
 }
 
@@ -238,19 +254,27 @@ impl Drop for Attached {
 #[derive(Drop)]
 enum Not { Allowed(String), Reached(io::Error) }
 
-fn join(session: &str, cols: u16, rows: u16, cell: (u16, u16)) -> Result<BufReader<UnixStream>, Not> {
-    let mut client = Client::connect().map_err(Not::Reached)?;
+/// With a `mark` only the session that has it, and no later one of its number. Gives what a daemon says of the scrollback, too.
+fn join(session: &str, cols: u16, rows: u16, cell: (u16, u16), mark: Option<&str>) -> Result<(BufReader<UnixStream>, bool), Not> {
+    let mut client = Door::to(session).map_err(Not::Reached)?;
+    if let Some(mark) = mark {
+        let now = if client.is_far() {
+            let about = client.call("get", Value::object([("session", session.into())])).map_err(Not::Reached)?.map_err(|refused| Not::Allowed(refused.message))?;
+            daemon::far_session(&about).mark
+        } else { hosts::own_mark(session) };
+        if is_other(now.as_deref(), Some(mark)) { return Err(Not::Allowed(tr("It has ended, and another session has its number", "끝났고, 다른 세션이 그 번호를 씁니다").to_owned())); }
+    }
     let params = Value::object([
         ("session", session.into()),
         ("cols", u64::from(cols).into()),
         ("rows", u64::from(rows).into()),
         ("history", (SCROLLBACK as u64).into()),
-        ("images", true.into()),
+        ("images", image::SHOWN.into()),
         ("cell_width", u64::from(cell.0).into()),
         ("cell_height", u64::from(cell.1).into()),
     ]);
     match client.call("attach", params).map_err(Not::Reached)? {
-        Ok(_) => Ok(client.into_stream()),
+        Ok(answer) => Ok((client.into_stream(), answer.get("scrollback_stays").and_then(Value::as_bool) == Some(true))),
         Err(refused) => Err(Not::Allowed(refused.message)),
     }
 }
@@ -270,30 +294,27 @@ pub fn open(session: &str, cols: u16, rows: u16, cell: (u16, u16), wake: fn()) -
         shown: AtomicBool::new(true),
         link: Mutex::new(Link::Joining),
         out: Mutex::new(Out {
-            typed: VecDeque::new(), waiting: 0, size: None, here: false, stream: None, cut: None, dropped: 0,
+            typed: VecDeque::new(), waiting: 0, size: None, here: false, stream: None, cut: None, dropped: 0, unsure: 0,
             unclosed: false, over: false,
         }),
         more: Condvar::new(),
+        is_far: hosts::is_far(session),
+        mark: Mutex::new(hosts::own_mark(session)),
+        stays: AtomicBool::new(false),
         wake,
     });
     let (a, b, id) = (Arc::clone(&shared), Arc::clone(&shared), session.to_owned());
-    crate::thread::aside(move || { hurry(); read(&a, &id) });
-    crate::thread::aside(move || { hurry(); write(&b) });
+    crate::thread::aside(move || { crate::thread::hurry(); read(&a, &id) });
+    crate::thread::aside(move || { crate::thread::hurry(); write(&b) });
     Ok(Attached { session: session.to_owned(), shared })
-}
-
-/// Before the builds and tests that the agents run. A thread that loses its turn to them while it has the terminal holds
-/// up the window, and a lock here doesn't lend the main thread's priority.
-fn hurry() {
-    unsafe extern "C" { fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32; }
-    // SAFETY: about this thread only. The number is QOS_CLASS_USER_INITIATED.
-    unsafe { pthread_set_qos_class_self_np(0x19, 0); }
 }
 
 fn read(shared: &Shared, session: &str) {
     // Since when daemons come and go, and how long to wait before the next try.
     let mut trouble: Option<Instant> = None;
     let mut nap = Duration::from_millis(50);
+    // At first it is the one that the person has just seen in the list. After that, time has gone by.
+    let mut is_first = true;
     loop {
         // Not where it was asked for: the main thread would stand still as long as the daemon has other things to do.
         let since = *trouble.get_or_insert_with(Instant::now);
@@ -307,15 +328,19 @@ fn read(shared: &Shared, session: &str) {
                 (cols as u16, rows as u16)
             };
             let cell = *shared.cell.lock();
-            let why = match join(session, cols, rows, cell) {
-                Ok(stream) => match stream.get_ref().try_clone() {
-                    Ok(writer) => break (stream, Arc::new(writer)),
+            let mark = if std::mem::take(&mut is_first) { None } else { shared.mark.lock().clone() };
+            let why = match join(session, cols, rows, cell, mark.as_deref()) {
+                Ok((stream, stays)) => match stream.get_ref().try_clone() {
+                    Ok(writer) => { shared.stays.store(stays, Ordering::Release); shared.term().set_scrollback_stays(stays); break (stream, Arc::new(writer)) }
                     Err(e) => e.to_string(),
                 },
                 Err(Not::Allowed(why)) => return lose(shared, why),
                 Err(Not::Reached(e)) => e.to_string(),
             };
-            if since.elapsed() > GIVE_UP { return lose(shared, why); }
+            if let Some(host) = hosts::apart(session).0 {
+                if !hosts::wait(host, &|| shared.is_over()) { return lose(shared, hosts::not_wanted(host)); }
+                if shared.is_over() { return; }
+            } else if since.elapsed() > GIVE_UP { return lose(shared, why); }
             let until = Instant::now() + nap;
             while Instant::now() < until {
                 if shared.is_over() { return; }
@@ -385,6 +410,7 @@ fn follow(shared: &Shared, stream: &mut BufReader<UnixStream>) -> bool {
                 continue;
             }
             (to_client::REPAINT | to_client::OUTPUT, bytes) => {
+                if shared.is_far { shared.out.lock().unsure = 0; }
                 if kind == to_client::REPAINT && making.is_none() {
                     // A daemon from before there was `history`: one frame, of the size asked for.
                     let (cols, rows) = { let term = shared.term(); (term.cols(), term.rows()) };
@@ -460,6 +486,7 @@ fn write(shared: &Shared) {
             if good { sent += part.len(); }
         }
         let mut out = shared.out.lock();
+        if shared.is_far { out.unsure += sent; }
         out.waiting = out.waiting.saturating_sub(typed.len());
         if good { continue; }
         out.dropped += typed.len() - sent;
@@ -471,6 +498,16 @@ fn write(shared: &Shared) {
 
 impl Attached {
     pub fn session(&self) -> &str { &self.session }
+    /// Whether it runs on another machine.
+    pub fn is_far(&self) -> bool { self.shared.is_far }
+
+    /// Whether it is this one, and not another of the same number.
+    pub fn is_of(&self, session: &Session) -> bool {
+        let mut mark = self.shared.mark.lock();
+        if is_other(mark.as_deref(), session.mark.as_deref()) { return false; }
+        if mark.is_none() { *mark = session.mark.clone(); }
+        true
+    }
 
     /// The terminal. The thread that reads waits while this is held, so copy what is needed and let go.
     pub fn term(&self) -> MutexGuard<'_, Term> { self.shared.term() }
@@ -564,10 +601,13 @@ mod tests {
             shown: AtomicBool::new(true),
             link: Mutex::new(Link::Joining),
             out: Mutex::new(Out {
-                typed: VecDeque::new(), waiting: 0, size: None, here: false, stream: Some(writer), cut: None, dropped: 0,
+                typed: VecDeque::new(), waiting: 0, size: None, here: false, stream: Some(writer), cut: None, dropped: 0, unsure: 0,
                 unclosed: false, over: false,
             }),
             more: Condvar::new(),
+            is_far: false,
+            mark: Mutex::new(None),
+            stays: AtomicBool::new(false),
             wake,
         });
         let it = Arc::clone(&shared);
@@ -717,7 +757,8 @@ mod tests {
         let (daemon, shared, thread) = fake();
         let it = Attached { session: "1".to_owned(), shared: Arc::clone(&shared) };
         let mut paste = PASTE.to_vec();
-        paste.resize(300_000, b'p');
+        // More than what the system takes in while nobody reads, which on Windows is more than on a Mac.
+        paste.resize(1_000_000, b'p');
         it.send(&paste);
         it.send(b"after");
         let writing = { let shared = Arc::clone(&shared); std::thread::spawn(move || write(&shared)) };

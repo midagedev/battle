@@ -1,0 +1,340 @@
+//! What a terminal shows, copied out of it, and what of that has to be drawn again. No window here.
+//!
+//! This is the part of `src/paint.rt` that knows no AppKit, until that has a file of its own.
+
+use crate::select::Selection;
+use crate::theme::{Rgb, Terminal, mix};
+use std::ops::Range;
+use yeoul::{Attrs, CellWidth, Color, CursorShape, Slot, Term};
+
+/// Where the palette has the colours that aren't numbered.
+pub const FORE: usize = 256;
+pub const BACK: usize = 257;
+pub const CURSOR: usize = 258;
+
+/// A colour as a number, which is quicker to compare: 0 for the default one, or its kind in the highest byte.
+fn number(color: Color) -> u32 {
+    match color {
+        Color::Default => 0,
+        Color::Indexed(index) => 1 << 24 | u32::from(index),
+        Color::Rgb(r, g, b) => 2 << 24 | u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b),
+    }
+}
+
+/// Columns up to `end` that look the same.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Run { pub end: usize, pub fore: u32, pub back: u32, pub under: u32, pub attrs: u16, pub link: bool }
+
+impl Run {
+    pub fn has(&self, attrs: Attrs) -> bool { self.attrs & attrs.bits() != 0 }
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct Line {
+    /// One for each column up to the last that isn't blank. The second half of a wide one is `NEXT`.
+    pub chars: Vec<char>,
+    /// The columns whose cells have more characters than one, with all of them.
+    pub clusters: Vec<(usize, String)>,
+    pub runs: Vec<Run>,
+}
+
+pub const NEXT: char = '\0';
+
+impl Line {
+    pub fn char(&self, col: usize) -> char { self.chars.get(col).copied().unwrap_or(' ') }
+    pub fn columns(&self, col: usize) -> usize { if self.char(col + 1) == NEXT { 2 } else { 1 } }
+
+    /// The columns of a hint that begins at the cursor: faint text such as `Try "fix the tests"`, which a program takes away with the first
+    /// letter. It hasn't heard of one that is still being composed, so the hint is left out for it. The cell of the cursor may be drawn as
+    /// one by the program. Faint text that is before the cursor too is a text that somebody writes in.
+    pub fn hint(&self, col: usize) -> Range<usize> {
+        let run = |at: usize| self.runs.iter().find(|run| at < run.end);
+        let is_faint = |at: usize| run(at).is_some_and(|run| run.has(Attrs::DIM));
+        let first = if !is_faint(col) && run(col).is_some_and(|run| run.has(Attrs::INVERSE)) { col + self.columns(col) } else { col };
+        if !is_faint(first) || col > 0 && is_faint(col - 1) && self.char(col - 1) != ' ' { return col..col; }
+        let mut end = first;
+        while end < self.chars.len() && is_faint(end) { end += 1; }
+        col..end
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pointer { Block, Underline, Bar }
+
+/// The rows on screen, `scroll` lines up from the newest.
+#[derive(Clone, Debug, Drop)]
+pub struct Frame {
+    pub rows: Vec<Line>,
+    pub cols: usize,
+    pub scroll: usize,
+    pub cursor: Option<(usize, usize)>,
+    /// Where the cursor is even if the program hides it, as what is being composed goes there.
+    pub caret: Option<(usize, usize)>,
+    pub pointer: Pointer,
+    blinks: bool,
+    /// What the program set, or the terminal has from its host.
+    pub colors: Vec<Option<Rgb>>,
+}
+
+impl Frame {
+    /// Whether the cursor is to blink. Nothing here does it.
+    pub fn blinks(&self) -> bool { self.blinks && self.cursor.is_some() }
+}
+
+/// The syllable that these letters are, if they are one: names of files from a Mac are written like that.
+fn syllable(text: &str) -> Option<char> {
+    let mut letters = text.chars().map(u32::from);
+    let first = letters.next()?.checked_sub(0x1100).filter(|n| *n < 19)?;
+    let middle = letters.next()?.checked_sub(0x1161).filter(|n| *n < 21)?;
+    let last = match letters.next() { Some(c) => c.checked_sub(0x11a7).filter(|n| (1..28).contains(n))?, None => 0 };
+    if letters.next().is_some() { return None; }
+    char::from_u32(0xac00 + (first * 21 + middle) * 28 + last)
+}
+
+pub fn copy(term: &Term, scroll: usize) -> Frame {
+    let cols = term.cols();
+    let mut rows = Vec::with_capacity(term.rows());
+    let mut text = String::new();
+    for row in 0..term.rows() {
+        let (mut chars, mut clusters, mut runs) = (Vec::new(), Vec::new(), Vec::new());
+        if let Some(line) = term.row(row as isize - scroll as isize) {
+            // Most rows are short, and reading a cell takes longer than copying the text. No character has more than two columns.
+            text.clear();
+            line.push_text(&mut text);
+            chars.reserve(cols.min(2 * text.len()));
+            for cell in line.cells().take(2 * text.len()) {
+                // A part of a picture, which isn't shown here yet.
+                if cell.ch == '\u{10eeee}' { chars.push(' '); continue; }
+                if !cell.marks().is_empty() {
+                    let mut text = String::new();
+                    text.push(cell.ch);
+                    for mark in cell.marks() { text.push(mark); }
+                    if let Some(c) = syllable(&text) { chars.push(c); continue; }
+                    clusters.push((chars.len(), text));
+                }
+                chars.push(if matches!(cell.width, CellWidth::Continuation) { NEXT } else { cell.ch });
+            }
+            while chars.last() == Some(&' ') && clusters.last().is_none_or(|it| it.0 + 1 < chars.len()) { chars.pop(); }
+            for (columns, pen) in line.runs() {
+                runs.push(Run {
+                    end: columns.end, fore: number(pen.fg), back: number(pen.bg), under: number(pen.underline),
+                    attrs: pen.attrs.bits(), link: !pen.link.is_none(),
+                });
+            }
+        }
+        rows.push(Line { chars, clusters, runs });
+    }
+    let mut colors: Vec<Option<Rgb>> = (0..=255).map(|index| term.color(Slot::Indexed(index))).collect();
+    colors.push(term.color(Slot::Foreground));
+    colors.push(term.color(Slot::Background));
+    colors.push(term.color(Slot::Cursor));
+    let at = term.cursor();
+    // Scrolled up a little, it can still be on screen.
+    let row = at.row + scroll;
+    let shown = term.modes().cursor_visible && row < rows.len();
+    let style = term.cursor_style();
+    let pointer = match style.map(|style| style.shape) {
+        Some(CursorShape::Underline) => Pointer::Underline,
+        Some(CursorShape::Bar) => Pointer::Bar,
+        _ => Pointer::Block,
+    };
+    let col = at.col.min(cols.saturating_sub(1));
+    Frame {
+        rows, cols, scroll, cursor: if shown { Some((col, row)) } else { None }, pointer,
+        caret: if row < term.rows() { Some((col, row)) } else { None },
+        blinks: style.is_none_or(|style| style.blinking), colors,
+    }
+}
+
+/// The rows of `new` that look different from those of `old`, those next to each other as one range. All of them if the
+/// size or the colours are different.
+pub fn changed(old: &Frame, new: &Frame) -> Vec<Range<usize>> {
+    let count = new.rows.len();
+    if old.cols != new.cols || old.rows.len() != count || old.colors != new.colors { return vec![0..count]; }
+    let pointer = |frame: &Frame, row: usize| {
+        (frame.cursor.filter(|at| at.1 == row).map(|at| (at.0, frame.pointer, frame.blinks)), frame.caret.filter(|at| at.1 == row))
+    };
+    joined((0..count).filter(|&row| old.rows[row] != new.rows[row] || pointer(old, row) != pointer(new, row)).collect())
+}
+
+/// Rows in order, those next to each other as one range.
+fn joined(rows: Vec<usize>) -> Vec<Range<usize>> {
+    let mut found: Vec<Range<usize>> = Vec::new();
+    for row in rows {
+        match found.last_mut() {
+            Some(last) if last.end == row => last.end = row + 1,
+            Some(last) if last.end > row => {}
+            _ => found.push(row..row + 1),
+        }
+    }
+    found
+}
+
+/// All that decides what the window looks like, apart from its size, its font and its theme.
+#[derive(Clone, Debug, Drop)]
+pub struct Scene {
+    pub frame: std::lang::rust::native::sync::Arc<Frame>,
+    pub selection: Option<Selection>,
+    /// What the input method is composing.
+    pub draft: String,
+    pub focused: bool,
+    /// The cursor blinks, and this is the half without it.
+    pub dark: bool,
+}
+
+/// The rows to draw again after `old`.
+pub fn stale(old: &Scene, new: &Scene) -> Vec<Range<usize>> {
+    let count = new.frame.rows.len();
+    // The lines of a selection are counted from the top of the screen, which a scroll moves.
+    if old.selection != new.selection || new.selection.is_some() && old.frame.scroll != new.frame.scroll { return vec![0..count]; }
+    let rows = changed(&old.frame, &new.frame);
+    if old.draft == new.draft && old.focused == new.focused && old.dark == new.dark { return rows; }
+    let mut all: Vec<usize> = Vec::new();
+    for range in rows { for row in range { all.push(row); } }
+    for frame in [&old.frame, &new.frame] {
+        if let Some((_, row)) = frame.caret { if row < count { all.push(row); } }
+    }
+    all.sort();
+    joined(all)
+}
+
+/// The 256 colours, and those of text, of what is behind it, and of the cursor.
+pub fn palette(set: &[Option<Rgb>], own: &Terminal) -> Vec<Rgb> {
+    let level = |step: usize| if step == 0 { 0 } else { 55 + 40 * step as u8 };
+    let given = |index: usize| set.get(index).copied().flatten();
+    let fore = given(FORE).unwrap_or(own.fore);
+    (0..=CURSOR).map(|index| given(index).unwrap_or_else(|| match index {
+        0..=15 => own.ansi[index],
+        16..=231 => { let n = index - 16; (level(n / 36), level(n / 6 % 6), level(n % 6)) }
+        232..=255 => { let grey = 8 + 10 * (index - 232) as u8; (grey, grey, grey) }
+        BACK => own.back,
+        // Not a cursor for another background than the one that the program made.
+        CURSOR => own.cursor.filter(|_| given(BACK).is_none()).unwrap_or(fore),
+        _ => fore,
+    })).collect()
+}
+
+pub fn real(palette: &[Rgb], number: u32, default: usize) -> Rgb {
+    match number >> 24 {
+        0 => palette[default],
+        1 => palette[(number & 255) as usize],
+        _ => ((number >> 16 & 255) as u8, (number >> 8 & 255) as u8, (number & 255) as u8),
+    }
+}
+
+/// The colours of the text and of what is behind it.
+pub fn inks(palette: &[Rgb], run: &Run, faint: f64) -> (Rgb, Rgb) {
+    let mut fore = run.fore;
+    // Bold text in one of the first eight colours has the bright one, as programs have expected since xterm.
+    if run.has(Attrs::BOLD) && fore >> 24 == 1 && fore & 255 < 8 { fore += 8; }
+    let (fore, back) = (real(palette, fore, FORE), real(palette, run.back, BACK));
+    let (fore, back) = if run.has(Attrs::INVERSE) { (back, fore) } else { (fore, back) };
+    (if run.has(Attrs::DIM) { mix(fore, back, faint) } else { fore }, back)
+}
+
+/// The column where a draft starts and its characters with their columns. It starts further left if there is no room up to
+/// the end of the row, and if even all of the row isn't enough, its beginning isn't shown.
+pub fn place_draft(text: &str, col: usize, cols: usize) -> (usize, Vec<(String, usize)>) {
+    let mut parts: Vec<(String, usize)> = Vec::new();
+    for c in text.chars() {
+        let columns = yeoul::char_width(c);
+        match parts.last_mut() {
+            Some(last) if columns == 0 => last.0.push(c),
+            _ => parts.push((String::from(c), columns.max(1))),
+        }
+    }
+    let mut count: usize = parts.iter().map(|part| part.1).sum();
+    while count > cols { count -= parts.remove(0).1; }
+    (col.min(cols - count), parts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme;
+    use std::lang::rust::native::sync::Arc;
+
+    fn frame(text: &str) -> Frame {
+        let mut term = Term::new(20, 5, 100);
+        term.feed(text.as_bytes());
+        copy(&term, 0)
+    }
+
+    fn scene(text: &str) -> Scene { Scene { frame: Arc::new(frame(text)), selection: None, draft: String::new(), focused: true, dark: false } }
+
+    #[test]
+    fn only_rows_that_changed() {
+        let old = frame("one\r\ntwo\r\nthree\x1b[5;1H");
+        assert_eq!(changed(&old, &old.clone()), []);
+        assert_eq!(changed(&old, &frame("one\r\n\x1b[31mt\x1b[0mwo\r\nthree\x1b[5;1H")), [1..2]);
+        assert_eq!(changed(&old, &frame("one\r\ntwo\u{301}\r\nthree\x1b[5;1H")), [1..2]);
+        assert_eq!(changed(&old, &frame("one\r\ntwo\r\nthree\x1b[1;1H")), [0..1, 4..5]);
+        assert_eq!(changed(&old, &frame("one\r\n2\r\n3\x1b[5;1H")), [1..3]);
+        assert_eq!(changed(&old, &frame("one\r\ntwo\r\nthree\x1b[5;1H\x1b[6 q")), [4..5]);
+        assert_eq!(changed(&old, &frame("one\r\ntwo\r\nthree\x1b[5;1H\x1b]4;1;#ff0000\x07")), [0..5]);
+    }
+
+    #[test]
+    fn letters_of_a_syllable_are_one_character() {
+        assert_eq!(syllable("\u{1112}\u{1161}\u{11ab}"), Some('한'));
+        assert_eq!(syllable("\u{1100}\u{1161}"), Some('가'));
+        assert_eq!(syllable("e\u{301}"), None);
+        assert_eq!(syllable("\u{1112}\u{1161}\u{11ab}\u{302e}"), None);
+        assert_eq!(frame("\u{1112}\u{1161}\u{11ab}a").rows[0].chars, ['한', NEXT, 'a']);
+    }
+
+    #[test]
+    fn a_draft_and_a_blink_are_in_the_row_of_the_cursor() {
+        let old = scene("one\x1b[3;1H");
+        let with = |f: fn(&mut Scene)| { let mut it = old.clone(); f(&mut it); stale(&old, &it) };
+        assert_eq!(with(|_| {}), []);
+        assert_eq!(with(|it| it.draft = "\u{d55c}".to_owned()), [2..3]);
+        assert_eq!(with(|it| it.dark = true), [2..3]);
+        assert_eq!(with(|it| it.focused = false), [2..3]);
+        assert_eq!(with(|it| it.selection = Some(Selection { first: (0, 0), last: (0, 1) })), [0..5]);
+        // One that was in another row leaves it.
+        let mut moved = scene("one\x1b[1;4H");
+        moved.draft = "a".to_owned();
+        assert_eq!(stale(&old, &moved), [0..1, 2..3]);
+    }
+
+    fn inks_of(text: &str) -> (Rgb, Rgb) {
+        let frame = frame(text);
+        inks(&palette(&frame.colors, &theme::DARK), &frame.rows[0].runs[0], 0.5)
+    }
+
+    #[test]
+    fn colours() {
+        let (fore, back, ansi) = (theme::DARK.fore, theme::DARK.back, theme::DARK.ansi);
+        assert_eq!(inks_of("a"), (fore, back));
+        assert_eq!(inks_of("\x1b[7ma"), (back, fore));
+        assert_eq!(inks_of("\x1b[31;44ma"), (ansi[1], ansi[4]));
+        assert_eq!(inks_of("\x1b[1;31ma"), (ansi[9], back));
+        assert_eq!(inks_of("\x1b[2ma"), (mix(fore, back, 0.5), back));
+        assert_eq!(inks_of("\x1b[38;2;1;2;3ma"), ((1, 2, 3), back));
+        assert_eq!(inks_of("\x1b]11;#ffffff\x07a"), (fore, (255, 255, 255)));
+    }
+
+    #[test]
+    fn a_hint_goes_with_the_first_letter() {
+        let hint = |text: &str, col: usize| frame(text).rows[0].hint(col);
+        assert_eq!(hint("> \x1b[2mTry it\x1b[0m |", 2), 2..8);
+        // The program draws the cursor itself.
+        assert_eq!(hint("> \x1b[7mT\x1b[0;2mry it\x1b[0m", 2), 2..8);
+        assert_eq!(hint("> \x1b[7;2mT\x1b[0;2mry it\x1b[0m", 2), 2..8);
+        // The rest of a command that a shell offers.
+        assert_eq!(hint("$ git\x1b[2m push\x1b[0m", 5), 5..10);
+        for (text, col) in [("> Try it", 2), ("\x1b[2mfaint text\x1b[0m", 3), ("> \x1b[7mT\x1b[0mry", 2), ("a \x1b[2mb\x1b[0m", 0), ("", 0), ("> ", 2)] {
+            assert!(hint(text, col).is_empty(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_draft_stays_in_the_row() {
+        let start = |text: &str, col: usize| { let (at, parts) = place_draft(text, col, 10); (at, parts.len()) };
+        assert_eq!(start("\u{d55c}", 3), (3, 1));
+        assert_eq!(start("\u{d55c}", 9), (8, 1));
+        assert_eq!(start("\u{d55c}\u{ae00}\u{d55c}\u{ae00}\u{d55c}\u{ae00}", 9), (0, 5));
+        assert_eq!(start("\u{1112}\u{1161}\u{11ab}", 0), (0, 1));
+    }
+}

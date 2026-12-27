@@ -18,7 +18,7 @@ use crate::words::tr;
 use crate::record::{self, codex};
 use crate::load_window::usage::Ran;
 use crate::worktree::{self, Away};
-use crate::{account, agent, daemon, finish, hook, launch, list, meta, order, quota, say, switch, tidy};
+use crate::{account, agent, clipboard, daemon, finish, hook, launch, list, meta, order, provider, quota, say, switch, tidy};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -30,12 +30,9 @@ use tarae::json::{self, Value};
 use tarae::sys::c;
 use tarae_vt::lists::{self, Grow, ToList};
 
-/// Whether a program always states how it is.
-pub fn speaks(program: &str) -> bool { agent::speaks(program) }
-
 /// Programs that run whatever their arguments say, for anybody who was started by them.
 const NEVER: [&str; 14] = ["sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh", "nu", "env", "sudo", "doas", "su", "login"];
-/// A command that doesn't fit below the list can't be agreed to.
+/// A command that doesn't fit below the list can't be agreed to. One that is known to be only a conversation isn't asked about.
 const LONGEST: usize = 170;
 
 /// The arguments of the command that a session's program gave for coming back, as far as they may be used: `None` if it names
@@ -44,8 +41,8 @@ fn usable(program: &str, argv: &[String]) -> Option<Vec<String>> {
     let (first, rest) = argv.split_first()?;
     let own = list::base(program);
     if list::base(first) != own || NEVER.contains(&own) || rest.iter().any(|it| it.chars().any(|c| c.is_control())) { return None; }
-    let kept = agent::without_risk(rest);
-    if shown(program, &kept).chars().count() > LONGEST { return None; }
+    let kept = agent::without_risk(&agent::without_own(program, rest));
+    if agent::conversation_in(program, &kept).is_none() && shown(program, &kept).chars().count() > LONGEST { return None; }
     Some(kept)
 }
 
@@ -101,6 +98,8 @@ pub struct Record {
     pub account: Option<String>,
     /// It has no full access though that is usual: the person, or the session that started it, didn't give it. This can only take away.
     pub asks: bool,
+    /// Whose models it was given, if they aren't those of the program itself.
+    pub provider: Option<provider::Choice>,
     /// The folder of the account.
     pub config: String,
     pub conversation: Option<String>,
@@ -129,6 +128,8 @@ const KEPT: [&str; 4] = ["--model", "--fallback-model", "--effort", "--agent"];
 /// Whether its conversation is known by what `claude` keeps about itself.
 fn is_claude(program: &str) -> bool { agent::of(program).is_some_and(|it| it.record == agent::Record::Claude) }
 fn is_codex(program: &str) -> bool { agent::of(program).is_some_and(|it| it.record == agent::Record::Codex) }
+/// It names no conversation by OSC 7577, but battle's hooks hear of it.
+fn is_opencode(program: &str) -> bool { agent::of(program).is_some_and(|it| it.record == agent::Record::Opencode) }
 
 fn kept(argv: &[String]) -> Vec<String> {
     let mut all = Vec::new();
@@ -174,7 +175,7 @@ impl Record {
             ("account", maybe(&self.account)), ("config", self.config.as_str().into()),
             ("conversation", maybe(&self.conversation)), ("place", maybe(&self.place)), ("talks", self.talks.into()),
             ("command", self.command.as_ref().map_or(Value::Null, |all| Value::Array(all.iter().map(|it| Value::from(it.as_str())).listed()))),
-            ("spoke", self.spoke.into()), ("asks", self.asks.into()),
+            ("spoke", self.spoke.into()), ("asks", self.asks.into()), ("provider", provider::as_json(self.provider.as_ref())),
             ("state", state.into()), ("ended", self.ended.into()), ("asked", self.asked.into()), ("told", self.told.into()),
         ])
     }
@@ -190,9 +191,9 @@ impl Record {
             program,
             options: options.into_iter().filter(|it| it.split_once('=').is_some_and(|(name, _)| KEPT.contains(&name))).listed(),
             cwd: text(it, "cwd")?, branch: text(it, "branch"), label: text(it, "label"), account: text(it, "account"),
-            asks: flag(it, "asks"),
+            asks: flag(it, "asks"), provider: it.get("provider").and_then(provider::from_json),
             config: text(it, "config").unwrap_or_default(),
-            conversation: text(it, "conversation").filter(|it| is_number(it)), place: text(it, "place"), talks: flag(it, "talks"),
+            conversation: text(it, "conversation").filter(|it| is_number(it) || is_opencodes(it)), place: text(it, "place"), talks: flag(it, "talks"),
             state: STATES.iter().find(|(_, word)| *word == state).map(|(it, _)| *it)?,
             ended: number(it, "ended"), asked: flag(it, "asked"), told: flag(it, "told"),
         })
@@ -201,6 +202,8 @@ impl Record {
 
 /// Whether it can be Claude's number for a conversation. It becomes a file's name and a word of a command.
 fn is_number(it: &str) -> bool { it.len() == 36 && it.chars().all(|c| c.is_ascii_hexdigit() || c == '-') && !it.starts_with('-') }
+/// The same for OpenCode, which has `ses_` in front of it.
+fn is_opencodes(it: &str) -> bool { it.len() <= 64 && it.strip_prefix("ses_").is_some_and(|it| it.len() >= 4 && it.bytes().all(|it| it.is_ascii_alphanumeric())) }
 
 pub(crate) fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_millis() as u64) }
 
@@ -338,7 +341,7 @@ fn hear(r: &mut Record, said: &Said) {
     if is_claude(&r.program) { return; }
     match said {
         Said::Command(argv, cwd) => {
-            r.command = usable(&r.program, argv);
+            r.command = usable(&r.program, &provider::without_ours(&r.program, argv.clone(), r.provider.is_some()));
             r.place = cwd.clone();
             r.spoke = true;
         }
@@ -354,10 +357,10 @@ fn thread(r: &Record) -> Option<String> {
     Some(format!("{} {}", list::base(&r.program), number_of(r)?))
 }
 
-/// The number of a conversation that isn't Claude's: as the program said, or else as its open files showed.
+/// The number of a conversation that isn't Claude's: as the program said, or else as its open files or its hooks showed.
 fn number_of(r: &Record) -> Option<String> {
     let said = r.command.as_ref().and_then(|it| agent::conversation_in(&r.program, it)).map(|it| it.to_owned());
-    said.or_else(|| r.conversation.clone().filter(|_| r.command.is_none() && is_codex(&r.program)))
+    said.or_else(|| r.conversation.clone().filter(|_| r.command.is_none() && (is_codex(&r.program) || is_opencode(&r.program))))
 }
 
 /// Records from before 0.1.3 have Claude's folder for every program.
@@ -416,28 +419,59 @@ pub fn closed(account: &str, since: u64) -> Vec<Ran> {
 }
 
 /// Which of these pictures (see `clipboard.rt`) are named in a conversation that can go on: one of the sessions that run, or that are
-/// offered again. `None` if nobody knows those. Of agents whose record can't be read here nothing is said.
+/// offered again. `None` if nobody knows those. Where the record of an agent's conversation can't be read, all that were made while it ran
+/// count as named: nobody can say that it doesn't speak of them.
 pub fn named(pictures: &[String]) -> Option<Vec<String>> { named_in(&Store::open().ok()?.read().ok()?, pictures) }
 
 fn named_in(all: &[Record], pictures: &[String]) -> Option<Vec<String>> {
-    let mut paths: Vec<String> = all.iter().filter_map(|r| {
-        if is_claude(&r.program) {
-            let conversation = r.conversation.as_deref()?;
-            let folder = transcript(&r.config, conversation, r.place.as_deref().unwrap_or(&r.cwd))?;
-            return Some(format!("{}/projects/{folder}/{conversation}.jsonl", r.config));
-        }
-        if !is_codex(&r.program) { return None; }
-        codex::file(&codex::Talk { home: codex_home(r), number: number_of(r)? }, now())
-    }).listed();
-    lists::sort(&mut paths);
-    paths.dedup();
     let mut found: Vec<String> = Vec::new();
-    for path in paths {
+    let mut seen: Vec<String> = Vec::new();
+    for r in all {
+        let Some(known) = agent::of(&r.program) else { continue };
         let left: Vec<String> = pictures.iter().filter(|it| !found.contains(it)).cloned().listed();
         if left.is_empty() { break; }
-        found.put_all(record::pictures_in(&path, &left));
+        let paths = records_of(r, known.record);
+        // One that was opened again has the same record.
+        if paths.iter().any(|it| seen.contains(it)) { continue; }
+        let read = paths.into_iter().find_map(|path| {
+            let names = if known.record == agent::Record::Opencode { record::opencode::pictures_in(&path, &left)? }
+                else if fs::metadata(path.as_str()).is_ok_and(|it| it.is_file()) { record::pictures_in(&path, &left) } else { return None };
+            Some((path, names))
+        });
+        match read {
+            Some((path, names)) => { seen.put(path); found.put_all(names); }
+            // `claude` says which conversation it has. Without one, or without its file, there is nothing to go on with.
+            None if known.record == agent::Record::Claude => {}
+            None => found.put_all(left.into_iter().filter(|it| is_of_its_time(r, it))),
+        }
     }
     Some(found)
+}
+
+/// Where the record of its conversation may be, also after it has ended. The first one that is there counts.
+fn records_of(r: &Record, kind: agent::Record) -> Vec<String> {
+    let place = r.place.as_deref().unwrap_or(&r.cwd);
+    let one = || match kind {
+        agent::Record::Claude => {
+            let conversation = r.conversation.as_deref()?;
+            Some(format!("{}/projects/{}/{conversation}.jsonl", r.config, transcript(&r.config, conversation, place)?))
+        }
+        agent::Record::Codex => codex::file(&codex::Talk { home: codex_home(r), number: number_of(r)? }, now()),
+        agent::Record::Pi => record::pi::of_command(r.command.as_ref()?, place),
+        agent::Record::Tongs => record::tongs::of_command(r.command.as_ref()?, place),
+        agent::Record::Opencode => record::opencode::usual(&number_of(r)?),
+        agent::Record::Agy | agent::Record::None => None,
+    };
+    // Its hooks have named the very file, while its session is still there.
+    let named = hook::facts(&r.id).filter(|it| kind == agent::Record::Opencode && mark(&r.id).as_ref() == Some(&r.mark) && record::is_named(it));
+    named.map(|it| it.transcript.clone()).into_iter().chain(one()).listed()
+}
+
+/// Whether a picture was made while this session ran, or shortly before, as one that goes along with the first request is.
+fn is_of_its_time(r: &Record, picture: &str) -> bool {
+    const BEFORE: u64 = 3_600_000;
+    let made = clipboard::time_of(picture).unwrap_or(u64::MAX);
+    made >= r.started.saturating_sub(BEFORE) && (r.state == State::Running || made <= r.ended)
 }
 
 /// As `claude` names the folder of a project.
@@ -486,17 +520,15 @@ fn next(state: State, fact: Fact, asked: bool, witnessed: bool, waited: bool) ->
 #[derive(Drop)]
 struct Listed { id: String, mark: String, pid: u64, label: Option<String>, fact: Fact, said: Said }
 
-fn mark(session: &str) -> Option<String> {
-    if session.is_empty() || !session.chars().all(|c| c.is_ascii_alphanumeric()) { return None; }
-    let folder = fs::metadata(tarae::home::session_dir(&tarae::home::dir().ok()?, session)).ok()?;
-    Some(format!("{}.{}", folder.dev(), folder.ino()))
-}
+fn mark(session: &str) -> Option<String> { crate::hosts::own_mark(session) }
 
 fn listed(it: &Value) -> Option<Listed> {
     let id = text(it, "id")?;
     let exit = it.get("exit").filter(|it| !it.is_null());
     let state = it.get("status").and_then(|it| text(it, "state")).unwrap_or_default();
     let fact = match exit {
+        // Its keeper was told to stop and hung up on it, which looks like a closed terminal.
+        Some(_) if daemon::was_cut(it) => Fact::Signal(15),
         Some(exit) => match exit.get("signal").and_then(Value::as_u64) {
             Some(signal) => Fact::Signal(signal),
             None => Fact::Code(exit.get("code").and_then(Value::as_u64).unwrap_or(1)),
@@ -510,7 +542,7 @@ fn listed(it: &Value) -> Option<Listed> {
 /// A new record, from what tarae keeps about the session. Of the environment it has only `HOME` and the account's folder;
 /// one from an older tarae may have all of it, so nothing else is read.
 fn describe(it: &Listed) -> Option<Record> {
-    let folder = tarae::home::session_dir(&tarae::home::dir().ok()?, &it.id);
+    let folder = crate::hosts::own_folder(&it.id)?;
     let spec = tarae::wire::Spec::decode(&fs::read(folder.join("spec")).ok()?)?;
     let argv: Vec<String> = spec.argv.iter().map(|word| word.to_string_lossy().into_owned()).listed();
     let variable = |name: &str| spec.env.iter().filter_map(|it| it.to_str()?.strip_prefix(name)?.strip_prefix('=').map(|s| s.to_owned()))
@@ -525,7 +557,7 @@ fn describe(it: &Listed) -> Option<Record> {
     Some(Record {
         id: it.id.clone(), mark: it.mark.clone(), pid: it.pid, started: born(it.pid).unwrap_or_else(now),
         options: if is_claude(&program) { kept(&argv) } else { Vec::new() }, talks: talks(&argv), program,
-        branch: list::place(&cwd).branch, cwd, label: it.label.clone(), account, asks: launch::asks(&it.id), config,
+        branch: list::place(&cwd).branch, cwd, label: it.label.clone(), account, asks: launch::asks(&it.id), provider: provider::of(&it.id), config,
         conversation: None, place: None, command: None, spoke: false, state: State::Running, ended: 0, asked: false, told: false,
     })
 }
@@ -584,6 +616,7 @@ fn sync(store: &Store, witness: &mut Witness, client: &mut Client) -> Result<(),
                 r.account = Some(id);
             }
             if state == State::Running && !r.asks { r.asks = launch::asks(&r.id); }
+            if state == State::Running && r.provider.is_none() { r.provider = provider::of(&r.id); }
             // What it said last, if it had no time to take that away.
             if r.state == State::Running && state != r.state && is_claude(&r.program) && let Some(talk) = talk_of(r) { take(r, talk); }
             // It came back, and its person ended it before it had said anything new.
@@ -611,12 +644,24 @@ fn tick(store: &Store, witness: &mut Witness) -> Result<(), String> {
     let mut now = format!("{}{}", stamp(&format!("{home}/sessions")), stamp(&format!("{home}/daemon.sock")));
     let mut changed: Vec<(String, Talk)> = Vec::new();
     let mut held: Vec<(String, codex::Talk)> = Vec::new();
+    let mut heard: Vec<(String, String)> = Vec::new();
+    // Its program is seen to have ended before the daemon knows it. Nothing else changes afterwards, so it is asked until it does.
+    let mut is_behind = false;
     for r in witness.records.1.iter().filter(|r| r.state == State::Running) {
         let runs = born(r.pid) == Some(r.started);
+        is_behind |= !runs;
         now.push_str(&format!("{}{}{}{runs};", stamp(&format!("{home}/sessions/{}/label", r.id)), stamp(&format!("{home}/sessions/{}/resume", r.id)),
             stamp(&format!("{home}/sessions/{}/{}", r.id, launch::ASKS))));
+        now.push_str(&stamp(&format!("{home}/sessions/{}/{}", r.id, provider::GIVEN)));
         if runs && is_codex(&r.program) && r.command.is_none() && let Some(talk) = codex::held(r.pid as i32) && r.conversation.as_ref() != Some(&talk.number) {
             held.put((r.mark.clone(), talk));
+        }
+        if runs && is_opencode(&r.program) {
+            let file = stamp(&format!("{home}/sessions/{}/battle.json", r.id));
+            if witness.talks.iter().any(|(mark, before)| *mark == r.mark && *before == file) { continue; }
+            lists::keep(&mut witness.talks, |(mark, _)| *mark != r.mark);
+            witness.talks.put((r.mark.clone(), file));
+            if let Some(it) = hook::facts(&r.id).filter(|it| record::is_named(it) && is_opencodes(&it.conversation)) && r.conversation.as_ref() != Some(&it.conversation) { heard.put((r.mark.clone(), it.conversation.clone())); }
         }
         if !runs || !is_claude(&r.program) { continue; }
         let file = stamp(&talk_file(r));
@@ -632,13 +677,18 @@ fn tick(store: &Store, witness: &mut Witness) -> Result<(), String> {
             if let Some(r) = all.iter_mut().find(|r| r.mark == *mark) { take(r, talk.clone()); }
         })?;
     }
+    if !heard.is_empty() {
+        store.change(|all| for (mark, conversation) in &heard {
+            if let Some(r) = all.iter_mut().find(|r| r.mark == *mark) { r.conversation = Some(conversation.clone()); }
+        })?;
+    }
     if !held.is_empty() {
         store.change(|all| for (mark, talk) in &held {
             if let Some(r) = all.iter_mut().find(|r| r.mark == *mark) { r.conversation = Some(talk.number.clone()); r.config = talk.home.clone(); }
         })?;
     }
     let due = witness.leaving.iter().any(|(_, at)| at.elapsed() >= SETTLE);
-    if now != witness.stamp || due {
+    if now != witness.stamp || due || is_behind {
         // Without a daemon there is nothing to learn, and it isn't started for this.
         let mut client = Client::connect_existing().map_err(|e| e.to_string())?;
         sync(store, witness, &mut client)?;
@@ -734,10 +784,11 @@ pub fn was_ended_by_person(own: &str) -> bool { Store::open().and_then(|it| it.r
 /// Starts the conversation of a session that has ended again, as this account, and gives the new session's id. Everything of the old
 /// one goes along, and that one is gone afterwards. Nothing is said to the agent. `runs` hears of the new one before the old one is
 /// forgotten. If battle was quit at any moment of this, doing it again takes the session that is there and does what was left.
-pub fn go_on_as(own: &str, account: &str, runs: &mut dyn FnMut(&str)) -> Result<String, String> {
+/// With `model` it also goes on with that one, and with none of its own if that is empty.
+pub fn go_on_as(own: &str, account: &str, model: Option<&str>, runs: &mut dyn FnMut(&str)) -> Result<String, String> {
     let store = Store::open()?;
     let _held = store.hold("start")?;
-    again(&store, own, Some((account, runs)))
+    again(&store, own, Some((account, model, runs)))
 }
 
 /// The conversation that a `claude` was started with.
@@ -746,11 +797,10 @@ fn resumed(argv: &[String]) -> Option<&str> { argv.windows(2).find(|it| it[0] ==
 /// The sessions that run and were started for this conversation, each with the folder of its account. tarae knows them from their
 /// start on, before `claude` has written its own file and before the recorder comes by.
 fn started_with(conversation: &str) -> Result<Vec<(String, String)>, String> {
-    let home = tarae::home::dir().map_err(|e| e.to_string())?;
     let mut client = Client::connect().map_err(|e| e.to_string())?;
     let answer = daemon::sessions(&mut client)?;
     Ok(answer.as_array().map(|all| all.iter().filter_map(listed).filter(|it| it.fact == Fact::Running).filter_map(|it| {
-        let spec = tarae::wire::Spec::decode(&fs::read(tarae::home::session_dir(&home, &it.id).join("spec")).ok()?)?;
+        let spec = tarae::wire::Spec::decode(&fs::read(crate::hosts::own_folder(&it.id)?.join("spec")).ok()?)?;
         let argv: Vec<String> = spec.argv.iter().map(|word| word.to_string_lossy().into_owned()).listed();
         if !argv.first().is_some_and(|it| is_claude(it)) || resumed(&argv) != Some(conversation) { return None; }
         Some((it.id.clone(), describe(&it)?.config))
@@ -834,8 +884,8 @@ fn offers(all: &[Record], open: &[String]) -> Vec<Record> {
 
 /// Starts one again and gives the new session's id: as the account that it had, or as `other`, which the person has chosen. The caller
 /// holds `start`.
-fn again(store: &Store, mark_of: &str, other: Option<(&str, &mut dyn FnMut(&str))>) -> Result<String, String> {
-    let (other, runs) = match other { Some((account, runs)) => (Some(account), Some(runs)), None => (None, None) };
+fn again(store: &Store, mark_of: &str, other: Option<(&str, Option<&str>, &mut dyn FnMut(&str))>) -> Result<String, String> {
+    let (other, model, runs) = match other { Some((account, model, runs)) => (Some(account), model, Some(runs)), None => (None, None, None) };
     // What closing it had begun is done first, or the folder would go from under it.
     finish::wait_for(mark_of)?;
     {
@@ -865,7 +915,12 @@ fn again(store: &Store, mark_of: &str, other: Option<(&str, &mut dyn FnMut(&str)
     // Another account is for a conversation, and never for a new one in its place.
     if other.is_some() && (!is_claude(&r.program) || way != Way::Talk) { return Err(no_talk()); }
     let mut config = r.config.clone();
-    let mut request = Request { argv: Vec::new(), cwd, label: r.label.clone(), account: None, tree: None,
+    let mut options = r.options.clone();
+    if let Some(model) = model {
+        lists::keep(&mut options, |it| !it.starts_with("--model="));
+        if !model.is_empty() { options.put(format!("--model={model}")); }
+    }
+    let mut request = Request { argv: Vec::new(), cwd, label: r.label.clone(), account: None, tree: None, provider: None,
         // Never from what it was started with. That is taken out, and only the setting can give it anew.
         full_access: if r.asks { Some(false) } else { None } };
     if !is_claude(&r.program) && account::has_several(&r.program) {
@@ -882,7 +937,9 @@ fn again(store: &Store, mark_of: &str, other: Option<(&str, &mut dyn FnMut(&str)
         request.argv = with_name(program, command);
     } else if let (false, Some(number)) = (is_claude(&r.program), number_of(&r)) {
         let program = if fs::metadata(r.program.as_str()).is_ok() { r.program.as_str() } else { list::base(&r.program) };
-        request.argv = vec![program.to_owned(), agent::of(program).and_then(|it| it.resumes).unwrap_or("resume").to_owned(), number];
+        request.argv = vec![program.to_owned()];
+        request.argv.put_all(agent::of(program).and_then(|it| it.resumes).unwrap_or("resume").split(' ').map(|it| it.to_owned()));
+        request.argv.put(number);
     } else {
         // By its folder, as the name may have changed; by its name, if it has moved.
         let accounts = account::of_program("claude");
@@ -897,13 +954,16 @@ fn again(store: &Store, mark_of: &str, other: Option<(&str, &mut dyn FnMut(&str)
         if let (Way::Talk, Some(conversation)) = (&way, &r.conversation) {
             request.argv.put_all(["--resume".to_owned(), conversation.clone()]);
         }
-        request.argv.put_all(r.options.iter().cloned());
+        request.argv.put_all(options.iter().cloned());
     }
+    // Not for the shell that is there in place of a program.
+    if way != Way::Shell && let Some(choice) = &r.provider { request.provider = provider::going_on(&request.argv[0], choice); }
     if away.has(&request.cwd) && let Some(why) = worktree::bring_back(&request.cwd)? {
         crate::app::tell_failure(tr("Something is missing in the worktree", "worktree에 빠진 것이 있습니다"), why);
     }
     let lead = if way == Way::Shell { None } else { meta::again(&r.mark)? };
-    if let Some(lead) = &lead { request.argv.put(lead.role()); }
+    // Others are told in `launch.rt`, whatever starts them.
+    if let Some(lead) = &lead && is_claude(&r.program) { request.argv.put(lead.role()); }
     // Until the app has the new one in the place of the old one, its list stays as it is.
     let pause = other.map(|_| switch::pause());
     let id = match there {
@@ -915,7 +975,7 @@ fn again(store: &Store, mark_of: &str, other: Option<(&str, &mut dyn FnMut(&str)
     let new = mark(&id).map(|mark| Record {
         id: id.clone(), mark, pid: 0, started: now(), cwd: request.cwd.clone(), account: request.account.clone(), state: State::Running,
         ended: 0, asked: false, told: false, program: request.argv[0].clone(), config: config.clone(), talks: way != Way::Shell, spoke: false,
-        command: if way == Way::Shell { None } else { r.command.clone() }, ..r.clone()
+        command: if way == Way::Shell { None } else { r.command.clone() }, options, ..r.clone()
     });
     // Its tasks, and what it has given to others, go on with it.
     if let Some(new) = mark(&id) {
@@ -1062,16 +1122,19 @@ fn bring(marks: Vec<String>) {
     });
 }
 
-/// Starts the conversation of this ended session again, from its row in the list.
+/// Starts the conversation of this ended session again, and gives the new session's id. The old one is gone then.
+pub fn open_again(id: &str) -> Result<String, String> {
+    let store = Store::open()?;
+    let own = mark(id).ok_or_else(|| no_talk())?;
+    let _held = store.hold("start")?;
+    again(&store, &own, None)
+}
+
+/// The same from its row in the list or the line over its terminal.
 pub fn reopen(id: &str) {
     let id = id.to_owned();
     crate::thread::aside(move || {
-        let done = Store::open().and_then(|store| {
-            let own = mark(&id).ok_or_else(|| no_talk())?;
-            let _held = store.hold("start")?;
-            again(&store, &own, None)
-        });
-        tell(match done { Ok(new) => News::End(vec![new]), Err(why) => News::Not(id, why) });
+        tell(match open_again(&id) { Ok(new) => News::End(vec![new]), Err(why) => News::Not(id, why) });
     });
 }
 
@@ -1583,7 +1646,7 @@ mod tests {
     fn record(id: &str, state: State, ended: u64) -> Record {
         Record {
             id: id.to_owned(), mark: format!("1.{id}"), pid: 7, started: ended, program: "/x/claude".to_owned(), options: Vec::new(),
-            cwd: "/tmp".to_owned(), branch: None, label: Some("이름 \"둘\"".to_owned()), account: None, asks: false, config: "/c".to_owned(),
+            cwd: "/tmp".to_owned(), branch: None, label: Some("이름 \"둘\"".to_owned()), account: None, asks: false, provider: None, config: "/c".to_owned(),
             conversation: None, place: None, command: None, spoke: false, talks: true, state, ended, asked: false, told: false,
         }
     }
@@ -1597,6 +1660,18 @@ mod tests {
     }
 
     #[test]
+    fn opencode_comes_back_by_what_its_hooks_heard() {
+        let mut r = told("/x/opencode", &[]);
+        (r.command, r.conversation) = (None, Some("ses_d4eef87eaffeS4zI".to_owned()));
+        let kept = Record::read(&r.write()).unwrap();
+        assert!(kept.conversation == r.conversation && number_of(&kept) == r.conversation && thread(&kept).as_deref() == Some("opencode ses_d4eef87eaffeS4zI"));
+        // Nor is it known for another program.
+        r.program = "/x/grok".to_owned();
+        assert!(number_of(&r).is_none());
+        for bad in ["ses_", "ses_../../x", "ses_a b cd", "x"] { assert!(!is_opencodes(bad), "{bad}"); }
+    }
+
+    #[test]
     fn restore_knows_the_pictures_that_a_conversation_names() {
         let config = format!("{}/named", tarae::home::dir().unwrap().to_str().unwrap());
         fs::create_dir_all(format!("{config}/projects/-elsewhere")).unwrap();
@@ -1607,6 +1682,24 @@ mod tests {
         assert!(named_in(&[r.clone()], &pictures).is_some_and(|it| it.is_empty()));
         r.conversation = Some(ONE.to_owned());
         assert_eq!(named_in(&[r], &pictures).unwrap().join(" "), "battle-1-1-1.jpg");
+    }
+
+    #[test]
+    fn restore_knows_whose_models_it_was_given() {
+        let mut r = record("1", State::Lost, 1);
+        // From a battle that had none.
+        let mut old = r.write();
+        if let Value::Object(all) = &mut old { all.remove("provider"); }
+        assert!(Record::read(&old) == Some(r.clone()));
+        for model in [None, Some("m".to_owned())] {
+            r.provider = Some(provider::Choice { provider: "spark".to_owned(), model });
+            assert!(Record::read(&json::parse(&r.write().to_string()).unwrap()) == Some(r.clone()));
+        }
+        let mut tongs = record("2", State::Running, 0);
+        tongs.program = "/x/tongs".to_owned();
+        tongs.provider = r.provider.clone();
+        hear(&mut tongs, &Said::Command(words(&["tongs", "chat", "--session", "12345678", "--endpoint", "http://a/v1", "--model", "m", "--key-env", "K"]), None));
+        assert_eq!(tongs.command.unwrap().join(" "), "chat --session 12345678 --model m");
     }
 
     #[test]
@@ -1630,6 +1723,60 @@ mod tests {
         let mut gone = codex.clone();
         gone.place = Some("/nowhere/at/all".to_owned());
         assert!(plan(&gone, &Away::look()).1 == Way::NoFolder);
+    }
+
+    #[test]
+    fn restore_goes_on_with_tongs_however_long_its_server_is_called() {
+        let number = ONE.replace('-', "");
+        let place = "/a/very/long/place/".repeat(12);
+        let r = told("/x/tongs", &["/x/tongs", "chat", "--session", &number, "--engine=local", "--config", &place, "--sandbox", "work-folder"]);
+        assert!(plan(&r, &Away::look()).1 == Way::Talk && r.command.as_ref().is_some_and(|it| it.len() == 8));
+        assert_eq!(thread(&r).as_deref(), Some(format!("tongs {number}").as_str()));
+        // What gives it more doesn't come back, and with a flag that isn't known it has to be read.
+        let more = told("/x/tongs", &["tongs", "chat", "--session", &number, "--allow-all", "--mode", "all", "--sandbox", "off"]);
+        assert_eq!(more.command.as_ref().unwrap().join(" "), format!("chat --session {number}"));
+        assert!(plan(&told("/x/tongs", &["tongs", "chat", "--session", &number, "--new-flag"]), &Away::look()).1 == Way::Command);
+        assert!(told("/x/tongs", &["tongs", "chat", "--session", &number, "--new-flag", &place]).command.is_none());
+        // The pictures that it speaks of are kept.
+        let state = format!("{}/tongs", tarae::home::dir().unwrap().to_str().unwrap());
+        fs::create_dir_all(format!("{state}/sessions/{number}")).unwrap();
+        fs::write(format!("{state}/sessions/{number}/journal.jsonl"), "{\"v\":1,\"text\":\"/x/paste/battle-1-1-1.jpg see\"}\n").unwrap();
+        let r = told("/x/tongs", &["tongs", "chat", "--session", &number, "--state-dir", &state]);
+        assert_eq!(named_in(&[r], &words(&["battle-1-1-1.jpg", "battle-2-1-1.jpg"])).unwrap().join(" "), "battle-1-1-1.jpg");
+    }
+
+    #[test]
+    fn restore_keeps_the_pictures_of_every_agent() {
+        const HOUR: u64 = 3_600_000;
+        let home = tarae::home::dir().unwrap();
+        let home = home.to_str().unwrap();
+        let name = |hour: u64| format!("battle-{}-1-1.jpg", hour * HOUR);
+        let pictures = [name(5), name(12), name(25)];
+        let named = |r: &Record| named_in(&[r.clone()], &pictures).unwrap().join(" ");
+        let ran = |mut r: Record| { (r.started, r.ended) = (10 * HOUR, 20 * HOUR); r };
+        // pi, by what brings it back. What isn't in its record may go, whenever it was made.
+        let folder = format!("{home}/pi");
+        fs::create_dir_all(folder.as_str()).unwrap();
+        fs::write(format!("{folder}/1_{ONE}.jsonl"), format!("{{\"text\":\"/x/paste/{} see\"}}\n", name(5))).unwrap();
+        let pi = |number: &str| ran(told("/x/pi", &["pi", "--session", number, "--session-dir", &folder]));
+        assert_eq!(named(&pi(ONE)), name(5));
+        // One whose record isn't found, or isn't known here, may speak of all that were made in its time.
+        for r in [pi("12345678"), ran(told("/x/pi", &[])), ran(told("/x/grok", &["grok", "--resume", ONE])), ran(told("/x/codex", &["codex", "resume", ONE]))] { assert_eq!(named(&r), name(12), "{}", r.program); }
+        let mut runs = pi("12345678");
+        (runs.state, runs.ended) = (State::Running, 0);
+        assert_eq!(named(&runs), format!("{} {}", name(12), name(25)));
+        // Nothing is known of a shell, and nothing is to be known of a `claude` that had no conversation.
+        assert!(named(&ran(told("/bin/zsh", &[]))).is_empty() && named(&ran(record("1", State::Closed, 1))).is_empty());
+        // OpenCode, by the database that its hooks have named.
+        let it = record::opencode::example::Example::new("named-by-opencode");
+        it.message(4, "user", &format!("{{\"text\":\"/x/paste/{} see\"}}", name(25)));
+        fs::create_dir_all(tarae::home::session_dir(&tarae::home::dir().unwrap(), "77")).unwrap();
+        fs::write(tarae::home::session_dir(&tarae::home::dir().unwrap(), "77").join("battle.json"), format!("{{\"conversation\":\"ses_one\",\"transcript\":\"{}\"}}", it.path())).unwrap();
+        let mut r = ran(told("/x/opencode", &[]));
+        (r.id, r.mark) = ("77".to_owned(), mark("77").unwrap());
+        assert_eq!(named(&r), name(25));
+        r.mark = "another".to_owned();
+        assert_eq!(named(&r), name(12));
     }
 
     #[test]

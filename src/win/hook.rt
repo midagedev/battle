@@ -1,0 +1,274 @@
+//! How Claude Code is, from its own hooks: `battle.exe hook` is what they call.
+//!
+//! On the Mac nothing here is needed. There Claude Code asks the terminal whether it takes reports of its state (OSC 7501), and from then on
+//! states it. Whether that gets through a console of Windows nobody has seen yet with the real one. So each hook looks first: where
+//! Claude Code itself has said how it is, which tarae knows, the hooks say nothing.
+//!
+//! The settings are a file of battle's own, given to that one session by `--settings`. Those of the person, their login and their tokens are never
+//! read nor written. Claude Code starts each hook without a shell, as there are `args`. A hook answers only with letters and with what
+//! battle has to say of others (`hook/say.rt`), and never fails, so it is in nobody's way. One, `wait`, stays behind while the session is at rest.
+
+mod facts;
+pub use facts::*;
+
+mod kept;
+pub use kept::*;
+
+pub mod pi;
+
+mod say;
+pub use say::LONGEST;
+
+mod wait;
+pub use wait::{is_waiting, wake};
+
+use crate::{quota, record, restore, settings as own, talk};
+use std::io::Read;
+use std::process::ExitCode;
+use tarae::client::Client;
+use tarae::json::{self, Value};
+
+/// What Claude Code calls, and for which tools or kinds.
+const EVENTS: [(&str, Option<&str>); 13] = [
+    // Which conversation it is, so that it can be brought back (`restore.rt`).
+    ("SessionStart", None),
+    ("UserPromptSubmit", None),
+    // Those that ask the person something, and not for a permission.
+    ("PreToolUse", Some("AskUserQuestion|ExitPlanMode")),
+    ("PermissionRequest", None),
+    // The same once more, for what has no request of its own, some seconds later. And that nothing has been typed for a minute after a turn, for a
+    // Claude Code from before there was `Interrupt`.
+    ("Notification", Some("permission_prompt|elicitation_dialog|elicitation_url_dialog|idle_prompt")),
+    // It goes on. There is no word of the answer itself.
+    ("PostToolUse", None),
+    ("PostToolUseFailure", None),
+    ("PermissionDenied", None),
+    // Between two steps: letters that came meanwhile.
+    ("PostToolBatch", None),
+    ("Stop", None),
+    ("StopFailure", None),
+    ("Interrupt", None),
+    ("SessionEnd", None),
+];
+const SECONDS: u64 = 10;
+/// A week. Then Claude Code ends the one that waits, and letters are pasted until the next turn is over.
+const PATIENCE: u64 = 604_800;
+
+/// What other parts of battle want an agent to know, together with the letters. The Mac has its work list here.
+fn extra(_: &str) -> Option<String> { None }
+
+fn hooks(program: &str, has_line: bool) -> Value {
+    let all = EVENTS.iter().map(|(event, matcher)| {
+        let run = |word: &str, seconds: u64| Value::object([("type", "command".into()), ("command", program.into()),
+            ("args", Value::Array(vec!["hook".into(), word.into()])), ("timeout", seconds.into())]);
+        let mut runs = vec![run(event, SECONDS)];
+        if matches!(*event, "SessionStart" | "Stop") {
+            let mut wait = run("wait", PATIENCE);
+            if let Value::Object(it) = &mut wait { it.insert("asyncRewake".to_owned(), true.into()); }
+            runs.push(wait);
+        }
+        let runs = Value::Array(runs);
+        let one = match matcher { Some(it) => Value::object([("matcher", (*it).into()), ("hooks", runs)]), None => Value::object([("hooks", runs)]) };
+        ((*event).to_owned(), Value::Array(vec![one]))
+    });
+    let mut out = vec![("hooks".to_owned(), Value::Object(all.collect()))];
+    if has_line { out.push(("statusLine".to_owned(), Value::object([("type", "command".into()), ("command", quota::command(program).into())]))); }
+    Value::Object(out.into_iter().collect())
+}
+
+fn string(value: &Value, key: &str) -> String { text(value, key).to_owned() }
+
+/// Before tarae is told, so that whoever hears of a new state finds the words that go with it.
+/// Gives what is known now, and whether a person began the turn.
+fn note(session: &str, event: &str, it: &Value) -> Option<(Facts, bool)> {
+    // What an agent within the conversation does isn't its own.
+    if !text(it, "agent_id").is_empty() { return None; }
+    let mut facts = facts(session).unwrap_or_default();
+    let now = talk::now();
+    let mut is_person = false;
+    match event {
+        "SessionStart" => facts.begin(text(it, "source"), now),
+        "UserPromptSubmit" => { let prompt = text(it, "prompt"); is_person = facts.ask(prompt, talk::seal_in(prompt), talk::request_in(prompt), now); }
+        "Stop" => facts.end(it, now),
+        // Its record can take a moment, and the limit is of the whole account.
+        "StopFailure" if text(it, "error") == "rate_limit" => {
+            let named = Facts { conversation: text(it, "session_id").to_owned(), transcript: text(it, "transcript_path").to_owned(), ..Facts::default() };
+            (facts.is_limited, facts.until) = (true, if record::is_named(&named) { quota::at_limit(&named.transcript) } else { 0 });
+        }
+        _ => return None,
+    }
+    (facts.conversation, facts.transcript) = (text(it, "session_id").to_owned(), text(it, "transcript_path").to_owned());
+    keep(session, &facts)?;
+    Some((facts, is_person))
+}
+
+/// By which an agent calls battle.
+pub fn program() -> Option<String> { own::program().ok() }
+
+/// Writes the settings for `claude --settings` in that folder and gives where they are.
+pub fn settings(cwd: &str) -> Result<String, String> {
+    let program = program().ok_or("the program's name isn't text")?;
+    let folder = own::folder().ok_or("no folder for settings")?;
+    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    let has_line = quota::is_free(cwd);
+    let path = folder.join(if has_line { "claude-hooks-line.json" } else { "claude-hooks.json" }).to_str().ok_or("the folder's name isn't text")?.to_owned();
+    let text = hooks(&program, has_line).to_string();
+    if std::fs::read_to_string(&path).is_ok_and(|it| it == text) { return Ok(path); }
+    talk::write_private(&path, &text)?;
+    Ok(path)
+}
+
+/// What to tell tarae.
+#[derive(Clone, Debug, PartialEq, Drop)]
+struct Report { state: &'static str, kind: Option<&'static str>, message: Option<String> }
+
+fn text<'a>(of: &'a Value, key: &str) -> &'a str { of.get(key).and_then(Value::as_str).unwrap_or("") }
+
+/// One line, as long as a row can show.
+fn brief(text: &str) -> Option<String> {
+    let line: String = text.split_whitespace().collect::<Vec<&str>>().join(" ").chars().take(160).collect();
+    if line.is_empty() { None } else { Some(line) }
+}
+
+/// What a tool is asked for: its command, its file or whatever says it best.
+fn wants(it: &Value) -> Option<String> {
+    let tool = text(it, "tool_name");
+    let input = it.get("tool_input")?;
+    let what = ["command", "file_path", "url", "pattern", "description"].iter().map(|key| text(input, key)).find(|it| !it.is_empty()).unwrap_or("");
+    brief(&if what.is_empty() { tool.to_owned() } else { format!("{tool}: {what}") })
+}
+
+fn question(it: &Value) -> Option<String> {
+    let first = it.get("tool_input")?.get("questions").and_then(Value::as_array)?.first()?;
+    brief(text(first, "question"))
+}
+
+/// `now` is the state that the session has by the last report. None if there is nothing to say.
+fn report(event: &str, it: &Value, now: &str) -> Option<Report> {
+    let plain = |state: &'static str| Some(Report { state, kind: None, message: None });
+    let asks = |kind: &'static str, message: Option<String>| Some(Report { state: "blocked", kind: Some(kind), message });
+    let is_below = !text(it, "agent_id").is_empty();
+    match event {
+        // It waits for the first words. Until something is said tarae goes by whether there are programs below, and with `claude.cmd` there always are.
+        "SessionStart" if text(it, "source") == "compact" => None,
+        "SessionStart" => plain("idle"),
+        "UserPromptSubmit" => plain("working"),
+        "PreToolUse" if text(it, "tool_name") == "AskUserQuestion" => asks("question", question(it)),
+        "PreToolUse" => asks("question", None),
+        // The question has said more already.
+        "PermissionRequest" if matches!(text(it, "tool_name"), "AskUserQuestion" | "ExitPlanMode") => None,
+        "PermissionRequest" => asks("permission", wants(it)),
+        "Notification" if text(it, "notification_type") == "idle_prompt" => if matches!(now, "working" | "blocked") { plain("idle") } else { None },
+        "Notification" if now == "blocked" => None,
+        "Notification" => asks(if text(it, "notification_type") == "permission_prompt" { "permission" } else { "question" }, brief(text(it, "message"))),
+        "PostToolUse" | "PostToolUseFailure" | "PermissionDenied" => if now == "blocked" { plain("working") } else { None },
+        // Of the conversation itself, and not of an agent within it.
+        "Stop" if !is_below => plain("done"),
+        "StopFailure" if !is_below => Some(Report { state: "error", kind: None, message: brief(text(it, "last_assistant_message")).or_else(|| brief(text(it, "error"))) }),
+        "Interrupt" => plain("idle"),
+        "SessionEnd" => plain("clear"),
+        _ => None,
+    }
+}
+
+fn tell(session: &str, event: &str, it: &Value, is_plugin: bool) -> Option<()> {
+    let mut client = Client::connect_existing().ok()?;
+    let is = client.call("get", Value::object([("session", session.into())])).ok()?.ok()?;
+    restore::hear(session, event, it, &is);
+    // The others that have hooks say themselves how they are, always.
+    if is_plugin { return None; }
+    let status = is.get("status")?;
+    if text(status, "source") == "osc7501" { return None; }
+    let now = if text(status, "source") == "reported" { text(status, "state") } else { "" };
+    let new = report(event, it, now)?;
+    let mut all = vec![("session".to_owned(), Value::from(session)), ("state".to_owned(), new.state.into())];
+    if let Some(kind) = new.kind { all.push(("kind".to_owned(), kind.into())); }
+    if let Some(message) = &new.message { all.push(("message".to_owned(), message.as_str().into())); }
+    client.call("report", Value::Object(all.into_iter().collect())).ok()?.ok().map(drop)
+}
+
+/// What battle's plugins for pi and OpenCode call (`hook/pi.js`, `agent/opencode.js`) in the words of the Mac's `src/hook.rt`, as Claude Code has it.
+fn event_of(word: &str) -> &str { match word { "start" => "SessionStart", "prompt" => "UserPromptSubmit", "tools" => "PostToolBatch", "stop" => "Stop", _ => word } }
+
+/// `battle.exe hook EVENT`, with what Claude Code says about it as input.
+pub fn main(words: &[String]) -> ExitCode {
+    let session = std::env::var("TARAE_SESSION").unwrap_or_default();
+    let word = words.first().map_or("", |it| it.as_str());
+    let event = event_of(word);
+    let is_plugin = event != word;
+    if event == "wait" {
+        return match wait::wait(&session) {
+            Some(text) => { eprint!("{text}"); ExitCode::from(2) }
+            None => ExitCode::SUCCESS,
+        };
+    }
+    if event == "PostToolBatch" {
+        if let Some(it) = say::between(&session, &mut std::io::stdin().lock(), extra) { println!("{it}"); }
+        return ExitCode::SUCCESS;
+    }
+    let mut input = Vec::new();
+    // Read whatever happens, or Claude Code would write to nobody.
+    let _ = std::io::stdin().take(16 << 20).read_to_end(&mut input);
+    if event.is_empty() || session.is_empty() { return ExitCode::SUCCESS; }
+    let it = json::parse(&String::from_utf8_lossy(&input)).unwrap_or(Value::Null);
+    let noted = note(&session, event, &it);
+    // With letters the turn goes on, and nobody has to hear of an end.
+    let goes_on = match (event, noted.clone()) {
+        ("Stop", Some((mut facts, _))) => say::at_stop(&session, &it, &mut facts, extra),
+        _ => None,
+    };
+    if goes_on.is_none() || is_plugin { tell(&session, event, &it, is_plugin); }
+    let answer = match (event, noted) {
+        ("SessionStart", Some(_)) => say::answer(event, say::at_start(&session, text(&it, "source"), extra), None),
+        ("UserPromptSubmit", Some((_, is_person))) => say::answer(event, say::at_prompt(&session, is_person, extra), None),
+        _ => goes_on,
+    };
+    if let Some(it) = answer { println!("{it}"); }
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn said(event: &str, input: &str, now: &str) -> String {
+        report(event, &json::parse(input).unwrap(), now).map_or("nothing".to_owned(), |it| {
+            format!("{} {} {}", it.state, it.kind.unwrap_or("-"), it.message.as_deref().unwrap_or("-"))
+        })
+    }
+
+    #[test]
+    fn a_turn_from_its_beginning_to_its_end() {
+        assert_eq!(said("UserPromptSubmit", r#"{"prompt":"고쳐 줘"}"#, ""), "working - -");
+        assert_eq!(said("PostToolUse", r#"{"tool_name":"Read"}"#, "working"), "nothing");
+        assert_eq!(said("PermissionRequest", r#"{"tool_name":"Bash","tool_input":{"command":"npm test\n --all","description":"Runs it"}}"#, "working"), "blocked permission Bash: npm test --all");
+        // It is said again some seconds later, with less.
+        assert_eq!(said("Notification", r#"{"notification_type":"permission_prompt","message":"Claude needs your permission"}"#, "blocked"), "nothing");
+        assert_eq!(said("PostToolUse", r#"{"tool_name":"Bash"}"#, "blocked"), "working - -");
+        assert_eq!(said("PreToolUse", r#"{"tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":"어느 쪽?"}]}}"#, "working"), "blocked question 어느 쪽?");
+        assert_eq!(said("PermissionRequest", r#"{"tool_name":"AskUserQuestion"}"#, "blocked"), "nothing");
+        assert_eq!(said("Stop", r#"{"last_assistant_message":"done"}"#, "working"), "done - -");
+        assert_eq!(said("Stop", r#"{"agent_id":"a1"}"#, "working"), "nothing");
+        assert_eq!(said("StopFailure", r#"{"error":"rate_limit"}"#, "working"), "error - rate_limit");
+        assert_eq!(said("Interrupt", "{}", "working"), "idle - -");
+        let idle = r#"{"notification_type":"idle_prompt","message":"Claude is waiting for your input"}"#;
+        assert_eq!([said("Notification", idle, "working"), said("Notification", idle, "done")], ["idle - -", "nothing"]);
+        assert_eq!(said("SessionEnd", "{}", "idle"), "clear - -");
+        assert_eq!([said("SessionStart", r#"{"source":"startup"}"#, ""), said("SessionStart", r#"{"source":"compact"}"#, "working")], ["idle - -", "nothing"]);
+    }
+
+    #[test]
+    fn the_program_is_called_without_a_shell() {
+        let it = hooks("C:\\a folder\\battle.exe", true);
+        assert_eq!(it.get("statusLine").map(|it| text(it, "command").to_owned()).as_deref(), Some("battle statusline"));
+        assert!(hooks("C:\\battle.exe", false).get("statusLine").is_none());
+        let of = |event: &str| it.get("hooks").unwrap().get(event).and_then(Value::as_array).unwrap()[0].clone();
+        for (event, matcher) in EVENTS {
+            let one = of(event);
+            let run = one.get("hooks").and_then(Value::as_array).unwrap()[0].clone();
+            assert_eq!(text(&run, "command"), "C:\\a folder\\battle.exe");
+            assert_eq!(run.get("args").unwrap().to_string(), format!("[\"hook\",\"{event}\"]"));
+            assert_eq!(one.get("matcher").and_then(Value::as_str), matcher);
+        }
+    }
+}

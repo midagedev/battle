@@ -1,0 +1,340 @@
+//! `ssh` as battle calls it: for the line, and once for each thing that a machine is asked. It asks for no password and says yes to no
+//! unknown machine; where that is needed, the person is told the command to run themselves. Which keys there are is `ssh`'s business.
+
+use super::{Found, Host, There, Trouble};
+use crate::config::cat;
+use crate::words::tr;
+use crate::{env, far, say, worktree};
+use std::fs;
+use std::io::Write;
+use std::lang::rust::native::sync::Mutex;
+use std::os::darwin::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tarae::json::Value;
+use tarae_vt::lists::{Grow, ToList};
+
+pub const PROGRAM: &str = "battle";
+
+/// Where the program is if the shell there doesn't find it, as one that `ssh` starts has a short `PATH` on a Mac.
+const PLACES: [&str; 5] = [PROGRAM, "/Applications/battle.app/Contents/MacOS/battle", "~/Applications/battle.app/Contents/MacOS/battle",
+    "/opt/homebrew/bin/battle", "~/.local/bin/battle"];
+
+/// Where [`trial`] found it, by the address.
+static FOUND: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+pub fn found(to: &str) -> Option<String> { FOUND.lock().iter().find(|it| it.0 == to).map(|it| it.1.clone()).filter(|it| it != PROGRAM) }
+
+fn note(to: &str, program: &str) {
+    let mut all = FOUND.lock();
+    tarae_vt::lists::keep(&mut *all, |it| it.0 != to);
+    all.put((to.to_owned(), program.to_owned()));
+}
+
+/// `BATTLE_SSH` is for `examples/hosts.rt`, which has no other machine, and this for the tests, as the environment is read only once.
+static INSTEAD: Mutex<Option<String>> = Mutex::new(None);
+fn program() -> String {
+    INSTEAD.lock().clone().or_else(|| std::env::var("BATTLE_SSH").ok()).filter(|it| it.starts_with('/')).unwrap_or_else(|| "/usr/bin/ssh".to_owned())
+}
+
+/// What a person's shell has for `ssh`, and an app that the Finder started doesn't: which agent has the keys, and where to find a proxy.
+pub fn surround(command: &mut Command) {
+    for it in env::for_sessions() {
+        if let Some((name, value)) = it.split_once('=') && matches!(name, "SSH_AUTH_SOCK" | "PATH") { command.env(name, value); }
+    }
+}
+
+/// Whether the person's own configuration shares connections to it. Theirs may be there because only they can log in.
+fn is_shared_by_person(to: &str) -> bool {
+    let said = env::output(&[&program(), "-G", "--", to], &env::for_sessions(), env::Limits { time: Duration::from_secs(3), bytes: 1 << 20 });
+    said.is_ok_and(|it| String::from_utf8_lossy(&it).lines().any(|it| it.strip_prefix("controlpath ").is_some_and(|it| it.trim() != "none")))
+}
+
+/// Where the line's connection is offered to the short calls: a new one takes a second or more on a slow network, and this none.
+fn shared(host: &Host) -> Option<String> {
+    let path = tarae::hosts::socket(&host.name).ok()?.with_file_name("m").to_str()?.to_owned();
+    // `ssh` adds 17 letters while it makes it, and a socket's path can have 103. It reads `%`, `~` and quotes in it.
+    (path.len() <= 86 && !path.contains(|c: char| c.is_whitespace() || "%\"'\\$".contains(c)) && !is_shared_by_person(&host.to)).then_some(path)
+}
+
+/// What is always said to it, whatever the configuration has: that nothing is asked, and nothing of this Mac is lent.
+const ALWAYS: [&str; 10] = ["BatchMode=yes", "ConnectTimeout=10", "LogLevel=ERROR", "ForwardAgent=no", "ForwardX11=no", "ClearAllForwardings=yes",
+    "PermitLocalCommand=no", "RemoteCommand=none", "Compression=yes", "EscapeChar=none"];
+
+/// The whole command. Of what a person wrote only the program's path is in it, as each shell reads that differently.
+fn command(host: &Host, sharing: &str, path: Option<&str>, words: &str) -> Vec<String> {
+    let mut all = vec![program(), "-T".to_owned()];
+    for it in ALWAYS { all.put("-o".to_owned()); all.put(it.to_owned()); }
+    if let Some(path) = path {
+        for it in [cat(&["ControlMaster=", sharing]), cat(&["ControlPath=", path]), "ControlPersist=no".to_owned()] { all.put("-o".to_owned()); all.put(it); }
+    }
+    for it in ["--", &host.to, &cat(&[&quoted(host.program.as_deref().unwrap_or(PROGRAM)), " ", words])] { all.put(it.to_owned()); }
+    all
+}
+
+/// For sh, zsh and cmd alike. PowerShell would need an `&` in front, which the others don't take: there it has to be a path without spaces.
+fn quoted(program: &str) -> String {
+    if !program.contains(|c: char| c.is_whitespace() || "()".contains(c)) { return program.to_owned(); }
+    match program.strip_prefix("~/") { Some(rest) => cat(&["~/\"", rest, "\""]), None => cat(&["\"", program, "\""]) }
+}
+
+/// What `battle link` starts.
+pub fn line(host: &Host) -> Vec<String> { command(host, "auto", shared(host).as_deref(), "bridge") }
+
+/// What git runs to read a repository there. A session's number is letters and digits only.
+pub fn pack(host: &Host, session: &str) -> Vec<String> { command(host, "no", shared(host).filter(|it| Path::new(it).exists()).as_deref(), &cat(&["far pack ", session])) }
+
+/// How a call failed: with words for the person, whether another path for the program may help, and whether nothing was done there. A line
+/// that was cut, or too slow, doesn't say: with `is_cut` it was reached, and only the answer is missing.
+struct Not { why: String, is_missing: bool, is_sure: bool, is_cut: bool, trouble: Trouble }
+
+pub fn ask(host: &Host, word: &str, what: &Value, shares: bool, seconds: u64) -> Result<Value, String> { tell(host, word, what, shares, seconds).map_err(|it| it.0) }
+
+/// The same. With the reason comes whether it is sure that nothing was done there.
+pub fn tell(host: &Host, word: &str, what: &Value, shares: bool, seconds: u64) -> Result<Value, (String, bool)> {
+    // Only fixed words are on a command line.
+    if !word.chars().all(|c| c.is_ascii_lowercase()) { return Err(("no such word".to_owned(), true)); }
+    call(host, word, what, shares, seconds).map_err(|it| (if it.is_cut && word == "start" { super::unsure().to_owned() } else { it.why }, it.is_sure))
+}
+
+fn call(host: &Host, word: &str, what: &Value, shares: bool, seconds: u64) -> Result<Value, Not> {
+    let not = |why: String| Not { trouble: Trouble::Other(why.clone()), why, is_missing: false, is_sure: true, is_cut: false };
+    let path = if shares { shared(host).filter(|it| Path::new(it).exists()) } else { None };
+    let words = command(host, "no", path.as_deref(), &cat(&["far ", word]));
+    let mut command = Command::new(&words[0]);
+    command.args(&words[1..].iter().map(|it| it.as_str()).listed()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    surround(&mut command);
+    let mut child = command.spawn().map_err(|e| not(e.to_string()))?;
+    if let Some(mut to) = child.stdin.take() {
+        // Beside: one that hangs doesn't read, and a pipe holds only so much.
+        let text = format!("{what}\n");
+        crate::thread::aside(move || { let _ = to.write_all(text.as_bytes()); });
+    }
+    let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) else { worktree::stop(&mut child); return Err(not("no pipe".to_owned())) };
+    let (out, err) = (worktree::listen(out, 4 << 20), worktree::listen(err, 1 << 16));
+    let started = Instant::now();
+    let code = loop {
+        if let Ok(Some(status)) = child.try_wait() { break status.code(); }
+        if started.elapsed().as_secs() >= seconds {
+            worktree::stop(&mut child);
+            return Err(Not { why: why("timed out", &host.to, &host.name).0, is_missing: false, is_sure: false, is_cut: true, trouble: Trouble::NoAnswer });
+        }
+        // One that waits there for letters takes a minute.
+        std::thread::sleep(Duration::from_millis(match started.elapsed().as_secs() { 0..=1 => 5, 2..=9 => 50, _ => 250 }));
+    };
+    for _ in 0..100 { if out.lock().is_done && err.lock().is_done { break; } std::thread::sleep(Duration::from_millis(5)); }
+    let said = String::from_utf8_lossy(&out.lock().bytes).into_owned();
+    if let Some(answer) = far::answer_in(&said) {
+        return match answer.get("error").and_then(Value::as_str) { Some(why) => Err(not(crate::brief::one_line(why, 300))), None => Ok(answer) };
+    }
+    let said = String::from_utf8_lossy(&err.lock().bytes).into_owned();
+    let last = said.lines().rev().map(|it| it.trim()).find(|it| !it.is_empty()).unwrap_or("").to_owned();
+    // A battle from before there was this has tarae say that it knows no such command.
+    if last.contains("unknown command") || last.contains("no such command") || code == Some(64) || code == Some(2) && last.contains("tarae") {
+        return Err(Not { trouble: Trouble::Old, is_missing: false, is_sure: true, is_cut: false, why: say!(("The battle on {} is too old for this. Update it there", "{}의 battle이 오래되어 이것을 하지 못합니다. 그 기계에서 업데이트하세요"), host.name) });
+    }
+    // cmd says it in the language and the letters of that machine, over two lines, and always begins with the name between these.
+    let last = if code == Some(1) && said.lines().any(|it| it.starts_with('\'')) { "not found".to_owned() } else { last };
+    let last = if last.is_empty() { format!("exited with {}", code.unwrap_or(-1)) } else { last };
+    let (why, is_missing) = why(&last, &host.to, &host.name);
+    let is_missing = is_missing || code == Some(127);
+    let trouble = if is_missing { Trouble::NoBattle } else { trouble(&last) };
+    Err(Not { why, is_missing, is_sure: never_got_there(&trouble, &last), is_cut: is_cut(&last), trouble })
+}
+
+/// By what `ssh` or a shell said last: whether battle was never run there.
+fn never_got_there(trouble: &Trouble, said: &str) -> bool {
+    !matches!(trouble, Trouble::NoAnswer | Trouble::Other(_)) || said.contains("connect to host")
+}
+
+/// What is in the way, by the words of `ssh`, of a shell or of tarae.
+pub fn trouble(said: &str) -> Trouble {
+    let low = said.to_lowercase();
+    let has = |all: &[&str]| all.iter().any(|it| low.contains(it));
+    if has(&["permission denied", "too many authentication", "no supported authentication"]) { return Trouble::Key; }
+    if has(&["identification has changed"]) { return Trouble::ChangedHost; }
+    if has(&["host key verification", "remote host identification"]) { return Trouble::NewHost; }
+    if has(&["could not resolve", "name or service not known", "nodename nor servname"]) { return Trouble::NoName; }
+    if has(&["connection refused"]) { return Trouble::NoSsh; }
+    if has(&["timed out", "no route", "host is down", "unreachable", "no answer"]) { return Trouble::NoAnswer; }
+    if has(&["not found", "no such file", "not recognized", "operable program or batch file", "exited with 127", "exited with 9009", "cannot find the path"]) { return Trouble::NoBattle; }
+    if has(&["speaks protocol", "unknown command", "no such command"]) { return Trouble::Old; }
+    Trouble::Other(crate::notify::plain(said))
+}
+
+/// Whether the line was there, and then no more.
+fn is_cut(said: &str) -> bool {
+    let low = said.to_lowercase();
+    ["line was closed", "closed by", "broken pipe", "connection reset", "exited with 255", "link was ended"].iter().any(|it| low.contains(it))
+}
+
+/// The same in a sentence for the person; and whether it is that battle isn't found.
+pub fn why(said: &str, to: &str, name: &str) -> (String, bool) {
+    let what = trouble(said);
+    let words = match &what {
+        Trouble::Key => say!(("{name} doesn't let battle in without a password. Set up a key for it; `ssh {to}` in a terminal has to work without asking", "{name}에 암호 없이 들어갈 수 없습니다. 키를 등록해서, 터미널에서 `ssh {to}`가 묻지 않고 되어야 합니다")),
+        Trouble::NewHost => say!(("This Mac hasn't met {name} yet. Run `ssh {to}` once in a terminal and see whether it is the right machine", "이 Mac이 {name} 기계를 아직 모릅니다. 터미널에서 `ssh {to}`를 한 번 실행해 맞는 기계인지 확인하세요")),
+        Trouble::ChangedHost => say!(("{name} has another key than before. Run `ssh {to}` in a terminal, and find out why before you accept it", "{name}의 키가 전과 다릅니다. 터미널에서 `ssh {to}`를 실행하고, 받아들이기 전에 까닭을 확인하세요")),
+        Trouble::NoName => say!(("No machine is found by the name “{to}”", "‘{to}’라는 기계를 찾을 수 없습니다")),
+        Trouble::NoSsh => say!(("{name} is there, but doesn't take ssh. Turn on Remote Login there", "{name} 기계가 ssh를 받지 않습니다. 그 기계에서 원격 로그인을 켜세요")),
+        Trouble::NoAnswer => say!(("{name} doesn't answer. It may be asleep or off the network", "{name} 기계가 답하지 않습니다. 잠들었거나 네트워크에 없을 수 있습니다")),
+        Trouble::NoBattle => say!(("battle isn't found on {name}. Install it there, or write down where it is", "{name}에서 battle을 찾지 못했습니다. 그 기계에 설치하거나, 있는 곳을 적으세요")),
+        Trouble::Old => say!(("The battle on {name} is of another version. Update both", "{name}의 battle과 버전이 맞지 않습니다. 둘 다 업데이트하세요")),
+        Trouble::Already(own) => say!(("This machine is in the list already, as {own}", "이 기계는 이미 {own}(으)로 목록에 있습니다")),
+        Trouble::Other(said) => {
+            let low = said.to_lowercase();
+            let has = |all: &[&str]| all.iter().any(|it| low.contains(it));
+            if is_cut(said) { say!(("The line to {name} was cut", "{name} 기계와 연결이 끊겼습니다")) }
+            else if has(&["isn't a tarae bridge", "line ends are changed"]) { say!(("Something other than battle answered on {name}", "{name}에서 battle이 아닌 것이 답했습니다")) }
+            else { cat(&[name, ": ", said]) }
+        }
+    };
+    (words, what == Trouble::NoBattle)
+}
+
+/// Asks for `about` at each place where the program can be, until there is an answer or another reason.
+fn look(host: &Host, shares: bool) -> Result<(String, Value), Trouble> {
+    let end = Instant::now() + Duration::from_secs(10);
+    let own = host.program.clone();
+    let places = match &own { Some(it) => vec![it.as_str()], None => PLACES.iter().copied().listed() };
+    let mut last = Trouble::NoAnswer;
+    for place in places {
+        let left = end.saturating_duration_since(Instant::now()).as_secs();
+        if left == 0 { break; }
+        match call(&Host { program: Some(place.to_owned()), ..host.clone() }, "about", &Value::object([]), shares, left.max(2)) {
+            Ok(it) => { note(&host.to, place); return Ok((place.to_owned(), it)); }
+            Err(it) => { last = it.trouble; if !it.is_missing { break; } }
+        }
+    }
+    Err(last)
+}
+
+/// Where the program is, if it isn't found by its name and is at one of the usual places.
+pub fn search(host: &Host) -> Option<String> { look(host, true).ok().map(|it| it.0).filter(|it| it != PROGRAM) }
+
+/// On a connection of its own: the name isn't settled yet, and one that is up by that name may be to another machine.
+pub fn trial(host: &Host) -> Result<There, Trouble> {
+    let (_, about) = look(host, false)?;
+    let text = |key: &str| about.get(key).and_then(Value::as_str).map(|it| crate::notify::plain(it)).unwrap_or_default();
+    Ok(There { battle: text("battle"), system: text("system"), name: text("name"), id: text("id") })
+}
+
+// ---- The person's own list of machines.
+
+pub fn known() -> Vec<Found> {
+    let Some(folder) = env::home().map(|it| PathBuf::from(it).join(".ssh")) else { return Vec::new() };
+    let mut out = Vec::new();
+    names_in(&folder, &folder.join("config"), 0, &mut out);
+    out
+}
+
+fn names_in(folder: &Path, path: &Path, depth: usize, out: &mut Vec<Found>) {
+    let Ok(text) = fs::read_to_string(path) else { return };
+    // Those that the lines are about now, with what they are on that machine and where it is.
+    let mut own: Vec<(usize, String, String)> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let Some((word, rest)) = line.split_once(|c: char| c.is_whitespace() || c == '=') else { continue };
+        let rest = rest.trim().trim_start_matches('=');
+        if word.eq_ignore_ascii_case("include") && depth < 4 {
+            for it in rest.split_whitespace() { for path in files(folder, it.trim_matches('"')) { names_in(folder, &path, depth + 1, out); } }
+        }
+        // Of what is written twice the first holds, as for `ssh`.
+        let (is_user, is_place) = (word.eq_ignore_ascii_case("user"), word.eq_ignore_ascii_case("hostname"));
+        for (at, user, place) in own.iter_mut().filter(|_| is_user || is_place) {
+            let it = if is_user { &mut *user } else { &mut *place };
+            if it.is_empty() { *it = rest.trim_matches('"').to_owned(); }
+            if !place.is_empty() { out[*at].at = if user.is_empty() { place.clone() } else { format!("{user}@{place}") }; }
+        }
+        if word.eq_ignore_ascii_case("match") { own.clear(); }
+        if !word.eq_ignore_ascii_case("host") { continue; }
+        own.clear();
+        for it in rest.split_whitespace().map(|it| it.trim_matches('"')) {
+            // Those are for git, and no machines to work on.
+            let is_forge = ["github", "gitlab", "bitbucket"].iter().any(|forge| it.contains(forge));
+            if !it.is_empty() && !it.starts_with('-') && !it.contains(['*', '?', '!']) && !is_forge && !out.iter().any(|own| own.name == it) {
+                own.put((out.len(), String::new(), String::new()));
+                out.put(Found { name: it.to_owned(), to: it.to_owned(), ..Found::default() });
+            }
+        }
+    }
+}
+
+/// What an `Include` names: a file, or those of a folder that a `*` in the last part stands for.
+fn files(folder: &Path, written: &str) -> Vec<PathBuf> {
+    let path = match written.strip_prefix("~/") { Some(rest) => folder.parent().unwrap_or(folder).join(rest), None => folder.join(written) };
+    let last = path.file_name().and_then(|it| it.to_str()).unwrap_or("").to_owned();
+    let Some((front, back)) = last.split_once('*') else { return vec![path] };
+    let Some(Ok(all)) = path.parent().map(|it| fs::read_dir(it)) else { return Vec::new() };
+    let mut out = all.flatten().map(|it| it.path()).filter(|it| it.file_name().and_then(|it| it.to_str()).is_some_and(|it| it.starts_with(front) && it.ends_with(back) && !it.starts_with('.'))).listed();
+    tarae_vt::lists::sort(&mut out);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_never_got_there_did_nothing() {
+        for (said, is_sure) in [("ssh: connect to host pc port 22: Operation timed out", true), ("me@pc: Permission denied (publickey).", true), ("Host key verification failed.", true), ("zsh:1: command not found: battle", true),
+            ("Connection to pc closed by remote host.", false), ("Timeout, server pc not responding.", false), ("client_loop: send disconnect: Broken pipe", false), ("exited with 255", false), ("exited with 1", false)] {
+            assert_eq!(never_got_there(&trouble(said), said), is_sure, "{said}");
+        }
+    }
+
+    #[test]
+    fn only_fixed_words_and_the_program_are_on_the_command_line() {
+        let host = Host { name: "pc".to_owned(), to: "me@pc".to_owned(), program: Some("C:\\Program Files\\battle.exe".to_owned()), is_on: true, lead: false };
+        let all = command(&host, "auto", Some("/tmp/t/hosts/pc/m"), "bridge");
+        assert_eq!(all[all.len() - 3..].join("|"), "--|me@pc|\"C:\\Program Files\\battle.exe\" bridge");
+        for it in ["BatchMode=yes", "ForwardAgent=no", "ControlMaster=auto", "ControlPath=/tmp/t/hosts/pc/m"] { assert!(all.iter().any(|own| own == it), "{it}"); }
+        assert!(!command(&host, "no", None, "bridge").iter().any(|it| it.starts_with("Control")));
+        assert_eq!((quoted("battle"), quoted("~/My Apps/battle"), quoted("C:\\b\\battle.exe")), ("battle".to_owned(), "~/\"My Apps/battle\"".to_owned(), "C:\\b\\battle.exe".to_owned()));
+        assert!(ask(&host, "about; rm", &Value::object([]), false, 1).is_err());
+    }
+
+    #[test]
+    fn what_ssh_says_is_told_so_that_a_person_can_act() {
+        crate::words::set_korean(false);
+        let said = |it: &str| why(it, "me@pc", "pc");
+        assert!(said("me@pc: Permission denied (publickey).").0.contains("`ssh me@pc`"));
+        assert!(said("Host key verification failed.").0.contains("`ssh me@pc`"));
+        for it in ["zsh:1: command not found: battle", "bash: battle: command not found", "sh: 1: battle: not found", "the command exited with 127 before tarae answered there"] { assert!(said(it).1, "{it}"); }
+        assert!(!said("ssh: connect to host pc port 22: Connection refused").1 && said("no answer for 6 s").0.contains("asleep"));
+        assert_eq!(said("some\u{202e}thing\u{7}").0, "pc: something");
+    }
+
+    /// In the place of `ssh` is a script, which says on which connection it was called.
+    #[test]
+    fn a_trial_uses_no_line_that_is_up_and_a_start_without_an_answer_is_said_to_be_unsure() {
+        crate::words::set_korean(false);
+        let top = tarae::home::dir().unwrap();
+        fs::create_dir_all(top.join("hosts/new")).unwrap();
+        fs::write(top.join("hosts/new/m"), "").unwrap();
+        let script = top.join("ssh");
+        fs::write(&script, "#!/bin/sh\n[ \"$1\" = -G ] && exit 1\ncase \"$*\" in *' slow '*) exec sleep 20;; *' cut '*) echo 'Connection to cut closed by remote host.' >&2; exit 255;; esac\ncase \"$*\" in *ControlPath*) name=other;; *) name=own;; esac\nprintf 'BATTLE-FAR 1\\n{\"battle\":\"1\",\"name\":\"%s\"}\\n' $name\n").unwrap();
+        fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        *INSTEAD.lock() = Some(script.to_str().unwrap().to_owned());
+        let host = |to: &str| Host { name: "new".to_owned(), to: to.to_owned(), program: None, is_on: true, lead: false };
+        let none = Value::object([]);
+        assert_eq!(ask(&host("me@pc"), "about", &none, true, 5).unwrap()["name"].as_str(), Some("other"));
+        assert_eq!(trial(&host("me@pc")).unwrap().name, "own");
+        for to in ["slow", "cut"] {
+            assert!(super::super::is_unsure(&ask(&host(to), "start", &none, false, 1).unwrap_err()), "{to}");
+            assert!(!super::super::is_unsure(&ask(&host(to), "folders", &none, false, 1).unwrap_err()), "{to}");
+        }
+    }
+
+    #[test]
+    fn the_persons_machines_are_offered_and_patterns_are_not() {
+        let folder = std::env::temp_dir().join(format!("battle-ssh-{}/.ssh", std::process::id()));
+        fs::create_dir_all(folder.join("more")).unwrap();
+        fs::write(folder.join("config"), "Include more/*.conf\nHost desk  \"pc\" *.corp !x\n  HostName 192.0.2.4\n  User me\n  user other\nhost=nas\nHost github.com\nMatch host y\n").unwrap();
+        fs::write(folder.join("more/a.conf"), "Host lab desk\n").unwrap();
+        let mut out = Vec::new();
+        names_in(&folder, &folder.join("config"), 0, &mut out);
+        assert_eq!(out.iter().map(|it| format!("{}={}", it.to, it.at)).collect::<Vec<_>>().join(" "), "lab= desk= pc=me@192.0.2.4 nas=");
+        let _ = fs::remove_dir_all(folder.parent().unwrap());
+    }
+}

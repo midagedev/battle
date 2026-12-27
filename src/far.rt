@@ -1,0 +1,320 @@
+//! `battle far WORD`: what the battle of another machine asks this one, over `ssh`: what is here, which folders there are, and to start a
+//! session as this battle would in its own window, to sign in, and how it does. `docs/WHY.md` 177 has why it isn't part of tarae's daemon.
+//!
+//! The question is a JSON object on stdin, and the answer one on stdout, behind a line that says where it begins: a shell may have printed
+//! something before. What goes wrong is `{"error": …}` in the person's words, and the code 1. Windows has a `far.rt` of its own.
+
+mod once;
+
+use crate::list;
+use crate::options::{FIRST_SEEN, RECENT_FOLDERS, SESSION_FULL_ACCESS};
+use crate::start::{self, Request};
+use crate::words::tr;
+use crate::worktree::Tree;
+use crate::{account, agent, daemon, env, hosts, launch, load, provider, quota, say};
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::ExitCode;
+use tarae::json::{self, Value};
+use tarae_vt::lists::{self, Grow, ToList};
+
+const MARK: &str = "BATTLE-FAR 1";
+/// More than anybody asks with, and than a list of folders is worth sending.
+const LONGEST: u64 = 1 << 20;
+const MOST_FOLDERS: usize = 200;
+
+pub fn main(words: &[String]) -> ExitCode {
+    // What stands on its stdin is git's.
+    if words.first().is_some_and(|it| matches!(it.as_str(), "pack" | "branch")) { env::settle(); }
+    if let [word, id] = words && word == "pack" { return hosts::branch::pack(id); }
+    let answer = asked().and_then(|what| answer(words.first().map_or("", |it| it.as_str()), &what));
+    let (it, code) = match answer { Ok(it) => (it, ExitCode::SUCCESS), Err(why) => (Value::object([("error", why.as_str().into())]), ExitCode::from(1)) };
+    let mut out = std::io::stdout();
+    let _ = out.write_all(format!("{MARK}\n{it}\n").as_bytes()).and_then(|()| out.flush());
+    code
+}
+
+/// The answer in what a machine printed. `None` if there is none.
+pub fn answer_in(said: &str) -> Option<Value> {
+    let mut lines = said.lines();
+    lines.find(|it| it.trim_start_matches('\u{feff}').trim() == MARK)?;
+    let text = lines.listed().join("\n");
+    json::parse(text.trim()).ok().filter(|it| matches!(it, Value::Object(_)))
+}
+
+fn asked() -> Result<Value, String> {
+    let mut bytes = Vec::new();
+    std::io::stdin().take(LONGEST).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    if text.trim().is_empty() { return Ok(Value::object([])); }
+    json::parse(text.trim()).map_err(|e| format!("the question isn't JSON: {e}"))
+}
+
+fn answer(word: &str, what: &Value) -> Result<Value, String> {
+    match word {
+        "about" => Ok(about(what.get("who").and_then(Value::as_bool) == Some(true))),
+        "load" => Ok(how_it_does()),
+        "login" => sign_in(text(what, "program").unwrap_or("")),
+        "provide" => provide(what),
+        "folders" => folders(text(what, "path").unwrap_or("~")),
+        "start" => once::by_name(what, || begin(what)),
+        "places" => places(what),
+        "post" => hosts::post::serve(what),
+        "open" => hosts::post::open(what),
+        "brief" => hosts::post::brief(what),
+        "close" => hosts::post::end(what),
+        "branch" => hosts::branch::about(what),
+        _ => Err(say!(("battle on that machine doesn't know “{word}”. A newer one may", "그 기계의 battle은 ‘{word}’을(를) 모릅니다. 새 판은 알 수 있습니다"))),
+    }
+}
+
+fn text<'a>(of: &'a Value, key: &str) -> Option<&'a str> { of.get(key).and_then(Value::as_str).filter(|it| !it.trim().is_empty()) }
+
+/// With `asks` the programs are asked who is signed in, where nobody has done that yet: each takes a second.
+fn about(asks: bool) -> Value {
+    let env = env::for_sessions();
+    let is_there = |program: &str| env::find_in(&env, program).is_some();
+    let programs = agent::all().iter().map(|it| Value::object([("id", it.program.into()), ("title", it.title.into()), ("is_there", is_there(it.program).into())])).listed();
+    // Not chosen yet is something else than "ask me".
+    let is_full = SESSION_FULL_ACCESS.is_on();
+    let full = if is_full || FIRST_SEEN.get().is_some() { is_full.into() } else { Value::Null };
+    account::look_for_programs();
+    let mut offers = Value::object([]);
+    for program in agent::all().iter().map(|it| it.program).filter(|it| provider::takes(it) && is_there(it)) {
+        offers[program] = Value::Array(provider::offers(program).iter().map(|it| Value::object([
+            ("id", it.id.as_str().into()), ("name", it.name.as_str().into()), ("models", Value::Array(it.models.iter().map(|it| it.as_str().into()).listed())),
+            ("is_theirs", it.is_theirs.into()), ("lacks", it.lacks.as_deref().map_or(Value::Null, Value::from)),
+        ])).listed());
+    }
+    let providers = provider::all().iter().map(|it| {
+        let mut one = provider::as_value(it);
+        one["has_key"] = has_key(it).map_or(Value::Null, |it| it.into());
+        one
+    }).listed();
+    Value::object([
+        ("battle", env::VERSION.into()), ("tarae", tarae::daemon::VERSION.into()), ("system", "macos".into()),
+        ("home", env::home().unwrap_or_default().as_str().into()), ("name", name().as_str().into()), ("id", hosts::post::machine().as_str().into()), ("programs", Value::Array(programs)),
+        ("recent", Value::Array(RECENT_FOLDERS.list().iter().filter(|it| !it.is_empty()).take(30).map(|it| it.as_str().into()).listed())),
+        ("full_access", full), ("accounts", Value::Array(accounts(asks))), ("providers", Value::Array(providers)), ("offers", offers),
+    ])
+}
+
+/// Whether sessions here have its variable. What that has isn't looked at.
+fn has_key(it: &provider::Provider) -> Option<bool> { if let provider::Key::Variable(name) = &it.key { Some(provider::has(name)) } else { None } }
+
+/// Who is signed in, for the person's own screens on another machine (`docs/WHY.md` 181). An agent that asks this in a session gets no
+/// email, as from every other command.
+fn accounts(asks: bool) -> Vec<Value> {
+    let is_heard = account::is_heard();
+    let logins: Vec<(String, account::Login)> = account::all().iter().map(|it| (it.id.clone(), account::state(&it.id))).listed();
+    if asks {
+        for (it, _, person) in account::people() {
+            let is_out = logins.iter().any(|own| own.0 == it.id && own.1 == account::Login::Missing);
+            if person.email.is_empty() && !is_out && account::says_who(it.program) { account::look_up(&it.id); }
+        }
+        quota::asked::look_now();
+    }
+    let all = account::people();
+    let folders: Vec<String> = all.iter().map(|it| it.0.folder.clone()).listed();
+    all.iter().zip(quota::seen(&folders)).map(|((it, alias, person), seen)| {
+        let login = match logins.iter().find(|own| own.0 == it.id).map(|it| it.1) { Some(account::Login::Stored) => "stored", Some(account::Login::Missing) => "missing", _ => "unknown" };
+        let mut one = Value::object([
+            ("id", it.id.as_str().into()), ("title", account::told(&it.id).as_str().into()), ("program", it.program.into()), ("login", login.into()),
+            ("is_default", account::is_default(it).into()), ("limits", quota::seen_as_value(seen)),
+        ]);
+        if !is_heard {
+            one["alias"] = alias.as_deref().map_or(Value::Null, Value::from);
+            one["email"] = person.email.as_str().into();
+            one["plan"] = person.plan.as_str().into();
+            one["organization"] = person.organization.as_str().into();
+        }
+        one
+    }).listed()
+}
+
+/// What is asked often, so nothing here asks a shell or a program: how much of the machine is in use, which account each session has, and
+/// what has been seen of the limits.
+fn how_it_does() -> Value {
+    load::glance();
+    // The CPU takes two looks.
+    std::thread::sleep(std::time::Duration::from_millis(1050));
+    let (mac, knows_cpu) = load::glance();
+    let accounts = account::all();
+    let folders: Vec<String> = accounts.iter().map(|it| it.folder.clone()).listed();
+    let mut limits = Value::object([]);
+    for (it, seen) in accounts.iter().zip(quota::seen(&folders)) { if seen != [None; 2] { limits[it.id.as_str()] = quota::seen_as_value(seen); } }
+    let mut running = Value::object([]);
+    // No daemon is started for it.
+    let sessions = tarae::client::Client::connect_existing().ok().and_then(|mut it| daemon::sessions(&mut it).ok()).unwrap_or(Value::Null);
+    for id in sessions.as_array().into_iter().flatten().filter_map(|it| text(it, "id")) { running[id] = account::of(id).unwrap_or_default().as_str().into(); }
+    Value::object([
+        ("cores", u64::from(mac.cores).into()), ("cpu", if knows_cpu { Value::Number(json::Number::Float(mac.cpu)) } else { Value::Null }),
+        ("memory", mac.memory.into()), ("memory_used", mac.memory_used.into()), ("disk", mac.disk.into()), ("disk_free", mac.disk_free.into()),
+        ("short_cpu", mac.short_cpu.into()), ("short_memory", mac.short_memory.into()), ("short_disk", mac.short_disk.into()),
+        ("running", running), ("limits", limits),
+    ])
+}
+
+/// A session that signs in: of the program's login that is empty, or else of a new one. The person does the rest in it.
+fn sign_in(program: &str) -> Result<Value, String> {
+    if !account::has_several(program) { return Err(say!(("battle can't sign in to {program}. Do it in a terminal there", "{program} 로그인은 battle이 열 수 없습니다. 그 기계의 터미널에서 하세요"))); }
+    let empty = account::of_program(program).into_iter().find(|it| account::state(&it.id) == account::Login::Missing);
+    let own = match empty { Some(it) => it, None => account::make_of(program, "")? };
+    // The next login may be somebody else's.
+    quota::forget(&own.folder);
+    account::forget_who(&own.folder);
+    let mut argv = account::login_command(&own.id);
+    // Whoever does this is at another machine, and so is their browser.
+    if own.program == "codex" { argv.put("--device-auth".to_owned()); }
+    let cwd = env::home().unwrap_or_default();
+    let id = launch::session(&Request {
+        argv, cwd: cwd.clone(), label: Some(format!("{}: {}", tr("Sign in", "로그인"), account::title(own.program))), account: Some(own.id.clone()), tree: None, provider: None, full_access: None,
+    })?;
+    Ok(Value::object([("id", id.as_str().into()), ("cwd", cwd.as_str().into())]))
+}
+
+/// Writes down a provider that the person has on another machine, by the name of its variable and never with a key. One that is here
+/// already stays as it is.
+fn provide(what: &Value) -> Result<Value, String> {
+    if account::is_heard() { return Err("only the user may add a provider, so not in a session".to_owned()); }
+    let new = provider::from_value(what).ok_or_else(|| tr("This provider can't be written down there", "그 기계에 적을 수 없는 프로바이더입니다").to_owned())?;
+    let own = match provider::all().into_iter().find(|it| it.address == new.address && it.name == new.name) { Some(it) => it, None => provider::add(new)? };
+    Ok(Value::object([("id", own.id.as_str().into()), ("has_key", has_key(&own).map_or(Value::Null, |it| it.into()))]))
+}
+
+/// What the person calls this Mac.
+fn name() -> String {
+    let said = env::output(&["/usr/sbin/scutil", "--get", "ComputerName"], &[], env::LIMITS).unwrap_or_default();
+    String::from_utf8_lossy(&said).trim().to_owned()
+}
+
+/// A folder that is there, by what a person writes.
+fn folder(written: &str) -> Result<String, String> {
+    let written = written.trim();
+    let full = match written.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{}{rest}", env::home().unwrap_or_default()),
+        _ => written.to_owned(),
+    };
+    let full = if full.len() > 1 { full.trim_end_matches('/').to_owned() } else { full };
+    if !full.starts_with('/') { return Err(tr("No folder found. A path begins with / or ~/", "찾는 폴더가 없습니다. 경로는 / 나 ~/ 로 시작합니다").to_owned()); }
+    if !Path::new(&full).is_dir() { return Err(say!(("There is no such folder: {full}", "폴더가 없습니다: {full}"))); }
+    Ok(full)
+}
+
+/// Those right below one, without the hidden ones.
+fn folders(written: &str) -> Result<Value, String> {
+    let path = folder(written)?;
+    let read = std::fs::read_dir(&path).map_err(|e| say!(("{path} can't be read: {e}", "{path}을(를) 읽지 못했습니다: {e}")))?;
+    let mut names = read.flatten().filter(|it| it.path().is_dir()).filter_map(|it| it.file_name().to_str().map(|it| it.to_owned())).filter(|it| !it.starts_with('.')).listed();
+    lists::sort_by_key(&mut names, |it| it.to_lowercase());
+    names.truncate(MOST_FOLDERS);
+    let all = names.iter().map(|name| Value::object([("name", name.as_str().into()), ("is_repo", Path::new(&path).join(name).join(".git").exists().into())])).listed();
+    Ok(Value::object([("path", path.as_str().into()),
+        // Whether a worktree can be made from it, also from a folder inside of a repository.
+        ("is_repo", crate::worktree::has_commit(&path).into()), ("folders", Value::Array(all))]))
+}
+
+/// Of a question, what the window's own panel would have made of the same choices.
+pub(crate) fn request(what: &Value) -> Result<Request, String> {
+    let more = what.get("argv").and_then(Value::as_array).map(|all| all.iter().filter_map(|it| it.as_str().map(|it| it.to_owned())).listed()).unwrap_or_default();
+    let argv = match text(what, "program") {
+        None | Some("shell") if more.is_empty() => start::shell(),
+        // A command of the person's own.
+        None | Some("shell") => more,
+        Some(program) if agent::of(program).is_some_and(|it| it.program == program) => { let mut argv = agent::command_of(program, false); argv.put_all(more); argv }
+        Some(program) => return Err(say!(("battle doesn't know the program “{program}”", "battle이 ‘{program}’ 프로그램을 모릅니다"))),
+    };
+    let tree = match what.get("branch").and_then(Value::as_str) { None => None, Some("") => Some(Tree::Near(text(what, "label").unwrap_or("").to_owned())), Some(name) => Some(Tree::Named(name.to_owned())) };
+    Ok(Request {
+        argv, cwd: folder(text(what, "cwd").unwrap_or("~"))?, label: text(what, "label").map(|it| it.trim().to_owned()), account: text(what, "account").map(|it| it.to_owned()), tree,
+        provider: what.get("provider").and_then(provider::from_json), // The other battle always says it. One that doesn't is older, and its window may have said that this would ask.
+        full_access: Some(what.get("full_access").and_then(Value::as_bool) == Some(true)),
+    })
+}
+
+fn begin(what: &Value) -> Result<Value, String> {
+    let request = request(what)?;
+    let id = launch::session(&request)?;
+    RECENT_FOLDERS.put_first(&request.cwd, 30);
+    let cwd = daemon::folder(&id).unwrap_or_else(|| request.cwd.clone());
+    Ok(Value::object([("id", id.as_str().into()), ("cwd", cwd.as_str().into()), ("account", account::of(&id).unwrap_or_default().as_str().into())]))
+}
+
+fn places(what: &Value) -> Result<Value, String> {
+    let ids = what.get("ids").and_then(Value::as_array).map(|all| all.iter().filter_map(Value::as_str).listed()).unwrap_or_default();
+    let mut out = Value::object([]);
+    for it in daemon::list()?.iter().filter(|it| ids.contains(&it.id.as_str())) {
+        let place = list::place(&it.cwd);
+        // Outside of a repository the root is the folder itself, and nothing in it says so.
+        let is_repo = place.branch.is_some() || Path::new(&place.root).join(".git").exists();
+        out[it.id.as_str()] = Value::object([
+            ("repo", if is_repo { list::base(&place.root).into() } else { Value::Null }), ("root", place.root.as_str().into()),
+            ("branch", place.branch.as_deref().map_or(Value::Null, Value::from)), ("linked", place.linked.into()), ("below", place.below.as_deref().map_or(Value::Null, Value::from)),
+        ]);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_is_found_behind_what_a_shell_says() {
+        let it = answer_in("Last login: today\r\nBATTLE-FAR 1\r\n{\"id\":\"3\"}\r\n").unwrap();
+        assert_eq!(text(&it, "id"), Some("3"));
+        for no in ["", "BATTLE-FAR 1\n", "{\"id\":\"3\"}", "BATTLE-FAR 1\n[1]", "BATTLE-FAR 1\nnot json"] { assert!(answer_in(no).is_none(), "{no}"); }
+    }
+
+    #[test]
+    fn without_a_word_about_it_a_session_asks() {
+        let of = |more: &str| request(&json::parse(&format!("{{\"program\":\"claude\",\"cwd\":\"/\"{more}}}")).unwrap()).unwrap().full_access;
+        assert_eq!([of(""), of(",\"full_access\":null"), of(",\"full_access\":false"), of(",\"full_access\":true")], [Some(false), Some(false), Some(false), Some(true)]);
+    }
+
+    #[test]
+    fn it_says_what_is_here_and_nothing_secret() {
+        let it = about(false);
+        assert_eq!(text(&it, "system"), Some("macos"));
+        for key in ["battle", "tarae", "home"] { assert!(text(&it, key).is_some(), "{key}"); }
+        assert!(it["programs"].as_array().is_some_and(|it| !it.is_empty()));
+        // Of a variable only its name, and whether it is there.
+        assert!(!it.to_string().contains(&std::env::var("HOME").unwrap()) || it["home"].as_str() == std::env::var("HOME").ok().as_deref());
+    }
+
+    #[test]
+    fn a_provider_from_elsewhere_has_no_key() {
+        let it = provider::from_value(&json::parse(r#"{"name":"Home","address":"http://127.0.0.1:8000/v1","api":"openai","key":"HOME_KEY","models":["a"]}"#).unwrap()).unwrap();
+        assert!(it.key == provider::Key::Variable("HOME_KEY".to_owned()) && provider::is_local(&it) && provider::key_page(&it).is_none());
+        for no in [r#"{"name":"x","address":"https://a.b","api":"openai","key":"sk-made-up-0123456789","models":["a"]}"#, r#"{"name":"x","address":"https://a.b","api":"nope","models":["a"]}"#, "{}"] {
+            assert!(provide(&json::parse(no).unwrap()).is_err(), "{no}");
+        }
+    }
+
+    #[test]
+    fn how_it_does_has_numbers_and_no_names() {
+        let it = how_it_does();
+        for key in ["cores", "memory", "memory_used"] { assert!(it[key].as_u64().is_some_and(|it| it > 0), "{key}"); }
+        assert!(!it.to_string().contains('@'));
+    }
+
+    #[test]
+    fn folders_and_requests() {
+        let top = std::env::temp_dir().join(format!("battle-far-{}", std::process::id()));
+        for it in ["가 나/.git", "Zed", "b", ".hidden"] { std::fs::create_dir_all(top.join(it)).unwrap(); }
+        std::fs::write(top.join("file"), "").unwrap();
+        let top = top.to_string_lossy().into_owned();
+        assert_eq!(folders(&format!("{top}/")).unwrap()["folders"].to_string(), r#"[{"is_repo":false,"name":"b"},{"is_repo":false,"name":"Zed"},{"is_repo":true,"name":"가 나"}]"#);
+        // This program lies in a folder of battle's own repository. One without a commit gives no worktree.
+        let own = std::env::current_exe().unwrap().parent().unwrap().to_string_lossy().into_owned();
+        assert!(folders(&own).unwrap()["is_repo"].as_bool() == Some(true) && folders(&format!("{top}/가 나")).unwrap()["is_repo"].as_bool() == Some(false));
+        assert!(folders("relative").is_err() && folders("/no/such").is_err());
+        let ask = |it: &str| request(&json::parse(&it.replace("TOP", &top)).unwrap());
+        let it = ask(r#"{"program":"claude","argv":["--continue"],"cwd":"TOP","label":" 이름 ","branch":"","unknown":1}"#).unwrap();
+        assert_eq!((it.argv.join(" ").as_str(), it.label.as_deref(), it.cwd.as_str()), ("claude --continue", Some("이름"), top.as_str()));
+        assert!(matches!(it.tree, Some(Tree::Near(_))) && ask(r#"{"cwd":"TOP"}"#).unwrap().argv == start::shell());
+        assert!(ask(r#"{"program":"rm","cwd":"TOP"}"#).is_err() && ask(r#"{"cwd":"/no/such"}"#).is_err());
+        assert!(answer("nothing", &Value::Null).is_err());
+        let _ = std::fs::remove_dir_all(&top);
+    }
+}

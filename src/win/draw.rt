@@ -1,0 +1,328 @@
+//! Direct2D: boxes, glyphs and lines, into a window or into a picture in memory. All numbers are pixels, whatever the display's scale: who
+//! draws makes the sizes, so that every cell begins at a whole pixel.
+
+use crate::com::{Com, Guid, made};
+use crate::theme::Rgb;
+use crate::{boxes::Step, call, send};
+
+const D2D_FACTORY: Guid = Guid(0x0615_2247, 0x6f50, 0x465a, [0x92, 0x45, 0x11, 0x8b, 0xfd, 0x3b, 0x60, 0x07]);
+const WIC_CLASS: Guid = Guid(0xcaca_f262, 0x9370, 0x4615, [0xa1, 0x3b, 0x9f, 0x55, 0x39, 0xda, 0x4c, 0x0a]);
+const WIC_FACTORY: Guid = Guid(0xec5e_c8a9, 0xc395, 0x4314, [0x9c, 0x77, 0x54, 0xd7, 0xa9, 0x35, 0xff, 0x70]);
+const PBGRA: Guid = Guid(0x6fdd_c324, 0x4e03, 0x4bfe, [0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x10]);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect { pub left: f32, pub top: f32, pub right: f32, pub bottom: f32 }
+
+pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect { Rect { left: x, top: y, right: x + w, bottom: y + h } }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Ink { r: f32, g: f32, b: f32, a: f32 }
+
+fn ink((r, g, b): Rgb, part: f32) -> Ink {
+    Ink { r: f32::from(r) / 255.0, g: f32::from(g) / 255.0, b: f32::from(b) / 255.0, a: part }
+}
+
+/// A structure of two numbers goes into a register as eight bytes.
+fn pair(x: f32, y: f32) -> u64 { u64::from(x.to_bits()) | u64::from(y.to_bits()) << 32 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TargetProps { kind: u32, format: u32, alpha: u32, dpi_x: f32, dpi_y: f32, usage: u32, level: u32 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WindowProps { window: usize, w: u32, h: u32, present: u32 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GlyphRun { face: usize, size: f32, count: u32, glyphs: usize, advances: usize, offsets: usize, sideways: i32, level: u32 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Rounded { at: Rect, x: f32, y: f32 }
+
+/// What makes everything else, and outlives a target that has to be made again.
+pub struct Factory(Com);
+
+impl Factory {
+    pub fn new() -> Result<Factory, String> {
+        let mut at = 0usize;
+        let r = call!("d2d1.dll", "D2D1CreateFactory", (0 => u32, &D2D_FACTORY => *const Guid, 0 => usize, &mut at => *mut usize) -> i32);
+        Ok(Factory(made("the drawing factory", r, at)?))
+    }
+
+    /// An area or a line, from steps in pixels.
+    pub fn path(&self, steps: &[Step], is_filled: bool) -> Result<Path, String> {
+        let mut at = 0usize;
+        let r = send!(self.0, 10, (&mut at => *mut usize) -> i32);
+        let shape = made("a path", r, at)?;
+        let mut at = 0usize;
+        let r = send!(shape, 17, (&mut at => *mut usize) -> i32);
+        let sink = made("a path's steps", r, at)?;
+        let mut open = false;
+        let end = |open: bool| if open { send!(sink, 8, (u32::from(is_filled) => u32) -> ()) };
+        for step in steps {
+            match *step {
+                Step::Move(x, y) => {
+                    end(open);
+                    // 0 = filled, 1 = hollow.
+                    send!(sink, 5, (pair(x as f32, y as f32) => u64, u32::from(!is_filled) => u32) -> ());
+                    open = true;
+                }
+                Step::Line(x, y) => send!(sink, 10, (pair(x as f32, y as f32) => u64) -> ()),
+                Step::Curve(a, b, c, d, x, y) => {
+                    let points = [a as f32, b as f32, c as f32, d as f32, x as f32, y as f32];
+                    send!(sink, 11, (points.as_ptr() => *const f32) -> ());
+                }
+            }
+        }
+        end(open);
+        let r = send!(sink, 9, () -> i32);
+        if r < 0 { Err(format!("closing a path: {:#010x}", r as u32)) } else { Ok(Path { shape, is_filled }) }
+    }
+}
+
+pub struct Path { shape: Com, is_filled: bool }
+
+/// Why nothing was drawn.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub enum Trouble {
+    /// The display went away or came back. A new canvas can draw.
+    Again,
+    Other(String),
+}
+
+/// Where things are drawn.
+pub struct Canvas {
+    target: Com,
+    brush: Com,
+    picture: Option<Com>,
+    /// The window that a picture is copied into, or 0.
+    window: usize,
+    pub size: (u32, u32),
+}
+
+const PLAIN: TargetProps = TargetProps { kind: 0, format: 0, alpha: 0, dpi_x: 96.0, dpi_y: 96.0, usage: 0, level: 0 };
+
+impl Canvas {
+    /// The inside of a window. What was drawn stays until something is drawn over it.
+    pub fn window(factory: &Factory, window: usize, (w, h): (u32, u32)) -> Result<Canvas, String> {
+        const RETAIN_CONTENTS: u32 = 1;
+        let own = WindowProps { window, w: w.max(1), h: h.max(1), present: RETAIN_CONTENTS };
+        let mut at = 0usize;
+        let r = send!(factory.0, 14, (&PLAIN => *const TargetProps, &own => *const WindowProps, &mut at => *mut usize) -> i32);
+        // A session without a display, which services and ssh have, gives no target for any window. So the window gets copies of a picture.
+        match made("a target for the window", r, at) {
+            Ok(target) => Canvas::over(target, None, (w, h)),
+            Err(_) => Ok(Canvas { window, ..Canvas::picture(factory, (w.max(1), h.max(1)))? }),
+        }
+    }
+
+    /// Whether the window gets copies of a picture.
+    pub fn is_copied(&self) -> bool { self.window != 0 }
+
+    /// A picture in memory.
+    pub fn picture(factory: &Factory, (w, h): (u32, u32)) -> Result<Canvas, String> {
+        call!("ole32.dll", "CoInitializeEx", (0 => usize, 2 => u32) -> i32);
+        let mut at = 0usize;
+        let r = call!("ole32.dll", "CoCreateInstance",
+            (&WIC_CLASS => *const Guid, 0 => usize, 1 => u32, &WIC_FACTORY => *const Guid, &mut at => *mut usize) -> i32);
+        let wic = made("the imaging factory", r, at)?;
+        let mut at = 0usize;
+        let r = send!(wic, 17, (w => u32, h => u32, &PBGRA => *const Guid, 2 => u32, &mut at => *mut usize) -> i32);
+        let bitmap = made("a bitmap", r, at)?;
+        let props = TargetProps { format: 87, alpha: 1, ..PLAIN };
+        let mut at = 0usize;
+        let r = send!(factory.0, 13, (bitmap.raw() => usize, &props => *const TargetProps, &mut at => *mut usize) -> i32);
+        let target = made("a target for a bitmap", r, at)?;
+        Canvas::over(target, Some(bitmap), (w, h))
+    }
+
+    fn over(target: Com, picture: Option<Com>, size: (u32, u32)) -> Result<Canvas, String> {
+        let black = ink((0, 0, 0), 1.0);
+        let mut at = 0usize;
+        let r = send!(target, 8, (&black => *const Ink, 0 => usize, &mut at => *mut usize) -> i32);
+        let brush = made("a brush", r, at)?;
+        Ok(Canvas { target, brush, picture, window: 0, size })
+    }
+
+    /// Of a window's: it has this size now, and nothing of what was drawn stays.
+    pub fn resize(&mut self, (w, h): (u32, u32)) -> bool {
+        if self.picture.is_some() { return false; }
+        self.size = (w, h);
+        let size = [w.max(1), h.max(1)];
+        send!(self.target, 58, (size.as_ptr() => *const u32) -> i32) >= 0
+    }
+
+    /// What made it, for a path.
+    pub fn factory(&self) -> Option<Factory> {
+        let mut at = 0usize;
+        send!(self.target, 3, (&mut at => *mut usize) -> ());
+        made("the drawing factory", 0, at).ok().map(|it| Factory(it))
+    }
+
+    pub fn begin(&self) {
+        send!(self.target, 48, () -> ());
+        // 2 = grey smoothing, which is right on any ground and in a picture.
+        send!(self.target, 34, (2 => u32) -> ());
+        // And as Windows has it, until somebody says otherwise.
+        send!(self.target, 36, (0 => usize) -> ());
+    }
+
+    /// How letters are smoothed from now on.
+    pub fn smooth(&self, how: &Com) { send!(self.target, 36, (how.raw() => usize) -> ()); }
+
+    pub fn end(&self) -> Result<(), Trouble> {
+        const RECREATE_TARGET: u32 = 0x8899_000c;
+        match send!(self.target, 49, (0 => usize, 0 => usize) -> i32) {
+            r if r >= 0 => { if self.window != 0 { self.show(); } Ok(()) }
+            r if r as u32 == RECREATE_TARGET => Err(Trouble::Again),
+            r => Err(Trouble::Other(format!("drawing: {:#010x}", r as u32))),
+        }
+    }
+
+    /// Copies the picture into the window.
+    fn show(&self) {
+        let Some(pixels) = self.pixels() else { return };
+        let (w, h) = self.size;
+        // BITMAPINFOHEADER. The height is negative, as the first row is the upper one.
+        let about = [40, w, (h as i32).wrapping_neg() as u32, 1 | 32 << 16, 0, 0, 0, 0, 0, 0];
+        let context = call!("user32.dll", "GetDC", (self.window => usize) -> usize);
+        call!("gdi32.dll", "SetDIBitsToDevice", (context => usize, 0 => i32, 0 => i32, w => u32, h => u32, 0 => i32, 0 => i32, 0 => u32, h => u32,
+            pixels.as_ptr() => *const u8, about.as_ptr() => *const u32, 0 => u32) -> i32);
+        call!("user32.dll", "ReleaseDC", (self.window => usize, context => usize) -> i32);
+    }
+
+    pub fn clear(&self, color: Rgb) { send!(self.target, 47, (&ink(color, 1.0) => *const Ink) -> ()); }
+
+    /// All that is drawn from now on has only so much of its colour.
+    pub fn thin(&self, part: f32) { send!(self.brush, 4, (part => f32) -> ()); }
+
+    /// The soft shadow of an area, black, with so much of it below its middle and `sigma` as the width of its edge. A line of pixels
+    /// at a time: how dark it is from left to right is one brush, and from top to bottom how much of that is taken. Areas one in the
+    /// other would be rounded once for each of them, which shows as steps.
+    pub fn soft(&self, at: Rect, sigma: f32, much: f32) {
+        const STEPS: usize = 12;
+        if sigma <= 0.0 || at.right <= at.left { return; }
+        let far = sigma * 2.5;
+        let part = |v: f32, from: f32, to: f32| below((v - from) / sigma) - below((v - to) / sigma);
+        let (left, wide) = (at.left - far, at.right - at.left + far * 2.0);
+        // Where it changes: around both ends.
+        let both = |n: usize| { let step = far * 2.0 * n as f32 / STEPS as f32; [step, wide - far * 2.0 + step] };
+        let mut places: Vec<f32> = (0..=STEPS).flat_map(|n| both(n)).filter(|it| *it >= 0.0 && *it <= wide).collect();
+        places.sort_by(|a, b| a.total_cmp(b));
+        // A stop: where it is from 0 to 1, and its colour.
+        let stops: Vec<[f32; 5]> = places.iter().map(|it| [it / wide, 0.0, 0.0, 0.0, part(left + it, at.left, at.right)]).collect();
+        let mut found = 0usize;
+        let r = send!(self.target, 9, (stops.as_ptr() => *const [f32; 5], stops.len() as u32 => u32, 0 => u32, 0 => u32, &mut found => *mut usize) -> i32);
+        let Ok(stops) = made("the steps of a shadow", r, found) else { return };
+        let (ends, mut found) = ([left, 0.0, left + wide, 0.0], 0usize);
+        let r = send!(self.target, 10, (&ends => *const [f32; 4], 0 => usize, stops.raw() => usize, &mut found => *mut usize) -> i32);
+        let Ok(brush) = made("the brush of a shadow", r, found) else { return };
+        let mut y = (at.top - far).floor();
+        while y < at.bottom + far {
+            send!(brush, 4, (much * part(y + 0.5, at.top, at.bottom) => f32) -> ());
+            let line = Rect { left, top: y, right: left + wide, bottom: y + 1.0 };
+            send!(self.target, 17, (&line => *const Rect, brush.raw() => usize) -> ());
+            y += 1.0;
+        }
+    }
+
+    fn dye(&self, color: Rgb, part: f32) { send!(self.brush, 8, (&ink(color, part) => *const Ink) -> ()); }
+
+    pub fn fill(&self, at: Rect, color: Rgb) { self.fill_part(at, color, 1.0); }
+
+    /// With so much of the colour.
+    pub fn fill_part(&self, at: Rect, color: Rgb, part: f32) {
+        self.dye(color, part);
+        send!(self.target, 17, (&at => *const Rect, self.brush.raw() => usize) -> ());
+    }
+
+    pub fn fill_all(&self, all: &[Rect], color: Rgb) {
+        self.dye(color, 1.0);
+        for at in all { send!(self.target, 17, (at => *const Rect, self.brush.raw() => usize) -> ()); }
+    }
+
+    /// The same with round corners.
+    pub fn round(&self, at: Rect, corner: f32, color: Rgb, part: f32) {
+        self.dye(color, part);
+        send!(self.target, 19, (&Rounded { at, x: corner, y: corner } => *const Rounded, self.brush.raw() => usize) -> ());
+    }
+
+    /// A line of this width along the inside of such an area.
+    pub fn outline(&self, at: Rect, corner: f32, width: f32, color: Rgb) {
+        self.dye(color, 1.0);
+        let half = width / 2.0;
+        let at = Rect { left: at.left + half, top: at.top + half, right: at.right - half, bottom: at.bottom - half };
+        let corner = (corner - half).max(0.0);
+        send!(self.target, 18, (&Rounded { at, x: corner, y: corner } => *const Rounded, self.brush.raw() => usize, width => f32, 0 => usize) -> ());
+    }
+
+    pub fn line(&self, (x, y): (f32, f32), (to_x, to_y): (f32, f32), width: f32, color: Rgb) {
+        self.dye(color, 1.0);
+        send!(self.target, 15, (pair(x, y) => u64, pair(to_x, to_y) => u64, self.brush.raw() => usize, width => f32, 0 => usize) -> ());
+    }
+
+    /// Nothing is drawn outside of it until `unclip`.
+    pub fn clip(&self, at: Rect) { send!(self.target, 45, (&at => *const Rect, 1 => u32) -> ()); }
+    pub fn unclip(&self) { send!(self.target, 46, () -> ()); }
+
+    /// Glyphs of one font from the baseline at `x`, each as far from the next as `advances` has it.
+    pub fn glyphs(&self, face: &Com, size: f32, (x, base): (f32, f32), glyphs: &[u16], advances: &[f32], color: Rgb) {
+        assert!(glyphs.len() == advances.len());
+        let run = GlyphRun {
+            face: face.raw(), size, count: glyphs.len() as u32, glyphs: glyphs.as_ptr() as usize, advances: advances.as_ptr() as usize,
+            offsets: 0, sideways: 0, level: 0,
+        };
+        self.dye(color, 1.0);
+        send!(self.target, 29, (pair(x, base) => u64, &run => *const GlyphRun, self.brush.raw() => usize, 0 => u32) -> ());
+    }
+
+    /// A text that DirectWrite laid out, from its upper left corner. Emoji have their own colours if `colored`.
+    pub fn layout(&self, layout: &Com, x: f32, y: f32, color: Rgb, colored: bool) {
+        self.dye(color, 1.0);
+        send!(self.target, 28, (pair(x, y) => u64, layout.raw() => usize, self.brush.raw() => usize, if colored { 4 } else { 0 } => u32) -> ());
+    }
+
+    /// A path moved to `x` and `y`. One that isn't filled is a line of this width.
+    pub fn path(&self, path: &Path, (x, y): (f32, f32), width: f32, color: Rgb) {
+        self.dye(color, 1.0);
+        let moved = |x: f32, y: f32| {
+            let matrix = [1.0, 0.0, 0.0, 1.0, x, y];
+            send!(self.target, 30, (matrix.as_ptr() => *const f32) -> ());
+        };
+        moved(x, y);
+        if path.is_filled {
+            send!(self.target, 23, (path.shape.raw() => usize, self.brush.raw() => usize, 0 => usize) -> ());
+        } else {
+            send!(self.target, 22, (path.shape.raw() => usize, self.brush.raw() => usize, width => f32, 0 => usize) -> ());
+        }
+        moved(0.0, 0.0);
+    }
+
+    /// The pixels of a picture as blue, green, red, alpha, from the top.
+    pub fn pixels(&self) -> Option<Vec<u8>> {
+        let picture = self.picture.as_ref()?;
+        let (w, h) = self.size;
+        let mut all = vec![0u8; w as usize * h as usize * 4];
+        let r = send!(picture, 7, (0 => usize, w * 4 => u32, all.len() as u32 => u32, all.as_mut_ptr() => *mut u8) -> i32);
+        if r < 0 { None } else { Some(all) }
+    }
+}
+
+/// How much of a bell curve lies below that many times its width.
+fn below(x: f32) -> f32 { 1.0 / (1.0 + (-(1.5976 * x + 0.07056 * x * x * x)).exp()) }
+
+/// Pixels as a file that anything can show, for tests.
+pub fn bmp((w, h): (u32, u32), pixels: &[u8]) -> Vec<u8> {
+    let mut file: Vec<u8> = Vec::with_capacity(54 + pixels.len());
+    file.extend_from_slice(b"BM");
+    // The height is negative, as the first row is the upper one.
+    for v in [54 + pixels.len() as u32, 0, 54, 40, w, (h as i32).wrapping_neg() as u32, 1 | 32 << 16, 0, pixels.len() as u32, 0, 0, 0, 0] {
+        file.extend_from_slice(&v.to_le_bytes());
+    }
+    file.extend_from_slice(pixels);
+    file
+}

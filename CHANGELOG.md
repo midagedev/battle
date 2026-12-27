@@ -1,5 +1,54 @@
 # Changes
 
+## 0.4.0 · 2026-12-27
+
+- **The sessions of your other machines are in the same list**, on the Mac and on your phone. *Settings, Machines*: press *Connect* beside a machine that this Mac knows, from your ssh configuration or from Tailscale, or write the address, and battle tries it at once; if something is in the way it says what, and what to do. Then you read them, type into them and start new ones there as if they were here. They live on that machine: when the line is cut they go on, and come back by themselves. It takes battle on both sides, and you sign in to your agents on each machine yourself. Letters between machines, and opening files of the other one, aren't there yet.
+
+- **With several machines it stays clear whose subscription a session uses.** An account that is signed in on two of them is one line in *Settings, Accounts*, with where: *This Mac · desk*, and its limits are the newest that any of them has seen. Where nobody is signed in, *Sign in on desk…* opens the terminal there. A provider is shown under the machine that it is written down on, and can be written to another one with the name of its key's variable and never the key. A new session offers the accounts and providers of the machine that you chose, by their names, also on your phone.
+
+- **The line with CPU, memory and disk is about the machine of the session on screen**, and a press shows all of them. One that you aren't looking at speaks up only when its memory or disk runs out.
+
+- **What you type into a session of another machine is on the screen at once**, also when that machine is far away. battle first sees that the program writes what you type, so a password never shows, and it takes back at once what the program did not write. It does this only on a line that takes 30 ms or more; *Settings, Shortcuts* turns it off. And another session there that prints without end no longer holds up your keys, and Ctrl-C is seen at once.
+
+- **One lead for all your machines.** Turn it on for a machine in *Settings, Machines*, and say "do this on desk": the lead starts a session there, with that machine's folders and accounts, and tells you which. Its letters, its end and what it is stuck on come back to this Mac. What happens while the line is cut, or your Mac sleeps, comes once when it is back. An agent there can write only to the sessions here that wrote to it. `battle fetch desk/3` brings its committed branch into your repository as `desk/BRANCH` and touches nothing else. No agent can turn this on.
+
+- **Speak a request on your phone, and send it without a hand.** One press on the microphone and what you say is written into the session as you say it. After a pause *send it* sends it, *scratch that* takes the last words back, and *stop listening* ends it; the words are yours to choose in *Settings, Phone*. Your Mac does the listening itself: nothing goes to a server, and no sound is kept. macOS asks once whether battle may.
+
+- **pi, OpenCode and tongs work as Claude Code and Codex do.** The list knows whether one works, asks or is done, letters of the other sessions arrive between two steps, its conversation can be read above the terminal and on your phone, and one that was cut off goes on where it was. tongs asks for permission with *y*, *a* and *n*, and your phone has a button for each. OpenCode needs version 2.
+
+- **Choose whose models a new session uses.** *Settings, Providers* has the servers that you write down once: Ollama, bloomery or vLLM at home, OpenRouter, or any other that speaks as they do. A new session with pi, OpenCode or tongs offers them with their models, also on your phone, and remembers what you took for each folder. battle keeps the name of the variable that has the key, never the key. `battle provider` does the same in a terminal.
+
+- **A new session offers the agents that you use**, the last three side by side and the others under *More*, and one that isn't there yet is installed in a terminal: battle writes its makers' command, and you press Return.
+
+- **A session that was cut off says who did it, and opens again from where you read that**: a button above its terminal, and one in the session on your phone. Its conversation goes on, and what you were writing on the phone goes along.
+
+- **In the browser of a computer you type into the terminal**, as in the app: open a session and write. Pictures can be pasted or dropped anywhere on it, and one that is still on its way goes along when you press Return. A picture can also be sent alone.
+
+- **Speak of what you look at.** A picture, a video or a file that is open has *Copy path* and *Talk about it*, which puts it into what you write to the session.
+
+- **battle for Windows, as a beta**: unzip `battle-windows-x64.zip` and open `battle.exe`, there is nothing to install. It has the list with one yellow row, real terminals that go on when the window is closed, letters between sessions, worktrees and the lead, with Claude Code, Codex, agy, OpenCode and pi. It needs Windows 11 on an x64 PC, and as it isn't signed yet, Windows may hold it back the first time: [what to click](https://github.com/midagedev/battle/blob/main/docs/INSTALL.md#on-windows). A Mac can have the sessions of such a PC in its list; the other way round isn't there yet, nor are the phone, several accounts and the conversation above the terminal.
+
+- **Connect another phone or computer while you are away from the Mac**: `battle phone pair` in a terminal gives the address and a code, and a phone that is connected already asks whether to let the new one in.
+
+### Fixed
+
+- On your phone, a text that had arrived could stay in the field as if it hadn't, when the Mac was busy or the phone was put away. battle looks for it in the session now, and clears the field once it is there.
+- On your phone, a request that was sent while its picture was still on its way went without the picture.
+- While the first Korean, Japanese or Chinese letter of a request was being composed, the hint in the field of an agent, such as *Try "fix the tests"*, stayed behind it. It goes with the first stroke now.
+- A new device whose page was loaded again while it waited for the yes was asked for a code once more, though it had been allowed, and stayed in the list as one that nobody used.
+- When an app that an agent had started ended, such as a test that opens a window, macOS could end other sessions with it. Each new session now stands apart from the others. Sessions that were open before the update still share, until you open them again.
+- A picture that you had given to Codex, agy or Grok could be removed after a week though its conversation could still go on, where battle can't read the record of it. It stays now for as long as the session is among the past ones.
+- On your phone, a text that you had not sent to a session could show up in another one that got the same number after you closed the first.
+- On your phone, the first text of a new session was lost when it didn't go in and something was in the field already. It stands below that now.
+- A session that macOS ended was shown as *Ended*, as if it had been closed, and not as *Cut off*.
+- A command that you wrote for a new session was remembered whole, with a key if there was one in it. Only the program is kept now, and what an older battle wrote is cleared.
+- In the list on a wide phone or a tablet, *New session* and *Terminal* reached over its right edge.
+- When the session on screen was closed from elsewhere, such as by an agent or on your phone, another one took its place, and what you were typing went on in that one. Now its last screen stays and says that it is closed, and nothing is typed anywhere until you go to another.
+- A session that closed one that it had started was told afterwards that it had ended.
+- When the daemon was replaced while you typed, battle meant to say that some of it may be lost, and didn't.
+- A new session that took a while to open came on screen although you had gone to another one meanwhile. Now it is only in the list then.
+- A command such as `battle skill | head` ended as if it had crashed, and macOS wrote a report of it.
+
 ## 0.3.5 · 2026-12-26
 
 - **The row of keys on your phone has what you need just then.** While you type into the terminal: a picture and *Paste* side by side, and all four arrows, as the keyboard has an Enter of its own and no arrows. Without the keyboard: a picture, the pen and Enter. At a question: Tab, left and right. What battle does is at the left, and the keys of a keyboard are at the right.

@@ -16,9 +16,9 @@ use crate::sidebar::{self, Act, Choice, Load, Work};
 use crate::start::{self, Request};
 use crate::theme::GAP;
 use crate::words::tr;
-use crate::{aloud, back_view, chat_view, chords, clipboard, daemon, env, find, finish, first, hints, instant, launch, load, load_window, look, menu, meta, most, notify, order, pace, phone_tab, restore, settings, settings_view, task_window, say, slow, focus, switch, theme, themes, tidy, view, worktree, wrap};
+use crate::{aloud, back_view, chat_view, chords, clipboard, daemon, env, find, finish, first, hints, hosts, instant, launch, lead, load, load_window, look, menu, meta, most, notify, order, pace, phone_tab, restore, settings, settings_view, task_window, say, slow, focus, switch, theme, themes, tidy, view, worktree, wrap};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::lang::rust::native::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tarae::client::Client;
@@ -64,7 +64,10 @@ static NEWS: Mutex<Vec<News>> = Mutex::new(Vec::new());
 enum News {
     /// The sessions as the daemon told them last.
     Sessions(Vec<Session>),
-    Started(String),
+    /// With what [`HAND`] was when the person asked for it.
+    Started(String, u64),
+    /// It wasn't started: what to say, why, what was on screen before, and as above.
+    NotStarted(&'static str, String, Option<String>, u64),
     /// The session that was on its way is there, or won't be.
     Made(u64),
     Failed(&'static str, String),
@@ -78,6 +81,10 @@ enum News {
     Changing(String, Option<String>),
     /// Its account is the one it had, and why.
     NotChanged(String, String),
+    /// What there is to choose from for the lead, and what is chosen at first.
+    LeadCard(String, crate::lead::Choices, Option<crate::lead::Pick>),
+    /// Whether the lead can have the account that was picked with this.
+    LeadPicked(String, crate::lead::Pick, Result<(), switch::No>),
     /// Something that is only to be known.
     Note(String),
     /// The sessions are the same, but what the list shows of them may not be.
@@ -100,7 +107,12 @@ fn wake() {
 }
 
 fn tell(news: News) {
-    NEWS.lock().put(news);
+    {
+        let mut all = NEWS.lock();
+        // Of lists that follow each other only the last one matters, and the main thread may be busy with one that is long.
+        if matches!((all.last(), &news), (Some(News::Sessions(_)), News::Sessions(_))) { all.pop(); }
+        all.put(news);
+    }
     wake();
 }
 
@@ -116,13 +128,23 @@ fn woken(_: Id, _: Id) {
     for one in news {
         match one {
             News::Sessions(all) => take_sessions(all),
-            News::Started(id) => show(&id),
+            // They may have gone elsewhere since, and their letters are for there. Its row is in the list.
+            News::Started(id, hand) => if hand == HAND.load(Ordering::Acquire) { go(&id); },
+            News::NotStarted(what, why, before, hand) => {
+                if hand == HAND.load(Ordering::Acquire) {
+                    match before.filter(|id| with(|app| app.list.get(id).is_some()) == Some(true)) { Some(id) => bring(&id), None => bring_first() }
+                }
+                complain(what, &why);
+            }
             News::Made(key) => sidebar::made(key),
             News::Failed(what, why) => complain(what, &why),
             News::Open(id, why) => still_open(&id, &why),
             News::Checked(id, account, is) => checked(&id, &account, is),
             News::Became(from, to, all) => became(&from, &to, all),
             News::NotChanged(id, why) => not_changed(&id, &why),
+            News::LeadCard(id, choices, pick) => sidebar::lead_card(&id, choices, pick),
+            News::LeadPicked(id, _, Err(switch::No::Other(why))) => still_open(&id, &why),
+            News::LeadPicked(id, pick, is) => sidebar::lead_picked(&id, pick, is.is_ok()),
             News::Changing(id, words) => { sidebar::set_changing(&id, words); refresh(); }
             News::Note(what) => note(what),
             News::Look => refresh(),
@@ -151,20 +173,34 @@ fn woken(_: Id, _: Id) {
 
 /// The window's title, and over the terminal what is wrong between here and the session, if anything is.
 fn say_link(one: &Attached) {
-    let dropped = one.take_dropped();
+    // Until it goes on there is something else to say, and what was lost is said then.
+    let dropped = if one.link() == Link::Live { one.take_dropped() } else { 0 };
     let note = with(|app| app.note.clone()).unwrap_or_default();
+    let is_gone = with(|app| app.list.get(one.session()).is_none()) == Some(true) && !sidebar::is_changing(one.session());
     let said = match one.link() {
+        // Why its machine isn't there says more than that the session is gone with it.
+        Link::Lost(why) if is_gone && hosts::is_far(one.session()) => why,
+        Link::Ended | Link::Lost(_) if is_gone => gone_words().to_owned(),
+        Link::Joining | Link::Rejoining if hosts::is_far(one.session()) => not_linked(one),
         Link::Rejoining => tr("Reconnecting… what you type now will be thrown away soon", "다시 잇는 중… 지금 치는 글자는 곧 버려집니다").to_owned(),
         Link::Lost(why) => say!(("Disconnected. Pick it in the list again to reconnect ({why})", "끊겼습니다. 목록에서 다시 고르면 잇습니다 ({why})")),
         Link::Ended | Link::Rejoining | Link::Lost(_) if sidebar::is_changing(one.session()) => sidebar::says_of(one.session()).unwrap_or_default(),
-        Link::Ended => tr("This session has ended", "끝난 세션").to_owned(),
-        _ if dropped > 0 => tr("Some of what you typed while disconnected did not arrive. Check the screen", "끊긴 사이에 친 글자 일부가 전해지지 않았습니다. 화면을 확인하세요").to_owned(),
+        Link::Ended => match with(|app| app.list.get(one.session()).map(|it| (it.is_cut, daemon::by_mac(it)))).flatten() {
+            Some((_, true)) => tr("macOS ended this session, as an app that ran in it ended", "macOS가 끝낸 세션 (안에서 돌던 앱이 끝나면서)"),
+            Some((true, _)) if hosts::is_far(one.session()) => tr("Something else there ended this session", "밖에서 끊긴 세션"),
+            Some((true, _)) => tr("Something else on this Mac ended this session", "밖에서 끊긴 세션"),
+            _ => tr("This session has ended", "끝난 세션"),
+        }.to_owned(),
+        _ if dropped > 0 => tr("Some of what you typed as the line was cut may not have arrived. Check the screen", "끊길 때 친 글자 일부가 전해지지 않았을 수 있습니다. 화면을 확인하세요").to_owned(),
         _ => note.clone(),
     };
-    let is_calm = !note.is_empty() && said == note;
+    // A line that comes back by itself is no fault (`docs/WHY.md` 179). One that was refused waits for the person.
+    let is_joining = matches!(one.link(), Link::Joining | Link::Rejoining) && hosts::apart(one.session()).0.is_some_and(|it| !matches!(hosts::link(it), hosts::Link::Refused(_)));
+    let is_calm = is_joining || !note.is_empty() && said == note;
+    let comes_back = one.link() == Link::Ended && !is_gone && !sidebar::is_changing(one.session()) && restore::comes_back(one.session());
     let Some((window, name, about, before)) = with(|app| {
         let name = app.list.get(one.session()).map(|s| s.label.clone().unwrap_or_else(|| s.program.clone())).unwrap_or_default();
-        let now = format!("{name}\n{said}");
+        let now = format!("{name}\n{said}\n{comes_back}");
         // What was lost stays said until something else is, or another session is shown.
         let same = app.said == now || (said.is_empty() && dropped == 0 && app.said_of == one.session() && app.keep_said);
         let before = if same { None } else { Some(()) };
@@ -172,6 +208,7 @@ fn say_link(one: &Attached) {
         let about = app.list.get(one.session()).map(|s| {
             let mut all = vec![list::base(&list::place(&s.cwd).root).to_owned(), s.program.clone()];
             all.put_all(s.account.clone());
+            all.put_all(hosts::apart(&s.id).0.map(|it| it.to_owned()));
             all
         }).unwrap_or_default();
         (app.window as Id, name, about, before)
@@ -181,7 +218,21 @@ fn say_link(one: &Attached) {
     unsafe {
         send_id(window, sel("setTitle:\0"), string(if name.is_empty() { "battle" } else { &name }));
     }
-    frame::say(Title { name, about, wrong: said, is_calm });
+    frame::say(Title { name, about, wrong: said, is_calm, comes_back });
+}
+/// Why nothing comes from a session of another machine. While it is joined for the first time over a good line there is nothing to say.
+fn not_linked(one: &Attached) -> String {
+    let host = hosts::apart(one.session()).0.unwrap_or("");
+    match hosts::link(host) {
+        hosts::Link::Up if one.link() == Link::Joining => String::new(),
+        hosts::Link::Refused(why) => why,
+        hosts::Link::Down { why, .. } => say!(("{why}. It goes on by itself once the line is back", "{why}. 다시 이어지면 저절로 계속됩니다")),
+        _ => say!(("Connecting to {host}…", "{host}에 잇는 중…")),
+    }
+}
+/// The one that is shown has ended, and goes on in a new session at its place.
+pub fn open_again() {
+    if let Some(id) = with(|app| app.list.shown().map(|it| it.to_owned())).flatten() { restore::reopen(&id); }
 }
 
 /// Says something quietly over the terminal, once.
@@ -224,23 +275,51 @@ fn take_sessions(all: Vec<Session>) {
 
 fn take_these(all: Vec<Session>) {
     // Those that the person has closed are gone for them, however long that takes.
-    let all = switch::calm(finish::without(all));
+    let all = lead::without(switch::calm(finish::without(all)));
     let is_first = IS_FIRST.swap(false, Ordering::AcqRel) && all.is_empty();
     let lead = meta::id();
-    with(|app| {
+    // Another one has taken its place, here or by a phone: the same row, and on screen if it was.
+    let before = with(|app| app.list.lead().map(|it| it.1.id.clone())).flatten();
+    let to_new = match (before, &lead) {
+        (Some(from), Some(to)) if from != *to && all.iter().any(|it| it.id == *to) && !all.iter().any(|it| it.id == from && !it.exited) => {
+            sidebar::go_on_as(&from, to);
+            sidebar::set_changing(to, None);
+            with(|app| { app.list.go_on_as(&from, to); app.list.shown() == Some(to.as_str()) }).unwrap_or(false).then(|| to.clone())
+        }
+        _ => None,
+    };
+    let is_bereft = with(|app| {
+        let was_bereft = app.list.is_bereft();
         app.list.set_lead(lead);
-        lists::keep(&mut app.attached, |a| all.iter().any(|s| s.id == a.session()));
         tidy::prepare(&mut app.list);
         app.list.update(all);
-    });
+        // The one on screen stays there when its session has gone, and takes no letters any more. Another one in its place would take them:
+        // what a person types goes nowhere that they haven't gone themselves (`docs/WHY.md` 188).
+        let list = &app.list;
+        lists::keep(&mut app.attached, |a| list.get(a.session()).map_or(list.shown() == Some(a.session()), |it| a.is_of(it)));
+        !was_bereft && app.list.is_bereft()
+    }) == Some(true);
+    if is_bereft { leave_empty(gone_words()); }
     refresh();
     instant::look();
-    let nothing = with(|app| app.list.shown().is_none_or(|id| app.list.get(id).is_none())) == Some(true);
-    let first = with(|app| app.list.instead().map(|id| id.to_owned())).flatten();
-    if let (true, Some(id)) = (nothing, first) { bring(&id); }
+    if with(|app| app.list.shown().is_none() && !app.list.is_bereft()) == Some(true) { bring_first(); }
+    if let Some(id) = to_new { bring(&id); }
     if is_first { introduce(); }
     room_made();
 }
+
+/// Another session has the number of the one on screen by now, so nothing of that may stay: whoever did something here would do it there.
+fn leave_empty(why: &str) {
+    let Some(terminal) = in_use() else { return };
+    view::show(terminal, None);
+    back_view::open("", None);
+    chat_view::open("");
+    over_terminal(why);
+}
+fn gone_words() -> &'static str { tr("This session is closed. Go on in another one of the list", "닫힌 세션입니다. 이어서 할 세션을 목록에서 고르세요") }
+
+/// What is on screen where nothing was yet, or after one that the person has closed here just now.
+fn bring_first() { if let Some(id) = with(|app| app.list.instead().map(|id| id.to_owned())).flatten() { bring(&id); } }
 
 /// Looks again when what was put off to a time is due. Once a minute, as the time that the Mac sleeps doesn't count here.
 fn look_when(delegate: Id, due: Option<u64>) {
@@ -274,7 +353,7 @@ fn refresh() {
         (app.list.lines(), rows, app.list.shown().map(|s| s.to_owned()), meta::look(&app.list), due)
     }) else { return };
     settings_view::set_lead(lead.now.as_ref().map(|it| &it.1).filter(|it| !list::over(it) && !sidebar::is_changing(&it.id))
-        .map(|it| (it.id.clone(), it.account.clone().unwrap_or_else(|| crate::account::usual("claude")))));
+        .map(|it| (it.id.clone(), lead::runs(it))));
     let lead_asks = lead.now.as_ref().is_some_and(|(need, _)| *need == Need::Answer);
     notify::badge(rows.iter().filter(|(need, _)| *need <= Need::Look).count() + usize::from(lead_asks));
     let all: Vec<Session> = rows.iter().chain(&lead.now).map(|(_, s)| s.clone()).listed();
@@ -295,8 +374,15 @@ fn refresh() {
     if let Some(one) = one { say_link(&one); }
 }
 
+/// Counts how often the person has gone to a session.
+static HAND: AtomicU64 = AtomicU64::new(0);
+
 /// The person goes to a session. What lies over the terminal would hide what it asks.
 pub fn show(id: &str) {
+    HAND.fetch_add(1, Ordering::AcqRel);
+    go(id);
+}
+fn go(id: &str) {
     if first::show(id) { return; }
     first::close();
     settings_view::close();
@@ -345,6 +431,8 @@ fn bring(id: &str) {
         // One that was given up on is joined anew.
         lists::keep(&mut app.attached, |a| a.session() != id || !matches!(a.link(), Link::Lost(_)));
         for one in &app.attached { one.set_shown(one.session() == id); }
+        let list = &app.list;
+        lists::keep(&mut app.attached, |a| a.session() != id || list.get(id).is_none_or(|it| a.is_of(it)));
         (app.terminal as Id, app.attached.iter().find(|a| a.session() == id).cloned(), left)
     }) else { return };
     find::seen(id);
@@ -377,30 +465,38 @@ pub fn started(request: Request) {
         let done = launch::session(&request);
         if let Some(key) = key {
             // Its own row takes the place of this one.
-            if done.is_ok() && let Ok(all) = daemon::list() { tell(News::Sessions(all)); }
+            if done.is_ok() { let _ = daemon::look(); }
             tell(News::Made(key));
         }
         done
     });
 }
 
+/// From here on the person is at the new one, though it may take seconds until there is something of it: what they type meanwhile is meant
+/// for that, and must not go to the session that they came from (`docs/WHY.md` 188).
 fn start_with(start: impl FnOnce() -> Result<String, String> + Send + Drop + 'static) {
+    let hand = HAND.fetch_add(1, Ordering::AcqRel) + 1;
+    let before = with(|app| { for one in &app.attached { one.set_shown(false); } app.list.put_down() }).flatten();
+    leave_empty(tr("Opening the session…", "세션을 여는 중…"));
+    refresh();
     crate::thread::aside(move || {
         match start() {
             Ok(id) => {
-                if let Ok(all) = daemon::list() { tell(News::Sessions(all)); }
-                tell(News::Started(id));
+                let _ = daemon::look();
+                tell(News::Started(id, hand));
             }
-            Err(why) => tell(News::Failed(tr("The session could not be started", "세션을 시작하지 못했습니다"), why)),
+            Err(why) if hosts::is_unsure(&why) => tell(News::NotStarted(tr("It isn't known whether the session was started", "세션이 시작됐는지 알 수 없습니다"), why, before, hand)),
+            Err(why) => tell(News::NotStarted(tr("The session could not be started", "세션을 시작하지 못했습니다"), why, before, hand)),
         }
     });
 }
 
 /// Shows the first of the sessions that were started again.
 fn sessions_back(ids: Vec<String>) {
+    let hand = HAND.load(Ordering::Acquire);
     crate::thread::aside(move || {
-        if let Ok(all) = daemon::list() { tell(News::Sessions(all)); }
-        if let Some(id) = ids.first() { tell(News::Started(id.clone())); }
+        let _ = daemon::look();
+        if let Some(id) = ids.first() { tell(News::Started(id.clone(), hand)); }
     });
 }
 
@@ -408,7 +504,7 @@ fn to_lead(back: bool) {
     if first::has_list() { return first::to_lead(); }
     match with(|app| app.list.way_to_lead(back)) {
         Some(Way::Show(id)) => show(&id),
-        Some(Way::Start) => start_with(|| meta::open()),
+        Some(Way::Start) => start_with(|| lead::open()),
         Some(Way::Stay) | None => {}
     }
 }
@@ -424,14 +520,17 @@ fn finish(id: &str, with_folder: bool, rested: bool) {
     let begun = with(|app| app.list.get(id).map(|it| it.cwd.clone())).flatten().map(|cwd| finish::begin(id, &cwd, with_folder, rested));
     let is_lead = meta::id().as_deref() == Some(id);
     // The one below it takes its place on screen, as it does in the list.
-    let next = if with(|app| app.list.shown() == Some(id)) == Some(true) { sidebar::beside(id) } else { None };
+    let is_here = with(|app| app.list.shown() == Some(id)) == Some(true);
+    let next = if is_here { sidebar::beside(id) } else { None };
     match begun {
         Some(Ok(job)) => {
             // Its end is no news to who asked for it.
             with(|app| app.list.close(id));
+            let is_last = is_here && next.is_none();
             if let Some(next) = next { bring(&next); }
             let rest = with(|app| app.list.all().into_iter().filter(|it| it.id != id).cloned().listed());
             if let Some(rest) = rest { take_sessions(rest); }
+            if is_last { bring_first(); }
             if is_lead { note(lead_closed()); }
             crate::thread::aside(move || close(&job));
         }
@@ -447,7 +546,7 @@ fn lead_closed() -> String {
 }
 fn close(job: &finish::Job) {
     let done = finish::run(job);
-    if let Ok(all) = daemon::list() { tell(News::Sessions(all)); }
+    let _ = daemon::look();
     match done {
         Ok(None) => {}
         Ok(Some(why)) => { let why = why.replace('\n', " · "); tell(News::Note(say!(("Closed, and the worktree stays: {why}", "닫았고 worktree는 남겼습니다: {why}")))); }
@@ -472,13 +571,17 @@ fn checked(id: &str, account: &str, is: Result<(), switch::No>) {
 
 /// Its conversation goes on with that account, in the next run of battle if need be. The row stays, and says so meanwhile.
 fn switch_account(id: &str, account: &str, rested: bool) {
-    let lead = meta::id();
+    let is_lead = meta::id().as_deref() == Some(id);
+    go_on_otherwise(id, |session| switch::begin(session, account, None, rested, is_lead));
+}
+
+fn go_on_otherwise(id: &str, begin: impl FnOnce(&Session) -> Result<switch::Job, String> + Drop) {
     let Some((session, marks)) = with(|app| {
         let session = app.list.get(id)?.clone();
         let marks = app.list.there().into_iter().map(|it| it.1.clone()).find(|it| it.iter().any(|it| Some(it) == session.mark.as_ref()));
         Some((session, marks))
     }).flatten() else { return };
-    let job = match switch::begin(&session, account, rested, lead.as_deref() == Some(id)) { Ok(job) => job, Err(why) => return still_open(id, &why) };
+    let job = match begin(&session) { Ok(job) => job, Err(why) => return still_open(id, &why) };
     // A session that begins now would be the last of its project, and this one isn't new.
     if let Some(marks) = marks.filter(|it| it.last() != session.mark.as_ref()) && order::change(|it| it.hold(&marks)) { order::save_soon(); }
     with(|app| app.list.calm(id));
@@ -489,13 +592,41 @@ fn switch_account(id: &str, account: &str, rested: bool) {
 
 fn switching(job: &switch::Job) {
     let ears = switch::Ears {
-        became: |from, to| tell(News::Became(from.to_owned(), to.to_owned(), daemon::list().ok())),
+        became: |from, to| tell(News::Became(from.to_owned(), to.to_owned(), daemon::all().ok())),
         says: |id, words| tell(News::Changing(id.to_owned(), Some(words.to_owned()))),
     };
     let done = switch::run(job, ears);
-    if let Ok(all) = daemon::list() { tell(News::Sessions(all)); }
+    let _ = daemon::look();
     tell(News::Changing(job.now().to_owned(), None));
     if let Err(it) = done { tell(News::Changing(it.id.clone(), None)); tell(News::NotChanged(it.id.clone(), it.why.clone())); }
+}
+
+// ---- What the lead runs on, which only the person can want: `docs/WHY.md` 193
+
+/// The card about it, with this chosen there at first.
+pub fn lead_card(pick: Option<lead::Pick>) {
+    let Some(session) = with(|app| app.list.lead().map(|it| it.1.clone())).flatten() else { return };
+    crate::thread::aside(move || { let choices = lead::Choices::of(&lead::runs(&session)); tell(News::LeadCard(session.id.clone(), choices, pick)); });
+}
+
+/// Whether somebody is signed in there takes a moment to know.
+fn pick_lead(id: String, pick: lead::Pick) {
+    let own = with(|app| app.list.get(&id).map(|it| it.account.clone().unwrap_or_else(|| crate::account::usual("claude")))).flatten();
+    if pick.account.is_empty() || own.as_ref() == Some(&pick.account) { return sidebar::lead_picked(&id, pick, true); }
+    crate::thread::aside(move || { let is = switch::check(&pick.account); tell(News::LeadPicked(id, pick, is)); });
+}
+
+fn change_lead(id: &str, pick: lead::Pick, rested: bool) {
+    let Some(session) = with(|app| app.list.get(id).cloned()).flatten() else { return };
+    if lead::way(&session, &pick) == lead::Way::Keeps { return go_on_otherwise(id, |session| lead::go_on_with(session, &pick, rested)); }
+    sidebar::set_changing(id, Some(tr("Starting the new lead…", "새 리드를 여는 중…").to_owned()));
+    refresh();
+    crate::thread::aside(move || {
+        let done = lead::start_anew(&session, &pick, rested);
+        let _ = daemon::look();
+        tell(News::Changing(session.id.clone(), None));
+        if let Err(why) = done { tell(News::NotChanged(session.id.clone(), why)); }
+    });
 }
 
 /// Its row has room for the beginning only.
@@ -539,6 +670,9 @@ fn act(what: Act) {
         Act::Finish(id, with_folder, rested) => finish(&id, with_folder, rested),
         Act::Account(id, account) => change_account(&id, &account),
         Act::Switch(id, account, rested) => switch_account(&id, &account, rested),
+        Act::LeadCard(pick) => lead_card(pick),
+        Act::PickLead(id, pick) => pick_lead(id, pick),
+        Act::ChangeLead(id, pick, rested) => change_lead(&id, pick, rested),
         // Ending a program can take seconds.
         other => {
             // Its end is no news to who asked for it.
@@ -547,10 +681,10 @@ fn act(what: Act) {
                 let done = match &other {
                     Act::Rename(id, label) => daemon::rename(id, label),
                     Act::End(id) => restore::end(id),
-                    Act::Finish(..) | Act::Account(..) | Act::Switch(..) | Act::Show(_) | Act::New | Act::NewIn(_) | Act::Lead | Act::Load(_) | Act::Usage(_) | Act::Unfocus | Act::PutOff(..) | Act::PutSession(..) | Act::PutProject(..) | Act::Unsort => Ok(()),
+                    Act::Finish(..) | Act::Account(..) | Act::Switch(..) | Act::LeadCard(_) | Act::PickLead(..) | Act::ChangeLead(..) | Act::Show(_) | Act::New | Act::NewIn(_) | Act::Lead | Act::Load(_) | Act::Usage(_) | Act::Unfocus | Act::PutOff(..) | Act::PutSession(..) | Act::PutProject(..) | Act::Unsort => Ok(()),
                 };
                 match done {
-                    Ok(()) => if let Ok(all) = daemon::list() { tell(News::Sessions(all)); },
+                    Ok(()) => { let _ = daemon::look(); }
                     Err(why) => tell(News::Failed(tr("That could not be done", "하지 못했습니다"), why)),
                 }
             });
@@ -561,6 +695,7 @@ fn act(what: Act) {
 /// The terminal for a moment, in the folder of the session on screen.
 fn instant() {
     let Some(shown) = with(|app| app.list.shown().and_then(|id| app.list.get(id)).map(|s| (s.id.clone(), s.cwd.clone()))) else { return };
+    if let Some(host) = shown.as_ref().and_then(|it| hosts::apart(&it.0).0) && !instant::is_open() { return hint(&hosts::not_there(host)); }
     first::close();
     settings_view::close();
     let Some(terminal) = in_use() else { return };
@@ -1074,8 +1209,10 @@ pub fn open(background: bool) -> (Id, Id) {
         crate::thread::aside(|| {
             // A daemon of another version goes first, if nothing runs in it.
             if let Err(why) = daemon::fit() { eprintln!("battle: the daemon that runs: {why}"); }
+            hosts::begin();
             daemon::watch(sessions_changed);
             crate::thread::aside(move || {
+                lead::go_on();
                 worktree::go_on();
                 for job in broken_off { crate::thread::aside(move || close(&job)); }
                 for job in changing { crate::thread::aside(move || switching(&job)); }

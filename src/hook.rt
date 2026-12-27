@@ -8,7 +8,7 @@
 //! One hook, `wait`, stays behind while the session is at rest. Claude Code starts a turn when it exits with 2
 //! (`asyncRewake`), so nothing has to be typed into the terminal.
 
-use crate::{meta, quota, record, settings, talk};
+use crate::{quota, record, settings, talk};
 use std::ffi::{c_char, c_int, c_void};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -20,12 +20,16 @@ use std::time::Duration;
 use tarae::json::{self, Value};
 use tarae_vt::lists::{Grow, ToList};
 
+pub mod pi;
 mod title;
+mod facts;
+pub use facts::*;
+mod kept;
+pub use kept::*;
+mod say;
+pub use say::LONGEST;
+use say::answer;
 
-/// Claude Code cuts what a hook says at 10,000 characters.
-pub const LONGEST: usize = 9_000;
-/// How much of a request and of the last words is kept.
-const KEPT: usize = 8_000;
 /// A week, in seconds. Then Claude Code ends the one that waits, and letters are pasted until the next turn is over.
 const PATIENCE: u64 = 604_800;
 
@@ -34,110 +38,21 @@ const PATIENCE: u64 = 604_800;
 /// a thing once: whatever it gives stays in the conversation.
 fn extra(session: &str) -> Option<String> { crate::task::context(session) }
 
-// ---- What a session said by its hooks.
-
-/// Kept in tarae's folder of the session, so it is gone with it.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
-pub struct Facts {
-    /// Claude Code's name for the conversation, and the file with it.
-    pub conversation: String,
-    pub transcript: String,
-    /// The turn is over, though commands may still run in the background.
-    pub is_over: bool,
-    /// When the turn began, or ended if it is over. In milliseconds since 1970.
-    pub since: u64,
-    /// How many turns have ended.
-    pub turns: u64,
-    /// The last request, from the person or in a letter.
-    pub task: String,
-    /// The last words of the last turn that ended.
-    pub said: String,
-    /// What still ran in the background then.
-    pub background: Vec<String>,
-    /// The seal of the last letters that began a turn.
-    pub seal: String,
-    /// A usage limit ended the last turn, and when that one resets, in seconds since 1970, or 0. See [`quota::limit_of`].
-    pub is_limited: bool,
-    pub until: u64,
-}
-
-fn place(session: &str, name: &str) -> Option<PathBuf> {
-    if session.is_empty() || !session.chars().all(|c| c.is_ascii_alphanumeric()) { return None; }
-    let folder = tarae::home::session_dir(&tarae::home::dir().ok()?, session);
-    folder.is_dir().then(|| folder.join(name))
+/// Where `battle` is for those that run it.
+pub(crate) fn program() -> Option<String> {
+    // The link stays where it is when the app is moved or replaced.
+    let link = settings::folder().map(|it| it.join("bin/battle")).filter(|it| it.is_absolute() && it.exists());
+    link.or_else(|| fs::canonicalize(std::env::current_exe().ok()?).ok())?.to_str().map(|it| it.to_owned())
 }
 
 fn string(value: &Value, key: &str) -> String { value.get(key).and_then(Value::as_str).unwrap_or("").to_owned() }
-
-/// When they were last written.
-pub fn changed(session: &str) -> Option<std::time::SystemTime> { fs::metadata(place(session, "battle.json")?).ok()?.modified().ok() }
-
-pub fn facts(session: &str) -> Option<Facts> {
-    let it = json::parse(&fs::read_to_string(place(session, "battle.json")?).ok()?).ok()?;
-    let number = |key: &str| it.get(key).and_then(Value::as_u64).unwrap_or(0);
-    Some(Facts {
-        conversation: string(&it, "conversation"), transcript: string(&it, "transcript"),
-        is_over: it.get("is_over").and_then(Value::as_bool) == Some(true), since: number("since"), turns: number("turns"),
-        task: string(&it, "task"), said: string(&it, "said"), seal: string(&it, "seal"),
-        is_limited: it.get("is_limited").and_then(Value::as_bool) == Some(true), until: number("until"),
-        background: it.get("background").and_then(Value::as_array).into_iter().flatten()
-            .filter_map(|it| it.as_str().map(|it| it.to_owned())).listed(),
-    })
-}
-
-fn keep(session: &str, it: &Facts) -> Option<()> {
-    let background: Vec<Value> = it.background.iter().map(Value::from).listed();
-    write(session, "battle.json", &Value::object([
-        ("conversation", (&it.conversation).into()), ("transcript", (&it.transcript).into()), ("is_over", it.is_over.into()),
-        ("since", it.since.into()), ("turns", it.turns.into()), ("task", (&it.task).into()), ("said", (&it.said).into()),
-        ("background", Value::Array(background)), ("seal", (&it.seal).into()),
-        ("is_limited", it.is_limited.into()), ("until", it.until.into()),
-    ]))
-}
-
-/// Puts it in the place of an older one in one step.
-fn write(session: &str, name: &str, it: &Value) -> Option<()> {
-    let path = place(session, name)?;
-    let new = path.with_extension(format!("new-{}", std::process::id()));
-    let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&new).ok()?;
-    file.write_all(it.to_string().as_bytes()).ok()?;
-    fs::rename(&new, &path).ok()
-}
-
-/// One session goes on as another with the same conversation, whose row goes on saying what was said last. Not what it says of a limit:
-/// that was the other account's.
-pub fn pass(from: &str, to: &str) {
-    let Some(old) = facts(from) else { return };
-    let mut new = facts(to).unwrap_or_else(|| Facts { is_over: true, since: talk::now(), ..Facts::default() });
-    // Something may have happened there already.
-    if new.task.is_empty() { new.task = old.task.clone(); }
-    if new.said.is_empty() { new.said = old.said.clone(); }
-    new.turns = new.turns.max(old.turns);
-    if new.conversation.is_empty() { (new.conversation, new.transcript) = (old.conversation.clone(), old.transcript.clone()); }
-    if keep(to, &new).is_none() { eprintln!("battle: the last words of session {from} don't go along"); }
-}
-
-/// Whether the turn is over while commands go on in the background. The state stays `working` for as long, with a message that
-/// says so. Both have to say it, as either can be a moment late.
-pub fn only_background(session: &Value) -> bool {
-    is_waiting_for_commands(session) && facts(&string(session, "id")).is_some_and(|it| it.is_over)
-}
-
-/// The half of it that the program's status says.
-pub fn is_waiting_for_commands(session: &Value) -> bool {
-    session.get("status").is_some_and(|it| string(it, "state") == "working" && string(it, "source") == "osc7501"
-        && string(it, "message").ends_with("still running"))
-}
 
 // ---- The settings.
 
 /// For `claude --settings`. None if this program has no path that a shell can be given. `status` is what [`quota::for_claude`]
 /// gave for a status line.
 pub fn for_claude(status: Option<Value>) -> Option<String> {
-    // The link stays where it is when the app is moved or replaced.
-    let link = settings::folder().map(|it| it.join("bin/battle")).filter(|it| it.is_absolute() && it.exists());
-    let program = link.or_else(|| fs::canonicalize(std::env::current_exe().ok()?).ok())?;
-    let program = format!("'{}'", program.to_str()?.replace('\'', "'\\''"));
+    let program = format!("'{}'", program()?.replace('\'', "'\\''"));
     let run = |event: &str| Value::object([
         ("type", "command".into()), ("command", format!("[ ! -x {program} ] || exec {program} hook {event}").into()),
         ("timeout", 10u64.into()),
@@ -178,30 +93,10 @@ pub fn main(words: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// What Claude Code is told: what to add to the conversation, and what to call it from now on. None if there is neither.
-fn answer(event: &str, text: Option<String>, title: Option<String>) -> Option<Value> {
-    if text.is_none() && title.is_none() { return None; }
-    let mut all = Value::object([("hookEventName", event.into())]);
-    if let Value::Object(all) = &mut all {
-        if let Some(text) = text { all.insert("additionalContext".to_owned(), text.into()); }
-        if let Some(title) = title { all.insert("sessionTitle".to_owned(), title.into()); }
-    }
-    Some(Value::object([("hookSpecificOutput", all)]))
-}
-
 /// Notes what happened, and gives the answer to it.
 fn happened(session: &str, event: &str) -> Option<Value> {
     let mut input = std::io::stdin().lock();
-    if event == "tools" {
-        // What the tools said comes with it, which can be megabytes, and nothing of it is needed.
-        let mut head = Vec::new();
-        let read = (&mut input).take(4096).read_to_end(&mut head);
-        let _ = std::io::copy(&mut input, &mut std::io::sink());
-        read.ok()?;
-        // Letters are for the conversation, not for an agent inside it.
-        if String::from_utf8_lossy(&head).contains("\"agent_id\":") { return None; }
-        return answer("PostToolBatch", gather(session, false, false), None);
-    }
+    if event == "tools" { return say::between(session, &mut input, extra); }
     let mut text = String::new();
     input.read_to_string(&mut text).ok()?;
     let it = json::parse(&text).ok()?;
@@ -222,69 +117,26 @@ fn happened(session: &str, event: &str) -> Option<Value> {
     match event {
         "start" => {
             // Also after `/clear` and after the conversation was made shorter, in the middle of a turn.
-            if string(&it, "source") != "compact" { facts.is_over = true; facts.since = talk::now(); }
-            if string(&it, "source") == "clear" { facts.task.clear(); facts.said.clear(); }
+            let source = string(&it, "source");
+            facts.begin(&source, talk::now());
             keep(session, &facts);
             let title = title::settle(session, &it);
-            let role = matches!(string(&it, "source").as_str(), "clear" | "compact").then(|| meta::again_from_the_start(session)).flatten();
-            let text = match (extra(session), role) {
-                (Some(text), Some(role)) => Some(format!("{role}\n{text}")),
-                (text, role) => text.or(role.map(|it| it.to_owned())),
-            };
-            answer("SessionStart", text, title)
+            answer("SessionStart", say::at_start(session, if it["has_role"].as_bool() == Some(true) { "" } else { source.as_str() }, extra), title)
         }
         "prompt" => {
-            facts.is_over = false;
-            facts.is_limited = false;
-            facts.since = talk::now();
             let prompt = string(&it, "prompt");
-            // A notice of Claude Code's own, such as the end of a command, is no request; but letters come as one, too.
-            let is_notice = prompt.starts_with("<task-notification>");
-            let seal = talk::seal_in(&prompt);
-            if let Some(task) = if is_notice && seal.is_none() { None } else { talk::request_in(&prompt) } { facts.task = cut(&task, KEPT); }
-            let is_person = !is_notice && seal.is_none();
-            if let Some(seal) = seal { facts.seal = seal; }
+            let is_person = facts.ask(&prompt, talk::seal_in(&prompt), talk::request_in(&prompt), talk::now());
             keep(session, &facts);
             // Before the letters are taken: they would be lost if Claude Code gave up on this hook meanwhile.
             let title = title::settle(session, &it);
-            let text = match (gather(session, true, is_person), meta::reminder(session).filter(|_| is_person)) {
-                (Some(text), Some(lead)) => Some(format!("{text}\n\n{lead}")),
-                (text, lead) => text.or(lead.map(|it| it.to_owned())),
-            };
-            answer("UserPromptSubmit", text, title)
+            answer("UserPromptSubmit", say::at_prompt(session, is_person, extra), title)
         }
         "stop" => {
-            facts.is_over = true;
-            facts.is_limited = false;
-            facts.since = talk::now();
-            facts.turns = facts.turns.saturating_add(1);
-            facts.said = cut(&string(&it, "last_assistant_message"), KEPT);
-            facts.background = it.get("background_tasks").and_then(Value::as_array).into_iter().flatten().take(20).map(|it| {
-                let command = string(it, "command");
-                cut(&if command.is_empty() { string(it, "description") } else { command }, 200)
-            }).listed();
+            facts.end(&it, talk::now());
             keep(session, &facts);
-            // A turn that a hook has gone on with, or begun, ends here. What came meanwhile begins another, which
-            // the carrier counts.
-            if it.get("stop_hook_active").and_then(Value::as_bool) != Some(false) { return None; }
-            let letters = talk::take(session, false, false)?;
-            facts.is_over = false;
-            keep(session, &facts);
-            answer("Stop", with_extra(session, Some(letters)), None)
+            say::at_stop(session, &it, &mut facts, extra)
         }
         _ => None,
-    }
-}
-
-fn cut(text: &str, most: usize) -> String { text.chars().take(most).collect() }
-
-/// What goes into the conversation now: the letters that wait, and with `notes` what battle has to say as well.
-fn gather(session: &str, notes: bool, is_person: bool) -> Option<String> { with_extra(session, talk::take(session, notes, is_person)) }
-
-fn with_extra(session: &str, letters: Option<String>) -> Option<String> {
-    match (letters, extra(session)) {
-        (Some(letters), Some(extra)) => Some(format!("{letters}\n\n{extra}")),
-        (letters, extra) => letters.or(extra),
     }
 }
 
@@ -380,8 +232,29 @@ pub fn wake(session: &str, text: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// What `server.mjs` prints among these files, in a session. A stand-in for `battle` is with them, which has a letter for the events that
+    /// are in the file `gives`. `None` if there is no node, which is said.
+    pub fn node(name: &str, files: &[(&str, &str)]) -> Option<String> {
+        use std::os::unix::fs::PermissionsExt;
+        let var = |name: &str| std::env::var(name).unwrap_or_default();
+        let env = [format!("PATH={}:/opt/homebrew/bin:/usr/local/bin", var("PATH"))];
+        let Some(node) = crate::env::find_in(&env, "node") else { eprintln!("{name}: skipped, as there is no node here"); return None };
+        let folder = tarae::home::dir().unwrap().join(name);
+        fs::create_dir_all(&folder).unwrap();
+        for (file, text) in files { fs::write(folder.join(file), *text).unwrap(); }
+        fs::write(folder.join("package.json"), r#"{"type":"module"}"#).unwrap();
+        let folder = folder.to_str().unwrap().to_owned();
+        fs::write(format!("{folder}/battle"), format!("#!/bin/sh\n[ \"$2\" = wait ] && exit 0\necho \"$2 $(cat)\" >> '{folder}/log'\ncase \" $(cat '{folder}/gives' 2> /dev/null) \" in\n\
+            *\" $2 \"*) echo '{{\"hookSpecificOutput\":{{\"additionalContext\":\"LETTER\"}}}}' ;; esac\n")).unwrap();
+        fs::set_permissions(format!("{folder}/battle").as_str(), fs::Permissions::from_mode(0o755)).unwrap();
+        let env = [env[0].clone(), format!("HOME={folder}"), format!("LOG={folder}/log"), "TARAE_SESSION=1".to_owned()];
+        let limits = crate::env::Limits { time: Duration::from_secs(30), bytes: 1 << 16 };
+        let said = crate::env::output_in(&[node.as_str(), "server.mjs"], &env, Some(&folder), limits).unwrap();
+        Some(String::from_utf8(said).unwrap().trim().to_owned())
+    }
 
     #[test]
     fn the_settings_name_only_hooks() {

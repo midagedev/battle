@@ -1,0 +1,538 @@
+//! Beginning a session: which programs there are, where the person has worked, and what a program is given.
+
+use crate::sys::{registered, words};
+use crate::words::tr;
+use crate::{agent, call, daemon, hook, options, provider, restore, settings, skill, talk};
+use std::path::Path;
+
+/// What a command wants to start, as on the Mac.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Request {
+    pub argv: Vec<String>,
+    pub cwd: String,
+    pub label: Option<String>,
+    pub account: Option<String>,
+    /// Work in a worktree of its own.
+    pub tree: Option<crate::worktree::Tree>,
+    pub provider: Option<crate::provider::Choice>,
+    /// For this one alone. `None` is as the setting has it.
+    pub full_access: Option<bool>,
+}
+
+/// What a new session can run. An agent apart from Claude Code goes by its name in battle's table (`agent/plain.rt`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind { Claude, Agent(&'static str), PowerShell, Prompt }
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Program { pub kind: Kind, pub path: String }
+
+impl Kind {
+    pub fn word(self) -> &'static str { match self { Kind::Claude => "claude", Kind::Agent(name) => name, Kind::PowerShell => "powershell", Kind::Prompt => "cmd" } }
+    pub fn is_shell(self) -> bool { matches!(self, Kind::PowerShell | Kind::Prompt) }
+    /// The agent that a command names, if battle has something for it here.
+    pub fn of_agent(program: &str) -> Option<Kind> {
+        let name = agent::of(program)?.program;
+        if name == "claude" { Some(Kind::Claude) } else { AGENTS.iter().find(|it| it.name == name).map(|it| Kind::Agent(it.name)) }
+    }
+    /// Beside the others.
+    pub fn title(self) -> &'static str {
+        match self { Kind::PowerShell => "PowerShell", Kind::Prompt => tr("Command Prompt", "명령 프롬프트"), _ => agent::of(self.word()).map_or("", |it| it.title) }
+    }
+    /// Where its makers say how to install it.
+    pub fn page(self) -> &'static str { match self { Kind::Agent(name) => AGENTS.iter().find(|it| it.name == name).map_or("", |it| it.page), _ => INSTALLING } }
+}
+
+/// The agents that run on Windows by their makers' word, and where their installers put them. docs/WINDOWS.md has the sources, and why tongs
+/// and Grok aren't here.
+struct Place { name: &'static str, files: &'static [&'static str], /** Of its own installer: a variable, and what is below. */ own: (&'static str, &'static str), /** How its folder among those of winget begins. */ winget: &'static str, page: &'static str }
+const AGENTS: [Place; 4] = [
+    Place { name: "codex", files: &["codex.exe", "codex.cmd"], own: ("LOCALAPPDATA", "Programs\\OpenAI\\Codex\\bin"), winget: "OpenAI.Codex_", page: "https://learn.chatgpt.com/docs/codex/cli" },
+    Place { name: "agy", files: &["agy.exe", "agy.cmd"], own: ("LOCALAPPDATA", "agy\\bin"), winget: "Google.AntigravityCLI_", page: "https://antigravity.google/docs/getting-started" },
+    Place { name: "opencode", files: &["opencode.exe", "opencode.cmd"], own: ("USERPROFILE", ".opencode\\bin"), winget: "Anomaly.OpenCode_", page: "https://opencode.ai/docs/" },
+    Place { name: "pi", files: &["pi.exe", "pi.cmd"], own: ("USERPROFILE", ".pi\\agent\\bin"), winget: "EarendilWorks.pi_", page: "https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/windows.md" },
+];
+
+impl Program {
+    pub fn name(&self) -> &'static str {
+        if self.kind == Kind::Claude { "Claude Code" } else { self.kind.title() }
+    }
+
+    /// `full` is that it does everything without asking, which only the person's own choice makes so. The program's own warning about that is
+    /// the person's to answer.
+    /// `words` are for the program.
+    fn argv(&self, name: &str, full: bool, folder: &str, words: &[String]) -> Result<Vec<String>, String> {
+        let mut argv = vec![self.path.clone()];
+        match self.kind {
+            Kind::PowerShell => argv.push("-NoLogo".to_owned()),
+            Kind::Prompt | Kind::Agent(_) => {}
+            Kind::Claude => {
+                let own: Vec<String> = std::iter::once(self.kind.word().to_owned()).chain(words.iter().cloned()).collect();
+                if full && agent::can_have_full_access(&own) { argv.push("--dangerously-skip-permissions".to_owned()); }
+                // Without a name it comes up with the list of its background agents, for those who have set that.
+                let has = |flag: &str| words.iter().any(|it| it == flag || it.strip_prefix(flag).is_some_and(|it| it.starts_with('=')));
+                if !["--name", "-n", "--resume", "-r", "--continue", "-c"].iter().any(|it| has(it)) { argv.push(format!("--name={name}")); }
+                for it in skill::for_claude(!has("--append-system-prompt") && !has("--append-system-prompt-file")) { argv.push(by_file(&it)?); }
+                match hook::settings(folder) { Ok(path) => argv.push(format!("--settings={path}")), Err(why) => eprintln!("battle: Claude Code can't tell how it is: {why}") }
+            }
+        }
+        for it in words { argv.push(if self.kind == Kind::Claude { by_file(it)? } else { it.clone() }); }
+        Ok(argv)
+    }
+}
+
+/// A command with what battle adds, and the environment that it gets.
+#[derive(Debug, Drop)]
+struct Given { argv: Vec<String>, env: Vec<String> }
+
+impl Program {
+    /// All of the way to a session, for whoever starts one.
+    fn given(&self, name: &str, full: bool, folder: &str, words: &[String], choice: Option<&provider::Choice>) -> Result<Given, String> {
+        let env = environment();
+        let own: Vec<String> = std::iter::once(self.kind.word().to_owned()).chain(words.iter().cloned()).collect();
+        let Kind::Agent(_) = self.kind else {
+            // Which says that there is none for it.
+            if let Some(it) = choice { provider::apply(own, env.clone(), it)?; }
+            return Ok(Given { argv: self.argv(name, full, folder, words)?, env });
+        };
+        let (argv, env) = match choice { Some(it) => provider::apply(own, env, it)?, None => (own, env) };
+        let (mut argv, env) = if agent::is_old(&argv, &self.path) { (argv, env) } else {
+            let argv = agent::prepare(if full { agent::with_full_access(argv) } else { argv }, name);
+            let env = agent::surround(&argv, env);
+            (argv, env)
+        };
+        argv[0] = self.path.clone();
+        Ok(Given { argv, env })
+    }
+}
+
+/// What is added to the system prompt goes by a file. `claude.cmd` can't be given a line break, and no more than 8,191 letters in all.
+fn by_file(word: &str) -> Result<String, String> {
+    let Some(text) = word.strip_prefix("--append-system-prompt=") else { return Ok(word.to_owned()) };
+    let folder = settings::within("prompts").ok_or("no folder for settings")?;
+    let path = format!("{folder}\\{}.txt", crate::account::hash(text, 8));
+    if !std::fs::read_to_string(&path).is_ok_and(|it| it == text) {
+        std::fs::create_dir_all(&folder).map_err(|e| format!("{folder}: {e}"))?;
+        talk::write_private(&path, text)?;
+    }
+    Ok(format!("--append-system-prompt-file={path}"))
+}
+
+fn is_file(path: &str) -> bool { std::fs::metadata(path).is_ok_and(|it| it.is_file()) }
+
+fn folders(path: &str) -> impl Iterator<Item = &str> + Drop { path.split(';').map(|it| it.trim().trim_matches('"').trim_end_matches('\\')).filter(|it| it.len() > 2) }
+
+/// The first of these files in the folders of `PATH`.
+fn find(path: &str, names: &[&str]) -> Option<String> {
+    for folder in folders(path) {
+        // Of Store apps there are only names, and "claude" is that of the desktop app, which is no program for a terminal.
+        if folder.to_lowercase().ends_with("\\microsoft\\windowsapps") && names.iter().any(|it| it.starts_with("claude")) { continue; }
+        for name in names {
+            let at = format!("{folder}\\{name}");
+            if is_file(&at) { return Some(at); }
+        }
+    }
+    None
+}
+
+const CURRENT_USER: usize = 0xffff_ffff_8000_0001;
+
+/// The `PATH` of this process, and what installers have added to the person's or the PC's since it began. Programs that are open don't hear of that.
+fn path_now(old: &str) -> String {
+    const LOCAL_MACHINE: usize = 0xffff_ffff_8000_0002;
+    let new = [(LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"), (CURRENT_USER, "Environment")]
+        .iter().filter_map(|it| registered(it.0, it.1, "Path")).collect::<Vec<String>>().join(";");
+    with_more(old, &new)
+}
+fn with_more(old: &str, new: &str) -> String {
+    let mut all = old.trim_end_matches(';').to_owned();
+    for folder in folders(new) {
+        if folders(&all).any(|it| it.eq_ignore_ascii_case(folder)) { continue; }
+        if !all.is_empty() { all.push(';'); }
+        all.push_str(folder);
+    }
+    all
+}
+
+/// Where git is, if it is on the `PATH` or where its installer puts it.
+pub fn find_git() -> Option<String> {
+    let of = |name: &str, below: &str| std::env::var(name).ok().map(|it| format!("{it}\\{below}Git\\cmd\\git.exe"));
+    find(&path_now(&std::env::var("PATH").unwrap_or_default()), &["git.exe"])
+        .or_else(|| [of("ProgramFiles", ""), of("LOCALAPPDATA", "Programs\\")].into_iter().flatten().find(|it| is_file(it)))
+}
+
+/// Where Claude Code is, if it is on the `PATH` or where one of its installers puts it. `named` has the environment.
+fn find_claude(path: &str, named: impl Fn(&str) -> String + Drop) -> Option<String> {
+    if let Some(it) = find(path, &["claude.exe", "claude.cmd"]) { return Some(it); }
+    let winget = format!("{}\\Microsoft\\WinGet", named("LOCALAPPDATA"));
+    // Its own installer, npm, and winget with and without the right to make links.
+    let mut all = vec![format!("{}\\.local\\bin\\claude.exe", named("USERPROFILE")), format!("{}\\npm\\claude.cmd", named("APPDATA")), format!("{winget}\\Links\\claude.exe")];
+    if let Ok(packages) = std::fs::read_dir(&format!("{winget}\\Packages")) {
+        let ours = packages.flatten().filter_map(|it| it.file_name().to_str().map(|it| it.to_owned())).filter(|it| it.starts_with("Anthropic.ClaudeCode"));
+        all.extend(ours.map(|it| format!("{winget}\\Packages\\{it}\\claude.exe")));
+    }
+    all.into_iter().find(|it| is_file(it))
+}
+
+/// The same for one of the others: `PATH`, its own installer, npm, winget, Scoop and Chocolatey.
+fn find_agent(it: &Place, path: &str, named: impl Fn(&str) -> String + Drop) -> Option<String> {
+    // What the Store has there under such a name may be a desktop app.
+    let path: Vec<&str> = folders(path).filter(|it| !it.to_lowercase().ends_with("\\microsoft\\windowsapps")).collect();
+    if let Some(it) = find(&path.join(";"), it.files) { return Some(it); }
+    let winget = format!("{}\\Microsoft\\WinGet", named("LOCALAPPDATA"));
+    let mut all = vec![format!("{}\\{}", named(it.own.0), it.own.1), format!("{}\\npm", named("APPDATA")), format!("{winget}\\Links")];
+    if let Ok(packages) = std::fs::read_dir(&format!("{winget}\\Packages")) {
+        all.extend(packages.flatten().filter_map(|it| it.file_name().to_str().map(|it| it.to_owned())).filter(|own| own.starts_with(it.winget)).map(|it| format!("{winget}\\Packages\\{it}")));
+    }
+    all.push(format!("{}\\scoop\\shims", named("USERPROFILE")));
+    all.push(format!("{}\\chocolatey\\bin", named("ProgramData")));
+    find(&all.join(";"), it.files)
+}
+
+/// Where a person reads how to install Claude Code.
+pub const INSTALLING: &str = "https://code.claude.com/docs/en/setup";
+
+/// Those that are on this machine: the agents, the one that was started last first, and then the shells.
+pub fn programs() -> Vec<Program> {
+    let named = |name: &str| std::env::var(name).unwrap_or_default();
+    let path = path_now(&named("PATH"));
+    let system = format!("{}\\System32", std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned()));
+    let mut all = Vec::new();
+    if let Some(path) = find_claude(&path, named) { all.push(Program { kind: Kind::Claude, path }); }
+    all.extend(AGENTS.iter().filter_map(|it| find_agent(it, &path, named).map(|path| Program { kind: Kind::Agent(it.name), path })));
+    by_use(&mut all, &used());
+    let shell = find(&path, &["pwsh.exe"]).unwrap_or_else(|| format!("{system}\\WindowsPowerShell\\v1.0\\powershell.exe"));
+    all.push(Program { kind: Kind::PowerShell, path: shell });
+    all.push(Program { kind: Kind::Prompt, path: format!("{system}\\cmd.exe") });
+    all
+}
+
+fn by_use(all: &mut Vec<Program>, used: &[String]) { all.sort_by_key(|it| used.iter().position(|own| own == it.kind.word()).unwrap_or(usize::MAX)); }
+
+/// The agents that could be here and aren't, in battle's order.
+pub fn missing(there: &[Program]) -> Vec<Kind> {
+    std::iter::once(Kind::Claude).chain(AGENTS.iter().map(|it| Kind::Agent(it.name))).filter(|kind| !there.iter().any(|it| it.kind == *kind)).collect()
+}
+
+/// Which of these stand beside each other: the first three agents and both shells, or one shell where there are three agents. `chosen` is
+/// always there. The others are in a menu.
+pub fn line_up(all: &[Program], chosen: usize) -> Vec<usize> {
+    const BESIDE: usize = 3;
+    let of = |shells: bool| (0..all.len()).filter(|it| all[*it].kind.is_shell() == shells).collect::<Vec<usize>>();
+    let cut = |mut row: Vec<usize>, most: usize| {
+        let is_in = row.contains(&chosen);
+        row.truncate(most);
+        if is_in && !row.contains(&chosen) { if let Some(last) = row.last_mut() { *last = chosen; } }
+        row
+    };
+    let agents = cut(of(false), BESIDE);
+    let shells = cut(of(true), if agents.len() < BESIDE { 2 } else { 1 });
+    agents.into_iter().chain(shells).collect()
+}
+
+/// Such names as a program that runs inside an agent has. A session is not inside of it.
+const OF_AN_AGENT: [&str; 6] = ["CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_SSE_PORT"];
+
+/// Whether Windows' ssh server has put a name there, which a program that was started at the screen doesn't have. The person may have set one of
+/// them too, and then it stays.
+fn is_of_ssh(name: &str) -> bool {
+    name.starts_with("SSH_") || name.ends_with("_POSIX_FD_STATE")
+        || ["HOME", "LOGNAME", "PROMPT", "SHELL", "USER"].iter().any(|it| it.eq_ignore_ascii_case(name)) && registered(CURRENT_USER, "Environment", name).is_none()
+}
+
+/// What a session starts with: what battle has, with the `PATH` as it is now, and `battle` itself behind everything on that.
+pub(crate) fn environment() -> Vec<String> {
+    let own = settings::program().ok().and_then(|it| it.rfind('\\').map(|at| it[..at].to_owned()));
+    let is_far = std::env::var_os("SSH_CONNECTION").is_some();
+    let mut all = Vec::new();
+    for (name, value) in std::env::vars_os() {
+        let (Some(name), Some(value)) = (name.to_str(), value.to_str()) else { continue };
+        // What WSL starts can have both PATH and Path. Windows takes the first, and Git Bash the last.
+        if all.iter().any(|it: &String| it.split_once('=').is_some_and(|it| it.0.eq_ignore_ascii_case(name))) { continue; }
+        if name.is_empty() || OF_AN_AGENT.contains(&name) || name.starts_with("WT_") || is_far && is_of_ssh(name) { continue; }
+        match &own {
+            Some(own) if name.eq_ignore_ascii_case("PATH") => all.push(format!("{name}={};{own}", path_now(value))),
+            _ => all.push(format!("{name}={value}")),
+        }
+    }
+    all
+}
+
+/// As a person writes a folder, or why it can't be one.
+pub fn folder(written: &str) -> Result<String, String> {
+    let written = written.trim().trim_matches('"').trim();
+    let home = std::env::var("USERPROFILE").unwrap_or_default();
+    let full = match written.strip_prefix('~') { Some(rest) if rest.is_empty() || rest.starts_with(['\\', '/']) => format!("{home}{rest}"), _ => written.to_owned() };
+    let mut full = full.replace('/', "\\");
+    if full.ends_with(':') { full.push('\\'); }
+    while full.len() > 3 && full.ends_with('\\') { full.pop(); }
+    let is_whole = full.get(1..3) == Some(":\\") || full.starts_with("\\\\");
+    if !is_whole || !std::fs::metadata(&full).is_ok_and(|it| it.is_dir()) { return Err(tr("There is no such folder", "그런 폴더가 없습니다").to_owned()); }
+    Ok(full)
+}
+
+/// Why it didn't start, for the person: what they can look at, and then what Windows says about it.
+fn in_words(program: &Program, folder: &str, why: &str) -> String {
+    let (name, path) = (program.name(), program.path.as_str());
+    if !is_file(path) { return say!(("{name} is no longer there: {path}. It was moved or removed. Install it again, or open this panel again to look for it", "{name}이(가) 없어졌습니다: {path}. 옮겼거나 지운 것입니다. 다시 설치하거나, 이 창을 다시 열어 찾게 하세요")); }
+    if !std::fs::metadata(folder).is_ok_and(|it| it.is_dir()) { return tr("There is no such folder", "그런 폴더가 없습니다").to_owned(); }
+    let code = why.rsplit_once("Windows error ").and_then(|it| it.1.trim_end_matches(')').parse::<u32>().ok());
+    let said = match code { Some(code) => format!("{} ({code})", words(code).replace("%1", path)), None => why.to_owned() };
+    say!(("{name} could not start: {said}", "{name}을(를) 시작하지 못했습니다: {said}"))
+}
+
+/// Starts it and gives the session's id. Not on the thread of the window.
+pub fn session(program: &Program, folder: &str, choice: Option<&provider::Choice>) -> Result<String, String> {
+    let id = begin(program, folder, None, &[], options::SESSION_FULL_ACCESS.is_on(), choice)?;
+    if provider::takes(program.kind.word()) { provider::remember(program.kind.word(), &folder.replace('\\', "/"), choice); }
+    Ok(id)
+}
+
+/// The same for a command, which says whether it may have full access.
+pub fn begin(program: &Program, folder: &str, label: Option<&str>, words: &[String], full: bool, choice: Option<&provider::Choice>) -> Result<String, String> {
+    let it = program.given(&called(label, folder), full, &folder.replace('\\', "/"), words, choice)?;
+    let id = daemon::run(&it.argv, folder, label, &it.env).map_err(|why| in_words(program, folder, &why))?;
+    if !program.kind.is_shell() {
+        if let Some(it) = choice { provider::give(&id, it); }
+        let own: Vec<String> = std::iter::once(program.kind.word().to_owned()).chain(words.iter().cloned()).collect();
+        // Also where the person has said how much themselves: what they wrote isn't kept, and it would come back with more.
+        let asks = !agent::has_full_access(&it.argv) && (options::SESSION_FULL_ACCESS.is_on() || agent::says_itself(&own));
+        restore::begun(&id, program.kind, folder, label, &own, asks, choice);
+    }
+    remember(Some(program.kind), folder);
+    Ok(id)
+}
+
+/// What the agent calls its conversation: as the session, or as its folder.
+fn called(label: Option<&str>, folder: &str) -> String {
+    label.map(|it| it.trim()).filter(|it| !it.is_empty()).unwrap_or_else(|| folder.rsplit(['\\', '/']).find(|it| !it.is_empty()).unwrap_or("battle")).to_owned()
+}
+
+/// Starts a command of the person's own.
+pub fn command(argv: &[String], folder: &str, label: Option<&str>, choice: Option<&provider::Choice>) -> Result<String, String> {
+    let name = argv.first().map_or("", |it| it.as_str());
+    let (argv, env) = match choice { Some(it) => provider::apply(argv.to_vec(), environment(), it)?, None => (argv.to_vec(), environment()) };
+    daemon::run(&argv, folder, label, &env).map_err(|why| say!(("{name} could not start: {why}", "{name}을(를) 시작하지 못했습니다: {why}")))
+}
+
+pub fn no_claude() -> String { tr("Claude Code was not found on this PC", "이 PC에서 Claude Code를 찾지 못했습니다").to_owned() }
+
+pub fn not_found(kind: Kind) -> String {
+    let name = kind.title();
+    if kind == Kind::Claude { no_claude() } else { say!(("{name} was not found on this PC", "이 PC에서 {name}을(를) 찾지 못했습니다")) }
+}
+
+/// The same with a conversation that there was, as `restore.rt` has it. `words` go on with it. With `asks` it was given less than full access
+/// on purpose, and stays so.
+pub fn resume(kind: Kind, folder: &str, label: Option<&str>, words: &[String], asks: bool, choice: Option<&provider::Choice>) -> Result<String, String> {
+    let program = programs().into_iter().find(|it| it.kind == kind).ok_or_else(|| not_found(kind))?;
+    if !std::fs::metadata(folder).is_ok_and(|it| it.is_dir()) { return Err(say!(("The folder is gone: {folder}", "폴더가 없어졌습니다: {folder}"))); }
+    let it = program.given(&called(label, folder), options::SESSION_FULL_ACCESS.is_on() && !asks, &folder.replace('\\', "/"), words, choice)?;
+    let id = daemon::run(&it.argv, folder, label, &it.env).map_err(|why| in_words(&program, folder, &why))?;
+    if let Some(it) = choice { provider::give(&id, it); }
+    Ok(id)
+}
+
+// ---- Where the person was
+
+const MOST: usize = 12;
+
+fn path() -> Option<String> { settings::within("start.txt") }
+
+/// The programs that were started, the last first.
+fn used() -> Vec<String> { recalled().0 }
+/// The program that was started last, and the folders, the last first and with strokes as in here.
+pub fn recall() -> (Option<String>, Vec<String>) { let (programs, folders) = recalled(); (programs.into_iter().next(), folders) }
+
+fn recalled() -> (Vec<String>, Vec<String>) {
+    let text = path().and_then(|it| std::fs::read_to_string(&it).ok()).unwrap_or_default();
+    let of = |key: &'static str| text.lines().filter_map(|line| line.strip_prefix(key)).map(|it| it.to_owned()).collect::<Vec<String>>();
+    (of("program "), of("folder "))
+}
+
+/// Without a program the last one stays.
+pub fn remember(kind: Option<Kind>, folder: &str) {
+    let Some(path) = path() else { return };
+    let folder = folder.replace('\\', "/");
+    let (mut programs, mut all) = recalled();
+    if let Some(it) = kind.map(|it| it.word()) { programs.retain(|own| own != it); programs.insert(0, it.to_owned()); }
+    all.retain(|it| !it.eq_ignore_ascii_case(&folder));
+    all.insert(0, folder);
+    all.truncate(MOST);
+    let text = format!("{}{}", programs.iter().take(MOST).map(|it| format!("program {it}\n")).collect::<String>(), all.iter().map(|it| format!("folder {it}\n")).collect::<String>());
+    if let Some(above) = Path::new(path.as_str()).parent() { let _ = std::fs::create_dir_all(above); }
+    if let Err(why) = talk::write_private(&path, &text) { eprintln!("battle: {why}"); }
+}
+
+/// Which of these to have chosen at first.
+pub fn usual(all: &[Program]) -> usize {
+    let last = recall().0;
+    all.iter().position(|it| Some(it.kind.word()) == last.as_deref()).unwrap_or(0)
+}
+
+/// Has the person choose a folder in Windows' own window. It returns when that is closed.
+pub fn browse(window: usize) -> Option<String> {
+    use crate::com::{Guid, made};
+    use crate::send;
+    const DIALOG: Guid = Guid(0xdc1c_5a9c, 0xe88a, 0x4dde, [0xa5, 0xa1, 0x60, 0xf8, 0x2a, 0x20, 0xae, 0xf7]);
+    const OPEN: Guid = Guid(0xd57c_7288, 0xd4ad, 0x4768, [0xbe, 0x02, 0x9d, 0x96, 0x95, 0x32, 0xd9, 0x60]);
+    call!("ole32.dll", "CoInitializeEx", (0 => usize, 2 => u32) -> i32);
+    let mut at = 0usize;
+    let r = call!("ole32.dll", "CoCreateInstance", (&DIALOG => *const Guid, 0 => usize, 1 => u32, &OPEN => *const Guid, &mut at => *mut usize) -> i32);
+    let it = made("the window for a folder", r, at).ok()?;
+    const FOLDERS_OF_FILES: u32 = 0x20 | 0x40;
+    send!(it, 9, (FOLDERS_OF_FILES => u32) -> i32);
+    if send!(it, 3, (window => usize) -> i32) < 0 { return None; }
+    let mut at = 0usize;
+    let r = send!(it, 20, (&mut at => *mut usize) -> i32);
+    let item = made("the folder", r, at).ok()?;
+    let mut name = 0usize;
+    const PATH: u32 = 0x8005_8000;
+    if send!(item, 5, (PATH => u32, &mut name => *mut usize) -> i32) < 0 || name == 0 { return None; }
+    let mut units = Vec::new();
+    // SAFETY: Windows gives a text that ends in zero, which is then ours to let go of.
+    unsafe {
+        let mut at = name as *const u16;
+        while *at != 0 { units.push(*at); at = at.add(1); }
+    }
+    call!("ole32.dll", "CoTaskMemFree", (name => usize) -> ());
+    Some(String::from_utf16_lossy(&units))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_as_a_person_writes_it() {
+        let root = std::env::var("SystemRoot").unwrap();
+        assert_eq!(folder(&root), Ok(root.clone()));
+        assert_eq!(folder(&format!(" \"{}/\" ", root.replace('\\', "/"))), Ok(root.clone()));
+        assert_eq!(folder("C:"), Ok("C:\\".to_owned()));
+        for it in ["", "windows", "C:windows", "C:\\no such folder", ".."] { assert!(folder(it).is_err()); }
+        assert_eq!(folder("~"), Ok(std::env::var("USERPROFILE").unwrap()));
+    }
+
+    #[test]
+    fn claude_is_found_where_its_installers_put_it() {
+        let home = format!("{}\\claude-places-{}", std::env::var("BATTLE_HOME").unwrap_or_else(|_| ".".to_owned()), std::process::id());
+        let look = |path: &str| { let home = home.clone(); find_claude(path, move |name| format!("{home}\\{name}")) };
+        assert_eq!(look(""), None);
+        // From the last place that is looked at to the first.
+        for at in ["LOCALAPPDATA\\Microsoft\\WinGet\\Packages\\Anthropic.ClaudeCode_x\\claude.exe", "LOCALAPPDATA\\Microsoft\\WinGet\\Links\\claude.exe", "APPDATA\\npm\\claude.cmd", "USERPROFILE\\.local\\bin\\claude.exe"] {
+            let at = format!("{home}\\{at}");
+            std::fs::create_dir_all(at.rsplit_once('\\').unwrap().0).unwrap();
+            std::fs::write(&at, "").unwrap();
+            assert_eq!(look(""), Some(at));
+        }
+        // The desktop app's name isn't it.
+        for (folder, is) in [("Microsoft\\WindowsApps", false), ("bin", true)] {
+            std::fs::create_dir_all(&format!("{home}\\{folder}")).unwrap();
+            std::fs::write(&format!("{home}\\{folder}\\claude.exe"), "").unwrap();
+            assert_eq!(look(&format!("{home}\\{folder}")) == Some(format!("{home}\\{folder}\\claude.exe")), is);
+        }
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_new_path_is_added_to_the_old_one() {
+        assert_eq!(with_more("C:\\a;C:\\b\\;", "c:\\B;\"C:\\c d\";;C:\\A\\"), "C:\\a;C:\\b\\;C:\\c d");
+        assert_eq!(with_more("", "C:\\a"), "C:\\a");
+    }
+
+    #[test]
+    fn a_session_begun_over_ssh_has_nothing_of_it() {
+        for it in ["SSH_CLIENT", "SSH_CONNECTION", "c28f_POSIX_FD_STATE", "LOGNAME"] { assert!(is_of_ssh(it), "{it}"); }
+        for it in ["Path", "USERNAME", "HOMEDRIVE", "PSModulePath"] { assert!(!is_of_ssh(it), "{it}"); }
+    }
+
+    #[test]
+    fn a_failed_start_says_what_is_wrong() {
+        let root = std::env::var("SystemRoot").unwrap();
+        let cmd = |path: String| Program { kind: Kind::Claude, path };
+        let gone = in_words(&cmd("C:\\no such\\claude.exe".to_owned()), &root, "x");
+        assert!(gone.contains("C:\\no such\\claude.exe"));
+        let it = cmd(format!("{root}\\win.ini"));
+        let bad = in_words(&it, &root, "starting it (Windows error 193)");
+        assert!(bad.contains("win.ini") && bad.contains("(193)") && !bad.contains("%1"), "{bad}");
+        assert!(in_words(&it, "C:\\no such folder", "x") != in_words(&it, &root, "x"));
+    }
+
+    #[test]
+    fn only_claude_gets_full_access_and_only_where_it_is_set() {
+        let of = |kind: Kind, full: bool| Program { kind, path: "x.exe".to_owned() }.argv("a", full, "C:/a", &[]).unwrap().join(" ");
+        assert!(of(Kind::Claude, true).starts_with("x.exe --dangerously-skip-permissions --name=a"));
+        assert!(of(Kind::Claude, false).starts_with("x.exe --name=a"));
+        // Its name is the session's, and what is added to its prompt has no line in the command.
+        assert_eq!([called(Some(" 일 "), "C:/a"), called(None, "C:\\a\\b"), called(Some(""), "C:\\")], ["일", "b", "C:"]);
+        let path = by_file("--append-system-prompt=첫 줄\n둘째 \"줄\"").unwrap();
+        assert_eq!(std::fs::read_to_string(path.strip_prefix("--append-system-prompt-file=").unwrap()).unwrap(), "첫 줄\n둘째 \"줄\"");
+        assert_eq!(by_file("--model=x"), Ok("--model=x".to_owned()));
+        assert_eq!([of(Kind::PowerShell, true), of(Kind::Prompt, true)].join("|"), "x.exe -NoLogo|x.exe");
+    }
+
+    #[test]
+    fn the_others_are_found_where_their_installers_put_them() {
+        let home = format!("{}\\agent-places-{}", std::env::var("BATTLE_HOME").unwrap_or_else(|_| ".".to_owned()), std::process::id());
+        for it in &AGENTS {
+            let look = |path: &str| { let home = home.clone(); find_agent(it, path, move |name| format!("{home}\\{name}")) };
+            assert_eq!(look(""), None, "{}", it.name);
+            // From the last place that is looked at to the first.
+            for (folder, file) in [("ProgramData\\chocolatey\\bin".to_owned(), it.files[0]), ("USERPROFILE\\scoop\\shims".to_owned(), it.files[1]),
+                (format!("LOCALAPPDATA\\Microsoft\\WinGet\\Packages\\{}x", it.winget), it.files[0]), ("LOCALAPPDATA\\Microsoft\\WinGet\\Links".to_owned(), it.files[0]),
+                ("APPDATA\\npm".to_owned(), it.files[1]), (format!("{}\\{}", it.own.0, it.own.1), it.files[0])] {
+                let folder = format!("{home}\\{folder}");
+                std::fs::create_dir_all(&folder).unwrap();
+                std::fs::write(&format!("{folder}\\{file}"), "").unwrap();
+                assert_eq!(look(""), Some(format!("{folder}\\{file}")));
+            }
+            let store = format!("{home}\\Microsoft\\WindowsApps");
+            std::fs::create_dir_all(&store).unwrap();
+            std::fs::write(&format!("{store}\\{}", it.files[0]), "").unwrap();
+            assert!(!look(&store).unwrap().starts_with(store.as_str()));
+            std::fs::remove_dir_all(&home).unwrap();
+        }
+    }
+
+    fn some(words: &str) -> Vec<Program> {
+        words.split(' ').map(|it| Program { kind: Kind::of_agent(it).unwrap_or(if it == "cmd" { Kind::Prompt } else { Kind::PowerShell }), path: format!("C:\\x\\{it}.exe") }).collect()
+    }
+
+    #[test]
+    fn what_was_used_last_stands_in_front() {
+        let row = |all: &str, chosen: usize| { let all = some(all); line_up(&all, chosen).iter().map(|it| all[*it].kind.word()).collect::<Vec<&str>>().join(" ") };
+        assert_eq!(row("claude powershell cmd", 0), "claude powershell cmd");
+        assert_eq!(row("claude codex powershell cmd", 3), "claude codex powershell cmd");
+        let all = "claude codex agy opencode pi powershell cmd";
+        assert_eq!([row(all, 0), row(all, 4), row(all, 6)], ["claude codex agy powershell", "claude codex pi powershell", "claude codex agy cmd"]);
+        let mut all = some("claude codex agy pi");
+        by_use(&mut all, &["pi".to_owned(), "cmd".to_owned(), "agy".to_owned()]);
+        assert_eq!(all.iter().map(|it| it.kind.word()).collect::<Vec<&str>>().join(" "), "pi agy claude codex");
+        assert_eq!(missing(&all), [Kind::Agent("opencode")]);
+        assert!(Kind::of_agent("C:\\npm\\codex.cmd") == Some(Kind::Agent("codex")) && Kind::of_agent("tongs").is_none() && Kind::of_agent("cmd").is_none());
+    }
+
+    #[test]
+    fn the_others_are_started_as_on_the_mac() {
+        let of = |name: &str, full: bool, words: &[&str]| {
+            let words: Vec<String> = words.iter().map(|it| (*it).to_owned()).collect();
+            some(name)[0].given("a", full, "C:/a", &words, None).unwrap().argv.join(" ")
+        };
+        assert_eq!([of("codex", false, &[]), of("codex", true, &["resume"])], ["C:\\x\\codex.exe --no-daemon", "C:\\x\\codex.exe resume --no-daemon --dangerously-bypass-approvals-and-sandbox"]);
+        assert_eq!([of("agy", false, &["--continue"]), of("agy", true, &[])], ["C:\\x\\agy.exe --continue", "C:\\x\\agy.exe --dangerously-skip-permissions"]);
+        // The person has said something about it.
+        assert_eq!(of("codex", true, &["-a", "on-request"]), "C:\\x\\codex.exe --no-daemon -a on-request");
+        assert!(of("pi", true, &[]).starts_with("C:\\x\\pi.exe --name a --append-system-prompt "));
+        // Not there, so nothing can be told of its version, and it gets nothing.
+        assert_eq!(of("opencode", true, &[]), "C:\\x\\opencode.exe");
+        assert!(some("codex")[0].given("a", false, "C:/a", &[], Some(&provider::Choice { provider: "x".to_owned(), model: None })).is_err());
+    }
+
+    #[test]
+    fn a_program_is_looked_for_in_order() {
+        let system = format!("{}\\System32", std::env::var("SystemRoot").unwrap());
+        assert_eq!(find(&format!("C:\\no such;\"{system}\\\";"), &["no.exe", "cmd.exe"]), Some(format!("{system}\\cmd.exe")));
+        assert!(find("", &["cmd.exe"]).is_none());
+        let kinds: Vec<Kind> = programs().iter().map(|it| it.kind).filter(|it| it.is_shell()).collect();
+        assert_eq!(kinds, [Kind::PowerShell, Kind::Prompt]);
+    }
+}

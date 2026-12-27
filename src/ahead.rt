@@ -1,0 +1,604 @@
+//! Shows what is typed into a session of another machine before that machine has answered. No I/O, no clock, no window: it is told
+//! what was typed and what the screen shows, and says what the row of the cursor will be.
+//!
+//! **It would rather show nothing than something wrong.** What it shows is only laid over the picture. The terminal, its history, what is
+//! copied and what others read have only what the program wrote, and as soon as that has all that was typed there is nothing over it.
+//!
+//! It guesses only where it has seen that it is right: a letter that was typed has appeared at the cursor and moved it on, in this line,
+//! since the last key that isn't a letter, Backspace, or an arrow to the side. Where a password is asked for nothing appears, so nothing is
+//! shown either. If the program did something else, all is taken back, and it takes twice as many right ones as before until it is shown
+//! again. On a line that answers quickly nothing is shown, only measured.
+
+use std::lang::rust::native::sync::OnceLock;
+use std::time::Instant;
+use tarae_vt::lists::Grow;
+
+/// The second half of a wide character, as in `paint`.
+pub const NEXT: char = '\0';
+/// The way there and back that is worth it, and below which it ends again, in milliseconds.
+const SLOW: f64 = 30.0;
+const QUICK: f64 = 20.0;
+/// How long the program may take to finish a picture that doesn't fit.
+const DOUBT: f64 = 50.0;
+/// Something that has no answer for so long won't have one.
+const GONE: f64 = 1_000.0;
+/// Right ones in a row that halve what is asked for, and the most that is.
+const STREAK: u32 = 32;
+const MOST_NEEDED: u32 = 64;
+/// More than that at a time was not typed.
+const AT_ONCE: usize = 8;
+const MOST_PENDING: usize = 64;
+
+#[derive(Clone, Copy, Debug, Drop)]
+pub struct Cell {
+    pub c: char,
+    /// Faint text that a program puts after the cursor as a suggestion.
+    pub hint: bool,
+    /// The column in the picture that it was in, or none if it was typed.
+    pub from: Option<usize>,
+}
+
+/// The row that the cursor is in.
+#[derive(Clone, Debug, Drop)]
+pub struct Row {
+    /// Up to the last that isn't blank, or beyond.
+    pub cells: Vec<Cell>,
+    pub at: usize,
+    pub cols: usize,
+}
+
+const BLANK: Cell = Cell { c: ' ', hint: false, from: None };
+
+impl Row {
+    fn cell(&self, at: usize) -> Cell { self.cells.get(at).copied().unwrap_or(BLANK) }
+    fn is_blank(&self, at: usize) -> bool { self.cell(at).c == ' ' }
+    fn put(&mut self, at: usize, cell: Cell) {
+        while self.cells.len() <= at { self.cells.put(BLANK); }
+        self.cells[at] = cell;
+    }
+
+    /// Where the text that goes on from the cursor ends: at two blanks.
+    fn end(&self) -> usize {
+        let mut end = self.at;
+        while !(self.is_blank(end) && self.is_blank(end + 1)) { end += 1; }
+        end
+    }
+
+    fn is_suggested(&self) -> bool {
+        let before = if self.at == 0 { BLANK } else { self.cell(self.at - 1) };
+        self.cell(self.at).hint && !(before.hint && before.c != ' ')
+    }
+
+    fn forget_suggestion(&mut self) {
+        let mut at = self.at;
+        while self.cell(at).hint { self.put(at, BLANK); at += 1; }
+    }
+
+    /// What the key does in a line that is being written. `false` if that isn't known. Nothing before `first` is touched, as nobody knows where
+    /// the prompt ends.
+    fn apply(&mut self, what: What, first: usize) -> bool {
+        let at = self.at;
+        let before = if at > first && self.cell(at - 1).c == NEXT { 2 } else { 1 };
+        match what {
+            What::Letter(c, width) => {
+                if self.is_suggested() {
+                    if self.cell(at).c == c && at + width < self.cols {
+                        for more in 0..width { let it = self.cell(at + more); self.put(at + more, Cell { hint: false, from: None, ..it }); }
+                        self.at = at + width;
+                        return true;
+                    }
+                    self.forget_suggestion();
+                }
+                let end = self.end();
+                // One more has to be free: the last column wraps, and the frame of a box is no room.
+                let is_framed = (at..end).any(|it| matches!(self.cell(it).c, '\u{2500}'..='\u{259f}'));
+                if is_framed || end + width >= self.cols || (0..=width).any(|more| !self.is_blank(end + more)) { return false; }
+                for from in (at..end).rev() { let cell = self.cell(from); self.put(from + width, cell); }
+                self.put(at, Cell { c, ..BLANK });
+                if width == 2 { self.put(at + 1, Cell { c: NEXT, ..BLANK }); }
+                self.at = at + width;
+            }
+            What::Back => {
+                if at < first + before { return false; }
+                if self.is_suggested() { self.forget_suggestion(); }
+                let end = self.end();
+                if (at..end).any(|it| matches!(self.cell(it).c, '\u{2500}'..='\u{259f}')) { return false; }
+                for from in at..end { let cell = self.cell(from); self.put(from - before, cell); }
+                for from in end - before..end { self.put(from, BLANK); }
+                self.at = at - before;
+            }
+            What::Left => {
+                if at < first + before || self.is_suggested() { return false; }
+                self.at = at - before;
+            }
+            What::Right => {
+                // At the end it takes what is suggested, or does nothing.
+                if self.is_suggested() || self.end() == at { return false; }
+                self.at = at + if self.cell(at + 1).c == NEXT { 2 } else { 1 };
+            }
+            What::Other => return false,
+        }
+        true
+    }
+
+    /// Whether the cursor and all before it are the same. What a program shows after it is its own.
+    fn is_as(&self, other: &Row) -> bool {
+        self.at == other.at && self.cols == other.cols && (0..self.at).all(|at| self.cell(at).c == other.cell(at).c)
+    }
+
+    fn looks_as(&self, other: &Row) -> bool {
+        (0..self.cells.len().max(other.cells.len())).all(|at| {
+            let (a, b) = (self.cell(at), other.cell(at));
+            a.c == b.c && a.hint == b.hint
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Drop)]
+enum What {
+    /// With its columns.
+    Letter(char, usize),
+    Back,
+    Left,
+    Right,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, Drop)]
+struct Key { what: What, at: f64 }
+
+/// What to show in place of the row of the cursor.
+#[derive(Debug, Drop)]
+pub struct Shown {
+    pub row: Row,
+    /// The column in the picture whose colours what was typed gets.
+    pub pen: Option<usize>,
+    /// The answer takes longer than it should.
+    pub is_late: bool,
+}
+
+/// Times are in milliseconds since anything.
+#[derive(Debug, Drop)]
+pub struct Ahead {
+    /// What the screen had when it was last understood, and what was typed since and isn't in it.
+    base: Option<Row>,
+    pending: Vec<Key>,
+    /// Where the cursor was when this line began.
+    first: usize,
+    /// Letters that came as expected in this line, and how many that takes.
+    right: u32,
+    needed: u32,
+    streak: u32,
+    /// Since when the screen isn't as expected.
+    doubt: Option<f64>,
+    /// How long an answer takes.
+    way: Option<f64>,
+    is_slow: bool,
+    pen: Option<usize>,
+}
+
+impl Ahead {
+    pub fn new() -> Ahead {
+        Ahead { base: None, pending: Vec::new(), first: 0, right: 0, needed: 1, streak: 0, doubt: None, way: None, is_slow: false, pen: None }
+    }
+
+    fn is_trusted(&self) -> bool { self.right >= self.needed }
+
+    /// After so long an answer is late, and after so long there is none.
+    fn late(&self) -> f64 { 2.0 * self.way.unwrap_or(GONE) + 10.0 }
+    fn gone(&self) -> f64 {
+        if self.is_trusted() { (4.0 * self.way.unwrap_or(0.0)).max(GONE) } else { self.late() + 100.0 }
+    }
+
+    /// `bytes` go to the program, and `row` is on the screen.
+    pub fn typed(&mut self, bytes: &[u8], row: &Row, now: f64) {
+        self.seen(row, now);
+        let mut keys = keys(bytes);
+        if keys.len() > AT_ONCE { keys = vec![What::Other]; }
+        for what in keys { self.pending.put(Key { what, at: now }); }
+        if self.pending.len() > MOST_PENDING { self.pending.clear(); self.begin(row, now); }
+    }
+
+    /// The screen has this now, or still.
+    pub fn seen(&mut self, row: &Row, now: f64) {
+        let Some(base) = &self.base else { return self.begin(row, now) };
+        // The first answer to a single key, whatever it is, says how long one takes. Without that nobody knows which keys it is the answer to.
+        if let (None, [only], false) = (self.way, &self.pending[..], base.is_as(row) && base.looks_as(row)) { self.way = Some(now - only.at); }
+        let mut so_far = base.clone();
+        let (mut found, mut stopped) = (if so_far.is_as(row) { Some(0) } else { None }, false);
+        if found.is_none() {
+            for (at, key) in self.pending.iter().enumerate() {
+                if !so_far.apply(key.what, self.first) { stopped = true; break; }
+                if so_far.is_as(row) { found = Some(at + 1); break; }
+            }
+        }
+        let Some(count) = found else {
+            if self.pending.is_empty() || stopped { return self.begin(row, now); }
+            let since = *self.doubt.get_or_insert(now);
+            if now - since >= DOUBT { self.miss(); self.begin(row, now); }
+            return;
+        };
+        self.doubt = None;
+        if count > 0 {
+            let changes = !base.looks_as(row);
+            let last = self.pending[count - 1];
+            let took = now - last.at;
+            let way = self.way.map_or(took, |way| way + (took - way) / 8.0);
+            self.way = Some(way);
+            self.is_slow = way >= if self.is_slow { QUICK } else { SLOW };
+            // A key that moves the cursor over the same letter, as `l` does in vi, has written nothing.
+            if changes {
+                let letters = self.pending[..count].iter().filter(|it| matches!(it.what, What::Letter(..))).count() as u32;
+                self.right += letters;
+                self.streak += letters;
+                if self.streak >= STREAK { self.streak = 0; self.needed = (self.needed / 2).max(1); }
+            }
+            self.pen = match last.what { What::Letter(..) => row.at.checked_sub(1), _ => self.pen.filter(|it| *it < row.at) };
+            self.pending.drain(..count);
+        }
+        self.base = Some(row.clone());
+        let Some(oldest) = self.pending.first().copied() else { return };
+        let mut after = row.clone();
+        // A key that nobody knows the effect of, and that had none that is seen here.
+        if !after.apply(oldest.what, self.first) {
+            if now - oldest.at > self.late() + 100.0 { self.begin(row, now); }
+            return;
+        }
+        if now - oldest.at > self.gone() {
+            let is_same = self.pending[1..].iter().all(|it| after.apply(it.what, self.first)) && after.is_as(row);
+            if !is_same { self.miss(); }
+            self.begin(row, now);
+        }
+    }
+
+    fn miss(&mut self) {
+        if self.is_trusted() { self.needed = (self.needed * 2).min(MOST_NEEDED); }
+        self.streak = 0;
+    }
+
+    /// Nothing is known about this line but what it is now. What was typed a moment ago is still to come.
+    fn begin(&mut self, row: &Row, now: f64) {
+        if let Some(last) = self.pending.iter().rposition(|it| it.what == What::Other) { self.pending.drain(..=last); }
+        // Rather one too few: one that is answered already would be shown twice.
+        let way = 0.8 * self.way.unwrap_or(0.0);
+        let old = self.pending.iter().take_while(|it| it.at + way <= now).count();
+        self.pending.drain(..old);
+        self.base = Some(row.clone());
+        self.first = row.at;
+        self.right = 0;
+        (self.doubt, self.pen) = (None, None);
+    }
+
+    /// What to show instead of the row that was seen last. None if that is right as it is.
+    pub fn shown(&self, now: f64) -> Option<Shown> {
+        if !self.is_slow || !self.is_trusted() || self.doubt.is_some() { return None; }
+        let mut row = self.base.clone()?;
+        let mut count = 0;
+        for key in &self.pending {
+            let mut next = row.clone();
+            if !next.apply(key.what, self.first) { break; }
+            row = next;
+            count += 1;
+        }
+        if count == 0 { return None; }
+        Some(Shown { row, pen: self.pen, is_late: now - self.pending[0].at >= self.late() })
+    }
+
+    /// In how many seconds it is to be asked again from now on, for a timer: a little later, as one may come early.
+    pub fn wait(&self) -> Option<f64> { self.again(now()).map(|it| (it + 1.0) / 1000.0) }
+
+    /// In how many milliseconds it is to be asked again, even if nothing comes.
+    pub fn again(&self, now: f64) -> Option<f64> {
+        let oldest = self.pending.first()?.at;
+        let times = [self.doubt.map(|it| it + DOUBT), Some(oldest + self.late()), Some(oldest + self.gone() + 1.0), Some(oldest + self.late() + 101.0)];
+        times.into_iter().flatten().filter(|it| *it > now).min_by(f64::total_cmp).map(|it| it - now)
+    }
+}
+
+/// Milliseconds since this was first asked.
+pub fn now() -> f64 {
+    static BEGAN: OnceLock<Instant> = OnceLock::new();
+    BEGAN.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0
+}
+
+/// What was typed, from what goes to the program.
+fn keys(bytes: &[u8]) -> Vec<What> {
+    match bytes {
+        b"\x7f" => return vec![What::Back],
+        b"\x1b[D" | b"\x1bOD" => return vec![What::Left],
+        b"\x1b[C" | b"\x1bOC" => return vec![What::Right],
+        _ => {}
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else { return vec![What::Other] };
+    let mut all = Vec::new();
+    for c in text.chars() {
+        let width = yeoul::char_width(c);
+        if c.is_control() || width == 0 { return vec![What::Other]; }
+        all.put(What::Letter(c, width));
+    }
+    all
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    /// `|` is the cursor, and what is in `(` `)` is suggested.
+    fn row(text: &str) -> Row {
+        let (mut cells, mut at, mut hint) = (Vec::new(), 0, false);
+        for c in text.chars() {
+            match c {
+                '|' => at = cells.len(),
+                '(' => hint = true,
+                ')' => hint = false,
+                _ => {
+                    cells.push(Cell { c, hint, from: Some(cells.len()) });
+                    if yeoul::char_width(c) == 2 { cells.push(Cell { c: NEXT, hint, from: Some(cells.len()) }); }
+                }
+            }
+        }
+        Row { cells, at, cols: 40 }
+    }
+
+    fn text(row: &Row) -> String {
+        let mut all = String::new();
+        for at in 0..row.cells.len().max(row.at + 1) {
+            if at == row.at { all.push('|'); }
+            if row.cell(at).c != NEXT { all.push(row.cell(at).c); }
+        }
+        all.trim_end().to_owned()
+    }
+
+    fn shown(ahead: &Ahead, now: f64) -> Option<String> { ahead.shown(now).map(|it| text(&it.row)) }
+
+    /// One that has seen `a` appear after `$ `, on a line of 100 ms.
+    fn sure() -> Ahead {
+        let mut it = Ahead::new();
+        it.typed(b"a", &row("$ |"), 0.0);
+        assert!(it.shown(1.0).is_none());
+        it.seen(&row("$ a|"), 100.0);
+        assert!(it.shown(100.0).is_none());
+        it
+    }
+
+    #[test]
+    fn what_is_typed_after_the_first_that_was_answered_is_shown_at_once() {
+        let mut it = sure();
+        it.typed(b"b", &row("$ a|"), 200.0);
+        assert_eq!(shown(&it, 200.0).as_deref(), Some("$ ab|"));
+        it.typed("한".as_bytes(), &row("$ a|"), 210.0);
+        it.typed("글".as_bytes(), &row("$ a|"), 220.0);
+        assert_eq!(shown(&it, 220.0).as_deref(), Some("$ ab한글|"));
+        it.typed(b"\x7f", &row("$ a|"), 230.0);
+        assert_eq!(shown(&it, 230.0).as_deref(), Some("$ ab한|"));
+        it.typed(b"\x1b[D", &row("$ a|"), 240.0);
+        it.typed(b"c", &row("$ a|"), 250.0);
+        assert_eq!(shown(&it, 250.0).as_deref(), Some("$ abc|한"));
+        // The answers come one by one, and what is shown stays.
+        for (at, answer) in ["$ ab|", "$ ab한|", "$ ab한글|", "$ ab한|", "$ ab|한"].iter().enumerate() {
+            let now = 300.0 + 10.0 * at as f64;
+            it.seen(&row(answer), now);
+            assert_eq!(shown(&it, now).as_deref(), Some("$ abc|한"));
+        }
+        it.seen(&row("$ abc|한"), 350.0);
+        assert!(it.shown(350.0).is_none() && it.pending.is_empty() && it.needed == 1);
+    }
+
+    #[test]
+    fn a_password_is_never_shown() {
+        let mut it = sure();
+        it.typed(b"\r", &row("$ a|"), 200.0);
+        it.typed(b"s", &row("$ a|"), 210.0);
+        assert!(it.shown(210.0).is_none());
+        let asks = row("Password: |");
+        let mut now = 300.0;
+        it.seen(&asks, now);
+        for c in b"ecret and long" {
+            now += 90.0;
+            it.typed(&[*c], &asks, now);
+            it.seen(&asks, now + 50.0);
+            assert!(it.shown(now + 50.0).is_none());
+        }
+        // Nor what appears as something else.
+        let mut stars = "Password: ".to_owned();
+        for _ in 0..10 {
+            now += 200.0;
+            it.typed(b"x", &row(&format!("{stars}|")), now);
+            assert!(it.shown(now).is_none());
+            stars.push('*');
+            it.seen(&row(&format!("{stars}|")), now + 100.0);
+            assert!(it.shown(now + 100.0).is_none());
+        }
+    }
+
+    #[test]
+    fn a_line_that_is_quick_shows_nothing() {
+        let mut it = Ahead::new();
+        let mut so_far = "$ ".to_owned();
+        for at in 0..20 {
+            let now = f64::from(at) * 100.0;
+            it.typed(b"a", &row(&format!("{so_far}|")), now);
+            assert!(it.shown(now).is_none());
+            so_far.push('a');
+            it.seen(&row(&format!("{so_far}|")), now + 12.0);
+        }
+    }
+
+    #[test]
+    fn keys_that_do_something_else_take_it_back_and_it_takes_longer_each_time() {
+        let mut it = sure();
+        for (at, needed) in [(1.0, 2), (2.0, 4)] {
+            let now = at * 1_000.0;
+            let mut line = "$ a".to_owned();
+            it.seen(&row(&format!("{line}|")), now);
+            for step in 0..4 {
+                let then = now + f64::from(step) * 100.0;
+                it.typed(b"b", &row(&format!("{line}|")), then);
+                line.push('b');
+                it.seen(&row(&format!("{line}|")), then + 90.0);
+            }
+            it.typed(b"c", &row(&format!("{line}|")), now + 500.0);
+            assert!(it.shown(now + 500.0).is_some());
+            let other = row("another| thing");
+            it.seen(&other, now + 600.0);
+            assert!(it.shown(now + 600.0).is_none());
+            assert_eq!(it.again(now + 600.0), Some(DOUBT));
+            it.seen(&other, now + 650.0);
+            assert_eq!(it.needed, needed);
+        }
+        // Being right brings it back.
+        let mut line = "$ ".to_owned();
+        for at in 0..100 {
+            let now = 10_000.0 + f64::from(at) * 100.0;
+            it.typed(b"b", &row(&format!("{line}|")), now);
+            if line.len() == 38 { line.truncate(2); } else { line.push('b'); }
+            it.seen(&row(&format!("{line}|")), now + 90.0);
+        }
+        assert_eq!(it.needed, 1);
+    }
+
+    #[test]
+    fn a_picture_that_is_half_done_is_waited_for() {
+        let mut it = sure();
+        it.typed(b"b", &row("$ a|"), 200.0);
+        it.typed(b"c", &row("$ a|"), 250.0);
+        it.seen(&row("|"), 300.0);
+        assert!(it.shown(300.0).is_none());
+        it.seen(&row("$ ab|"), 302.0);
+        assert_eq!(shown(&it, 302.0).as_deref(), Some("$ abc|"));
+        assert_eq!(it.needed, 1);
+    }
+
+    #[test]
+    fn suggestions_give_way() {
+        let mut it = sure();
+        it.seen(&row("$ a|(bc de)"), 150.0);
+        it.typed(b"b", &row("$ a|(bc de)"), 200.0);
+        assert_eq!(shown(&it, 200.0).as_deref(), Some("$ ab|c de"));
+        it.typed(b"x", &row("$ a|(bc de)"), 210.0);
+        assert_eq!(shown(&it, 210.0).as_deref(), Some("$ abx|"));
+        // The arrow would take it.
+        let mut it = sure();
+        it.seen(&row("$ a|(bc de)"), 150.0);
+        it.typed(b"\x1b[C", &row("$ a|(bc de)"), 200.0);
+        assert!(it.shown(200.0).is_none());
+    }
+
+    #[test]
+    fn the_prompt_and_what_is_around_it_stay() {
+        let mut it = sure();
+        for _ in 0..5 { it.typed(b"\x7f", &row("$ a|"), 200.0); }
+        assert_eq!(shown(&it, 200.0).as_deref(), Some("$ |"));
+        // A box, whose frame is no room, and the last column, where it would wrap.
+        for text in ["$ a| │", "$ a|b │"] {
+            let mut it = sure();
+            it.seen(&row(text), 150.0);
+            it.typed(b"b", &row(text), 200.0);
+            assert!(it.shown(200.0).is_none(), "{text}");
+        }
+        let mut narrow = row("$ a|");
+        narrow.cols = 4;
+        assert!(!narrow.apply(What::Letter('b', 1), 0));
+    }
+
+    #[test]
+    fn a_first_key_that_does_something_else_holds_up_nothing() {
+        // `O` in vi opens a line, and the rest is written there, each key before the answer to the one before.
+        let mut it = Ahead::new();
+        it.typed(b"O", &row("|hello"), 0.0);
+        it.seen(&row("|"), 80.0);
+        let all = "some words";
+        let mut early = 0;
+        for step in 0..=20 {
+            let now = 500.0 + 35.0 * f64::from(step);
+            let answered = ((now - 580.0) / 70.0).floor() + 1.0;
+            let there = row(&format!("{}|", &all[..(answered.max(0.0) as usize).min(all.len())]));
+            it.seen(&there, now);
+            let at = step as usize / 2;
+            if step % 2 == 0 && at < all.len() { it.typed(&all.as_bytes()[at..=at], &there, now); early += usize::from(it.shown(now).is_some()); }
+        }
+        assert!(early >= 5, "{early}");
+    }
+
+    #[test]
+    fn moving_over_the_same_letter_as_in_vi_says_nothing() {
+        let mut it = Ahead::new();
+        it.typed(b"l", &row("he|llo"), 0.0);
+        it.seen(&row("hel|lo"), 100.0);
+        assert_eq!((it.right, it.pending.len()), (0, 0));
+    }
+
+    #[test]
+    fn what_has_no_answer_becomes_late_and_then_goes() {
+        let mut it = sure();
+        it.typed(b"b", &row("$ a|"), 200.0);
+        let mut now = 200.0;
+        let mut states = Vec::new();
+        while let Some(wait) = it.again(now) {
+            now += wait;
+            it.seen(&row("$ a|"), now);
+            states.push(it.shown(now).map(|it| it.is_late));
+        }
+        assert_eq!((states.first(), states.last()), (Some(&Some(true)), Some(&None)));
+        assert!(now > 1_100.0 && now < 1_400.0 && it.pending.is_empty(), "{now}");
+    }
+
+    fn random(seed: &mut u64, below: usize) -> usize {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        (*seed >> 8) as usize % below
+    }
+
+    /// Programs that write what is typed, that hide it, and that do anything else, on lines of all speeds, with answers together or alone.
+    /// What is shown is what the program will have, at the latest key or at one before it. And once all is answered the picture is the program's, and one that hides what is typed never has it shown.
+    #[test]
+    fn once_all_is_answered_there_is_nothing_over_the_picture() {
+        let letters: [&[u8]; 8] = [b"a", b"b", b" ", "가".as_bytes(), b"\x7f", b"\x1b[D", b"\x1b[C", b"\r"];
+        let (mut right, mut all) = (0, 0);
+        for round in 1..=600u64 {
+            let mut seed = round.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let kind = round % 3;
+            let way = [5, 40, 90, 200][random(&mut seed, 4)] as f64;
+            let mut there = row("$ |");
+            let mut here = there.clone();
+            let mut coming: VecDeque<(f64, Row)> = VecDeque::new();
+            let mut it = Ahead::new();
+            let mut now: f64 = 0.0;
+            for _ in 0..60 {
+                now += random(&mut seed, 120) as f64;
+                while coming.front().is_some_and(|it| it.0 <= now) {
+                    let (then, next) = coming.pop_front().unwrap();
+                    here = next;
+                    // Some are seen together with the next.
+                    if coming.front().is_none_or(|it| it.0 > then + 4.0) { it.seen(&here, then); }
+                }
+                let which = if random(&mut seed, 12) == 0 { 7 } else { random(&mut seed, 7) };
+                it.typed(letters[which], &here, now);
+                let what = keys(letters[which])[0];
+                match (kind, what) {
+                    (0 | 1, What::Other) => there = row("$ |"),
+                    (0, _) => { there.apply(what, 2); }
+                    (1, _) => {}
+                    _ => {
+                        there.at = random(&mut seed, 30);
+                        let c = ['x', 'a', ' '][random(&mut seed, 3)];
+                        let place = random(&mut seed, 30);
+                        there.put(place, Cell { c, ..BLANK });
+                    }
+                }
+                coming.push_back((now + way, there.clone()));
+                if let Some(shown) = it.shown(now) {
+                    assert!(kind != 1, "{round}: what was hidden is shown");
+                    if kind == 0 { all += 1; right += u32::from(coming.iter().any(|it| text(&it.1) == text(&shown.row))); }
+                }
+            }
+            for (then, next) in coming { now = then; it.seen(&next, then); }
+            // All is answered now; what a program did not answer goes by itself.
+            while let Some(wait) = it.again(now) { now += wait; it.seen(&there, now); }
+            assert!(it.shown(now).is_none() && it.pending.is_empty(), "{round}");
+        }
+        assert!(all > 1_000 && right * 100 > all * 97, "{right} of {all}");
+    }
+}
