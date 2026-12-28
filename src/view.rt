@@ -15,7 +15,7 @@ use crate::paint::{self, Frame, Look};
 use crate::surface::{Stale, Surfaces};
 use crate::motion::{self, Motion};
 use crate::options::{COPY_TIDY, TYPING_AHEAD};
-use crate::{app, back_view, chat_view, clipboard, daemon, hosts, image, link, look, say, select, sidebar, theme};
+use crate::{app, back_view, chat_view, clipboard, daemon, hosts, hover, image, link, look, say, select, sidebar, theme};
 use crate::select::Selection;
 use place::{Grain, Hold, Pick, Spot, Wheel};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -107,6 +107,8 @@ struct Pane {
     pulling: bool,
     wheel: Wheel,
     pointer: Pointer,
+    /// The mouse is over it.
+    is_in: bool,
     /// The terminal has this size and the program doesn't know yet.
     due: Option<(u16, u16)>,
 }
@@ -206,7 +208,7 @@ pub fn register() {
         ok &= add_flag(it, sel("becomeFirstResponder\0"), focus_comes, types::FLAG.as_ptr());
         ok &= add_flag(it, sel("resignFirstResponder\0"), focus_goes, types::FLAG.as_ptr());
         ok &= add_size(it, sel("setFrameSize:\0"), resized, types::SIZE.as_ptr());
-        let none: [(&str, extern "C" fn(Id, Sel)); 15] = [
+        let none: [(&str, extern "C" fn(Id, Sel)); 17] = [
             ("updateLayer\0", update_layer),
             ("battleRest\0", rests),
             ("viewDidChangeBackingProperties\0", other_screen),
@@ -215,6 +217,8 @@ pub fn register() {
             ("battleGlint\0", glint_goes_on),
             ("viewDidChangeEffectiveAppearance\0", turned),
             ("battleFound\0", found),
+            ("battleNamed\0", named),
+            ("battleLost\0", lost),
             ("battleQuiet\0", quiet),
             ("unmarkText\0", unmark),
             ("viewDidMoveToWindow\0", moved),
@@ -295,7 +299,7 @@ pub fn create(frame: Rect, mut look: Look) -> Id {
             view: view as usize, attached: None, ime: Composer::default(), look, shown: None,
             surfaces: Surfaces::default(), stale: Stale::everything(), blinking: false, dark: false, blinks: 0, hold: Hold::default(), pick: None, glint: None, ahead: None,
             focused: false, told: false, covered: false, focusing: -1.0, down: Vec::new(), mouse: Button::None, at: (0.0, 0.0), hover: None, link: None, press: None,
-            pulling: false, wheel: Wheel::default(), pointer: Pointer::Text, due: None,
+            pulling: false, wheel: Wheel::default(), pointer: Pointer::Text, is_in: false, due: None,
         });
         view
     }
@@ -355,12 +359,48 @@ pub fn keys_first(f: fn(Id, u16, Mods) -> bool) { *FIRST.lock() = Some(f); }
 /// The size a session shown here has to have.
 pub fn size(view: Id) -> (u16, u16) {
     // SAFETY: one of our views.
+    let wide = unsafe { get_rect(view, sel("bounds\0")) }.size.w;
+    size_without(view, chat_view::beside(view, wide))
+}
+/// The size that a session has here that is out of sight.
+pub fn size_of(view: Id, session: &str) -> (u16, u16) {
+    // SAFETY: one of our views.
+    let wide = unsafe { get_rect(view, sel("bounds\0")) }.size.w;
+    size_without(view, chat_view::taken(session, wide))
+}
+/// Without what the conversation beside it takes of the width.
+fn size_without(view: Id, taken: f64) -> (u16, u16) {
+    // SAFETY: one of our views.
     let bounds = unsafe { get_rect(view, sel("bounds\0")) };
-    with(view, |pane| pane.look.fit(bounds.size.w, bounds.size.h)).unwrap_or((80, 24))
+    with(view, |pane| pane.look.fit(bounds.size.w - taken, bounds.size.h)).unwrap_or((80, 24))
+}
+/// The conversation beside it takes another part of the width.
+pub fn refit(view: Id) {
+    if view.is_null() { return; }
+    fit(view);
+    renew(view);
 }
 
 /// A cell in the screen's pixels.
 pub fn cell(view: Id) -> (u16, u16) { with(view, |pane| image::cell_pixels(&pane.look)).unwrap_or((8, 16)) }
+
+/// Lets go of the session if it is another than `session`, before the view gets the width that this one has there: the one that goes
+/// would take it for its own, and its program would draw all for a moment.
+pub fn leave(view: Id, session: &str) {
+    if with(view, |pane| pane.attached.as_ref().is_some_and(|it| it.session() != session)) != Some(true) { return; }
+    let_go(view);
+}
+
+/// What was typed and dragged belongs to the session that it began in.
+fn let_go(view: Id) {
+    finish_composing(view);
+    tell_size(view);
+    with(view, |pane| {
+        if pane.told { report_focus(pane.attached.as_deref(), false); }
+        pane.told = false;
+        pane.attached = None;
+    });
+}
 
 /// Shows another session, or none.
 pub fn show(view: Id, attached: Option<Arc<Attached>>) {
@@ -370,9 +410,7 @@ pub fn show(view: Id, attached: Option<Arc<Attached>>) {
     });
     if same == Some(true) { return; }
     crate::slow::forget();
-    // What was typed and dragged belongs to the session that it began in.
-    finish_composing(view);
-    tell_size(view);
+    let_go(view);
     let ((cols, rows), cell) = (size(view), cell(view));
     if let Some(attached) = &attached {
         let other = {
@@ -382,8 +420,6 @@ pub fn show(view: Id, attached: Option<Arc<Attached>>) {
         if other || attached.cell() != cell { attached.resize(cols, rows, cell); }
     }
     with(view, |pane| {
-        if pane.told { report_focus(pane.attached.as_deref(), false); }
-        pane.told = false;
         pane.ahead = attached.as_ref().filter(|it| it.is_far()).map(|_| Ahead::new());
         pane.attached = attached;
         tell_focus(pane);
@@ -579,7 +615,7 @@ fn fit(view: Id) {
             return !same_cell;
         }
         let (scroll, wide) = (pane.hold.scroll(&term), term.cols() != usize::from(cols));
-        term.resize(cols.into(), rows.into());
+        attached.try_on(&mut term, cols, rows);
         if wide {
             pane.hold.set(&term, scroll);
             pane.pick = None;
@@ -733,9 +769,11 @@ fn scene(view: Id) -> Option<Scene> {
         let dark = pane.dark && marked.is_empty();
         // What was under the mouse may have gone on.
         let is_there = pane.link.as_ref().is_none_or(|it| {
-            it.cells.first().is_some_and(|(line, columns)| link::find(term, *line, columns.start).as_ref() == Some(it))
+            it.cells.first().is_some_and(|(line, columns)| link::find(term, *line, columns.start).as_ref() == Some(it)
+                || pane.attached.as_ref().is_some_and(|one| link::file(term, *line, columns.start, one.session(), link::Which::Any, None).as_ref() == Some(it)
+                    || link::file(term, *line, columns.start, one.session(), link::Which::Shown, None).as_ref() == Some(it)))
         });
-        if !is_there { (pane.link, pane.stale) = (None, Stale::everything()); }
+        if !is_there { (pane.link, pane.stale) = (None, Stale::everything()); crate::mac::objc::later(view, "battleLost\0"); }
         let link: Vec<_> = pane.link.iter().flat_map(|it| it.cells.iter().map(|(line, columns)| (line + scroll as isize, columns.clone()))).collect();
         let much = pane.glint.as_ref().map_or(0.0, |it| much_of(it));
         let lit = match &pane.glint { Some(it) if much > 0.0 && selection.is_some() => rows_of(it, term, then, scroll), _ => Vec::new() };
@@ -962,11 +1000,12 @@ extern "C" fn moved(view: Id, _: Sel) {
 
 // Keys.
 
+fn mods_in(flags: usize) -> Mods { let has = |bit: u32| flags & 1 << bit != 0; Mods { shift: has(17), ctrl: has(18), alt: has(19), cmd: has(20) } }
 fn mods_of(event: Id) -> (Mods, bool) {
     // SAFETY: an event from AppKit.
     let flags = unsafe { send(event, sel("modifierFlags\0")) as usize };
     let has = |bit: u32| flags & 1 << bit != 0;
-    let mods = Mods { shift: has(17), ctrl: has(18), alt: has(19), cmd: has(20) };
+    let mods = mods_in(flags);
     // Which of the two it is comes from the keyboard, below the bits that AppKit names. The left one if it isn't said.
     let right = has(6) && !has(5);
     let alt = if right { &RIGHT_ALT } else { &LEFT_ALT };
@@ -1181,7 +1220,7 @@ fn mouse_down(view: Id, event: Id) {
         if !matches!(pane.mouse, Button::None) || button > 2 { return; }
         // A click that brought the focus was for that.
         if button == 0 && clicks <= 1 && focusing != Some(true) {
-            pane.press = clickable(pane, term, mods).map(|found| (found, pane.at));
+            pane.press = clickable(pane, term, mods, None).map(|found| (found, pane.at));
         }
         if button == 0 && mods.cmd {
             let goal = match link::find(term, line, at.col) {
@@ -1220,7 +1259,7 @@ fn mouse_up(view: Id, event: Id) {
         let at = spot(pane, term);
         // The program has its click as well: it may be about more than the link.
         let pressed = if button == 0 { pane.press.take() } else { None }
-            .filter(|(found, from)| !mods.cmd && (pane.at.0 - from.0).hypot(pane.at.1 - from.1) <= SLACK && clickable(pane, term, mods).as_ref() == Some(found));
+            .filter(|(found, from)| !mods.cmd && (pane.at.0 - from.0).hypot(pane.at.1 - from.1) <= SLACK && clickable(pane, term, mods, None).as_ref() == Some(found));
         match pane.mouse.clone() {
             Button::Told { button: told, .. } if told == button => {
                 pane.mouse = Button::None;
@@ -1322,12 +1361,14 @@ unsafe extern "C" {
 fn visible(view: Id) -> Rect {
     // SAFETY: one of our views.
     let (all, top) = (unsafe { get_rect(view, sel("bounds\0")) }, chat_view::covers(view));
-    rect(0.0, top, all.size.w, (all.size.h - top).max(0.0))
+    rect(0.0, top, (all.size.w - chat_view::covers_beside(view)).max(0.0), (all.size.h - top).max(0.0))
 }
 fn lies_over(view: Id, event: Id) -> bool {
-    let top = chat_view::covers(view);
+    let (top, beside) = (chat_view::covers(view), chat_view::covers_beside(view));
+    if top <= 0.0 && beside <= 0.0 { return false; }
     // SAFETY: an event of the mouse in the view's window.
-    top > 0.0 && unsafe { convert_point(view, sel("convertPoint:fromView:\0"), get_point(event, sel("locationInWindow\0")), NIL) }.y < top
+    let (at, wide) = unsafe { (convert_point(view, sel("convertPoint:fromView:\0"), get_point(event, sel("locationInWindow\0")), NIL), get_rect(view, sel("bounds\0")).size.w) };
+    at.y < top || beside > 0.0 && (at.x < 0.0 || at.x >= wide - beside)
 }
 
 fn mouse_moved(view: Id, event: Id) {
@@ -1337,7 +1378,7 @@ fn mouse_moved(view: Id, event: Id) {
     if lies_over(view, event) && with(view, |pane| matches!(pane.mouse, Button::None)) == Some(true) { return mouse_left(view, NIL); }
     let (at, (mods, _)) = (place_of(view, event), mods_of(event));
     let selecting = with_term(view, |pane, attached, term| {
-        pane.at = at;
+        (pane.at, pane.is_in) = (at, true);
         let modes = term.modes();
         let cell = { let at = spot(pane, term); (at.col, at.row) };
         match pane.mouse.clone() {
@@ -1441,35 +1482,79 @@ fn wheel(view: Id, event: Id) {
     if done == Some(true) { renew(view); }
 }
 
-/// The link under the mouse, if a click opens it: with Cmd any, and alone those that lead to the web, and to files where no program
-/// has a use for the click, as Claude Code shows a file beside the conversation.
-fn clickable(pane: &Pane, term: &Term, mods: Mods) -> Option<link::Found> {
+/// The link under the mouse, if a click opens it: with Cmd any, and alone those that lead to the web or to a picture or a recording, and to
+/// other files where no program has a use for the click, as Claude Code shows a file beside the conversation. The name of a file that is there is
+/// a link as well: of a picture always, and of any other with Cmd. `ask` is as for [`link::file`].
+fn clickable(pane: &Pane, term: &Term, mods: Mods, ask: Option<&mut Option<Vec<link::Name>>>) -> Option<link::Found> {
     if mods.shift || mods.ctrl || mods.alt { return None; }
     let at = spot(pane, term);
-    let found = link::find(term, at.row as isize - pane.hold.scroll(term) as isize, at.col)?;
-    if mods.cmd || link::is_web(&found.url) || !is_programs(pane, term, mods) { Some(found) } else { None }
+    let line = at.row as isize - pane.hold.scroll(term) as isize;
+    let Some(found) = link::find(term, line, at.col) else {
+        let session = pane.attached.as_ref()?.session();
+        return if hosts::apart(session).0.is_some() { None } else { link::file(term, line, at.col, session, if mods.cmd { link::Which::Any } else { link::Which::Shown }, ask) };
+    };
+    if mods.cmd || link::is_web(&found.url) || link::shown(&found.url).is_some() || !is_programs(pane, term, mods) { Some(found) } else { None }
+}
+
+/// The file under the mouse of which there is a small picture, whether a click opens it or not.
+fn peeked(pane: &Pane, term: &Term, mods: Mods, ask: &mut Option<Vec<link::Name>>) -> Option<link::Found> {
+    if mods.shift || mods.ctrl || mods.alt || mods.cmd { return None; }
+    let (at, session) = (spot(pane, term), pane.attached.as_ref()?.session());
+    let line = at.row as isize - pane.hold.scroll(term) as isize;
+    if hosts::apart(session).0.is_some() { return None; }
+    link::find(term, line, at.col).or_else(|| link::file(term, line, at.col, session, link::Which::Seen, Some(ask)))
 }
 
 /// The shape of the mouse, and the line below what a click would open.
 fn choose_pointer(view: Id, mods: Mods) {
-    let other = with_term(view, |pane, _, term| {
-        let found = if matches!(pane.mouse, Button::None | Button::Link(..)) { clickable(pane, term, mods) } else { None };
+    let mut ask = None;
+    let other = with_term(view, |pane, attached, term| {
+        let found = if matches!(pane.mouse, Button::None | Button::Link(..)) { clickable(pane, term, mods, Some(&mut ask)) } else { None };
         let now = if found.is_some() { Pointer::Hand }
             else if is_programs(pane, term, mods) { Pointer::Arrow }
             else { Pointer::Text };
         // Where it leads, if the words don't say so.
         let tip = found.as_ref().and_then(|it| {
             let (line, columns) = it.cells.first()?;
-            if link::is_plain(term, *line, columns.start, &it.url) { None } else { Some(it.url.clone()) }
+            // What it looks like is shown, and the name of a file is its own.
+            let is_own = link::seen(&it.url).is_some() || link::find(term, *line, columns.start).is_none();
+            if is_own || link::is_plain(term, *line, columns.start, &it.url) { None } else { Some(it.url.clone()) }
         });
         let is_other = pane.link != found;
         pane.link = found;
-        (std::mem::replace(&mut pane.pointer, now) != now, is_other, tip)
+        // A press on the name of a text belongs to the program, but it can be looked at.
+        let named = if pane.link.is_none() && ask.is_none() && matches!(pane.mouse, Button::None) { peeked(pane, term, mods, &mut ask) } else { None };
+        // Its first row, which the card stands below or above.
+        let picture = pane.link.as_ref().or(named.as_ref()).and_then(|it| {
+            let (path, (line, columns)) = (link::seen(&it.url)?, it.cells.first()?);
+            let (x, y) = pane.look.at(columns.start, 0);
+            let row = (*line + pane.hold.scroll(term) as isize) as f64;
+            Some((path, rect(x, y + row * pane.look.cell.h, columns.len() as f64 * pane.look.cell.w, it.cells.len() as f64 * pane.look.cell.h)))
+        });
+        (std::mem::replace(&mut pane.pointer, now) != now, is_other, tip, picture, attached.session().to_owned())
     });
-    let Some((shape, link, tip)) = other else { return };
+    let Some((shape, link, tip, picture, session)) = other else { return };
     if shape { point_again(view); }
     if link { mark_link(view, tip.as_deref()); }
+    if let Some((path, at)) = picture {
+        // SAFETY: one of our views.
+        let (window, at) = unsafe { (send(view, sel("window\0")), convert_rect(view, sel("convertRect:toView:\0"), at, NIL)) };
+        hover::come(window, &format!("picture {path}"), at, &|| Some(if link::is_picture(&path) { hover::About::Picture(path.clone()) } else { hover::About::Document(path.clone()) }));
+    } else if link || hover::key().is_some_and(|it| it.starts_with("picture ")) { hover::left(NIL); }
+    if let Some(names) = ask {
+        let view = view as usize;
+        link::look_for(session, names, move || later(view as Id, "battleNamed\0"));
+    }
 }
+
+/// It is known by now whether what is under the mouse is a file.
+extern "C" fn named(view: Id, _: Sel) {
+    // SAFETY: asks which keys are held.
+    let held = unsafe { send(class("NSEvent\0"), sel("modifierFlags\0")) as usize };
+    if !is_covered(view) && with(view, |pane| pane.is_in) == Some(true) { choose_pointer(view, mods_in(held)); }
+}
+/// What was under the mouse has gone on.
+extern "C" fn lost(_: Id, _: Sel) { hover::left(NIL); }
 
 fn mark_link(view: Id, tip: Option<&str>) {
     // SAFETY: one of our views.
@@ -1478,7 +1563,7 @@ fn mark_link(view: Id, tip: Option<&str>) {
 }
 
 fn mouse_left(view: Id, _: Id) {
-    if with(view, |pane| pane.link.take().is_some()) == Some(true) { mark_link(view, None); }
+    if with(view, |pane| { pane.is_in = false; pane.link.take().is_some() }) == Some(true) { mark_link(view, None); hover::left(NIL); }
 }
 
 extern "C" fn pointers(view: Id, _: Sel) {

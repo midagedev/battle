@@ -183,6 +183,10 @@ function why(error) {
 const over = s => s.exited || s.state === "exited" || s.state === "lost";
 const waits = s => s.need === "answer";
 const news = s => s.need === "look";
+/// The person has seen how its turn ended, and has said nothing to it since.
+const stays = s => s.need === "turn";
+/// Its turn is over, seen or not.
+const mine = s => stays(s) || news(s) && s.turn;
 /// What each has done lately, for the list: bars, and since how many minutes nothing moves. The Mac says it only to who has the list.
 let work = new Map();
 const works = s => s.need === "working" && !over(s);
@@ -219,7 +223,9 @@ function howOf(s) {
   else if (s.state === "lost") word = t("Lost", "잃음");
   else if (s.is_cut) word = t("Cut off", "끊김");
   else if (over(s)) word = t("Ended", "종료");
+  else if (mine(s)) word = s.state === "error" ? t("Failed", "실패") : t("Your turn", "내 차례");
   else if (news(s)) word = s.state === "error" ? t("Failed", "실패") : s.state === "quiet" ? t("No output", "출력 없음") : t("Done", "끝");
+  else if (works(s) && s.behind) word = t("Background", "뒤에서 도는 중");
   else if (works(s) && work.get(s.id)?.still) { const m = work.get(s.id).still, h = Math.floor(m / 60); return m < 100 ? t(`nothing for ${m}m`, `${m}분째 그대로`) : t(`nothing for ${h}h`, `${h}시간째 그대로`); }
   else if (works(s)) return [t("Working", "일하는 중"), Date.now() - s.since >= 60000 && s.since ? age(s.since) : ""].filter(Boolean).join(" ");
   // With "ago" it can't be read as the time that something has gone on for.
@@ -269,12 +275,20 @@ function visit(s) {
 }
 /// The Mac has them in the order in which they began to wait. The lead has a place of its own and so comes after.
 const inTurn = () => sessions ? [...sessions.filter(s => !leads(s)), ...sessions.filter(leads)] : [];
-/// The one yellow: the oldest question that the person hasn't been to.
-const calling = () => inTurn().find(s => waits(s) && !been(s));
+/// The Mac says from when on one calls because nobody has told it what is next, and no longer says it once somebody has been there.
+const isDue = s => news(s) && !!s.calls_at && Date.now() >= s.calls_at;
+/// The one yellow: the oldest question that the person hasn't been to, or if there is none and nothing has failed, the one that has waited
+/// longest for what is next.
+const calling = () => inTurn().find(s => waits(s) && !been(s)) || (inTurn().some(s => mine(s) && failed(s)) ? undefined : inTurn().filter(isDue).sort(longest)[0]);
+/// The turns that the person has gone through since they left the list. From one of those it goes on to the next, also if that was seen.
+let through = new Set();
+const longest = (a, b) => (a.since || 0) - (b.since || 0);
+const turnOf = s => `${s.id} ${s.since}`;
 /// Where to go from here: to what calls, to what has ended, and last to what was left for later.
 function following() {
   const others = inTurn().filter(s => !open || s.id !== open.id);
-  return others.find(s => waits(s) && !been(s)) || others.find(news) || others.find(waits);
+  return others.find(s => waits(s) && !been(s)) || others.find(failed) || others.filter(isDue).sort(longest)[0] || others.find(news)
+    || (through.size ? others.filter(s => stays(s) && !leads(s) && !through.has(turnOf(s))).sort(longest)[0] : undefined) || others.find(waits);
 }
 
 // ---- Being connected
@@ -424,7 +438,7 @@ addEventListener("offline", () => { if (store.get("token")) { lost(); connect();
 /// is, and what is new comes in at the end.
 let places = null, unfolded = false, starts = { busy: false, note: "" };
 const rowOf = new Map();
-const rests = s => !waits(s) && !news(s) && (s.need !== "working" || over(s));
+const rests = s => !waits(s) && !news(s) && !stays(s) && (s.need !== "working" || over(s));
 /// Only what rests for a day is folded away, or what has ended: a turn that ended a moment ago is what one most likely goes on with.
 const sleeps = s => rests(s) && s.need !== "later" && (s.old || over(s));
 
@@ -469,8 +483,10 @@ function placeOnPhone() {
   const first = calling() || rest.find(waits);
   if (first) all.push({ id: first.id, card: true });
   all.push(...take(waits).filter(s => s !== first).map(s => ({ id: s.id })));
-  const fresh = take(news), old = take(sleeps);
+  const fresh = take(news).filter(s => s !== first), seen_ = take(stays).sort(longest), old = take(sleeps);
   if (fresh.length) all.push({ title: t("New answers", "새 답") }, ...fresh.map(s => ({ id: s.id })));
+  // To have read it is no answer.
+  if (seen_.length) all.push({ title: t("Your turn", "내 차례") }, ...seen_.map(s => ({ id: s.id })));
   const busy = take(works).sort((a, b) => usedAt(b) - usedAt(a));
   if (busy.length) all.push({ title: t("Working", "일하는 중") }, ...busy.map(s => ({ id: s.id })));
   if (rest.length) all.push({ title: t("Go on with", "이어서") }, ...rest.sort((a, b) => usedAt(b) - usedAt(a) || b.on_mac - a.on_mac).map(s => ({ id: s.id })));
@@ -502,7 +518,7 @@ function fill(it, look, name, how, under, of = "") {
   return it;
 }
 function lookOf(s, call) {
-  const kind = waits(s) ? "ask" + (call && call.id === s.id ? " call" : "") : failed(s) ? "look fail" : news(s) ? "look" : rests(s) ? "resting" : "working";
+  const kind = waits(s) ? "ask" + (call && call.id === s.id ? " call" : "") : failed(s) ? "look fail" : news(s) ? "look" + (call && call.id === s.id ? " call" : "") : stays(s) ? "stays" : rests(s) ? "resting" : "working";
   return kind + (open && open.id === s.id && both.matches ? " here" : "");
 }
 
@@ -524,7 +540,7 @@ function drawRow(id, call) {
 /// was before its first work stays empty. While it works the part that runs now is brighter and goes up and down a little, unless nothing
 /// has moved for so long that the row says so. It is an element of its own, as nothing is painted then, only moved.
 function drawBars(it, s) {
-  const has = (works(s) || rests(s)) && !over(s) && work.get(s.id)?.bars, first = has ? has.findIndex(high => high > 0) : -1;
+  const has = (works(s) || rests(s) || stays(s)) && !over(s) && work.get(s.id)?.bars, first = has ? has.findIndex(high => high > 0) : -1;
   const now = works(s), beats = now && !work.get(s.id)?.still, is = first < 0 ? "" : has.join() + now + beats;
   if ((it.bars || "") === is) return;
   it.bars = is;
@@ -568,7 +584,7 @@ function drawList() {
       it.setAttribute("aria-expanded", unfolded);
       all.push(it);
       if (unfolded) all.push(...stay.map(s => drawRow(s.id, call)));
-    } else if (p.card && waits(sessions.find(s => s.id === p.id) || {})) all.push(drawCard(sessions.find(s => s.id === p.id), call));
+    } else if (p.card && isOnCard(sessions.find(s => s.id === p.id), call)) all.push(drawCard(sessions.find(s => s.id === p.id), call));
     else if (p.lead && (!lead || over(lead))) all.push(startRow());
 
     else all.push(drawRow(p.id, call));
@@ -587,7 +603,10 @@ let card = null;
 /// So many lines of a program fit well above the answers.
 const CARD = 10;
 
+/// What calls because it waits for the next word has a card too, until somebody has been there.
+const isOnCard = (s, call) => !!s && (waits(s) || !!call && call.id === s.id);
 function drawCard(s, call) {
+  if (!waits(s)) return drawTurn(s);
   const asks = askOf(s);
   if (!card || card.id !== s.id) card = { id: s.id, box: make("div", "card"), asks: "", mark: null, since: 0, busy: false, note: "" };
   const it = card;
@@ -612,6 +631,21 @@ function drawCard(s, call) {
   }
   if (it.note) { const p = make("p", "said", it.note); p.setAttribute("role", "status"); all.push(p); }
   it.box.replaceChildren(...all, go_);
+  return it.box;
+}
+
+/// What it said last, and the way there: to answer or to close it.
+function drawTurn(s) {
+  if (!card || card.id !== s.id) card = { id: s.id, box: make("div", "card"), asks: "", mark: null, since: 0, busy: false, note: "" };
+  const it = card, is = JSON.stringify(["turn", nameOf(s), projectOf(s), howOf(s), underOf(s)]);
+  it.box.classList.add("call");
+  if (it.is === is) return it.box;
+  Object.assign(it, { is, asks: "" });
+  const top = make("div", "top"), go_ = make("button", "open", t("Open and go on", "열어서 이어 가기"));
+  top.append(make("strong", "name", nameOf(s)), make("span", "of", projectOf(s)), make("span", "how", howOf(s)));
+  go_.type = "button";
+  go_.addEventListener("click", () => go("#/s/" + encodeURIComponent(s.id)));
+  it.box.replaceChildren(top, make("p", "asked", underOf(s)), go_);
   return it.box;
 }
 
@@ -866,7 +900,8 @@ function drawHead() {
     $("waiting").textContent = waiting ? t(`${waiting} waiting`, `기다림 ${waiting}`) : "";
   } else {
     // On a phone one comes to see whether there is something to do, and that is the first thing it says.
-    $("count").textContent = waiting ? "" : t("Nothing to answer", "답할 것 없음");
+    // No number for the turns: they are no debt.
+    $("count").textContent = waiting ? "" : calling() ? t("Your turn", "내 차례") : t("Nothing to answer", "답할 것 없음");
     $("waiting").textContent = waiting ? t(`${waiting} to answer`, `답할 것 ${waiting}`) : "";
   }
   const works = running.filter(s => s.need === "working").length, own = gauges && gauges.own;
@@ -1277,6 +1312,14 @@ battleChat.begin({
     if (!answer.ok) throw new Error("status " + answer.status);
     return pictureIn(answer);
   },
+  /// How a document looks, and its pages and seconds. An artifact is asked for by the calls that published it.
+  link: linkTo,
+  cover: async (id, path, dark, shown, agent) => {
+    const token = store.get("token"), answer = await fetch("/api/picture", { method: "POST", cache: "no-store", credentials: "omit", redirect: "error", signal: AbortSignal.timeout(30000), headers: { "Authorization": "Bearer " + token, "Content-Type": "application/json" }, body: JSON.stringify({ session: id, cover: path, dark, ...shown && { shown }, ...shown && agent && { agent } }) });
+    if (answer.status === 401) forgotten(token);
+    if (!answer.ok) throw new Error("status " + answer.status);
+    return [await answer.blob(), (answer.headers.get("Cover-Length") || "0 0").split(" ").map(Number)];
+  },
   among,
   find: async (id, from) => (await ask("GET", "/api/chat/find?" + new URLSearchParams({ session: id, ...from }), null, 30000)).body,
   /// Without what every path here begins with.
@@ -1424,7 +1467,7 @@ function pictureLink(name, text, go = (next, isTurn) => picture({ lines: [{ befo
   it.tabIndex = 0;
   it.setAttribute("role", "button");
   it.goes = go;
-  const act = event => { event.preventDefault(); const its = it.closest(".words, .panel, #text"); openNamed(it, its ? [...its.querySelectorAll("a[data-name]")] : [it]); };
+  const act = event => { event.preventDefault(); const its = it.closest(".words, .panel, .cards, #text"); openNamed(it, its ? [...its.querySelectorAll("a[data-name]")] : [it]); };
   it.addEventListener("click", act);
   it.addEventListener("keydown", event => { if (event.key === "Enter") act(event); });
   return it;
@@ -3514,6 +3557,7 @@ function route() {
     if (!v.sending && !v.note && drafts.of(id).sent) silent(v);
     clearUp(v);
     if (s) visit(s);
+    if (s && mine(s) && !leads(s)) through.add(turnOf(s));
     store.set("last.session", id);
     drawAbout();
     drawFoot();
@@ -3522,6 +3566,7 @@ function route() {
     born = null;
     look();
   } else draft.blur();
+  if (which === "list") through.clear();
   tint();
   if (which === "new") openNew();
   if (which === "pair") {

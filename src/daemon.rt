@@ -21,8 +21,28 @@ fn session(value: &Value) -> Session {
     let mut it = bare(value);
     let first = value.get("argv").and_then(Value::as_array).and_then(|argv| argv.first()).and_then(Value::as_str);
     if it.state == "idle" && has_answered(first.unwrap_or(""), &it.id) { it.state = "done".to_owned(); }
-    (it.account, it.limit, it.mark) = (crate::account::of(&it.id), crate::quota::limit_of(&it.id), crate::talk::mark(&it.id));
+    (it.account, it.mark) = (crate::account::of(&it.id), crate::talk::mark(&it.id));
+    if let Some(facts) = crate::hook::facts(&it.id) {
+        it.limit = crate::quota::reached(&facts, crate::talk::now());
+        it.asked = Some(facts.asked).filter(|at| *at > 0);
+        it.ended = Some(facts.since).filter(|at| facts.is_over && facts.turns > 0 && *at > 0);
+        turned(&mut it, &facts, crate::hook::is_waiting_for_commands(value));
+    }
     it
+}
+
+/// Whose turn it is, by what the hooks have. `is_behind`: the program says that it works, but only as something runs in the background.
+fn turned(it: &mut Session, facts: &crate::hook::Facts, is_behind: bool) {
+    if it.ended.is_none() { return; }
+    it.held = facts.held_until();
+    it.can_call = facts.is_surely_theirs();
+    it.may_serve = facts.may_serve();
+    it.runs_since = facts.runs_since();
+    it.tasks = it.tasks.max(facts.running.len());
+    if it.state != "working" || !is_behind { return; }
+    it.is_behind = true;
+    // The program and its hook may not agree yet.
+    if facts.running.is_empty() { it.held = it.held.max(it.ended.map(|at| at.saturating_add(crate::hook::QUIET))); }
 }
 
 /// One of another machine, after [`named`]. Nothing here is asked about it: this Mac has another one of the same number.
@@ -188,7 +208,24 @@ pub fn list() -> Result<Vec<Session>, String> {
 
 pub fn list_from(client: &mut Client) -> Result<Vec<Session>, String> {
     let sessions = sessions(client)?;
-    Ok(sessions.as_array().map(|all| all.iter().map(session).listed()).unwrap_or_default())
+    Ok(given(sessions.as_array().map(|all| all.iter().map(session).listed()).unwrap_or_default()))
+}
+
+/// The same, with which of them have their work from another session.
+pub(crate) fn given(mut all: Vec<Session>) -> Vec<Session> {
+    let charges = crate::meta::charges();
+    let askers = crate::talk::askers();
+    // What it has begun, and that hasn't come to an end or asks something, is what it waits for.
+    let busy = all.iter().filter(|it| !crate::list::over(it) && !it.is_behind && matches!(it.state.as_str(), "working" | "blocked")).map(|it| it.id.clone()).listed();
+    for it in &mut all {
+        // From the person's first word to it on, it is theirs too.
+        it.is_given = it.asked.is_none() && charges.iter().any(|of| of.session == it.id);
+        it.awaits = charges.iter().any(|of| of.by == it.id && busy.contains(&of.session));
+        if askers.contains(&it.id) { it.held = it.held.max(it.ended.map(|at| at.saturating_add(crate::hook::QUIET))); }
+        it.can_call &= !it.awaits && !askers.contains(&it.id);
+        if it.awaits || askers.contains(&it.id) { it.may_serve = None; }
+    }
+    all
 }
 
 /// Those of the machine that this session is on, asked now.
@@ -201,7 +238,7 @@ pub fn list_beside(id: &str) -> Result<Vec<Session>, String> {
 /// The sessions of this Mac, and those of the other machines as they were last heard of, for which nothing is waited.
 pub fn all() -> Result<Vec<Session>, String> {
     let mut all = list()?;
-    all.put_all(hosts::sessions());
+    all.put_all(given(hosts::sessions()));
     Ok(all)
 }
 
@@ -345,6 +382,8 @@ pub fn run(argv: &[String], cwd: &str, label: Option<&str>, env: &[String]) -> R
         ("cwd", cwd.into()),
         ("label", label.map_or(Value::Null, Value::from)),
         ("env", words(env)),
+        ("app", crate::env::APP.into()),
+        ("app_version", crate::env::VERSION.into()),
         ("images", crate::image::SHOWN.into()),
         ("cell_width", u64::from(cell.0).into()),
         ("cell_height", u64::from(cell.1).into()),
@@ -366,6 +405,28 @@ pub fn rename(id: &str, label: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whose_turn_it_is_comes_from_the_hooks_and_from_who_gave_what() {
+        use crate::hook::Facts;
+        use crate::charge::Charge;
+        let done = |id: &str| { let mut it = Session { id: id.to_owned(), state: "done".to_owned(), asked: Some(5), ended: Some(9), ..Session::default() }; turned(&mut it, &Facts { is_over: true, turns: 1, asked: 5, since: 9, ..Facts::default() }, false); it };
+        assert!(done("1").can_call && done("1").held.is_none());
+        // Between the two words of the program and of its hook.
+        let mut it = Session { state: "working".to_owned(), ended: Some(9), ..Session::default() };
+        turned(&mut it, &Facts { is_over: true, turns: 1, asked: 5, since: 9, ..Facts::default() }, true);
+        assert!(it.is_behind && it.held == Some(9 + crate::hook::QUIET));
+
+        crate::meta::pretend(vec![Charge { session: "2".to_owned(), by: "1".to_owned() }]);
+        let works = || Session { state: "working".to_owned(), ..done("2") };
+        let all = given(vec![done("1"), Session { asked: None, ..works() }]);
+        assert!(all[0].awaits && !all[0].can_call && all[1].is_given);
+        // What it has given is done, and the person has spoken to that one.
+        let all = given(vec![done("1"), done("2")]);
+        assert!(!all[0].awaits && all[0].can_call && !all[1].is_given);
+        // Only what that one had begun runs on.
+        assert!(!given(vec![done("1"), Session { is_behind: true, ..works() }])[0].awaits);
+    }
 
     #[test]
     fn another_machine_names_only_sessions_of_its_own() {

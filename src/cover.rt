@@ -1,0 +1,379 @@
+//! What a document looks like, small: a web page, a PDF, a recording, a drawing, Markdown. `docs/WHY.md` 215.
+//!
+//! All of it is drawn by the Mac's own Quick Look, in processes of the system that get to read this one file and reach no network. battle has no
+//! web view, and here it needs none. Markdown is a page that is written here first ([`leaf`]). A page that only its scripts draw is empty there: then
+//! it is a sheet with its title. Each is made once ([`thumbs`]).
+//!
+//! Not on the thread of the screen: making one takes a quarter of a second, and up to [`PATIENCE`].
+
+pub mod canvas;
+mod leaf;
+
+use canvas::Canvas;
+use crate::mac::objc::*;
+use crate::phone::{picture, unasked};
+use crate::thumbs::{self, Key};
+use crate::words::tr;
+use crate::{link, record, say, theme};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::lang::rust::native::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use theme::Role;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind { Page, Leaf, Pdf, Film, Drawing, Picture }
+
+/// By the name alone, for whoever asks whether there is something to see at all.
+pub fn kind(path: &str) -> Option<Kind> {
+    let end = path.rsplit('/').next()?.rsplit_once('.').filter(|it| !it.0.is_empty())?.1.to_ascii_lowercase();
+    Some(match end.as_str() {
+        "html" | "htm" => Kind::Page,
+        "md" | "markdown" => Kind::Leaf,
+        "pdf" => Kind::Pdf,
+        "mp4" | "m4v" | "mov" => Kind::Film,
+        "svg" => Kind::Drawing,
+        _ if link::is_picture(path) => Kind::Picture,
+        _ => return None,
+    })
+}
+
+/// A small picture and what goes beside its name.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Cover { pub picture: Arc<Vec<u8>>, pub about: About }
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+pub struct About { pub title: String, /** Of a PDF, or none. */ pub pages: u64, /** How long a recording is, or none. */ pub seconds: u64 }
+
+impl About {
+    /// How long it is, in a word.
+    pub fn length(&self) -> String {
+        let (pages, seconds) = (self.pages, self.seconds);
+        if pages == 1 { return tr("1 page", "1쪽").to_owned(); }
+        if pages > 1 { return say!(("{pages} pages", "{pages}쪽")); }
+        if seconds == 0 { return String::new(); }
+        let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+        if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+    }
+}
+
+/// Of a text not more than this is read, and a page that is larger isn't given to anybody: it would only take all of the time.
+const MOST_TEXT: u64 = 1 << 20;
+const MOST_PAGE: u64 = 32 << 20;
+/// In nanoseconds. What takes longer has no picture this time.
+const PATIENCE: i64 = 2_000_000_000;
+/// The sides of what is kept, in pixels: twice those of [`theme::cover_most`].
+const SCALE: f64 = 2.0;
+
+/// The small picture of a file and what is known of it. None if it is no document, isn't on this Mac, or can't be drawn.
+pub fn of(path: &str, dark: bool) -> Option<Cover> {
+    let kind = kind(path)?;
+    if !is_near(path) { return None; }
+    if kind == Kind::Picture { return Some(Cover { picture: picture::of_file(path)?, about: About::default() }); }
+    // A sheet has the colours that are worn.
+    let ink = || [Role::Field, Role::Name, Role::Quiet].map(|it| { let (r, g, b) = theme::rgb(it, dark); format!("{r:02x}{g:02x}{b:02x}") }).join("");
+    let how = match kind { Kind::Leaf => format!("leaf 4 {}", ink()), Kind::Page => format!("page 2 {}", ink()), _ => "sight 2".to_owned() };
+    kept(&Key::file(path, &how)?, &mut || make(path, kind, dark, true))
+}
+fn kept(key: &Key, make: &mut dyn FnMut() -> Option<Vec<u8>>) -> Option<Cover> {
+    let made = thumbs::get(&key.clone().slow(), &mut || pooled(|| make()))?;
+    let end = made.iter().position(|it| *it == b'\n')?;
+    let mut parts = std::str::from_utf8(&made[..end]).ok()?.splitn(3, ' ');
+    let (pages, seconds) = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
+    Some(Cover { picture: Arc::new(made[end + 1..].to_vec()), about: About { pages, seconds, title: parts.next().unwrap_or("").to_owned() } })
+}
+
+/// What an artifact looked like when it was published: by the calls that did it, the last one first, each with the file that it had. That file is
+/// often gone a little later, so [`crate::hook`] asks for this at once, and what was made then stays for as long as the record does. Without
+/// that it is made of the file, if there still is one. A call that only changed some words has no file, and the picture before it goes on.
+pub fn shown(record: &str, calls: &[(String, String)]) -> Option<Cover> {
+    calls.iter().find_map(|(call, path)| {
+        let key = Key::call(record, call, "shown 1")?;
+        kept(&key, &mut || { if !is_near(path) { return None; } make(path, kind(path)?, false, false) }).filter(|it| !it.picture.is_empty())
+    })
+}
+
+fn pooled<R>(f: impl FnOnce() -> R + Drop) -> R {
+    // SAFETY: the pool of this thread, and what leaves it isn't an object.
+    let pool = unsafe { objc_autoreleasePoolPush() };
+    let it = f();
+    unsafe { objc_autoreleasePoolPop(pool); }
+    it
+}
+
+/// `has_sheet`: a page without anything to see is a sheet with its title. Otherwise there is only the title.
+fn make(path: &str, kind: Kind, dark: bool, has_sheet: bool) -> Option<Vec<u8>> {
+    let mut about = About::default();
+    let drawn = match kind {
+        Kind::Leaf => {
+            let text = text_of_file(path)?;
+            let leaf = leaf::read(&text, path, dark);
+            about.title = leaf.title.clone();
+            sheet(&leaf.page)
+        }
+        Kind::Page => {
+            if std::fs::metadata(path).ok()?.len() > MOST_PAGE { return None; }
+            let text = text_of_file(path)?;
+            about.title = title(&text);
+            let seen = match together(&text, path) {
+                Some(all) => thumbs::lent(all.as_bytes(), ".html", |path| sight(path, kind)).flatten()?,
+                None => sight(path, kind)?,
+            };
+            // It has nothing to see, or one line that says to wait.
+            seen.or_else(|| if !has_sheet { Some(Vec::new()) } else { sheet(&leaf::of_title(if about.title.is_empty() { base(path) } else { &about.title }, dark)) })
+        }
+        Kind::Pdf => { about.pages = pages(path); sight(path, kind)? }
+        Kind::Film => { about.seconds = seconds(path).unwrap_or(0); sight(path, kind)? }
+        _ => sight(path, kind)?,
+    }?;
+    let title: String = about.title.chars().filter(|it| !it.is_control()).take(200).collect();
+    let mut out = format!("{} {} {title}\n", about.pages, about.seconds).into_bytes();
+    out.extend_from_slice(&drawn);
+    Some(out)
+}
+/// A page with the pictures in it that lie beside it, as Quick Look reads only the one file. None if there are none, or if this isn't all of it.
+fn together(text: &str, path: &str) -> Option<String> {
+    const MOST: u64 = 8 << 20;
+    if text.len() as u64 >= MOST_TEXT { return None; }
+    let folder = path.rsplit_once('/')?.0;
+    let (mut out, mut rest, mut room) = (String::new(), text, MOST);
+    while let Some(at) = rest.find("<img") {
+        let end = rest[at..].find('>').map_or(rest.len(), |it| at + it);
+        let place = [" src=\"", " src='"].into_iter().find_map(|it| rest[at..end].find(it).map(|n| at + n + it.len()));
+        let name = place.and_then(|from| rest[from..end].find(['"', '\'']).map(|n| (from, from + n)));
+        let bytes = name.and_then(|(from, to)| {
+            let name = rest[from..to].trim_start_matches("./").replace("%20", " ");
+            if name.contains(':') || !link::is_picture(&name) && !name.ends_with(".svg") || !is_near(&format!("{folder}/{name}")) { return None; }
+            let mut bytes = Vec::new();
+            unasked::beside(folder, &name)?.take(room + 1).read_to_end(&mut bytes).ok()?;
+            if bytes.len() as u64 > room { return None; }
+            room -= bytes.len() as u64;
+            Some((from, to, if name.ends_with(".svg") { "svg+xml" } else { "png" }, bytes))
+        });
+        let Some((from, to, form, bytes)) = bytes else { out.push_str(&rest[..end]); rest = &rest[end..]; continue };
+        for it in [&rest[..from], "data:image/", form, ";base64,", &crate::phone::push::base64_of(&bytes, b"+/")] { out.push_str(it); }
+        rest = &rest[to..];
+    }
+    if room == MOST { return None; }
+    Some(out + rest)
+}
+/// A page of our own, as the system draws it. It is a file for only so long, where nobody else can read it.
+fn sheet(page: &str) -> Option<Vec<u8>> { thumbs::lent(page.as_bytes(), ".html", |path| sight(path, Kind::Leaf)).flatten().flatten() }
+
+pub fn base(path: &str) -> &str { path.rsplit('/').next().unwrap_or(path) }
+
+/// Whether the bytes of a file are on this Mac. One that is only in a cloud would be fetched by whoever reads it.
+fn is_near(path: &str) -> bool {
+    unsafe extern "C" { #[link_name = "stat"] fn about(path: *const std::ffi::c_char, out: *mut u32) -> i32; }
+    const AWAY: u32 = 0x4000_0000;
+    let Ok(path) = std::ffi::CString::new(path) else { return false };
+    // `struct stat` has 144 bytes, with the mode in the upper half of the second of these and the flags at 116.
+    let mut out = [0u32; 48];
+    // SAFETY: a path that ends with a NUL, and more room than the system needs.
+    if unsafe { about(path.as_ptr(), out.as_mut_ptr()) } != 0 { return false; }
+    out[1] & 0xf000 == 0x8000 && out[29] & AWAY == 0
+}
+
+fn text_of_file(path: &str) -> Option<String> {
+    let mut bytes = Vec::new();
+    File::open(path).ok()?.take(MOST_TEXT).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// What a page calls itself: its title, or else its first heading.
+fn title(page: &str) -> String {
+    // What scripts write isn't there yet, and nobody sees what is in a comment.
+    let mut page = page.to_owned();
+    for (open, close) in [("<!--", "-->"), ("<script", "</script"), ("<style", "</style")] {
+        let mut from = 0;
+        while let Some(at) = page[from..].to_ascii_lowercase().find(open).map(|it| from + it) {
+            let end = page[at..].to_ascii_lowercase().find(close).map_or(page.len(), |it| at + it + close.len());
+            page.replace_range(at..end, "");
+            from = at;
+        }
+    }
+    let lower = page.to_ascii_lowercase();
+    for tag in ["title", "h1"] {
+        let Some(at) = lower.find(&format!("<{tag}")) else { continue };
+        let Some(from) = lower[at..].find('>').map(|it| at + it + 1) else { continue };
+        let Some(to) = lower[from..].find(&format!("</{tag}")).map(|it| from + it) else { continue };
+        let (mut out, mut is_in) = (String::new(), false);
+        for c in page[from..to].chars() { match c { '<' => is_in = true, '>' if is_in => is_in = false, _ if !is_in => out.push(c), _ => {} } }
+        for (name, c) in [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"), ("&nbsp;", " "), ("&middot;", "·"), ("&mdash;", "—"), ("&ndash;", "–"), ("&amp;", "&")] { out = out.replace(name, c); }
+        let out = out.split_whitespace().collect::<Vec<&str>>().join(" ");
+        if !out.is_empty() { return out; }
+    }
+    String::new()
+}
+
+/// How long a recording is, by its own word: `mvhd` in `moov`, which can stand at the end. Only the heads of what is before are read.
+fn seconds(path: &str) -> Option<u64> {
+    let mut file = File::open(path).ok()?;
+    let mut end = file.metadata().ok()?.len();
+    let (mut at, mut looked) = (0u64, 0);
+    while at < end && looked < 1000 {
+        looked += 1;
+        let mut head = [0u8; 16];
+        file.seek(SeekFrom::Start(at)).ok()?;
+        file.read_exact(&mut head[..8]).ok()?;
+        let four = |bytes: &[u8]| bytes.iter().fold(0u64, |all, it| all << 8 | u64::from(*it));
+        let (mut size, mut skip) = (four(&head[..4]), 8);
+        if size == 1 { file.read_exact(&mut head[8..]).ok()?; size = four(&head[8..]); skip = 16; }
+        if size == 0 { size = end - at; }
+        if size < skip { return None; }
+        match &head[4..8] {
+            b"moov" => { end = end.min(at.checked_add(size)?); at += skip; }
+            b"mvhd" => {
+                let mut all = [0u8; 32];
+                file.read_exact(&mut all).ok()?;
+                let (scale, long) = if all[0] == 1 { (four(&all[20..24]), four(&all[24..32])) } else { (four(&all[12..16]), four(&all[16..20])) };
+                return if scale == 0 { None } else { Some((long + scale / 2) / scale) }.filter(|it| *it < 1 << 20);
+            }
+            _ => at = at.checked_add(size)?,
+        }
+    }
+    None
+}
+
+// ---- What the system draws
+
+unsafe extern "C" {
+    fn dlopen(path: *const u8, how: i32) -> *mut u8;
+    /// `initWithFileAtURL:size:scale:representationTypes:`.
+    #[link_name = "objc_msgSend"]
+    fn new_request(to: Id, sel: Sel, url: Id, size: Size, scale: f64, kinds: usize) -> Id;
+    fn dispatch_semaphore_create(value: isize) -> Id;
+    fn dispatch_semaphore_signal(it: Id) -> isize;
+    fn dispatch_semaphore_wait(it: Id, until: u64) -> isize;
+    fn dispatch_time(from: u64, more: i64) -> u64;
+    fn CGPDFDocumentCreateWithURL(url: Id) -> Id;
+    fn CGPDFDocumentGetNumberOfPages(it: Id) -> usize;
+    fn CGPDFDocumentRelease(it: Id);
+    fn CGImageRetain(image: Id) -> Id;
+    fn CGImageRelease(image: Id);
+    fn CGImageGetWidth(image: Id) -> usize;
+    fn CGImageGetHeight(image: Id) -> usize;
+}
+
+fn url_of(path: &str) -> Id {
+    // SAFETY: a class method of NSURL.
+    unsafe { send_id(class("NSURL\0"), sel("fileURLWithPath:\0"), string(path)) }
+}
+
+fn pages(path: &str) -> u64 {
+    // SAFETY: what is made here is released here.
+    unsafe {
+        let it = CGPDFDocumentCreateWithURL(url_of(path));
+        if it.is_null() { return 0; }
+        let pages = CGPDFDocumentGetNumberOfPages(it) as u64;
+        CGPDFDocumentRelease(it);
+        pages
+    }
+}
+
+/// One question to the system: a block and a semaphore, which stay for the next one, as a block of ours is never freed.
+#[derive(Drop)]
+struct Slot { block: usize, done: usize, image: usize, is_free: bool }
+static SLOTS: Mutex<Vec<Slot>> = Mutex::new(Vec::new());
+
+extern "C" fn came(block: Id, made: Id, _: Id) {
+    // SAFETY: a block of `sight`, and what the system made or nil. The image is kept until it is drawn.
+    unsafe {
+        let n = number_of(block);
+        let image = if made.is_null() { NIL } else { CGImageRetain(send(made, sel("CGImage\0"))) };
+        let (done, late) = {
+            let mut all = SLOTS.lock();
+            // Nobody waits any more.
+            if all[n].is_free { return; }
+            let late = std::mem::replace(&mut all[n].image, image as usize);
+            (all[n].done, late)
+        };
+        if late > 1 { CGImageRelease(late as Id); }
+        dispatch_semaphore_signal(done as Id);
+    }
+}
+
+/// How the system sees a file, as a JPEG: its upper part, if it is higher than wide. Within, none if there is as good as nothing to see.
+fn sight(path: &str, kind: Kind) -> Option<Option<Vec<u8>>> {
+    static IS_THERE: AtomicBool = AtomicBool::new(false);
+    let most = theme::cover_most();
+    // SAFETY: as the headers of QuickLookThumbnailing have it. 1 << 2 is a thumbnail, and no icon.
+    unsafe {
+        if !IS_THERE.swap(true, Ordering::AcqRel) { dlopen("/System/Library/Frameworks/QuickLookThumbnailing.framework/QuickLookThumbnailing\0".as_ptr(), 1); }
+        let maker = send(class("QLThumbnailGenerator\0"), sel("sharedGenerator\0"));
+        if maker.is_null() { return None; }
+        let (n, block, done) = slot()?;
+        // The first page of a PDF is as wide as the place, and its lower part is left out.
+        let size = if kind == Kind::Pdf { Size { w: most.w, h: most.w * theme::COVER_TALL } } else { most };
+        let request = new_request(send(class("QLThumbnailGenerationRequest\0"), sel("alloc\0")), sel("initWithFileAtURL:size:scale:representationTypes:\0"), url_of(path), size, SCALE, 1 << 2);
+        send_ids(maker, sel("generateBestRepresentationForRequest:completionHandler:\0"), request, block as Id);
+        let is_late = dispatch_semaphore_wait(done as Id, dispatch_time(0, PATIENCE)) != 0;
+        if is_late {
+            send_id(maker, sel("cancelRequest:\0"), request);
+            // It answers that it was cancelled. If it never does, the slot is lost, and no more.
+            send(request, sel("release\0"));
+            crate::thread::aside(move || { dispatch_semaphore_wait(done as Id, u64::MAX); let image = free(n); if !image.is_null() { CGImageRelease(image); } });
+            return None;
+        }
+        send(request, sel("release\0"));
+        let image = free(n);
+        if image.is_null() { return None; }
+        let high = CGImageGetHeight(image) as f64 / CGImageGetWidth(image).max(1) as f64;
+        let wide = most.w * SCALE;
+        let (w, h) = if kind == Kind::Pdf { (wide, (wide * high).min(most.h * SCALE)) } else { (CGImageGetWidth(image) as f64, CGImageGetHeight(image) as f64) };
+        // A drawing often goes right to its edges, so it has a sheet around it.
+        if kind == Kind::Drawing {
+            let canvas = Canvas::new(wide as usize, (most.h * SCALE) as usize)?;
+            canvas.fill(theme::PAPER);
+            let by = (wide / w).min(most.h * SCALE / h) * theme::COVER_DRAWN;
+            canvas.image(image, rect((wide - w * by) / 2.0, (most.h * SCALE - h * by) / 2.0, w * by, h * by));
+            CGImageRelease(image);
+            return Some(canvas.jpeg());
+        }
+        let canvas = Canvas::new(w.round() as usize, h.round() as usize)?;
+        canvas.fill(theme::PAPER);
+        canvas.image(image, rect(0.0, h - w * high, w, w * high));
+        CGImageRelease(image);
+        Some(if kind == Kind::Page && canvas.is_empty() { None } else { canvas.jpeg() })
+    }
+}
+
+fn slot() -> Option<(usize, usize, usize)> {
+    let mut all = SLOTS.lock();
+    if let Some(n) = all.iter().position(|it| it.is_free) { (all[n].is_free, all[n].image) = (false, 0); return Some((n, all[n].block, all[n].done)); }
+    // The system never answers: that many are enough.
+    if all.len() >= 16 { return None; }
+    let n = all.len();
+    let call: extern "C" fn(Id, Id, Id) = came;
+    // SAFETY: a semaphore that stays.
+    let (block, done) = (block_with(call, n)? as usize, unsafe { dispatch_semaphore_create(0) } as usize);
+    all.push(Slot { block, done, image: 0, is_free: false });
+    Some((n, block, done))
+}
+fn free(n: usize) -> Id {
+    let mut all = SLOTS.lock();
+    all[n].is_free = true;
+    std::mem::take(&mut all[n].image) as Id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_page_gets_the_pictures_beside_it() {
+        let folder = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("battle-together-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("a.png"), b"abcd").unwrap();
+        let path = folder.join("x.html").to_str().unwrap().to_owned();
+        assert_eq!(together("1<img class=a src=\"./a.png\">2<img src='b.png'><img>", &path).as_deref(), Some("1<img class=a src=\"data:image/png;base64,YWJjZA\">2<img src='b.png'><img>"));
+        for it in ["<img src=\"../a.png\">", "<img src=\"https://a.com/a.png\">", "<img src=\"/etc/a.png\">", "<img", "<img src=\"a.png", "한<img src=\"x.html\">"] { assert_eq!(together(it, &path), None, "{it}"); }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_page_says_its_title_and_not_that_of_a_script() {
+        assert_eq!(title("<!-- <title>old</title> --><TITLE>\n A &amp; B </TITLE><h1>c</h1>"), "A & B");
+        assert_eq!(title("<h1 class=a>한도 <b>보고서</b></h1>"), "한도 보고서");
+        assert_eq!(title("<script>x = '<h1>no</h1>'</script><div></div>") + &title("<style>a") + &title("") + &title("<title></title><title"), "");
+    }
+}

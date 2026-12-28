@@ -17,10 +17,12 @@ use crate::mac::objc::*;
 use crate::phone::api::{self, Answer};
 use crate::phone::drawn::Kind;
 use crate::phone::unasked::Bounds;
+use crate::record;
+use crate::thumbs::{self, Key};
 use std::fs::{File, Metadata};
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
-use std::lang::rust::native::sync::Mutex;
+use std::lang::rust::native::sync::{Arc, Mutex};
 use tarae::json::Value;
 use tarae_vt::lists::{Grow, ToList};
 use yeoul::Term;
@@ -78,6 +80,25 @@ unsafe extern "C" {
 /// What a picture is sent as, and its bytes. `is_less`: there is more to it than that.
 #[derive(Drop)]
 pub struct Picture { pub kind: &'static str, pub bytes: Vec<u8>, pub is_less: bool }
+impl Picture {
+    /// One of ours that was made small.
+    pub(super) fn small(bytes: &[u8]) -> Picture { Picture { kind: mime(bytes), bytes: bytes.to_vec(), is_less: true } }
+}
+/// How the small ones are made, for `thumbs.rt`: another number for another way.
+const AS_SMALL: &str = "small 1";
+pub(super) const AS_WIDE: &str = "wide 1";
+/// That of a file, as large as in a conversation, for who has asked for it by its name.
+pub fn of_file(path: &str) -> Option<Arc<Vec<u8>>> {
+    // A pipe would hold this up.
+    if !std::fs::metadata(path).ok()?.is_file() { return None; }
+    let file = File::open(path).ok()?;
+    let about = begun(&file)?;
+    thumbs::get(&Key::of(path, &about, AS_WIDE)?, &mut || {
+        let mut bytes = Vec::new();
+        (&file).take(MOST_BYTES).read_to_end(&mut bytes).ok()?;
+        inside(bytes, true).map(|it| it.bytes.clone())
+    })
+}
 
 /// One at a time, as each can take a lot of memory for a moment.
 static ONE: Mutex<()> = Mutex::new(());
@@ -90,10 +111,48 @@ fn none() -> Answer { api::error(404, "no_picture", "there is no picture by that
 pub fn find(asked: &Value) -> Result<(Picture, Option<String>), Answer> {
     if api::flag(asked, "small")? {
         let (lines, folders) = said(asked)?;
-        return folders.iter().find_map(|cwd| unasked(&lines, cwd, &Bounds::of(cwd))).and_then(|(file, _)| whole(file, true)).map(|it| (it, None)).ok_or_else(|| none());
+        return folders.iter().find_map(|cwd| unasked(&lines, cwd, &Bounds::of(cwd))).and_then(|(file, path, _)| small_of(&file, &path)).map(|it| (it, None)).ok_or_else(|| none());
     }
     let is_kept = api::flag(asked, "whole")?;
     named(asked)?.iter().find_map(|(path, _)| load(path, is_kept)).map(|(it, path)| (it, Some(path))).ok_or_else(|| none())
+}
+
+fn small(picture: &[u8]) -> Option<Vec<u8>> {
+    const WIDE: isize = 640;
+    // SAFETY: the pool of this thread, and the image is released.
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let image = drawn(picture, WIDE);
+        let it = if image.is_null() { None } else { crate::cover::canvas::Canvas::solid(image) };
+        if !image.is_null() { CFRelease(image); }
+        objc_autoreleasePoolPop(pool);
+        it
+    }
+}
+
+/// `cover`: a document of the conversation by its path, as it looks, for the phone, and how long it is: its pages, or its seconds. Nobody has
+/// pressed anything. With `shown` it is an artifact, by the calls that published it, each with its file.
+pub fn cover(asked: &Value, path: &str) -> Result<(Picture, String), Answer> {
+    const AS_HAND: &str = "hand 1";
+    let folders = { let id = api::asked_session(asked)?; api::here(id)?; back::folders(id) };
+    if let Some(calls) = asked.get("shown").and_then(|it| it.as_array()) {
+        let id = api::asked_session(asked)?;
+        // The paths come from the page: one of them is only looked at where any other would be.
+        let calls = calls.iter().take(64).filter_map(|it| {
+            let it = it.as_array()?;
+            let (call, path) = (it.first()?.as_str()?, it.get(1)?.as_str()?);
+            let may = !path.is_empty() && !super::file::is_secret(path) && folders.iter().any(|cwd| Bounds::of(cwd).open(path).is_some());
+            Some((call.to_owned(), if may { path } else { "" }.to_owned()))
+        }).listed();
+        let source = super::chat::Source::asked(&api::here(id)?, asked.get("agent").and_then(|it| it.as_str())).ok_or_else(|| none())?;
+        let made = source.shown(&calls).ok_or_else(|| none())?;
+        return Ok((Picture::small(&small(&made.picture).ok_or_else(|| none())?), "0 0".to_owned()));
+    }
+    let file = if super::file::is_secret(path) || crate::cover::kind(path).is_none() { None } else { folders.iter().find_map(|cwd| Bounds::of(cwd).open(path)) }.ok_or_else(|| none())?;
+    let made = crate::cover::of(path, api::flag(asked, "dark")?).ok_or_else(|| none())?;
+    let key = file.metadata().ok().and_then(|it| Key::of(path, &it, &format!("{AS_HAND} {:016x}", record::id(&made.picture)))).ok_or_else(|| none())?;
+    let small = thumbs::get(&key, &mut || small(&made.picture)).ok_or_else(|| none())?;
+    Ok((Picture::small(&small), format!("{} {}", made.about.pages, made.about.seconds)))
 }
 
 /// The lines around a press, and the folders from which a name in them may be said.
@@ -130,7 +189,7 @@ pub fn marks(asked: &Value) -> Result<Answer, Answer> {
     let names = asked.get("names").and_then(|it| it.as_array()).filter(|all| (1..=MOST_NAMES).contains(&all.len())).ok_or_else(|| api::bad("names has from 1 to 16"))?;
     api::here(id)?;
     let folders = back::folders(id).into_iter().map(|it| { let bounds = Bounds::of(&it); (it, bounds) }).listed();
-    let marks = names.iter().map(|it| lines_of(it).and_then(|lines| folders.iter().find_map(|(cwd, bounds)| unasked(&lines, cwd, bounds))).map_or(Value::Null, |(_, mark)| mark.into())).listed();
+    let marks = names.iter().map(|it| lines_of(it).and_then(|lines| folders.iter().find_map(|(cwd, bounds)| unasked(&lines, cwd, bounds))).map_or(Value::Null, |(_, _, mark)| mark.into())).listed();
     Ok(api::good(Value::object([("pictures", Value::Array(marks))])))
 }
 
@@ -144,15 +203,15 @@ fn lines_of(all: &Value) -> Option<Vec<(&str, &str)>> {
     }).collect()
 }
 
-/// The first of what may be named there that begins as a picture does, and its mark.
-fn unasked(lines: &[(&str, &str)], cwd: &str, bounds: &Bounds) -> Option<(File, String)> {
+/// The first of what may be named there that begins as a picture does, its path and its mark.
+fn unasked(lines: &[(&str, &str)], cwd: &str, bounds: &Bounds) -> Option<(File, String, String)> {
     for (before, after) in lines {
         for name in names(before, after).into_iter().chain(with_spaces(before, after)) {
             for path in link::paths(&name.name, cwd) {
                 let Some(file) = bounds.open(&path) else { continue };
                 let Some(about) = begun(&file) else { continue };
                 let what = format!("{} {} {} {} {}", about.dev(), about.ino(), about.len(), about.mtime(), about.mtime_nsec());
-                return Some((file, api::tag(what.as_bytes()).trim_matches('"').to_owned()));
+                return Some((file, path, api::tag(what.as_bytes()).trim_matches('"').to_owned()));
             }
         }
     }
@@ -220,7 +279,7 @@ fn load(path: &str, is_kept: bool) -> Option<(Picture, String)> {
     let real = std::fs::canonicalize(path).ok()?;
     let path = real.to_str()?.to_owned();
     let file = super::unasked::opened(&path)?;
-    if !is_kept { return whole(file, false).map(|it| (it, path)); }
+    if !is_kept { return whole(&file, None).map(|it| (it, path)); }
     begun(&file)?;
     let mut bytes = Vec::new();
     file.take(MOST_BYTES).read_to_end(&mut bytes).ok()?;
@@ -238,15 +297,19 @@ fn begun(file: &File) -> Option<Metadata> {
     Some(about)
 }
 
-fn whole(file: File, small: bool) -> Option<Picture> {
-    begun(&file)?;
+fn small_of(file: &File, path: &str) -> Option<Picture> {
+    let key = Key::of(path, &begun(file)?, AS_SMALL)?;
+    thumbs::get(&key, &mut || whole(file, Some((SMALL, SMALL_BYTES))).map(|it| it.bytes.clone())).map(|it| Picture::small(&it))
+}
+fn whole(file: &File, small: Option<(isize, usize)>) -> Option<Picture> {
+    begun(file)?;
     let _one = ONE.lock();
     let mut bytes = Vec::new();
     file.take(MOST_BYTES).read_to_end(&mut bytes).ok()?;
     // SAFETY: the pool of this thread, and what is made in between stays in between.
     unsafe {
         let pool = objc_autoreleasePoolPush();
-        let it = fit(bytes, true, small.then_some((SMALL, SMALL_BYTES)));
+        let it = fit(bytes, true, small);
         objc_autoreleasePoolPop(pool);
         it
     }
@@ -467,6 +530,29 @@ unsafe fn little(source: Id, (side, most): (isize, usize)) -> Option<Picture> {
     }
 }
 
+/// A CGImage as a file, for one that is solid. None if the system can't.
+///
+/// # Safety
+/// As for `written`.
+pub unsafe fn jpeg(image: Id) -> Option<Vec<u8>> {
+    // SAFETY: as the caller says.
+    unsafe { written(image, true, LONGEST).map(|it| it.bytes.clone()) }
+}
+/// The CGImage in the bytes of a picture, or nil, with its longer side no longer than this. The caller releases it.
+///
+/// # Safety
+/// There is a pool.
+pub unsafe fn drawn(bytes: &[u8], longest: isize) -> Id {
+    // SAFETY: as in `fit`.
+    unsafe {
+        let Some(it) = opened(bytes) else { return NIL };
+        let can = it.width > 0 && it.height > 0 && it.width.checked_mul(it.height).is_some_and(|all| all <= MOST_PIXELS);
+        let image = if can { sized(it.source, true, longest) } else { NIL };
+        CFRelease(it.source);
+        image
+    }
+}
+
 /// The picture with this longer side, or as it is if that is shorter. The caller releases it.
 ///
 /// # Safety
@@ -612,7 +698,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("battle-small-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let at = |name: &str| dir.join(name).to_str().unwrap().to_owned();
-        let small = |name: &str| whole(File::open(at(name)).unwrap(), true);
+        let small = |name: &str| small_of(&File::open(at(name)).unwrap(), &at(name));
         // A page of 900 by 600 that says it has alpha, solid and not.
         let mut page: Vec<u8> = (0..900 * 600 * 4usize).map(|n| if n % 4 == 3 { 255 } else { (n / 4 % 900 / 5) as u8 }).collect();
         std::fs::write(at("solid.png"), of(Kind::Rgba, 900, 600, page.clone()).unwrap().bytes).unwrap();
@@ -626,7 +712,7 @@ mod tests {
 
         // The mark is that of the file as it is, and what is no picture has none.
         let folder = dir.to_str().unwrap();
-        let mark = |after: &str| unasked(&[("Wrote ", after)], folder, &Bounds::of(folder)).map(|(_, mark)| mark);
+        let mark = |after: &str| unasked(&[("Wrote ", after)], folder, &Bounds::of(folder)).map(|(_, _, mark)| mark);
         let first = mark("solid.png에 있습니다").unwrap();
         assert!(mark("solid.png") == Some(first.clone()) && mark("clear.png").is_some_and(|it| it != first));
         assert!(mark("words.png").is_none() && mark("nothing.png").is_none() && mark("/etc/hosts").is_none());

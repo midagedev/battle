@@ -9,19 +9,25 @@
 use crate::agent::Record;
 use crate::back;
 use crate::clipboard;
+use crate::cover;
 use crate::pace;
 use crate::phone::api::{self, Answer};
 use crate::phone::drawn::unbase64;
+use crate::phone::given;
 use crate::phone::http::Request;
+use crate::phone::names;
 use crate::phone::picture::{self, Picture};
 use crate::phone::unasked::{Bounds, opened};
 use crate::post::{self, Post};
+use crate::said::Shown;
 use crate::record::{self, Backward, Json, field, items, opencode, pi, text};
 use crate::talk::Mailbox;
+use crate::thumbs::{self, Key};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::lang::rust::native::sync::Arc;
 use tarae::json::Value;
-use tarae_vt::lists::Grow;
+use tarae_vt::lists::{Grow, ToList};
 
 /// What one page has at least, if there is as much: so many texts, and so much of what the person said.
 const TEXTS: usize = 30;
@@ -67,6 +73,8 @@ pub(crate) enum Part {
     Said { is_me: bool, at: u64, line: u64, text: String }, Ran, Edited(String), /** `sides` in pixels, if its first bytes say so. */ Saw { is_me: bool, line: u64, n: usize, sides: Option<(u32, u32)> },
     /// A file that the agent sent to the person, by its whole path, and its size. A picture is [`Part::Saw`].
     Gave { path: String, size: u64 },
+    /// An artifact was published. The call says what of, and what it gave back says where it is: two of these, of which the first has no `url`.
+    Shown { call: String, path: String, url: String, title: String },
     /// Of or to another session.
     Letter { at: u64, line: u64, post: Post },
 }
@@ -91,7 +99,11 @@ pub fn read(request: &Request) -> Result<Answer, Answer> {
         _ => None,
     };
     let page = match page { Some(it) => it, None => older(&path, kind, u64::MAX, u64::MAX).ok_or_else(|| none())? };
-    Ok(api::good(with_letters(page).value(&name)))
+    // By their names and times the page finds which of them a turn handed over, as `said::hand` does.
+    let made = if page.parts.is_empty() { Vec::new() } else { names::made_in(&page.parts, &back::folders(id)).2 };
+    let mut value = with_letters(page).value(&name);
+    value["made"] = Value::Array(made.into_iter().map(|it| Value::Array(vec![Value::from(it.path), it.born.into(), it.moved.into()])).collect());
+    Ok(api::good(value))
 }
 
 /// `GET /api/chat/find`: the texts that have `q` in them, the last one first, from before the place `before`. Where it stopped is `begin`, and
@@ -177,6 +189,10 @@ fn near(text: &str, wanted: &str) -> Option<String> {
     Some(if from > 0 { format!("…{words}") } else { words })
 }
 
+/// What `Source::every` gives. A picture is found again by its line and its number there; one that the agent sent has the path that it had.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub(crate) enum Heard { Said { is_me: bool, at: u64, line: u64, text: String }, Picture { line: u64, n: usize, path: String }, File { line: u64, path: String }, Shown { line: u64, shown: Shown } }
+
 /// A record for the conversation in the window (`chat_view.rt`), which reads it as the phone does, without a request.
 #[derive(Clone, Debug, PartialEq, Eq, Drop)]
 pub(crate) struct Source { kind: Kind, path: String }
@@ -187,6 +203,67 @@ impl Source {
         let kind = Kind::of(kind)?;
         Some(Source { kind, path })
     }
+    /// The one that the phone asks for.
+    pub fn asked(session: &Value, agent: Option<&str>) -> Option<Source> { file_of(session, agent).map(|(kind, path)| Source { kind, path }) }
+    /// One that is known by its file, as that of a session that has ended.
+    pub fn at(record: Record, path: String) -> Option<Source> { Some(Source { kind: Kind::of(record)?, path }) }
+    /// What the person asked for first, as far as it says something: many begin with a greeting. It is near the beginning, or it isn't found.
+    pub fn first(&self, tells: &dyn Fn(&str) -> bool) -> Option<String> {
+        const NEAR: u64 = 4 << 20;
+        // A database isn't read from its start.
+        if self.kind == Kind::Opencode || !std::fs::metadata(&self.path).ok()?.is_file() { return None; }
+        let mut start = Vec::new();
+        File::open(&self.path).ok()?.take(NEAR).read_to_end(&mut start).ok()?;
+        let (mut first, mut parts) = (None, Vec::new());
+        for line in start.split(|it| *it == b'\n') {
+            words_of(line, self.kind, 0, &mut parts);
+            for it in std::mem::take(&mut parts) {
+                let Part::Said { is_me: true, text, .. } = it else { continue };
+                if tells(&text) { return Some(text); }
+                if first.is_none() { first = Some(text); }
+            }
+        }
+        first
+    }
+    /// Gives everything that was said or sent to `each`, the last first, until that says no.
+    pub fn every(&self, each: &mut dyn FnMut(Heard) -> bool) { self.every_before(u64::MAX, &|| true, each); }
+    /// The same for what stands before a line, by the place that one of these had. `goes_on` is asked at every line, also where nothing was said.
+    pub fn every_before(&self, before: u64, goes_on: &dyn Fn() -> bool, each: &mut dyn FnMut(Heard) -> bool) {
+        let (mut before, mut parts) = (before, Vec::new());
+        // Of an artifact, first comes where it is, and then what was asked for.
+        let mut links: Vec<(String, String, String)> = Vec::new();
+        // One look goes only so far back.
+        while let Some(mut lines) = Lines::before(&self.path, self.kind, before) {
+            let mut branch = (self.kind == Kind::Pi).then(|| pi::Branch::before(&self.path, before));
+            while let Some(line) = lines.next() {
+                if !goes_on() { return; }
+                if branch.as_mut().is_some_and(|it| !it.has(line)) { continue; }
+                parts.clear();
+                let line = line.to_vec();
+                words_of(&line, self.kind, lines.place(), &mut parts);
+                let place = lines.place();
+                for (n, it) in std::mem::take(&mut parts).into_iter().enumerate().rev() {
+                    let heard = match it {
+                        Part::Said { is_me, at, line, text } => Heard::Said { is_me, at, line, text },
+                        Part::Saw { is_me, line, n, .. } if is_me || n >= GAVE => Heard::Picture { line, n, path: String::new() },
+                        // By its name alone: whether the file is still there is seen when somebody wants it.
+                        Part::Gave { path, .. } => if is_picture(&path) && self.kind == Kind::Claude { Heard::Picture { line: place, n: GAVE + n, path } } else { Heard::File { line: place, path } },
+                        Part::Shown { call, url, title, .. } if !url.is_empty() => { links.put((call, url, title)); continue; }
+                        Part::Shown { call, path, title: own, .. } => {
+                            let Some(at) = links.iter().position(|it| it.0 == call) else { continue };
+                            let (_, url, title) = links.remove(at);
+                            Heard::Shown { line: place, shown: Shown { url, title: if title.is_empty() { own } else { title }, calls: vec![(call, path)] } }
+                        }
+                        _ => continue,
+                    };
+                    if !each(heard) { return; }
+                }
+            }
+            let begin = lines.begin(lines.place());
+            if begin == 0 || begin >= before { return; }
+            before = begin;
+        }
+    }
     /// That of an agent to which this one handed work.
     pub fn helper(&self, agent: &str) -> Option<Source> {
         if self.kind != Kind::Claude || !is_name(agent) { return None; }
@@ -194,6 +271,8 @@ impl Source {
     }
     /// By which it is told from others.
     pub fn name(&self) -> String { format!("{:016x}", record::id(self.path.as_bytes())) }
+    /// When something was written to it last, in milliseconds, or 0.
+    pub fn changed(&self) -> u64 { std::fs::metadata(&self.path).ok().and_then(|it| it.modified().ok()).and_then(|it| it.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |it| it.as_millis() as u64) }
     /// The end of it.
     pub fn last(&self) -> Option<Page> { older(&self.path, self.kind, u64::MAX, u64::MAX).map(|it| with_letters(it)) }
     pub fn before(&self, place: u64, to: u64) -> Option<Page> { older(&self.path, self.kind, place, to).map(|it| with_letters(it)) }
@@ -213,16 +292,27 @@ impl Source {
     /// None where it isn't the file that it was, or there is too much of it.
     pub fn after(&self, place: u64) -> Option<Page> { newer(&self.path, self.kind, place).map(|it| with_letters(it)) }
     pub fn picture(&self, line: u64, n: usize) -> Option<Vec<u8>> { picture_at(&self.path, self.kind, line, n) }
-    pub fn small(bytes: Vec<u8>) -> Option<Picture> { picture::inside(bytes, true) }
+    /// What an artifact looked like that these calls published.
+    pub fn shown(&self, calls: &[(String, String)]) -> Option<cover::Cover> { cover::shown(&self.path, calls) }
+    /// The same as it stands in the conversation, from the disk if it was there before.
+    pub fn small(&self, line: u64, n: usize) -> Option<Arc<Vec<u8>>> { small_at(&self.path, self.kind, line, n) }
+    /// All that was said in one line, by its place.
+    pub fn said(&self, line: u64) -> Option<String> {
+        let mut parts = Vec::new();
+        words_of(&line_at(&self.path, line)?, self.kind, line, &mut parts);
+        let all = parts.into_iter().filter_map(|it| match it { Part::Said { text, .. } => Some(text), _ => None }).collect::<Vec<String>>().join("\n\n");
+        if all.is_empty() { None } else { Some(all) }
+    }
     /// How those are to whom work was handed by these calls, as `/api/chat/agents` says it.
     pub fn handed(&self, calls: &[&str]) -> Vec<Value> { helpers(&self.path).map(|it| handed(&it, calls)).unwrap_or_default() }
 }
 
 /// The record of a session, or that of an agent to which it handed work.
-fn file(session: &Value, request: &Request) -> Option<(Kind, String)> {
+fn file(session: &Value, request: &Request) -> Option<(Kind, String)> { file_of(session, request.param("agent")) }
+fn file_of(session: &Value, agent: Option<&str>) -> Option<(Kind, String)> {
     let (kind, path) = back::file_of(session)?;
     let kind = Kind::of(kind)?;
-    let Some(agent) = request.param("agent") else { return Some((kind, path)) };
+    let Some(agent) = agent else { return Some((kind, path)) };
     if kind != Kind::Claude || !is_name(agent) { return None; }
     let path = format!("{}/agent-{agent}.jsonl", helpers(&path)?);
     if std::fs::metadata(&path).is_ok() { Some((Kind::Helper, path)) } else { None }
@@ -296,6 +386,7 @@ impl Page {
         let (mut ran, mut edited, mut all) = (0u64, Vec::new(), Vec::new());
         // What the person sent comes right before their words, what the agent looked at before what it said of it.
         let (mut sent, mut seen, mut gave) = (Vec::new(), Vec::new(), Vec::new());
+        let mut shown = Vec::new();
         let (mut used, mut agents, mut took, mut spent, mut letters) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for it in &self.parts {
             // A picture in the person's name that no words of theirs followed was shown to the agent by its own tool.
@@ -307,6 +398,7 @@ impl Page {
                 // It is said after the last text, which may have been in the page before.
                 Part::Took(time) => took.put(Value::Array([Value::from(all.len() as u64), (*time).into()].into())),
                 Part::Spent { answer, tokens } => spent.put(Value::Array([Value::from(all.len() as u64), Value::from(*answer & 0xffff_ffff), (*tokens).into()].into())),
+                Part::Shown { call, path, url, title } => shown.put(Value::Array([call, path, url, title].map(|it| Value::from(it)).into())),
                 Part::Ran => ran += 1,
                 Part::Letter { at, line, post } => letters.put(post.to_value(*at, *line)),
                 Part::Edited(path) => edited.put(Value::from(path)),
@@ -319,13 +411,13 @@ impl Page {
                 Part::Said { is_me, at, line, text } => {
                     let files = if *is_me { Vec::new() } else { std::mem::take(&mut gave) };
                     let pictures = std::mem::take(if *is_me { &mut sent } else { &mut seen });
-                    all.put(Value::object([("me", (*is_me).into()), ("at", (*at).into()), ("line", (*line).into()), ("text", text.as_str().into()), ("ran", ran.into()), ("used", Value::Array(std::mem::take(&mut used))), ("agents", Value::Array(std::mem::take(&mut agents))), ("edited", Value::Array(std::mem::take(&mut edited))), ("letters", Value::Array(std::mem::take(&mut letters))), ("pictures", Value::Array(pictures)), ("gave", Value::Array(files))]));
+                    all.put(Value::object([("me", (*is_me).into()), ("at", (*at).into()), ("line", (*line).into()), ("text", text.as_str().into()), ("ran", ran.into()), ("used", Value::Array(std::mem::take(&mut used))), ("agents", Value::Array(std::mem::take(&mut agents))), ("edited", Value::Array(std::mem::take(&mut edited))), ("letters", Value::Array(std::mem::take(&mut letters))), ("pictures", Value::Array(pictures)), ("gave", Value::Array(files)), ("shown", Value::Array(if *is_me { Vec::new() } else { std::mem::take(&mut shown) }))]));
                     ran = 0;
                 }
             }
         }
         Value::object([("file", file.into()), ("begin", self.begin.into()), ("end", self.end.into()), ("next", self.is_next.into()),
-            ("said", Value::Array(all)), ("took", Value::Array(took)), ("spent", Value::Array(spent)), ("used", Value::Array(used)), ("agents", Value::Array(agents)), ("ran", ran.into()), ("edited", Value::Array(edited)), ("letters", Value::Array(letters)), ("pictures", Value::Array(seen)), ("gave", Value::Array(gave))])
+            ("said", Value::Array(all)), ("took", Value::Array(took)), ("spent", Value::Array(spent)), ("used", Value::Array(used)), ("agents", Value::Array(agents)), ("ran", ran.into()), ("edited", Value::Array(edited)), ("letters", Value::Array(letters)), ("pictures", Value::Array(seen)), ("gave", Value::Array(gave)), ("shown", Value::Array(shown))])
     }
 }
 
@@ -420,6 +512,42 @@ fn sides_of(path: &str) -> Option<(u32, u32)> {
     picture::sides(&start)
 }
 
+/// Whether this tool publishes an artifact, by its name and what it was given: the page's file, or nothing, and its title. The name is as it
+/// stands in the record. A server can have any name, and what it gives back has to be an address of claude.ai.
+pub(crate) fn published(name: &[u8], input: &[u8]) -> Option<(String, String)> {
+    let name = std::str::from_utf8(name).ok()?.trim_matches('"');
+    let word = |key: &str| field(input, key).and_then(text).unwrap_or_default();
+    let path = match name.strip_prefix("mcp__").map(|it| it.rsplit("__").next().unwrap_or(it)) {
+        None if name == "Artifact" && matches!(word("action").as_str(), "" | "publish") => word("file_path"),
+        Some("publish_files") => {
+            let all = field(input, "files").filter(|it| it.first() == Some(&b'[')).map(|it| items(it)).unwrap_or_default().into_iter().filter_map(|it| Some((field(it, "as").and_then(text)?, field(it, "path").and_then(text)?))).listed();
+            all.iter().find(|it| it.0 == "index.html").or_else(|| all.iter().find(|it| crate::cover::kind(&it.0) == Some(crate::cover::Kind::Page))).map(|it| it.1.clone()).unwrap_or_default()
+        }
+        Some("publish_version" | "edit_version" | "create_from_type") => String::new(),
+        _ => return None,
+    };
+    Some((if path.starts_with('/') { path } else { String::new() }, word("title")))
+}
+/// Where artifacts are, in what tools gave back.
+fn linked(content: &[u8], gave: Option<&[u8]>, out: &mut Vec<Part>) {
+    const HOST: &str = "https://claude.ai/";
+    if content.first() != Some(&b'[') { return; }
+    for it in items(content) {
+        // What publishes says little. A list of them or a page that was read is long.
+        if it.len() > 1 << 14 || field(it, "type") != Some(b"\"tool_result\"") || field(it, "is_error") == Some(b"true") { continue; }
+        let Some(all) = field(it, "content").and_then(|it| std::str::from_utf8(it).ok()) else { continue };
+        let url = all.match_indices(HOST).find_map(|(at, _)| {
+            let path = &all[at + HOST.len()..];
+            let path = &path[..path.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_'))).unwrap_or(path.len())];
+            path.rsplit_once("artifact/").filter(|it| !it.1.is_empty() && !it.1.contains('/')).map(|_| format!("{HOST}{path}"))
+        });
+        let (Some(url), Some(call)) = (url, field(it, "tool_use_id").and_then(text)) else { continue };
+        let first = || { let it = field(it, "content")?; if it.first() == Some(&b'[') { text(field(items(it).first()?, "text")?) } else { text(it) } };
+        let title = gave.and_then(|it| field(it, "title")).and_then(text).or_else(|| field(first()?.as_bytes(), "title").and_then(text)).unwrap_or_default();
+        out.put(Part::Shown { call, path: String::new(), url, title });
+    }
+}
+
 /// From here on they are files that the agent sent.
 const GAVE: usize = 2000;
 /// The files in what a tool gave back that sends them. Claude Code has their whole paths there, wherever the agent was.
@@ -429,18 +557,21 @@ fn files_given(result: &[u8]) -> Vec<(String, u64)> {
 }
 fn given_to_me(result: &[u8], begin: u64, out: &mut Vec<Part>) {
     for (n, (path, size)) in files_given(result).into_iter().enumerate() {
-        out.put(match sides_given(&path) { Some(sides) => Part::Saw { is_me: false, line: begin, n: GAVE + n, sides }, None => Part::Gave { path, size } });
+        out.put(match sides_given(&path, size) { Some(sides) => Part::Saw { is_me: false, line: begin, n: GAVE + n, sides }, None => Part::Gave { path, size } });
     }
 }
 /// Nobody has pressed anything, so it is only from where nobody would be asked.
 fn open_given(path: &str) -> Option<File> { Bounds::of(path.rsplit_once('/')?.0).open(path) }
+/// By its name.
+fn is_picture(path: &str) -> bool { path.rsplit_once('.').is_some_and(|it| matches!(it.1.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "heic")) }
 /// If it is a picture, its sides as far as they are known.
-fn sides_given(path: &str) -> Option<Option<(u32, u32)>> {
-    let ending = path.rsplit_once('.')?.1.to_ascii_lowercase();
-    if !matches!(ending.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "heic") { return None; }
+fn sides_given(path: &str, size: u64) -> Option<Option<(u32, u32)>> {
+    if !is_picture(path) { return None; }
     let mut start = Vec::new();
-    open_given(path)?.take(1 << 16).read_to_end(&mut start).ok()?;
-    if picture::is_one(&start) { Some(picture::sides(&start)) } else { None }
+    given::open(path, size, || open_given(path))?.take(1 << 16).read_to_end(&mut start).ok()?;
+    if !picture::is_one(&start) { return None; }
+    given::keep(path, size, || open_given(path));
+    Some(picture::sides(&start))
 }
 
 fn take_as_it_is(line: &[u8], kind: Kind, begin: u64, out: &mut Vec<Part>) {
@@ -450,8 +581,14 @@ fn take_as_it_is(line: &[u8], kind: Kind, begin: u64, out: &mut Vec<Part>) {
         Kind::Opencode => of_opencode(line, begin, out),
         Kind::Pi => of_pi(line, begin, out),
         Kind::Tongs => of_tongs(line, begin, out),
-        _ => of_claude(line, begin, kind == Kind::Helper, out),
+        _ => of_claude(line, begin, kind == Kind::Helper, false, out),
     };
+}
+
+/// Only what somebody said in this line. Nothing that it names is opened, as [`take`] does for what is to be drawn: this goes through the
+/// records of all conversations.
+fn words_of(line: &[u8], kind: Kind, begin: u64, out: &mut Vec<Part>) {
+    if kind == Kind::Claude { let _ = of_claude(line, begin, false, true, out); } else { take_as_it_is(line, kind, begin, out); }
 }
 
 fn said(is_me: bool, at: u64, line: u64, text: &str) -> Option<Part> {
@@ -461,7 +598,7 @@ fn said(is_me: bool, at: u64, line: u64, text: &str) -> Option<Part> {
     Some(Part::Said { is_me, at, line, text: text[..end].to_owned() })
 }
 
-fn of_claude(line: &[u8], begin: u64, is_helper: bool, out: &mut Vec<Part>) -> Option<()> {
+fn of_claude(line: &[u8], begin: u64, is_helper: bool, only_words: bool, out: &mut Vec<Part>) -> Option<()> {
     const TRUE: Option<&[u8]> = Some(b"true");
     let mut it = Json { text: line, at: 0 };
     let (mut kind, mut at): (&[u8], u64) = (b"", 0);
@@ -507,13 +644,16 @@ fn of_claude(line: &[u8], begin: u64, is_helper: bool, out: &mut Vec<Part>) -> O
             for it in items(field(message, "content")?) {
                 match field(it, "type")? {
                     b"\"text\"" => if let Some(it) = field(it, "text").and_then(text).and_then(|it| said(false, at, begin, &it)) { out.put(it); },
-                    b"\"tool_use\"" => out.put(if matches!(field(it, "name")?, b"\"Edit\"" | b"\"Write\"" | b"\"NotebookEdit\"") {
+                    b"\"tool_use\"" => {
+                        out.put_all(field(it, "name").zip(field(it, "input")).and_then(|(name, input)| published(name, input)).zip(field(it, "id").and_then(text)).map(|((path, title), call)| Part::Shown { call, path, url: String::new(), title }));
+                        out.put(if matches!(field(it, "name")?, b"\"Edit\"" | b"\"Write\"" | b"\"NotebookEdit\"") {
                         let path = field(it, "input").and_then(|it| field(it, "file_path").or_else(|| field(it, "notebook_path"))).and_then(text);
                         Part::Edited(path.unwrap_or_default())
                     } else if matches!(field(it, "name")?, b"\"Agent\"" | b"\"Task\"") {
                         let name = field(it, "input").and_then(|it| field(it, "description")).and_then(text);
                         Part::Handed { call: field(it, "id").and_then(text).unwrap_or_default(), name: name.unwrap_or_default() }
-                    } else { Part::Ran }),
+                        } else { Part::Ran });
+                    }
                     _ => {}
                 }
             }
@@ -528,6 +668,11 @@ fn of_claude(line: &[u8], begin: u64, is_helper: bool, out: &mut Vec<Part>) -> O
             };
             let content = field(message?, "content")?;
             if !is_person {
+                linked(content, gave, out);
+                if only_words {
+                    if let Some(it) = gave { out.put_all(files_given(it).into_iter().map(|(path, size)| Part::Gave { path, size })); }
+                    return None;
+                }
                 if let Some(it) = gave { given_to_me(it, begin, out); }
                 out.put_all(seen(content).iter().take(MOST_PICTURES).enumerate().map(|(n, it)| Part::Saw { is_me: false, line: begin, n, sides: sides(it) }));
                 if !is_helper && post::may_have(content) {
@@ -550,6 +695,12 @@ fn of_claude(line: &[u8], begin: u64, is_helper: bool, out: &mut Vec<Part>) -> O
     let words = back::whole(content)?;
     if !is_helper && !back::is_typed(&words) && !words.trim().is_empty() { given(content, true, at, begin, out); return None; }
     let pictures = seen(content);
+    if only_words {
+        let (words, paths) = clipboard::lifted(&words);
+        out.put_all((0..pictures.len().min(MOST_PICTURES)).chain((0..paths.len().min(MOST_PICTURES)).map(|n| KEPT + n)).map(|n| Part::Saw { is_me: true, line: begin, n, sides: None }));
+        out.put(Part::Said { is_me: true, at, line: begin, text: unnumbered(&words) });
+        return Some(());
+    }
     out.put_all(pictures.iter().take(MOST_PICTURES).enumerate().map(|(n, it)| Part::Saw { is_me: true, line: begin, n, sides: sides(it) }));
     // Words of its own say that there is a picture, for who can't see it.
     if pictures.is_empty() { out.put(said(true, at, begin, &words)?); } else { out.put(Part::Said { is_me: true, at, line: begin, text: unnumbered(&words) }); }
@@ -603,9 +754,13 @@ pub fn picture(request: &Request) -> Result<Picture, Answer> {
     let session = api::here(id)?;
     let (kind, path) = file(&session, request).ok_or_else(|| none())?;
     if request.param("file") != Some(format!("{:016x}", record::id(path.as_bytes())).as_str()) { return Err(none()); }
+    if request.param("small") == Some("1") && request.param("whole") != Some("1") { return small_at(&path, kind, line, n as usize).map(|it| Picture::small(&it)).ok_or_else(|| none()); }
     let bytes = picture_at(&path, kind, line, n as usize).ok_or_else(|| none())?;
     if request.param("whole") == Some("1") { return picture::as_it_is(bytes).ok_or_else(|| none()); }
-    picture::inside(bytes, request.param("small") == Some("1")).ok_or_else(|| none())
+    picture::inside(bytes, false).ok_or_else(|| none())
+}
+fn small_at(path: &str, kind: Kind, line: u64, n: usize) -> Option<Arc<Vec<u8>>> {
+    thumbs::get(&Key::place(path, line, n, picture::AS_WIDE)?, &mut || picture::inside(picture_at(path, kind, line, n)?, true).map(|it| it.bytes.clone()))
 }
 
 /// A line of a file, by where it begins.
@@ -633,9 +788,9 @@ fn picture_at(path: &str, kind: Kind, begin: u64, n: usize) -> Option<Vec<u8>> {
     take(line, kind, begin, &mut parts);
     if !parts.iter().any(|it| matches!(it, Part::Saw { n: at, .. } if *at == n)) { return None; }
     if n >= GAVE {
-        let (path, _) = files_given(field(line, "toolUseResult")?).into_iter().nth(n - GAVE)?;
+        let (path, size) = files_given(field(line, "toolUseResult")?).into_iter().nth(n - GAVE)?;
         let mut out = Vec::new();
-        open_given(&path)?.take(LINE as u64).read_to_end(&mut out).ok()?;
+        given::open(&path, size, || open_given(&path))?.take(LINE as u64).read_to_end(&mut out).ok()?;
         return Some(out);
     }
     if n >= KEPT {
@@ -897,6 +1052,24 @@ fn changed(edit: &[u8], out: &mut Vec<Part>) {
 
 #[cfg(test)]
 mod tests {
+    /// RECORD=path OPT=1 tools/build.sh with TEST=1, and then this one by its number: the last ten pictures of a record, which is only read.
+    #[test]
+    #[ignore]
+    fn how_long_small_pictures_take() {
+        let source = Source::at(Record::Claude, std::env::var("RECORD").expect("which record")).unwrap();
+        let mut all: Vec<(u64, usize)> = Vec::new();
+        source.every(&mut |it| { if let Heard::Picture { line, n, .. } = it { all.put((line, n)); } all.len() < 10 });
+        let came: usize = all.iter().filter_map(|it| source.picture(it.0, it.1)).map(|it| it.len()).sum();
+        println!("{} pictures, {} KB as they came", all.len(), came >> 10);
+        for name in ["made", "from memory", "from the disk"] {
+            if name == "from the disk" { std::thread::sleep(std::time::Duration::from_millis(1500)); }
+            let began = std::time::Instant::now();
+            let threads: Vec<_> = all.iter().map(|it| { let (source, it) = (source.clone(), *it); std::thread::spawn(move || source.small(it.0, it.1).map_or(0, |it| it.len())) }).collect();
+            let bytes: usize = threads.into_iter().map(|it| it.join().unwrap()).sum();
+            println!("{name}: {:.1} ms, {} KB", began.elapsed().as_secs_f64() * 1000.0, bytes >> 10);
+        }
+    }
+
     #[test]
     fn what_was_sent_is_found_again() {
         let said = |is_me: bool, at: u64, text: &str| super::Part::Said { is_me, at, line: 0, text: text.to_owned() };
@@ -1059,6 +1232,26 @@ mod tests {
     }
 
         fn json(text: &str) -> Value { tarae::json::parse(text).unwrap() }
+
+    #[test]
+    fn an_artifact_is_what_a_tool_published() {
+        let of = |name: &str, input: &str| published(format!("\"{name}\"").as_bytes(), input.as_bytes());
+        let files = r#"{"title":"보고","files":[{"as":"a.css","path":"/w/a.css"},{"as":"b.html","path":"/w/b.html"},{"as":"index.html","path":"/w/c.html"}]}"#;
+        assert_eq!(of("mcp__claude-artifacts__publish_files", files), Some(("/w/c.html".to_owned(), "보고".to_owned())));
+        assert_eq!(of("mcp__x__publish_files", &files.replace("index.html", "a.json")).unwrap().0, "/w/b.html");
+        assert_eq!(of("Artifact", r#"{"file_path":"/w/d.html"}"#).unwrap().0, "/w/d.html");
+        assert_eq!(of("mcp__x__edit_version", r#"{"slug":"s"}"#), Some((String::new(), String::new())));
+        for (name, input) in [("Artifact", r#"{"action":"read","url":"u"}"#), ("publish_files", files), ("mcp__x__list_artifacts", "{}"), ("ArtifactData", "{}")] { assert_eq!(of(name, input), None, "{name}"); }
+
+        let result = |call: &str, more: &str, text: &str| format!(r#"[{{"type":"tool_result","tool_use_id":"{call}"{more},"content":[{{"type":"text","text":"{text}"}}]}}]"#);
+        let link = |it: &str, gave: Option<&str>| { let mut out = Vec::new(); linked(it.as_bytes(), gave.map(|it| it.as_bytes()), &mut out); out };
+        let text = r#"{\"slug\":\"s\",\"title\":\"보고\",\"url\":\"https://claude.ai/artifact/AbC12\"}\nWhen you tell the user"#;
+        let is = |title: &str| vec![Part::Shown { call: "t1".to_owned(), path: String::new(), url: "https://claude.ai/artifact/AbC12".to_owned(), title: title.to_owned() }];
+        assert_eq!(link(&result("t1", "", text), None), is("보고"));
+        assert_eq!(link(&result("t1", "", "It is at https://claude.ai/artifact/AbC12."), Some(r#"{"title":"다른 것"}"#)), is("다른 것"));
+        assert!(link(&result("t1", r#","is_error":true"#, text), None).is_empty());
+        for other in ["https://claude.ai/settings", "https://evil.com/artifact/a", "https://claude.ai/artifact/", "none"] { assert!(link(&result("t1", "", other), None).is_empty(), "{other}"); }
+    }
 
     #[test]
     fn a_turn_says_what_it_took_and_to_whom_it_handed_work() {

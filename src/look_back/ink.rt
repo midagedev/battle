@@ -1,0 +1,455 @@
+//! What stands on the cards, below them, above them and in the bar: each is drawn once into an image, which a layer then has. So nothing is
+//! drawn while the time goes by, but what comes into sight for the first time.
+
+use super::gather::{DAY, Word};
+use crate::mac::objc::*;
+use crate::motion::smooth;
+use crate::theme::{self, *};
+use crate::words::tr;
+use crate::say;
+use std::ffi::{c_char, c_int};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tarae_vt::lists::{Grow, ToList};
+
+unsafe extern "C" {
+    fn CGBitmapContextCreate(data: Id, width: usize, height: usize, bits: usize, row: usize, space: Id, info: u32) -> Id;
+    fn CGBitmapContextCreateImage(context: Id) -> Id;
+    fn CGColorSpaceCreateWithName(name: Id) -> Id;
+    fn CGContextScaleCTM(context: Id, x: f64, y: f64);
+    fn CGContextTranslateCTM(context: Id, x: f64, y: f64);
+    fn CGImageGetWidth(image: Id) -> usize;
+    fn CGImageGetHeight(image: Id) -> usize;
+    fn CGImageSourceCreateWithData(data: Id, options: Id) -> Id;
+    fn CGImageSourceCreateThumbnailAtIndex(source: Id, index: usize, options: Id) -> Id;
+    fn CGColorCreate(space: Id, all: *const f64) -> Id;
+    fn CFRetain(it: Id) -> Id;
+    fn CGContextDrawImage(context: Id, area: Rect, image: Id);
+    fn CGBitmapContextGetData(context: Id) -> *const u8;
+    fn CGBitmapContextGetBytesPerRow(context: Id) -> usize;
+    fn CGContextSetLineCap(context: Id, kind: i32);
+    fn CGContextSetLineJoin(context: Id, kind: i32);
+    fn CGContextSetLineWidth(context: Id, wide: f64);
+    fn CGContextSetAlpha(context: Id, much: f64);
+    fn CGContextMoveToPoint(context: Id, x: f64, y: f64);
+    fn CGContextAddLineToPoint(context: Id, x: f64, y: f64);
+    fn CGContextStrokePath(context: Id);
+    fn CGContextFillEllipseInRect(context: Id, area: Rect);
+    fn CFRelease(it: Id);
+    /// `graphicsContextWithCGContext:flipped:`.
+    #[link_name = "objc_msgSend"]
+    fn context_with(to: Id, sel: Sel, context: Id, is_flipped: bool) -> Id;
+    /// `boundingRectWithSize:options:context:` and `drawWithRect:options:context:`.
+    #[link_name = "objc_msgSend"]
+    fn bounds_in(to: Id, sel: Sel, room: Size, options: usize, about: Id) -> Rect;
+    #[link_name = "objc_msgSend"]
+    fn draw_in(to: Id, sel: Sel, at: Rect, options: usize, about: Id) -> Id;
+    #[link_name = "objc_msgSend"]
+    fn new_data(to: Id, sel: Sel, bytes: *const u8, length: usize) -> Id;
+    fn localtime_r(time: *const i64, out: *mut Clock) -> *mut Clock;
+}
+
+/// An image that is ours to let go of, or nothing.
+#[derive(Debug)]
+pub struct Image(usize);
+impl Drop for Image {
+    // SAFETY: made here, and a layer that still has it keeps it by itself.
+    fn drop(&mut self) { if self.0 != 0 { unsafe { CFRelease(self.0 as Id); } } }
+}
+impl Image {
+    pub fn bytes(&self) -> usize { let (w, h) = self.size(); w as usize * h as usize * 4 }
+    pub fn id(&self) -> Id { self.0 as Id }
+    /// How many pixels.
+    pub fn size(&self) -> (u32, u32) { if self.0 == 0 { (0, 0) } else { unsafe { (CGImageGetWidth(self.id()) as u32, CGImageGetHeight(self.id()) as u32) } } }
+}
+
+/// Draws into a new image of `size` points and `scale` pixels to each, counted from the top, in the light or the dark.
+/// The colours of the screen that the window is on. Whatever is drawn in others is converted each time that a layer gets it, on the main
+/// thread, which took most of a picture's time.
+static SPACE: AtomicUsize = AtomicUsize::new(0);
+pub fn screen(window: Id) {
+    // SAFETY: a window, or none; what it has is kept for good, as others may draw in it: there are as many as there are screens.
+    unsafe {
+        let it = if window.is_null() { NIL } else { send(send(window, sel("colorSpace\0")), sel("CGColorSpace\0")) };
+        if it.is_null() || it as usize == SPACE.load(Ordering::Acquire) { return; }
+        SPACE.store(CFRetain(it) as usize, Ordering::Release);
+    }
+}
+fn space() -> Id {
+    match SPACE.load(Ordering::Acquire) {
+        // SAFETY: a colour space by its name, kept for good.
+        0 => unsafe { let it = CGColorSpaceCreateWithName(string("kCGColorSpaceSRGB")); SPACE.store(it as usize, Ordering::Release); it },
+        it => it as Id,
+    }
+}
+/// Gives a layer a colour that was read from a picture of here.
+pub fn paint(layer: Id, (r, g, b): Rgb) {
+    // SAFETY: a layer, which keeps the colour.
+    unsafe {
+        let all = [r, g, b, 255].map(|it| f64::from(it) / f64::from(u8::MAX));
+        let color = CGColorCreate(space(), all.as_ptr());
+        send_id(layer, sel("setBackgroundColor:\0"), color);
+        CFRelease(color);
+    }
+}
+
+fn image(size: Size, scale: f64, dark: bool, draw: impl FnOnce() + Drop) -> Image {
+    let (w, h) = ((size.w * scale).ceil().max(1.0), (size.h * scale).ceil().max(1.0));
+    // SAFETY: a context of our own that is the current one meanwhile, on this thread. 8194: BGRA, with its alpha multiplied in.
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let space = space();
+        let context = CGBitmapContextCreate(NIL, w as usize, h as usize, 8, 0, space, 2 | 2 << 12);
+        if context.is_null() { objc_autoreleasePoolPop(pool); return Image(0); }
+        CGContextTranslateCTM(context, 0.0, h);
+        CGContextScaleCTM(context, scale, -scale);
+        let (contexts, looks) = (class("NSGraphicsContext\0"), class("NSAppearance\0"));
+        send(contexts, sel("saveGraphicsState\0"));
+        send_id(contexts, sel("setCurrentContext:\0"), context_with(contexts, sel("graphicsContextWithCGContext:flipped:\0"), context, true));
+        let before = send(looks, sel("currentAppearance\0"));
+        send_id(looks, sel("setCurrentAppearance:\0"), send_id(looks, sel("appearanceNamed:\0"), string(if dark { "NSAppearanceNameDarkAqua" } else { "NSAppearanceNameAqua" })));
+        theme::thin_now();
+        draw();
+        send_id(looks, sel("setCurrentAppearance:\0"), before);
+        send(contexts, sel("restoreGraphicsState\0"));
+        let made = CGBitmapContextCreateImage(context);
+        CFRelease(context);
+        objc_autoreleasePoolPop(pool);
+        Image(made as usize)
+    }
+}
+
+/// A picture from its bytes, with no more than so many pixels to a side, as the screen has them; and the colour of its edge, for what is
+/// beside it. For any thread.
+pub fn picture(bytes: &[u8], longest: usize) -> Option<(Image, Rgb)> {
+    // SAFETY: the bytes are copied, and what is made here is released, but for the image. A context without a place of ours has its own.
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let data = new_data(class("NSData\0"), sel("dataWithBytes:length:\0"), bytes.as_ptr(), bytes.len());
+        let source = CGImageSourceCreateWithData(data, NIL);
+        let mut made = NIL;
+        if !source.is_null() {
+            let options = send(class("NSMutableDictionary\0"), sel("dictionary\0"));
+            let yes = send_int(class("NSNumber\0"), sel("numberWithInteger:\0"), 1);
+            for name in ["kCGImageSourceCreateThumbnailFromImageAlways", "kCGImageSourceCreateThumbnailWithTransform", "kCGImageSourceShouldCacheImmediately"] { send_ids(options, sel("setObject:forKey:\0"), yes, string(name)); }
+            send_ids(options, sel("setObject:forKey:\0"), send_int(class("NSNumber\0"), sel("numberWithInteger:\0"), longest as isize), string("kCGImageSourceThumbnailMaxPixelSize"));
+            made = CGImageSourceCreateThumbnailAtIndex(source, 0, options);
+            CFRelease(source);
+        }
+        let mut out = None;
+        if !made.is_null() {
+            let (w, h) = (CGImageGetWidth(made).max(1), CGImageGetHeight(made).max(1));
+            let space = space();
+            let context = CGBitmapContextCreate(NIL, w, h, 8, 0, space, 2 | 2 << 12);
+            if !context.is_null() {
+                CGContextDrawImage(context, rect(0.0, 0.0, w as f64, h as f64), made);
+                let (bytes, row) = (CGBitmapContextGetData(context), CGBitmapContextGetBytesPerRow(context));
+                let edge = if bytes.is_null() { (0, 0, 0) } else { edge(std::slice::from_raw_parts(bytes, row * h), w, h, row) };
+                out = Some((Image(CGBitmapContextCreateImage(context) as usize), edge));
+                CFRelease(context);
+            }
+            CFRelease(made);
+        }
+        objc_autoreleasePoolPop(pool);
+        out
+    }
+}
+/// The colour that most of the outermost pixels have, by their sixteenths.
+fn edge(all: &[u8], w: usize, h: usize, row: usize) -> Rgb {
+    let mut counts: Vec<(u32, [u32; 4])> = vec![(0, [0; 4]); 4096];
+    let mut add = |x: usize, y: usize| if let Some([b, g, r, _]) = all.get(y * row + x * 4..y * row + x * 4 + 4) {
+        let it = &mut counts[(*r as usize >> 4) << 8 | (*g as usize >> 4) << 4 | *b as usize >> 4];
+        (it.0, it.1) = (it.0 + 1, [it.1[0] + u32::from(*r), it.1[1] + u32::from(*g), it.1[2] + u32::from(*b), 0]);
+    };
+    for x in 0..w { add(x, 0); add(x, h - 1); }
+    for y in 0..h { add(0, y); add(w - 1, y); }
+    let Some((n, sum)) = counts.iter().max_by_key(|it| it.0).filter(|it| it.0 > 0) else { return (0, 0, 0) };
+    ((sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8)
+}
+
+/// Words over several lines, which end with "…" where the room does. `line`: how high one is.
+unsafe fn words(text: &str, size: f64, line: f64, role: Role, weight: Weight, side: isize) -> Id {
+    // SAFETY: the attributes are AppKit's names for them; all is the pool's.
+    unsafe {
+        let style = send(send(send(class("NSMutableParagraphStyle\0"), sel("alloc\0")), sel("init\0")), sel("autorelease\0"));
+        send_real(style, sel("setMinimumLineHeight:\0"), line);
+        send_real(style, sel("setMaximumLineHeight:\0"), line);
+        // Korean goes on in the next line between words, and not within one.
+        send_int(style, sel("setLineBreakStrategy:\0"), 2);
+        send_int(style, sel("setAlignment:\0"), side);
+        let look = send(class("NSMutableDictionary\0"), sel("dictionary\0"));
+        send_ids(look, sel("setObject:forKey:\0"), theme::back_font(size, weight), string("NSFont"));
+        send_ids(look, sel("setObject:forKey:\0"), theme::color(role), string("NSColor"));
+        send_ids(look, sel("setObject:forKey:\0"), style, string("NSParagraphStyle"));
+        send(send_ids(send(class("NSAttributedString\0"), sel("alloc\0")), sel("initWithString:attributes:\0"), string(text), look), sel("autorelease\0"))
+    }
+}
+/// `NSStringDrawingUsesLineFragmentOrigin` and `TruncatesLastVisibleLine`.
+const LINES: usize = 1 | 1 << 5;
+const LEFT: isize = 0;
+const MIDDLE: isize = 1;
+unsafe fn put(text: Id, at: Rect) { unsafe { draw_in(text, sel("drawWithRect:options:context:\0"), at, LINES, NIL); } }
+/// How wide a line is.
+fn long(text: &str, size: f64, weight: Weight) -> f64 {
+    // SAFETY: a pool for what is made here.
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let it = bounds_in(words(text, size, theme::back_line(size), Role::Name, weight, LEFT), sel("boundingRectWithSize:options:context:\0"), Size { w: f64::from(u16::MAX), h: size * 2.0 }, LINES, NIL).size.w.ceil();
+        objc_autoreleasePoolPop(pool);
+        it
+    }
+}
+/// One line of words, as an image of its own.
+fn line_of(text: &str, size: f64, weight: Weight, role: Role, room: Size, side: isize, scale: f64, dark: bool) -> Image {
+    image(room, scale, dark, || unsafe { put(words(text, size, theme::back_line(size), role, weight, side), rect(0.0, 0.0, room.w, room.h)) })
+}
+
+/// So many pictures of what was given at once are on its card.
+pub const SHOWN: usize = 4;
+
+/// The words of a card that is set for so many lanes in such a window, and how high they are. For any thread. Those that are too long for it are set smaller, and then
+/// they end with "…". Below them is what was given along with them.
+pub fn text(word: &Word, lanes: usize, window: Size, scale: f64, dark: bool) -> (Image, f64) {
+    let wide = theme::back_wide(lanes, window.w);
+    // SAFETY: a pool for all that is made here, for any thread.
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let wide = wide - BACK_PAD * 2.0;
+        let weight = if word.is_me { Weight::Medium } else { Weight::Plain };
+        let below = if word.things.is_empty() { 0.0 } else { BACK_THINGS };
+        let is_pictured = !word.shots.is_empty();
+        let sizes = theme::back_words(wide + BACK_PAD * 2.0);
+        let (sizes, lines, room) = if is_pictured { (vec![sizes[1]], BACK_CAPTION, f64::MAX) } else { (sizes.to_vec(), BACK_LINES, theme::back_text(lanes, window) - below) };
+        let room_for = |size: f64| { let line = theme::back_line(size); (room / line).floor().clamp(1.0, lines) * line };
+        let most = room_for(sizes[0]).max(room_for(sizes[sizes.len() - 1]));
+        let length = word.text.chars().count();
+        let text = word.text.chars().take(theme::back_fits(sizes[sizes.len() - 1], wide, most)).collect::<String>();
+        let mut out = (NIL, 0.0);
+        for (n, size) in sizes.iter().enumerate() {
+            let line = theme::back_line(*size);
+            let it = words(&text, *size, line, Role::Name, weight, LEFT);
+            // Whole lines only.
+            let most = room_for(*size);
+            // Whatever is much too long needs no measuring.
+            if n + 1 < sizes.len() && theme::back_fits(*size, wide, most) < length { continue; }
+            let used = bounds_in(it, sel("boundingRectWithSize:options:context:\0"), Size { w: wide, h: most + line * 2.0 }, LINES, NIL).size.h;
+            out = (it, used.min(most).ceil());
+            if used <= most + 1.0 || n + 1 == sizes.len() { break; }
+        }
+        let (it, used) = out;
+        let made = image(Size { w: wide, h: used + below }, scale, dark, || {
+            put(it, rect(0.0, 0.0, wide, used));
+            if let Some((is_web, name)) = word.things.first() {
+                let more = word.things.len() - 1;
+                let name = if more > 0 { format!("{name}  +{more}") } else { name.clone() };
+                let base = theme::base(used + NEAR, below - NEAR, Face::Small);
+                theme::sign(if *is_web { "link\0" } else { "doc\0" }, Role::Quiet, NEAR, theme::middle(base, Face::Small));
+                theme::write(&Piece::plain(&name), Face::Small, Role::Quiet, From::Left, EDGE + TIGHT, base, wide - EDGE - TIGHT);
+            }
+        });
+        objc_autoreleasePoolPop(pool);
+        (made, used + below)
+    }
+}
+
+/// All that was said, in a window so large: as large as it can be read there, and with its end left out only where no size has room for it.
+pub fn whole(text: &str, room: Size, scale: f64, dark: bool) -> (Image, Size) {
+    // SAFETY: a pool for all that is made here, for any thread.
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let mut out = (NIL, 0.0);
+        for size in BACK_WHOLE {
+            let it = words(text, size, theme::back_line(size), Role::Name, Weight::Plain, LEFT);
+            out = (it, bounds_in(it, sel("boundingRectWithSize:options:context:\0"), Size { w: room.w, h: f64::from(u16::MAX) }, LINES, NIL).size.h.ceil());
+            if out.1 <= room.h { break; }
+            out.1 = (room.h / theme::back_line(size)).floor() * theme::back_line(size);
+        }
+        let size = Size { w: room.w, h: out.1 };
+        let made = image(size, scale, dark, || put(out.0, rect(0.0, 0.0, size.w, size.h)));
+        objc_autoreleasePoolPop(pool);
+        (made, size)
+    }
+}
+
+/// The name of a session and that of its project.
+pub fn plate(name: &str, project: &str, wide: f64, scale: f64, dark: bool) -> Image {
+    let used = long(name, BACK_NAME, Weight::Strong).min(wide);
+    image(Size { w: wide, h: BACK_NAME_HIGH }, scale, dark, || unsafe {
+        let line = theme::back_line(BACK_NAME);
+        put(words(name, BACK_NAME, line, Role::Name, Weight::Strong, LEFT), rect(0.0, 0.0, wide, line));
+        let left = used + BACK_NAME_GAP;
+        if wide - left > EDGE { put(words(project, BACK_NAME, line, Role::Quiet, Weight::Plain, LEFT), rect(left, 0.0, wide - left, line)); }
+    })
+}
+
+/// The sessions that have no lane: where each name is, from the left, and how wide all is.
+pub fn others(names: &[String], more: usize, scale: f64, dark: bool) -> (Image, Vec<(f64, f64)>, f64) {
+    let mut all = names.iter().map(|it| it.clone()).listed();
+    if more > 0 { all.put(format!("+{more}")); }
+    let mut x = 0.0;
+    let places = all.iter().map(|it| { let wide = long(it, BACK_OTHERS, Weight::Plain); let at = (x, wide); x += wide + BACK_OTHERS_GAP; at }).listed();
+    let wide = (x - BACK_OTHERS_GAP).max(1.0);
+    let line = theme::back_line(BACK_OTHERS);
+    let made = image(Size { w: wide, h: line }, scale, dark, || for (it, (x, wide)) in all.iter().zip(&places) { unsafe { put(words(it, BACK_OTHERS, line, Role::Quiet, Weight::Plain, LEFT), rect(*x, 0.0, *wide + 1.0, line)); } });
+    (made, places, wide)
+}
+
+/// The day that is looked at, and the time.
+pub fn title(text: &str, scale: f64, dark: bool) -> Image { line_of(text, BACK_TITLE_WORDS, Weight::Bold, Role::Name, BACK_TITLE, LEFT, scale, dark) }
+pub fn time(text: &str, scale: f64, dark: bool) -> Image { line_of(text, BACK_TIME_WORDS, Weight::Strong, Role::Name, BACK_TIME, MIDDLE, scale, dark) }
+/// A name above the threads.
+pub fn mark(name: &str, scale: f64, dark: bool) -> Image { line_of(name, BACK_MARK_SIZE, Weight::Plain, Role::Quiet, BACK_MARK_WORDS, MIDDLE, scale, dark) }
+/// What is said where there is nothing to look back at.
+pub fn sentence(text: &str, room: Size, scale: f64, dark: bool) -> Image { line_of(text, BACK_TIME_WORDS, Weight::Plain, Role::Quiet, room, MIDDLE, scale, dark) }
+
+/// The days below the threads: where each begins, from the left, and which one is looked at.
+pub fn days(all: &[(f64, u64)], here: i32, wide: f64, scale: f64, dark: bool) -> Image {
+    // More than a week has some names twice, so there each week has its first day's date.
+    let is_long = all.len() > 8;
+let mut starts: Vec<(f64, u64, bool)> = Vec::new();
+    for (x, at) in all {
+        let is_here = local(*at).yearday == here;
+        if is_long && let Some(before) = starts.last_mut() && (at - before.1) < 7 * DAY && local(*at).weekday != 1 && (local(*at).weekday + 6).rem_euclid(7) > (local(before.1).weekday + 6).rem_euclid(7) { before.2 |= is_here; continue; }
+        starts.put((*x, *at, is_here));
+    }
+    let all = &starts;
+    image(Size { w: wide, h: BACK_DAYS }, scale, dark, || {
+        for (n, (x, at, is_here)) in all.iter().enumerate() {
+            let room = all.get(n + 1).map_or(wide, |it| it.0) - x - NEAR;
+            let it = local(*at);
+            let (weight, role) = if *is_here { (Weight::Strong, Role::Name) } else { (Weight::Plain, Role::Quiet) };
+            let (short, whole) = (WEEK[it.weekday.rem_euclid(7) as usize], WHOLE[it.weekday.rem_euclid(7) as usize]);
+            let dated = date(&it);
+            for name in if is_long { [dated.as_str(), ""] } else { [tr(whole.0, whole.1), tr(short.0, short.1)] } {
+                if long(name, BACK_DAYS_WORDS, weight) > room { continue; }
+                unsafe { put(words(name, BACK_DAYS_WORDS, BACK_DAYS, role, weight, LEFT), rect(*x, 0.0, room, BACK_DAYS)); }
+                break;
+            }
+        }
+    })
+}
+
+// ---- The threads
+
+/// A piece of work in the bar: its row, where it begins and ends, where the person said something, and how much it is the one looked at. In
+/// points from the left.
+#[derive(Clone, Debug, Default, Drop)]
+pub struct Thread { pub row: usize, pub from: f64, pub to: f64, pub dots: Vec<f64>, pub on: f64, /** Whether it stands out, while others do or it does. */ pub lit: Option<bool> }
+
+/// Where nothing was: the nights, and before the place of the first word, whether something older is still to be read.
+#[derive(Clone, Debug, Default, Drop)]
+pub struct Bare { pub nights: Vec<(f64, f64)>, pub begin: f64, pub has_more: bool }
+
+/// The threads between two places of the bar, as large as that. What is before `split` has more light than what is after it.
+pub fn threads(all: &[Thread], how: &BackThreads, bare: &Bare, between: (f64, f64), split: f64, scale: f64, dark: bool) -> Image {
+    let (from, to) = between;
+    image(Size { w: to - from, h: BACK_THREADS * 2.0 }, scale, dark, || {
+        // SAFETY: the context of `image`, which is the current one.
+        unsafe {
+            let context = send(send(class("NSGraphicsContext\0"), sel("currentContext\0")), sel("CGContext\0"));
+            CGContextTranslateCTM(context, -from, BACK_THREADS);
+            CGContextSetLineCap(context, 1);
+            CGContextSetLineJoin(context, 1);
+            let ink = |role: Role| { send(theme::color(role), sel("set\0")); };
+            ink(Role::Track);
+            CGContextSetLineWidth(context, BACK_THREAD_MIDDLE);
+            let mut along = |a: f64, b: f64| if b > a { CGContextMoveToPoint(context, a, 0.0); CGContextAddLineToPoint(context, b, 0.0); };
+            let mut x = from.max(bare.begin);
+            for (a, b) in bare.nights.iter().filter(|it| it.1 > from && it.0 < to) {
+                let (a, b) = theme::back_night(*a, *b);
+                along(x, a.min(to));
+                x = x.max(b);
+            }
+            along(x, to);
+            // It goes on where something older is still to be read, and ends where there is nothing.
+            if bare.has_more { for (a, b) in theme::back_goes_on(bare.begin) { along(a, b); } }
+            CGContextStrokePath(context);
+            if !bare.has_more && bare.begin >= from - BACK_LEAVES && bare.begin <= to {
+                let (wide, high) = BACK_END;
+                CGContextMoveToPoint(context, bare.begin + wide / 2.0, -high);
+                CGContextAddLineToPoint(context, bare.begin + wide / 2.0, high);
+                CGContextStrokePath(context);
+            }
+            // Those that are looked at lie over the others. A colour is set where it is another one.
+            let mut last = None;
+            let mut ink = |role: Role| if last != Some(role) { ink(role); last = Some(role); };
+            for is_on in [false, true] {
+                for it in all.iter().filter(|it| it.to + BACK_LEAVES >= from && it.from - BACK_LEAVES <= to && (!is_on || it.on > 0.0)) {
+                    let is_lit = it.lit == Some(true);
+                    CGContextSetAlpha(context, if is_on { it.on } else { 1.0 } * if it.lit == Some(false) { BACK_ASIDE_LIGHT } else { 1.0 });
+                    CGContextSetLineWidth(context, if is_on { BACK_THREAD_ON } else { how.line() });
+                    let (a, b) = ((it.from - BACK_LEAVES).max(from), (it.to + BACK_LEAVES).min(to));
+                    // What is ahead, and then what was, so that the end of that is over it.
+                    for (a, b, role) in [(a.max(split), b, if is_on || is_lit { Role::Faint } else { Role::Marked }), (a, b.min(split), if is_on || is_lit { Role::Name } else { Role::Faint })] {
+                        if b <= a { continue; }
+                        ink(role);
+                        line(context, it, how, a, b);
+                    }
+                    // Where the person said much at once there would be a bar and no dots.
+                    let mut before = f64::NEG_INFINITY;
+                    for dot in it.dots.iter().filter(|dot| **dot >= from - BACK_LEAVES && **dot <= to + BACK_LEAVES) {
+                        ink(match (*dot <= split, is_on) { (true, true) => Role::Name, (true, false) => Role::Quiet, (false, true) => Role::Quiet, (false, false) => Role::Faint });
+                        let (round, y) = (how.dot(*dot), how.at(it.row, *dot));
+                        if dot - before < round * 2.0 + HAIR { continue; }
+                        before = *dot;
+                        CGContextFillEllipseInRect(context, rect(dot - round, y - round, round * 2.0, round * 2.0));
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// It leaves the middle, goes along in its row and comes back.
+unsafe fn line(context: Id, it: &Thread, how: &BackThreads, from: f64, to: f64) {
+    let y = |x: f64| how.at(it.row, x) * smooth((x - it.from + BACK_LEAVES) / BACK_LEAVES) * smooth((it.to + BACK_LEAVES - x) / BACK_LEAVES);
+    // SAFETY: a context of ours.
+    unsafe {
+        CGContextMoveToPoint(context, from, y(from));
+        let mut x = from;
+        while x < to {
+            // Only where it bends it needs many points.
+            let is_even = it.row == 0 || x >= it.from && x < it.to && how.lens(x) < BACK_NOTHING && how.lens(x + EDGE) < BACK_NOTHING;
+            x = if is_even { (x + EDGE).min(if x < it.to { it.to.max(x + HAIR) } else { to }) } else { x + BACK_THREAD_STEP }.min(to);
+            CGContextAddLineToPoint(context, x, y(x));
+        }
+        CGContextStrokePath(context);
+    }
+}
+
+// ---- The time in words
+
+#[repr(C)]
+#[derive(Clone, Copy, Drop)]
+pub struct Clock { second: c_int, minute: c_int, pub hour: c_int, pub day: c_int, month: c_int, year: c_int, weekday: c_int, pub yearday: c_int, summer: c_int, offset: i64, zone: *const c_char }
+
+/// As the clocks here have it.
+pub fn local(at: u64) -> Clock {
+    // SAFETY: zeroes are such a struct, and it is as time.h has it.
+    unsafe { let mut out: Clock = std::mem::zeroed(); localtime_r(&((at / 1000) as i64), &mut out); out }
+}
+
+const WEEK: [(&str, &str); 7] = [("Sun", "일"), ("Mon", "월"), ("Tue", "화"), ("Wed", "수"), ("Thu", "목"), ("Fri", "금"), ("Sat", "토")];
+const WHOLE: [(&str, &str); 7] = [("Sunday", "일요일"), ("Monday", "월요일"), ("Tuesday", "화요일"), ("Wednesday", "수요일"), ("Thursday", "목요일"), ("Friday", "금요일"), ("Saturday", "토요일")];
+
+/// The time by the clock.
+pub fn hour(at: u64) -> String {
+    let it = local(at);
+    let (hour, minute) = ((it.hour + 11).rem_euclid(12) + 1, it.minute);
+    if it.hour < 12 { say!(("{hour}:{minute:02} AM", "오전 {hour}:{minute:02}")) } else { say!(("{hour}:{minute:02} PM", "오후 {hour}:{minute:02}")) }
+}
+const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+fn date(it: &Clock) -> String {
+    let (month, day, name) = (it.month + 1, it.day, MONTHS[it.month.rem_euclid(12) as usize]);
+    say!(("{name} {day}", "{month}월 {day}일"))
+}
+/// Its day: within a week its name says which one, and before that it needs the date.
+pub fn day(at: u64, now: u64) -> String {
+    let it = local(at);
+    let name = WHOLE[it.weekday.rem_euclid(7) as usize];
+    let name = tr(name.0, name.1);
+    if now.saturating_sub(at) < 6 * DAY || (now.saturating_sub(at) < 7 * DAY && it.weekday != local(now).weekday) { return name.to_owned(); }
+    let date = date(&it);
+    say!(("{name}, {date}", "{date} {name}"))
+}
+/// The day and the time, for who hears them.
+pub fn when(at: u64, now: u64) -> String { let (day, hour) = (day(at, now), hour(at)); say!(("{day}, {hour}", "{day} {hour}")) }

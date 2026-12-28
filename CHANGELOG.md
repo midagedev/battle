@@ -1,5 +1,33 @@
 # Changes
 
+## 0.4.1 · 2026-12-29
+
+This is about the Mac and the phone. Of it, the beta for Windows has the turns, with <kbd>Ctrl+Shift+J</kbd>, the name in `TERM_PROGRAM`, and the repair of terminals that looked damaged.
+
+- **Look back** with <kbd>⌘Y</kbd>: what you and your agents said to each other in all sessions of this Mac, by its time, as far back as 30 days. Turn the bar with the trackpad, the pointer or the arrows; slowly it goes word by word, fast it has one card for each piece of work. <kbd>⌘−</kbd> and <kbd>⌘+</kbd> have more or less of the time on it, space shows a picture alone or all of a long answer, and Return goes to where it was said, also in a conversation that has ended. It reads the agents' own records while it is open, and writes nothing down.
+- **A session that has finished stays your turn until you tell it what is next, or close it.** Its row says *Your turn 25m*, also after you have looked at it. If one that you spoke to today has waited for more than ten minutes, and nothing asks or has failed, the one that has waited longest turns yellow, once. <kbd>⌘J</kbd> goes through all of them, the longest wait first, and closing one brings the next. While something it began still runs, it says *background 12m* instead, and it isn't your turn for up to 45 minutes; what ran before you last spoke doesn't count, nor does a server, which battle knows by the port that it listens at. Not all turn yellow: not sessions that run anything but servers, have set a time to go on by themselves, have had a letter from another agent since you last spoke, or belong to an agent, such as Codex, that doesn't say when you last spoke. Your phone's first screen has the same.
+- **See what an agent made for you without opening it.** Web pages, Markdown, PDFs, recordings and drawings that it made or sent are below its answer in the conversation, as they look, on the Mac and on your phone. Rest the pointer on the name of one, in the terminal too, for a larger look, with the pages of a PDF and the length of a recording. ⌘K has them among the pictures. macOS draws them on this Mac, and nothing is fetched from the network for it.
+- **An artifact that Claude published is there with its picture and its title**, below the answer, in ⌘K and on your phone. A press opens it in your browser. The picture is of the page as it was when it was published, made on this Mac: battle doesn't ask claude.ai for anything. In sessions from before this version, those whose file is gone have only their title.
+- **Claude Code shows the pictures that it reads in the conversation itself**, in the terminal, also on your phone. This is for sessions that you start from now on, with Claude Code 2.1.353 or later. Set `CLAUDE_CODE_IMAGE_THUMBNAILS=0` to turn it off.
+- **Pictures in pi, and in Neovim with snacks.nvim**, without setting anything up, and links in pi. What you have set for them yourself stays.
+- **The name of a picture in a terminal is a link.** Rest the pointer on it to see the picture, and click to open it. Recordings, PDFs and web pages can be seen and opened in the same way; other files still with <kbd>⌘</kbd>, which now shows a line below their names.
+- **⌘K finds what was said, also in conversations that have ended.** Write a few words of it: below the sessions that match by name come those in which you or the agent said it, with the words around it. Return goes there, starts the conversation again if it had ended, and leads to that very place. It reads the agents' own records on this Mac, only while you look, and writes nothing down.
+- **Pictures, links and files are at the bottom of ⌘K**: the last ones of all conversations, or once you write something, those that go with it. <kbd>Return</kbd> opens one, <kbd>⌘Return</kbd> goes to where it was said.
+- **The rows of ⌘K have what was said last**, as the list beside the terminal does.
+- **A past session without a name has what you asked for in its place**, in ⌘K and in *Past Sessions*.
+- **The conversation can stand at the left or the right of the terminal**, and not only above it: *View, Place of the Conversation*, or *Settings, Appearance*. Drag the edge between the two, or press it twice for halves. A window that is too narrow for both has it above.
+- **The paragraph under the pointer has a faint ground** in the conversation, so the eye finds its line again.
+- **Pictures that an agent sent you stay**, also when it has removed the file or written the next one over it. battle keeps up to 256 MB of them, on this Mac.
+- **Pictures in the conversation, in ⌘K and on your phone are there at once when you see them again.** battle keeps small ones of them in `~/Library/Caches/battle`, 50 MB at most. When a conversation or a file is gone, its small pictures go too, and you can empty the folder at any time.
+- **A session has an address**, `battle://session/62`, or `battle://session/desk/3` for one of your machine *desk*. Open it from a note, an issue or a web page, and battle comes to the front with that session. It only chooses what you see: nothing is typed, started or ended by it. Not on Windows yet.
+- **A click on a notification brings the window back** also when it is in the Dock.
+- **Programs in a session are told that they are in battle**: `TERM_PROGRAM` is `battle`, with its version in `TERM_PROGRAM_VERSION`. Until now it was `tarae`, the part of battle that keeps the sessions, without a version. This is for sessions that you start from now on.
+
+### Fixed
+
+- **A terminal could look damaged after you went to and fro between sessions**, with rests of older text between the new, until you changed the size of the window. It happened when a session changed its size while its agent wrote: most often when you came back to one that a phone had just had at its own width, or that has its conversation beside it.
+- A picture in a terminal kept its old size after the letters became larger or smaller, until the program wrote something.
+
 ## 0.4.0 · 2026-12-27
 
 - **The sessions of your other machines are in the same list**, on the Mac and on your phone. *Settings, Machines*: press *Connect* beside a machine that this Mac knows, from your ssh configuration or from Tailscale, or write the address, and battle tries it at once; if something is in the way it says what, and what to do. Then you read them, type into them and start new ones there as if they were here. They live on that machine: when the line is cut they go on, and come back by themselves. It takes battle on both sides, and you sign in to your agents on each machine yourself. Letters between machines, and opening files of the other one, aren't there yet.

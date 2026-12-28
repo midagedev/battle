@@ -1,16 +1,24 @@
 //! ⌘K: some letters, and Enter goes to the session that they find. A panel over the window for as long as it is open.
 //!
+//! Below the sessions that are there come those that ended and can go on, and then those in which somebody said it (`find/past.rt`). Such a
+//! row only ever comes below the others, so that nothing moves away from under a hand.
+//!
 //! AppKit calls back into this file while a call to it is under way, so `FIND` is never locked across one.
 
 use crate::list::{self, Need, Session};
 use crate::mac::objc::*;
 use crate::sidebar::{asked, name, status, tilde};
 use crate::words::tr;
-use crate::{account, glow, say};
-use crate::theme::{self, Face, From, NEAR, Piece, Role, SIDE, TALL, TIGHT, WORDS};
+use crate::{last, account, glow, restore, say};
+use crate::theme::{self, Face, From, NEAR, Piece, Role, SIDE, State, TALL, TIGHT, WORDS};
 use std::lang::rust::native::sync::Mutex;
+use std::sync::atomic::AtomicU64;
+use past::{Found, News, Reader};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tarae_vt::lists::{self, Grow, ToList};
+
+mod past;
+mod things;
 
 // ---- Letters
 
@@ -133,7 +141,7 @@ impl Text {
 }
 
 #[derive(Clone, Debug, Drop)]
-struct Row { need: Need, session: Session, texts: Vec<Text> }
+struct Row { need: Need, session: Session, texts: Vec<Text>, /** What was said last, as the list beside the terminal has it. The conversations are what is looked through. */ last: Option<String>, /** When it ended, if it is one that would go on. Its session then has the mark for its id. */ ended: Option<u64> }
 
 impl Row {
     fn new(need: Need, session: Session, home: &str) -> Row {
@@ -143,7 +151,18 @@ impl Row {
             Text::new(place.branch.as_deref().unwrap_or("")), Text::new(session.account.as_deref().map_or("", account::shown)),
             Text::new(&tilde(&session.cwd, home)),
         ];
-        Row { need, session, texts }
+        let last = last::of(&session.id);
+        Row { need, session, texts, last, ended: None }
+    }
+
+    fn past(it: &restore::Kept, home: &str) -> Row {
+        let mut row = Row::new(Need::Resting, Session {
+            id: it.mark.clone(), label: it.label.clone(), program: it.program.clone(), cwd: it.cwd.clone(), account: it.account.clone(), exited: true, ..Session::default()
+        }, home);
+        // Its worktree went with it, and only the record knows the branch.
+        if let Some(branch) = &it.branch { row.texts[BRANCH] = Text::new(branch); }
+        row.ended = Some(it.ended);
+        row
     }
 }
 
@@ -151,13 +170,19 @@ type Marks = Vec<(usize, usize)>;
 
 /// A row that was found, by its place in all rows, and the letters that did it in each of its texts.
 #[derive(Clone, Debug, Drop)]
-struct Hit { row: usize, marks: Vec<Marks>, folder: bool }
+struct Hit { row: usize, marks: Vec<Marks>, folder: bool, /** It is here for what was said in it. */ said: Option<Found> }
 
-/// The rows that have every word: first those that wait, then by where the words are, then as they were.
+impl Hit {
+    fn new(row: usize, of: &Row) -> Hit { Hit { row, marks: of.texts.iter().map(|_| Vec::new()).listed(), folder: false, said: None } }
+}
+
+/// The rows that have every word: first those that wait, then by where the words are, then as they were. Those that ended come after all that
+/// are there, and not before something is written.
 fn search(rows: &[Row], words: &[Word]) -> Vec<Hit> {
-    let mut found: Vec<((bool, usize), Hit)> = Vec::new();
+    let mut found: Vec<((bool, bool, usize), Hit)> = Vec::new();
     'rows: for (at, row) in rows.iter().enumerate() {
-        let mut hit = Hit { row: at, marks: row.texts.iter().map(|_| Vec::new()).listed(), folder: false };
+        if words.is_empty() && row.ended.is_some() { continue; }
+        let mut hit = Hit::new(at, row);
         let mut sum = 0;
         for word in words {
             let mut best: Option<usize> = None;
@@ -172,7 +197,7 @@ fn search(rows: &[Row], words: &[Word]) -> Vec<Hit> {
             let Some(best) = best else { continue 'rows };
             sum += best;
         }
-        found.put(((row.need > Need::Look, sum), hit));
+        found.put(((row.ended.is_some(), row.need > Need::Look, sum), hit));
     }
     if !words.is_empty() { lists::sort_by_key(&mut found, |(order, _)| *order); }
     found.into_iter().map(|(_, hit)| hit).listed()
@@ -208,21 +233,48 @@ const TOP: f64 = TALL;
 const MOST: usize = 8;
 
 #[derive(Clone, Copy)]
-struct Parts { above: usize, panel: usize, body: usize, field: usize, scroll: usize, page: usize, most: usize }
+struct Parts { above: usize, panel: usize, body: usize, field: usize, scroll: usize, page: usize, /** How high it may be. */ room: f64 }
 
 #[derive(Drop)]
 struct Find {
     parts: Parts,
-    go: fn(&str),
+    go: fn(To),
+    /// Those that are there, and after them those that ended.
     rows: Vec<Row>,
+    /// Which opening of the panel this is, for what a thread brings.
+    opening: u64,
+    /// The conversations, once they are known, and who reads them, once something is looked for.
+    kept: Option<Vec<restore::Kept>>,
+    reader: Option<Reader>,
+    /// What was said, by the id of the row, for the words of `turn`; and for the words before them, what still fits, until all is answered.
+    said: Vec<(String, Found)>,
+    old: Vec<(String, Found)>,
+    turn: u64,
+    /// Not everything was looked through yet.
+    is_looking: bool,
+    /// Pictures, links and files, below all rows.
+    things: things::Things,
     current: Option<String>,
     written: String,
     hits: Vec<Hit>,
+    /// By its place in `hits`, and after them in `things`.
     picked: Option<usize>,
     /// A view for each place in `hits`. Those that are too many are hidden.
     views: Vec<usize>,
 }
 
+/// Where Enter goes: to a session, or to one that ended, by its mark. With the place of what was said and a word of it, if that was found; there is
+/// no word for the place of a picture. Or something is opened.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub enum To { Here(String, Option<(u64, String)>), Past(String, Option<(u64, String)>), Thing(crate::thing::Thing) }
+
+/// What a thread has brought.
+#[derive(Drop)]
+enum Came { Kept(u64, Vec<restore::Kept>, Vec<Row>), Said(u64, News), Recent(u64, Vec<things::One>), Pictures(u64, Vec<things::Read>) }
+
+static CAME: Mutex<Vec<Came>> = Mutex::new(Vec::new());
+/// Openings of the panel, and searches. Both only grow, so that nothing old is taken for something new.
+static COUNT: AtomicU64 = AtomicU64::new(0);
 static FIND: Mutex<Option<Find>> = Mutex::new(None);
 /// The object that the field and the window's news call. It stays.
 static HELPER: AtomicUsize = AtomicUsize::new(0);
@@ -239,7 +291,7 @@ pub fn panel() -> Option<Id> { parts().map(|p| p.panel as Id) }
 
 /// Opens the panel over `window`, with the sessions in the order of [`list::List::ordered`] and the one that is on
 /// screen, and has `go` called on the main thread with the one to go to. Closes it if it is open already.
-pub fn open(window: Id, rows: Vec<(Need, Session)>, current: Option<String>, go: fn(&str)) {
+pub fn open(window: Id, rows: Vec<(Need, Session)>, current: Option<String>, go: fn(To)) {
     if parts().is_some() { return close(); }
     // SAFETY: calls as AppKit's headers have them, on the main thread.
     unsafe {
@@ -249,7 +301,6 @@ pub fn open(window: Id, rows: Vec<(Need, Session)>, current: Option<String>, go:
         HELD.store(PRESSED.load(Ordering::Acquire), Ordering::Release);
 
         let room = rect_of_rect(window, sel("convertRectToScreen:\0"), get_rect(send(window, sel("contentView\0")), sel("frame\0")));
-        let fits = ((room.size.h - DOWN - TOP - TIGHT * 2.0 - theme::EDGE) / TALL).floor().max(2.0) as usize;
         let w = WIDTH.min(room.size.w - theme::EDGE * 2.0).round();
         let h = TOP + TALL + TIGHT * 2.0;
         let area = rect((room.origin.x + (room.size.w - w) / 2.0).round(), room.origin.y + room.size.h - DOWN - h, w, h);
@@ -273,7 +324,7 @@ pub fn open(window: Id, rows: Vec<(Need, Session)>, current: Option<String>, go:
         for off in ["setBordered:\0", "setBezeled:\0", "setDrawsBackground:\0"] { send_flag(field, sel(off), false); }
         send_int(field, sel("setFocusRingType:\0"), 1);
         theme::dress(field, Face::Name, Role::Name);
-        theme::hint(field, tr("Name, repository, branch, account, question", "이름, 저장소, 브랜치, 계정, 묻는 말"), Face::Name);
+        theme::hint(field, tr("Name, repository, branch, or what was said", "이름, 저장소, 브랜치, 주고받은 말"), Face::Name);
         send_id(field, sel("setAccessibilityLabel:\0"), string(tr("Find a session", "세션 찾기")));
         let cell = send(field, sel("cell\0"));
         send_flag(cell, sel("setUsesSingleLineMode:\0"), true);
@@ -295,10 +346,22 @@ pub fn open(window: Id, rows: Vec<(Need, Session)>, current: Option<String>, go:
 
         let parts = Parts {
             above: window as usize, panel: panel as usize, body: body as usize, field: field as usize,
-            scroll: scroll as usize, page: page as usize, most: MOST.min(fits),
+            scroll: scroll as usize, page: page as usize, room: room.size.h - DOWN - theme::EDGE,
         };
+        let opening = COUNT.fetch_add(1, Ordering::AcqRel) + 1;
         *FIND.lock() = Some(Find {
-            parts, go, rows: Vec::new(), current: None, written: String::new(), hits: Vec::new(), picked: None, views: Vec::new(),
+            parts, go, rows: Vec::new(), opening, kept: None, reader: None, said: Vec::new(), old: Vec::new(), turn: 0, is_looking: false, things: things::Things::new(w),
+            current: None, written: String::new(), hits: Vec::new(), picked: None, views: Vec::new(),
+        });
+        // It reads files, a few of them for each, and the ends of the conversations.
+        crate::thread::aside(move || {
+            let kept = restore::conversations();
+            let home = std::env::var("HOME").unwrap_or_default();
+            let rows = kept.iter().filter(|it| it.id.is_none()).map(|it| Row::past(it, &home)).listed();
+            tell(Came::Kept(opening, kept.clone(), rows));
+            let sources = kept.iter().map(|it| it.source.clone()).listed();
+            let all = past::recent(&sources, &|| with(|it| it.opening) == Some(opening));
+            tell(Came::Recent(opening, all.into_iter().filter_map(|(n, it)| things::One::of(kept.get(n)?, it)).listed()));
         });
         update(rows, current);
 
@@ -321,33 +384,111 @@ pub fn update(rows: Vec<(Need, Session)>, current: Option<String>) {
     let home = std::env::var("HOME").unwrap_or_default();
     let rows: Vec<Row> = rows.into_iter().map(|(need, session)| Row::new(need, session, &home)).listed();
     let keep = picked();
-    with(|it| { it.rows = rows; it.current = current; });
-    look(keep);
+    with(|it| {
+        let ended = std::mem::take(&mut it.rows).into_iter().filter(|it| it.ended.is_some()).listed();
+        it.rows = rows;
+        it.rows.put_all(ended);
+        it.current = current;
+    });
+    look(keep, true);
 }
+
+/// How many rows there are, and whether more may come: for a drive.
+pub fn count() -> usize { with(|it| it.hits.len()).unwrap_or(0) }
+pub fn is_looking() -> bool { with(|it| it.is_looking) == Some(true) }
 
 /// The session that Enter would go to.
 fn picked() -> Option<String> {
-    with(|it| it.picked.and_then(|at| it.hits.get(at)).map(|hit| it.rows[hit.row].session.id.clone())).flatten()
+    with(|it| { let at = it.picked?; match it.hits.get(at) { Some(hit) => Some(it.rows[hit.row].session.id.clone()), None => it.things.name(at - it.hits.len()) } }).flatten()
 }
 
-/// Looks for what is written, and chooses `keep` if it is found, or else the first.
-fn look(keep: Option<String>) {
+/// Looks for what is written, and chooses `keep` if it is found, or else the first. `is_more`: the words are the same, and rows were added or
+/// changed. Then nothing scrolls and nothing is said, as long as the choice is the same.
+fn look(keep: Option<String>, is_more: bool) {
     let Some(written) = with(|it| it.written.clone()) else { return };
     let words = words(&written);
     let seen = SEEN.lock().clone();
+    let before = keep.clone();
     with(|it| {
         it.hits = search(&it.rows, &words);
-        let kept = keep.and_then(|id| it.hits.iter().position(|hit| it.rows[hit.row].session.id == id));
+        let mut more = Vec::new();
+        for (id, said) in it.said.iter().chain(it.old.iter()) {
+            if let Some(at) = it.rows.iter().position(|row| row.session.id == *id) && !it.hits.iter().chain(more.iter()).any(|hit: &Hit| hit.row == at) {
+                more.put(Hit { said: Some(said.clone()), ..Hit::new(at, &it.rows[at]) });
+            }
+        }
+        it.hits.append(&mut more);
+        let kept = keep.and_then(|id| it.hits.iter().position(|hit| it.rows[hit.row].session.id == id).or_else(|| Some(it.hits.len() + it.things.place(&id)?)));
         it.picked = kept.or(if words.is_empty() { first(&it.rows, &seen, it.current.as_deref()) }
             else if it.hits.is_empty() { None } else { Some(0) });
     });
-    arrange();
+    arrange(is_more && before.is_some() && picked() == before);
+}
+
+/// Other words are written: what is there stays as long as it fits, and the rest is asked for.
+fn ask() {
+    with(|it| {
+        let words = words(&it.written);
+        let is_enough = past::is_enough(&words);
+        it.turn = COUNT.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut before = std::mem::take(&mut it.said);
+        before.append(&mut it.old);
+        if is_enough { it.old = before.iter().filter_map(|(id, said)| Some((id.clone(), past::still(said, &words)?))).listed(); }
+        it.is_looking = is_enough;
+        if is_enough { it.things.wait(); } else { it.things.rest(words.is_empty()); }
+        let Some(kept) = it.kept.as_ref().filter(|_| is_enough) else { return };
+        if it.reader.is_none() { it.reader = Some(Reader::new(kept.iter().map(|it| it.source.clone()).listed(), |turn, news| tell(Came::Said(turn, news)))); }
+        if kept.is_empty() { it.is_looking = false; }
+        if let Some(reader) = &it.reader { reader.ask(it.turn, words); }
+    });
+}
+
+fn tell(it: Came) {
+    CAME.lock().put(it);
+    later(HELPER.load(Ordering::Acquire) as Id, "battleCame:\0");
+}
+
+fn came(_: Id, _: Id) {
+    let all = std::mem::take(&mut *CAME.lock());
+    let (mut is_new, mut is_kept) = (false, false);
+    let keep = picked();
+    for one in all {
+        // Images are made of these, which AppKit does.
+        let one = match one { Came::Pictures(opening, all) => { is_new |= things::made(opening, all); continue } one => one };
+        with(|it| match one {
+            Came::Kept(opening, kept, mut rows) if opening == it.opening => {
+                it.rows.append(&mut rows);
+                it.kept = Some(kept);
+                (is_new, is_kept) = (true, true);
+            }
+            Came::Said(turn, news) if turn == it.turn => {
+                is_new = true;
+                match news {
+                    News::Found(n, found) => {
+                        let Some(one) = it.kept.as_ref().and_then(|all| all.get(n)) else { return };
+                        let id = one.id.clone().unwrap_or_else(|| one.mark.clone());
+                        it.said.put((id, found));
+                    }
+                    News::End(all) => {
+                        it.is_looking = false;
+                        it.old.clear();
+                        let kept = it.kept.as_deref().unwrap_or(&[]);
+                        it.things.put(all.into_iter().filter_map(|(n, one)| things::One::of(kept.get(n)?, one)).listed());
+                    }
+                }
+            }
+            Came::Recent(opening, all) if opening == it.opening => { it.things.recent(all, it.written.trim().is_empty()); is_new = true; }
+            _ => {}
+        });
+    }
+    if is_kept { ask(); }
+    if is_new { look(keep, true); }
 }
 
 /// A view for each row, one below the other.
-fn arrange() {
+fn arrange(is_same: bool) {
     let Some((p, before, said)) = with(|it| {
-        let said: Vec<String> = it.hits.iter().map(|hit| spoken(&it.rows[hit.row])).listed();
+        let said: Vec<String> = it.hits.iter().map(|hit| spoken(&it.rows[hit.row], hit)).listed();
         (it.parts, it.views.len(), said)
     }) else { return };
     // SAFETY: views of the open panel, on the main thread.
@@ -372,21 +513,25 @@ fn arrange() {
         }
         // As tall as what was found, from the same upper edge.
         let old = get_rect(p.panel as Id, sel("frame\0"));
-        let more = TOP + said.len().clamp(1, p.most) as f64 * TALL + TIGHT * 2.0 - old.size.h;
+        let (rows, below) = things::share(said.len(), p.room);
+        let high = rows as f64 * TALL;
+        let more = TOP + high + TIGHT * 2.0 + below - old.size.h;
         if more != 0.0 {
             let new = rect(old.origin.x, old.origin.y - more, old.size.w, old.size.h + more);
             send_rect_flag(p.panel as Id, sel("setFrame:display:\0"), new, false);
         }
+        send_rect(p.scroll as Id, sel("setFrame:\0"), rect(0.0, TOP + TIGHT, w, high));
+        things::arrange(p.body as Id, TOP + TIGHT * 2.0 + high, old.size.w);
         // It says so if nothing was found.
         send_flag(p.body as Id, sel("setNeedsDisplay:\0"), true);
     }
-    show_picked();
+    show_picked(is_same);
 }
 
-fn show_picked() {
-    let Some((p, views, picked, words)) = with(|it| {
-        let words = it.picked.and_then(|at| it.hits.get(at)).map(|hit| spoken(&it.rows[hit.row]));
-        (it.parts, it.views.clone(), it.picked, words)
+fn show_picked(is_same: bool) {
+    let Some((p, views, picked, words, count)) = with(|it| {
+        let words = it.picked.and_then(|at| match it.hits.get(at) { Some(hit) => Some(spoken(&it.rows[hit.row], hit)), None => it.things.spoken(at - it.hits.len()) });
+        (it.parts, it.views.clone(), it.picked, words, it.hits.len())
     }) else { return };
     // SAFETY: as above.
     unsafe {
@@ -394,29 +539,60 @@ fn show_picked() {
             send_flag(view as Id, sel("setAccessibilitySelected:\0"), picked == Some(at));
             send_flag(view as Id, sel("setNeedsDisplay:\0"), true);
         }
-        if let Some(at) = picked { send_rect(p.page as Id, sel("scrollRectToVisible:\0"), rect(0.0, at as f64 * TALL, 1.0, TALL)); }
+        things::show_picked();
+        if is_same { return; }
+        if let Some(at) = picked.filter(|at| *at < count) { send_rect(p.page as Id, sel("scrollRectToVisible:\0"), rect(0.0, at as f64 * TALL, 1.0, TALL)); }
         // The keys stay in the field, so VoiceOver has to be told of the row.
         crate::aloud::announce(p.panel as Id, words.as_deref().unwrap_or(nothing()));
     }
 }
 
 fn step(by: isize) {
-    with(|it| if let Some(last) = it.hits.len().checked_sub(1) {
-        it.picked = Some(it.picked.map_or(0, |at| at.saturating_add_signed(by).min(last)));
+    with(|it| {
+        let count = it.hits.len();
+        it.picked = match it.picked { Some(at) => Some(it.things.next(at, by, count)), None if count + it.things.count() > 0 => Some(0), None => None };
     });
-    show_picked();
+    show_picked(false);
 }
 
-fn choose() {
-    let (Some(id), Some(go)) = (picked(), with(|it| it.go)) else { return };
+/// From one picture to the next. Without one the arrows are for the letters that are written.
+fn across(by: isize) -> bool {
+    let is = with(|it| {
+        let at = it.picked?.checked_sub(it.hits.len())?;
+        it.picked = Some(it.hits.len() + it.things.across(at, by)?);
+        Some(())
+    }).flatten().is_some();
+    if is { show_picked(false); }
+    is
+}
+
+/// `there`: not to open it, but to go to where it was said.
+fn choose(there: bool) {
+    let Some(Some((to, go))) = with(|it| {
+        let at = it.picked?;
+        if at >= it.hits.len() { return Some((it.things.to(at - it.hits.len(), there)?, it.go)); }
+        let hit = it.hits.get(at)?;
+        let row = &it.rows[hit.row];
+        let (id, said) = (row.session.id.clone(), hit.said.as_ref().map(|it| (it.line, it.word.clone())));
+        Some((if row.ended.is_some() { To::Past(id, said) } else { To::Here(id, said) }, it.go))
+    }) else { return };
     close();
-    go(&id);
+    go(to);
+}
+
+/// What else has the keys for a while: it says so when it opens, and when it closes, so that a key which is still held then does nothing below.
+pub(crate) fn hold() {
+    helper();
+    HELD.store(PRESSED.load(Ordering::Acquire), Ordering::Release);
 }
 
 /// Closes the panel, and the keys go back to who had them in the window.
 pub fn close() {
     let Some(p) = parts() else { return };
+    let images = with(|it| it.things.images()).unwrap_or_default();
     *FIND.lock() = None;
+    // SAFETY: images of ours that nothing draws any more.
+    unsafe { for it in images { send(it as Id, sel("release\0")); } }
     // The key that closes it goes on repeating while it is held, and an agent below would take that for an answer.
     HELD.store(PRESSED.load(Ordering::Acquire), Ordering::Release);
     // SAFETY: the panel is gone from its window before it is let go, with the pool of the event under way.
@@ -472,6 +648,7 @@ fn helper() -> Id {
         let mut ok = add_action(it, "controlTextDidChange:\0", text_changed);
         ok &= add_action(it, "battleLeft:\0", left);
         ok &= add_action(it, "battleEdited:\0", edited);
+        ok &= add_action(it, "battleCame:\0", came);
         ok &= add_ask(it, sel("control:textView:doCommandBySelector:\0"), command, "B@:@@:\0".as_ptr());
         objc_registerClassPair(it);
 
@@ -495,6 +672,7 @@ fn helper() -> Id {
         ok &= add_flag_one(row, sel("acceptsFirstMouse:\0"), yes_one, types::FLAG_ONE.as_ptr());
         ok &= add_flag(row, sel("accessibilityPerformPress\0"), pressed, types::FLAG.as_ptr());
         objc_registerClassPair(row);
+        ok &= things::register();
         assert!(ok, "a method was not added");
 
         let call: extern "C" fn(Id, Id) -> Id = key_seen;
@@ -535,19 +713,21 @@ fn text_changed(_: Id, _: Id) {
         if editor.is_null() { text_of(send(p.field as Id, sel("stringValue\0"))) } else { text_of(send(editor, sel("string\0"))) }
     };
     // The end of a syllable often changes nothing, and what was chosen stays.
-    if with(|it| std::mem::replace(&mut it.written, now.clone()) != now) == Some(true) { look(None); }
+    if with(|it| std::mem::replace(&mut it.written, now.clone()) != now) == Some(true) { ask(); look(None, false); }
 }
 
 /// What the input method leaves of a key. It has ended its syllable by then, if the key does that.
 extern "C" fn command(_: Id, _: Sel, _: Id, editor: Id, what: Sel) -> bool {
     let what = name_of(what);
-    if !matches!(what.as_str(), "insertNewline:" | "cancelOperation:" | "moveDown:" | "moveUp:" | "insertTab:" | "insertBacktab:") { return false; }
+    if !matches!(what.as_str(), "insertNewline:" | "cancelOperation:" | "moveDown:" | "moveUp:" | "insertTab:" | "insertBacktab:" | "moveLeft:" | "moveRight:") { return false; }
     // SAFETY: the editor of our field.
     unsafe {
         if get_flag(editor, sel("hasMarkedText\0")) { send(editor, sel("unmarkText\0")); return true; }
     }
     match what.as_str() {
-        "insertNewline:" => choose(),
+        "insertNewline:" => choose(false),
+        "moveLeft:" => return across(-1),
+        "moveRight:" => return across(1),
         "cancelOperation:" => close(),
         "moveDown:" => step(1),
         "moveUp:" => step(-1),
@@ -583,6 +763,7 @@ extern "C" fn key_equivalent(panel: Id, me: Sel, event: Id) -> bool {
             // By its place where the letter is another one, as in Hangul.
             let is = |wanted: &str, place: u16| if letter.is_ascii() { letter.eq_ignore_ascii_case(wanted) } else { code == place };
             if is("k", 40) || is("w", 13) { close(); return true; }
+            if matches!(code, 36 | 76) { choose(true); return true; }
             let edits = [("a", 0), ("x", 7), ("c", 8), ("v", 9), ("z", 6), ("h", 4), ("q", 12)].iter().any(|(l, place)| is(l, *place));
             // The menu would do the rest behind this panel, except for what the field does with arrows and Backspace.
             if !edits && !matches!(code, 51 | 123 | 124) { return true; }
@@ -598,7 +779,7 @@ fn press(view: Id) -> bool {
         if at.is_some() { it.picked = at; }
         at.is_some()
     }) == Some(true);
-    if known { choose(); }
+    if known { choose(false); }
     known
 }
 fn mouse_down(view: Id, _: Id) { press(view); }
@@ -611,19 +792,32 @@ extern "C" fn pressed(view: Id, _: Sel) -> bool { press(view) }
 
 // ---- Drawing
 
-fn nothing() -> &'static str { tr("No session matches", "맞는 세션이 없습니다") }
+/// What stands there instead of rows.
+fn nothing() -> &'static str {
+    match with(|it| (it.rows.is_empty() && it.written.trim().is_empty(), it.is_looking)) {
+        Some((true, _)) => tr("No sessions yet", "아직 세션이 없습니다"),
+        Some((_, true)) => tr("Looking through the conversations…", "대화에서 찾는 중…"),
+        _ => tr("Nothing matches, also not in past conversations", "지난 대화까지 보았지만 없습니다"),
+    }
+}
+
+/// How long ago one ended.
+fn ended(row: &Row) -> Option<String> { row.ended.map(|at| restore::ago(at, restore::now())) }
 
 /// What VoiceOver reads.
-fn spoken(row: &Row) -> String {
-    let mut parts = vec![row.texts[NAME].whole(), status(row.need, &row.session).0];
+fn spoken(row: &Row, hit: &Hit) -> String {
+    let state = match ended(row) { Some(ago) => say!(("ended {ago}", "{ago} 끝남")), None => status(row.need, &row.session).0 };
+    let mut parts = vec![row.texts[NAME].whole(), state];
+    if let Some(it) = &hit.said { parts.put(it.shown.iter().collect()); }
     for at in [REPO, BRANCH, ASKED] { parts.put(row.texts[at].whole()); }
+    if let Some(last) = row.last.as_ref().filter(|_| hit.said.is_none() && row.texts[ASKED].shown.is_empty()) { parts.put(last.clone()); }
     if let Some(account) = &row.session.account { parts.put(say!(("account {}", "계정 {}"), account::shown(account))); }
     lists::keep(&mut parts, |part| !part.is_empty());
     parts.join(", ")
 }
 
 extern "C" fn draw_body(view: Id, _: Sel, _: Rect) {
-    let Some((none, any)) = with(|it| (it.hits.is_empty(), !it.rows.is_empty())) else { return };
+    let Some(none) = with(|it| it.hits.is_empty()) else { return };
     // SAFETY: our view, while AppKit draws it.
     let (area, pixel) = unsafe { (get_rect(view, sel("bounds\0")), theme::pixel(send(view, sel("window\0")))) };
     let w = area.size.w;
@@ -631,9 +825,9 @@ extern "C" fn draw_body(view: Id, _: Sel, _: Rect) {
     theme::outline(Role::Line, area, theme::FLOAT, pixel);
     theme::fill(Role::Line, rect(pixel, TOP - pixel, w - pixel * 2.0, pixel), 0.0);
     theme::sign("magnifyingglass\0", Role::Quiet, theme::SIGN, theme::middle(theme::base(0.0, TOP, Face::Name), Face::Name));
+    things::draw_head(area.size, pixel);
     if none {
-        let words = if any { nothing() } else { tr("No sessions yet", "아직 세션이 없습니다") };
-        theme::write(&Piece::plain(words), Face::Name, Role::Quiet, From::Left, WORDS, theme::base(TOP + TIGHT, TALL, Face::Name), w - WORDS - SIDE);
+        theme::write(&Piece::plain(nothing()), Face::Name, Role::Quiet, From::Left, WORDS, theme::base(TOP + TIGHT, TALL, Face::Name), w - WORDS - SIDE);
     }
 }
 
@@ -655,7 +849,7 @@ fn draw_as(view: Id, is_lit: bool) {
     if chosen { theme::chosen(at); } else if is_lit { theme::fill(Role::Hover, at, theme::ROUND); }
     let piece = |at: usize| Piece { words: row.texts[at].shown.clone(), marks: hit.marks[at].clone() };
     let waits = row.need <= Need::Look;
-    let (word, symbol, state) = status(row.need, &row.session);
+    let (word, symbol, state) = match ended(&row) { Some(ago) => (ago, "clock.arrow.circlepath\0", State::Resting), None => status(row.need, &row.session) };
     let (first, second) = theme::bases();
     theme::sign_of(state, symbol, theme::SIGN, theme::middle(first, Face::Name));
     let used = theme::write(&Piece::plain(&word), state.face(), state.words(), From::Right, right, first, (right - WORDS) / 2.0);
@@ -664,12 +858,16 @@ fn draw_as(view: Id, is_lit: bool) {
 
     let small = |piece: &Piece, from: From, x: f64, room: f64| theme::write(piece, Face::Small, Role::Quiet, from, x, second, room);
     let used = small(&piece(ACCOUNT), From::Right, right, (right - WORDS) / 3.0);
-    let mut all = vec![piece(REPO), piece(BRANCH)];
+    let mut all = vec![piece(REPO)];
+    // What was said has the room of all that didn't lead here.
+    if hit.said.is_none() { all.put(piece(BRANCH)); }
     if hit.folder { all.put(piece(FOLDER)); }
-    let asked = piece(ASKED);
+    let asked = match &hit.said { Some(it) => Piece { words: it.shown.clone(), marks: it.marks.clone() }, None => piece(ASKED) };
     if !asked.words.is_empty() {
         let words = ['“'].into_iter().chain(asked.words.iter().copied()).chain(['”']).listed();
         all.put(Piece { words, marks: asked.marks.iter().map(|m| (m.0 + 1, m.1 + 1)).listed() });
+    } else if let Some(last) = &row.last {
+        all.put(Piece::plain(last));
     }
     lists::keep(&mut all, |piece| !piece.words.is_empty());
     let end = right - used - NEAR;

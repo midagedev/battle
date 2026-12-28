@@ -76,6 +76,8 @@ if [ -z "$install$release" ] || [ -n "${BACKGROUND:-}" ]; then
   set_text CFBundleIdentifier "dev.midagedev.$name.dev"
   set_text CFBundleName "battle dev"
   set_text CFBundleDisplayName "battle dev"
+  # Or macOS could open the address of a session with this one, which has none of the person's.
+  plutil -remove CFBundleURLTypes "$plist"
   plutil -replace LSEnvironment -json "{\"TARAE_HOME\": \"$own\", \"BATTLE_HOME\": \"$own/settings\"}" "$plist"
   [ -z "${BACKGROUND:-}" ] || plutil -replace LSUIElement -bool true "$plist"
 fi

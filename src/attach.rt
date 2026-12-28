@@ -69,6 +69,8 @@ struct Out {
     size: Option<[u16; 4]>,
     /// A person went to this session in the window.
     here: bool,
+    /// The terminal here isn't what the daemon has any more, so its picture is asked for.
+    anew: bool,
     stream: Option<Arc<UnixStream>>,
     /// Since when there is no connection.
     cut: Option<Instant>,
@@ -103,11 +105,17 @@ struct Shared {
     mark: Mutex<Option<String>>,
     /// As the daemon says when it is joined: whether a larger window takes nothing back from the scrollback. One that says nothing doesn't.
     stays: AtomicBool,
+    /// And whether it says from where in the output on a size holds. After each new size, one that doesn't is asked for its picture.
+    says_sizes: AtomicBool,
     wake: fn(),
 }
 
 /// A session has one size. A phone can have borrowed it, and then the terminal here has that size too, as the program draws for
 /// it. The daemon returns it: see tarae's `docs/design.md`.
+///
+/// The terminal here has a new size before the daemon's has, for the person to see it at once. That is the same in the end if
+/// it was one step and nothing was read meanwhile. Otherwise what was cut off, or written for the old size, is elsewhere here, and
+/// an agent, which writes only what it changes, would leave it so until the next change of size.
 #[derive(Clone, Copy, Drop)]
 struct Sizes {
     /// Columns and rows of the window.
@@ -115,6 +123,24 @@ struct Sizes {
     lent: Option<(usize, usize)>,
     /// Whether the terminal has the size that was lent. It keeps that until the next picture.
     is_worn: bool,
+    /// The size of the daemon's terminal, for which the output is that comes now.
+    heard: (usize, usize),
+    /// What the terminal here has can differ from the daemon's.
+    is_off: bool,
+    /// The daemon was asked for its picture, and it isn't here yet.
+    is_asked: bool,
+}
+
+impl Sizes {
+    fn new(own: (usize, usize)) -> Sizes { Sizes { own, lent: None, is_worn: false, heard: own, is_off: false, is_asked: false } }
+
+    fn change(&mut self, term: &mut Term, to: (usize, usize)) {
+        let now = (term.cols(), term.rows());
+        if now == to { return; }
+        // The daemon doesn't take this step in between.
+        self.is_off |= now != self.heard;
+        term.resize(to.0, to.1);
+    }
 }
 
 impl Shared {
@@ -153,6 +179,24 @@ impl Shared {
         self.term.lock()
     }
 
+    /// Asks for the daemon's picture if the terminal needs it. Not before both have the same size, as until then it would soon need another.
+    fn mend(&self, term: &Term, sizes: &mut Sizes) {
+        if !sizes.is_off || sizes.is_asked || (term.cols(), term.rows()) != sizes.heard { return; }
+        sizes.is_asked = true;
+        self.out.lock().anew = true;
+        self.more.notify_all();
+    }
+
+    /// What comes from here on is for this size, which the window has asked for.
+    fn resized(&self, size: (usize, usize)) {
+        let term = self.term();
+        let mut sizes = self.size.lock();
+        sizes.heard = size;
+        // It was another in between, or will be.
+        sizes.is_off |= (term.cols(), term.rows()) != size;
+        self.mend(&term, &mut sizes);
+    }
+
     /// A terminal for a picture to be painted on.
     fn blank(&self, cols: usize, rows: usize) -> Term {
         let cell = *self.cell.lock();
@@ -168,6 +212,10 @@ impl Shared {
         for bite in bytes.chunks(BITE) {
             let events = {
                 let mut term = self.term();
+                {
+                    let mut sizes = self.size.lock();
+                    sizes.is_off |= (term.cols(), term.rows()) != sizes.heard;
+                }
                 let events = term.feed(bite);
                 drawing = term.modes().synchronized_output;
                 events
@@ -196,6 +244,8 @@ impl Shared {
                 (None, false) => (term.cols(), term.rows()),
             };
             sizes.is_worn = sizes.lent.is_some();
+            sizes.heard = (made.cols(), made.rows());
+            (sizes.is_off, sizes.is_asked) = (false, false);
             drop(sizes);
             if (made.cols(), made.rows()) != size { made.resize(size.0, size.1); }
             std::mem::replace(&mut *term, made)
@@ -255,7 +305,7 @@ impl Drop for Attached {
 enum Not { Allowed(String), Reached(io::Error) }
 
 /// With a `mark` only the session that has it, and no later one of its number. Gives what a daemon says of the scrollback, too.
-fn join(session: &str, cols: u16, rows: u16, cell: (u16, u16), mark: Option<&str>) -> Result<(BufReader<UnixStream>, bool), Not> {
+fn join(session: &str, cols: u16, rows: u16, cell: (u16, u16), mark: Option<&str>) -> Result<(BufReader<UnixStream>, bool, bool), Not> {
     let mut client = Door::to(session).map_err(Not::Reached)?;
     if let Some(mark) = mark {
         let now = if client.is_far() {
@@ -274,7 +324,10 @@ fn join(session: &str, cols: u16, rows: u16, cell: (u16, u16), mark: Option<&str
         ("cell_height", u64::from(cell.1).into()),
     ]);
     match client.call("attach", params).map_err(Not::Reached)? {
-        Ok(answer) => Ok((client.into_stream(), answer.get("scrollback_stays").and_then(Value::as_bool) == Some(true))),
+        Ok(answer) => {
+            let says = |what: &str| answer.get(what).and_then(Value::as_bool) == Some(true);
+            Ok((client.into_stream(), says("scrollback_stays"), says("says_sizes")))
+        }
         Err(refused) => Err(Not::Allowed(refused.message)),
     }
 }
@@ -287,20 +340,21 @@ pub fn open(session: &str, cols: u16, rows: u16, cell: (u16, u16), wake: fn()) -
         term: Mutex::new(term),
         turn: Mutex::new(()),
         cell: Mutex::new(cell),
-        size: Mutex::new(Sizes { own: (cols.into(), rows.into()), lent: None, is_worn: false }),
+        size: Mutex::new(Sizes::new((cols.into(), rows.into()))),
         events: Mutex::new(Vec::new()),
         told: AtomicBool::new(false),
         changed: AtomicBool::new(false),
         shown: AtomicBool::new(true),
         link: Mutex::new(Link::Joining),
         out: Mutex::new(Out {
-            typed: VecDeque::new(), waiting: 0, size: None, here: false, stream: None, cut: None, dropped: 0, unsure: 0,
+            typed: VecDeque::new(), waiting: 0, size: None, here: false, anew: false, stream: None, cut: None, dropped: 0, unsure: 0,
             unclosed: false, over: false,
         }),
         more: Condvar::new(),
         is_far: hosts::is_far(session),
         mark: Mutex::new(hosts::own_mark(session)),
         stays: AtomicBool::new(false),
+        says_sizes: AtomicBool::new(false),
         wake,
     });
     let (a, b, id) = (Arc::clone(&shared), Arc::clone(&shared), session.to_owned());
@@ -323,15 +377,20 @@ fn read(shared: &Shared, session: &str) {
                 let term = shared.term();
                 let mut sizes = shared.size.lock();
                 // The next daemon says whether it still is.
-                sizes.lent = None;
+                (sizes.lent, sizes.is_asked) = (None, false);
                 let (cols, rows) = if sizes.is_worn { sizes.own } else { (term.cols(), term.rows()) };
                 (cols as u16, rows as u16)
             };
             let cell = *shared.cell.lock();
             let mark = if std::mem::take(&mut is_first) { None } else { shared.mark.lock().clone() };
             let why = match join(session, cols, rows, cell, mark.as_deref()) {
-                Ok((stream, stays)) => match stream.get_ref().try_clone() {
-                    Ok(writer) => { shared.stays.store(stays, Ordering::Release); shared.term().set_scrollback_stays(stays); break (stream, Arc::new(writer)) }
+                Ok((stream, stays, says_sizes)) => match stream.get_ref().try_clone() {
+                    Ok(writer) => {
+                        shared.says_sizes.store(says_sizes, Ordering::Release);
+                        shared.stays.store(stays, Ordering::Release);
+                        shared.term().set_scrollback_stays(stays);
+                        break (stream, Arc::new(writer))
+                    }
                     Err(e) => e.to_string(),
                 },
                 Err(Not::Allowed(why)) => return lose(shared, why),
@@ -403,6 +462,10 @@ fn follow(shared: &Shared, stream: &mut BufReader<UnixStream>) -> bool {
                 shared.size.lock().lent = if whose == 0 { None } else { Some(size) };
                 continue;
             }
+            (to_client::RESIZED, &[a, b, c, d]) => {
+                shared.resized((u16::from_le_bytes([a, b]).into(), u16::from_le_bytes([c, d]).into()));
+                continue;
+            }
             (to_client::PICTURE, &[a, b, c, d, e, f, g, h]) => {
                 let (cols, rows) = (u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]));
                 let term = shared.blank(cols.into(), rows.into());
@@ -453,16 +516,17 @@ fn readable(stream: &UnixStream, patience: Duration) -> bool {
 
 fn write(shared: &Shared) {
     loop {
-        let (stream, size, here, close, typed) = {
+        let (stream, size, here, anew, close, typed) = {
             let mut out = shared.out.lock();
             loop {
                 if out.over { return; }
                 if let Some(stream) = out.stream.clone() {
                     let size = out.size.take();
                     let here = std::mem::take(&mut out.here);
+                    let anew = std::mem::take(&mut out.anew) || size.is_some() && !shared.says_sizes.load(Ordering::Acquire);
                     let close = std::mem::take(&mut out.unclosed);
                     let typed = if close { None } else { out.typed.pop_front() };
-                    if size.is_some() || here || close || typed.is_some() { break (stream, size, here, close, typed.unwrap_or_default()); }
+                    if size.is_some() || here || anew || close || typed.is_some() { break (stream, size, here, anew, close, typed.unwrap_or_default()); }
                 }
                 out = shared.more.wait(out);
             }
@@ -475,6 +539,7 @@ fn write(shared: &Shared) {
             wire::frame(from_client::RESIZE, &all[..4], &mut frame);
         }
         if here { wire::frame(from_client::HERE, &[], &mut frame); }
+        if anew { wire::frame(from_client::REPAINT, &[], &mut frame); }
         if close { wire::frame(from_client::INPUT, PASTE_END, &mut frame); }
         let mut sent = 0;
         let mut good = frame.is_empty() || (&*stream).write_all(&frame).is_ok();
@@ -559,21 +624,40 @@ impl Attached {
         self.shared.more.notify_all();
     }
 
-    pub fn resize(&self, cols: u16, rows: u16, cell: (u16, u16)) {
-        *self.shared.cell.lock() = cell;
-        {
-            let mut term = self.term();
-            term.set_cell_size(cell.0, cell.1);
-            let mut sizes = self.shared.size.lock();
-            sizes.own = (cols.into(), rows.into());
-            // The window's is for later while a phone has the session. The view may have tried it on already.
-            let (cols, rows) = sizes.lent.unwrap_or(sizes.own);
-            sizes.is_worn = sizes.lent.is_some();
-            drop(sizes);
-            term.resize(cols, rows);
-        }
+    /// The view has another size, which the terminal gets at once and the program with [`Attached::resize`].
+    pub fn try_on(&self, term: &mut Term, cols: u16, rows: u16) {
+        let mut sizes = self.shared.size.lock();
+        sizes.change(term, (cols.into(), rows.into()));
+        self.shared.mend(term, &mut sizes);
+    }
+
+    pub fn resize(&self, cols: u16, rows: u16, cell: (u16, u16)) { self.resize_if(|_| true, cols, rows, cell); }
+
+    /// The same for one out of sight, from another thread. One that has come on screen meanwhile has its size from there.
+    pub fn resize_unseen(&self, cols: u16, rows: u16, cell: (u16, u16)) {
+        self.resize_if(|it| !it.shown.load(Ordering::SeqCst), cols, rows, cell);
+    }
+
+    fn resize_if(&self, may: fn(&Shared) -> bool, cols: u16, rows: u16, cell: (u16, u16)) {
+        let mut term = self.term();
+        if !may(&self.shared) { return; }
+        let before = (std::mem::replace(&mut *self.shared.cell.lock(), cell), term.cols(), term.rows());
+        term.set_cell_size(cell.0, cell.1);
+        let mut sizes = self.shared.size.lock();
+        sizes.own = (cols.into(), rows.into());
+        // The window's is for later while a phone has the session. The view may have tried it on already.
+        let now = sizes.lent.unwrap_or(sizes.own);
+        sizes.is_worn = sizes.lent.is_some();
+        sizes.change(&mut term, now);
+        self.shared.mend(&term, &mut sizes);
+        // With the terminal still held: of two threads the one that was last here is also the last that the daemon hears.
         self.shared.out.lock().size = Some([cols, rows, cell.0, cell.1]);
         self.shared.more.notify_all();
+        // Pictures are as large as cells are, and one that is lent has its own size again: what the view copied before is of the past.
+        let is_other = before != (cell, term.cols(), term.rows());
+        drop(sizes);
+        drop(term);
+        if is_other { self.shared.tell(); }
     }
 }
 
@@ -594,20 +678,21 @@ mod tests {
             term: Mutex::new(Term::new(20, 4, SCROLLBACK)),
             turn: Mutex::new(()),
             cell: Mutex::new((8, 16)),
-            size: Mutex::new(Sizes { own: (20, 4), lent: None, is_worn: false }),
+            size: Mutex::new(Sizes::new((20, 4))),
             events: Mutex::new(Vec::new()),
             told: AtomicBool::new(false),
             changed: AtomicBool::new(false),
             shown: AtomicBool::new(true),
             link: Mutex::new(Link::Joining),
             out: Mutex::new(Out {
-                typed: VecDeque::new(), waiting: 0, size: None, here: false, stream: Some(writer), cut: None, dropped: 0, unsure: 0,
+                typed: VecDeque::new(), waiting: 0, size: None, here: false, anew: false, stream: Some(writer), cut: None, dropped: 0, unsure: 0,
                 unclosed: false, over: false,
             }),
             more: Condvar::new(),
             is_far: false,
             mark: Mutex::new(None),
             stays: AtomicBool::new(false),
+            says_sizes: AtomicBool::new(true),
             wake,
         });
         let it = Arc::clone(&shared);
@@ -699,6 +784,56 @@ mod tests {
     }
 
     #[test]
+    fn a_terminal_that_went_another_way_than_the_daemons_gets_its_picture() {
+        let (daemon, shared, _thread) = fake();
+        let it = Attached { session: "1".to_owned(), shared: Arc::clone(&shared) };
+        let asks = || { pause(50); std::mem::take(&mut shared.out.lock().anew) };
+        let resized = |cols: u8, rows: u8| say(&daemon, to_client::RESIZED, &[cols, 0, rows, 0]);
+        let picture = |cols: u8, rows: u8| {
+            say(&daemon, to_client::PICTURE, &[cols, 0, rows, 0, 1, 0, 0, 0]);
+            say(&daemon, to_client::REPAINT, b"x");
+            // Or it would come after the next step.
+            pause(50);
+        };
+        picture(20, 4);
+        assert!(!asks());
+        // Nothing was written meanwhile.
+        it.resize(30, 4, (8, 16));
+        resized(30, 4);
+        say(&daemon, to_client::OUTPUT, b"for 30");
+        assert!(!asks());
+        // Something was, for the old size.
+        it.resize(20, 4, (8, 16));
+        say(&daemon, to_client::OUTPUT, b"for 30");
+        assert!(!asks());
+        resized(20, 4);
+        assert!(asks());
+        // Once is enough.
+        it.resize(21, 4, (8, 16));
+        resized(21, 4);
+        assert!(!asks());
+        picture(21, 4);
+        assert!(!asks());
+        // The view goes there and back, and the daemon never hears of it.
+        { let mut term = it.term(); it.try_on(&mut term, 9, 4); }
+        assert!(!asks());
+        { let mut term = it.term(); it.try_on(&mut term, 21, 4); }
+        assert!(asks());
+        picture(21, 4);
+        // Two steps here, and one there.
+        { let mut term = it.term(); it.try_on(&mut term, 9, 4); }
+        it.resize(15, 4, (8, 16));
+        assert!(!asks());
+        resized(15, 4);
+        assert!(asks());
+        picture(15, 4);
+        assert!(!asks());
+        it.shared.set_shown(true);
+        it.resize_unseen(40, 4, (8, 16));
+        assert_eq!(it.term().cols(), 15);
+    }
+
+    #[test]
     fn a_daemon_that_knows_no_history_is_understood() {
         let (daemon, shared, thread) = fake();
         for _ in 0..2 { say(&daemon, to_client::REPAINT, b"a\r\nb\r\nc\r\nd\r\ne"); }
@@ -750,6 +885,24 @@ mod tests {
         for _ in 0..3 { say(&daemon, to_client::OUTPUT, b"\x07"); }
         pause(50);
         assert_eq!(wakes(), before + 1);
+    }
+
+    #[test]
+    fn a_daemon_that_says_no_sizes_is_asked_for_its_picture_after_each() {
+        let (_daemon, shared, _thread) = fake();
+        let it = Attached { session: "1".to_owned(), shared: Arc::clone(&shared) };
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        shared.out.lock().stream = Some(Arc::new(theirs));
+        { let shared = Arc::clone(&shared); drop(std::thread::spawn(move || write(&shared))); }
+        let mut ours = BufReader::new(ours);
+        let mut next = || tarae::attach::read_frame(&mut ours).unwrap().0;
+        it.resize(30, 4, (8, 16));
+        assert!([next(), next()] == [from_client::RESIZE_PIXELS, from_client::RESIZE]);
+        shared.says_sizes.store(false, Ordering::Release);
+        it.resize(31, 4, (8, 16));
+        assert!([next(), next(), next()] == [from_client::RESIZE_PIXELS, from_client::RESIZE, from_client::REPAINT]);
+        it.send(b"x");
+        assert!(next() == from_client::INPUT);
     }
 
     #[test]

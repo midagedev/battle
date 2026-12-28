@@ -1,0 +1,327 @@
+//! Whether what is on screen is what the session's daemon has, and what the program meant, after going to and fro between sessions
+//! that write: `tools/drive.sh torn [SEED] [ROUNDS] [WITHOUT,...]`. Each round does some things at random, stops the programs
+//! (`torn.py`), and compares. The same seed does the same things in the same order, but how far the programs are at each is up to the
+//! Mac, so one that failed may need a few runs. WITHOUT leaves kinds of them out: window, font, chat, guest, daemon, scale, keys. Without
+//! `chat` there is no conversation beside a terminal at all. KINDS=main,full has only those programs, which are the agents.
+//! DAEMON=path has the sessions kept by another build, as after an update of the app while programs run; leave out `daemon` then. With
+//! ON=1 it goes on after one that is wrong, and says at the end how many rounds were.
+//! SECONDS_MAX=110
+#![dialect(Rust)]
+
+use battle::attach::Attached;
+use battle::drive::{self, Driver};
+use battle::mac::objc::*;
+use battle::options::{CHAT_ON, CHAT_SIDE};
+use battle::{app, daemon, image, instant, paint, view};
+use battle::paint::Look;
+use std::io::{BufReader, Write};
+use std::os::darwin::process::Command;
+use std::os::unix::net::UnixStream;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tarae::client::Client;
+use tarae::json::Value;
+use tarae::wire::{self, from_client, to_client};
+use yeoul::Term;
+
+unsafe extern "C" {
+    fn CGBitmapContextCreate(data: Id, w: usize, h: usize, bits: usize, row: usize, space: Id, info: u32) -> Id;
+    fn CGBitmapContextGetData(context: Id) -> *const u8;
+    fn CGContextTranslateCTM(context: Id, x: f64, y: f64);
+    fn CGContextScaleCTM(context: Id, x: f64, y: f64);
+    fn CFRelease(it: Id);
+}
+
+fn main() -> ExitCode { drive::main(body) }
+
+fn home() -> String { std::env::var("TARAE_HOME").unwrap_or_default() }
+fn put(path: &str, text: &str) {
+    if let Some((folder, _)) = path.rsplit_once('/') { let _ = std::fs::create_dir_all(folder); }
+    std::fs::write(path, text).expect(path);
+}
+
+/// One with a record has a conversation beside it, and is narrower for that.
+fn session(kind: &str, name: &str, has_record: bool) -> String {
+    let home = home();
+    let program = format!("{home}/claude");
+    let here = std::env::current_exe().expect("no name").to_string_lossy().into_owned();
+    let script = format!("{}/examples/torn.py", here.rsplit_once("/out/").expect("not in out/").0);
+    put(&program, &format!("#!/bin/sh\nexec /usr/bin/python3 -I {script} \"$@\"\n"));
+    let _ = Command::new("/bin/chmod").args(&["+x", &program]).status();
+    let id = daemon::run(&[program, kind.to_owned(), name.to_owned()], "/tmp", Some(name), &battle::env::for_sessions()).expect("no session");
+    if has_record {
+        let path = format!("{home}/records/{name}.jsonl");
+        put(&path, "{\"type\":\"user\",\"timestamp\":\"2026-12-24T01:00:00.000Z\",\"promptSource\":\"typed\",\"message\":{\"content\":\"something\"}}\n");
+        put(&format!("{home}/sessions/{id}/battle.json"), &Value::object([("conversation", name.into()), ("transcript", path.as_str().into()), ("is_over", true.into()), ("since", 1u64.into()), ("turns", 1u64.into()), ("said", "".into()), ("task", "".into())]).to_string());
+    }
+    id
+}
+
+/// What the daemon has at this moment, painted on an empty terminal.
+fn daemons(id: &str, cell: (u16, u16)) -> Option<Term> {
+    let mut client = Client::connect().ok()?;
+    let answer = client.call("attach", Value::object([("session", id.into()), ("read_only", true.into()), ("history", 10_000u64.into()), ("images", true.into())])).ok()?.ok()?;
+    let mut stream = client.into_stream();
+    let mut making: Option<(Term, usize)> = None;
+    loop {
+        let (kind, bytes) = tarae::attach::read_frame(&mut stream).ok()?;
+        if kind == to_client::PICTURE {
+            let size = |at: usize| usize::from(u16::from_le_bytes([bytes[at], bytes[at + 1]]));
+            let mut term = Term::new(size(0), size(2), 10_000);
+            term.set_scrollback_stays(answer.get("scrollback_stays").and_then(Value::as_bool) == Some(true));
+            image::enable(&mut term, cell);
+            making = Some((term, u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize));
+        } else if kind == to_client::REPAINT || kind == to_client::OUTPUT {
+            let (mut term, left) = making.take()?;
+            drop(term.feed(&bytes));
+            if left <= bytes.len() { return Some(term); }
+            making = Some((term, left - bytes.len()));
+        }
+    }
+}
+
+/// A phone that has a session. It gives it back when it is dropped.
+struct Guest { stream: UnixStream, on: String }
+impl Drop for Guest { fn drop(&mut self) { let _ = self.stream.shutdown(std::net::Shutdown::Both); } }
+impl Guest {
+    fn new(id: &str, cols: u64, rows: u64) -> Option<Guest> {
+        let mut client = Client::connect().ok()?;
+        client.call("attach", Value::object([("session", id.into()), ("guest", true.into()), ("history", 100u64.into()), ("cols", cols.into()), ("rows", rows.into())])).ok()?.ok()?;
+        let mut from: BufReader<UnixStream> = client.into_stream();
+        let stream = from.get_ref().try_clone().ok()?;
+        drop(std::thread::spawn(move || while tarae::attach::read_frame(&mut from).is_ok() {}));
+        Some(Guest { stream, on: id.to_owned() })
+    }
+    fn resize(&self, cols: u16, rows: u16) {
+        let ([a, b], [c, d]) = (cols.to_le_bytes(), rows.to_le_bytes());
+        let mut out = Vec::new();
+        wire::frame(from_client::RESIZE, &[a, b, c, d], &mut out);
+        let _ = (&self.stream).write_all(&out);
+    }
+}
+
+/// Without its pictures, which are never the same to `paint` if they came twice.
+fn bare(term: &Term) -> paint::Frame {
+    let mut term = term.clone();
+    drop(term.feed(b"\x1b_Ga=d,d=A,q=2\x1b\\"));
+    paint::copy(&term, 0)
+}
+
+fn row(term: &Term, n: isize) -> String { term.row(n).map(|it| it.text()).unwrap_or_default().trim_end().to_owned() }
+
+/// The daemon of another build, before any other is there.
+fn other_daemon() {
+    let Ok(program) = std::env::var("DAEMON") else { return };
+    let _ = std::fs::create_dir_all(home());
+    let nothing = std::os::darwin::process::Stdio::null;
+    drop(Command::new(&program).args(&["daemon"]).stdin(nothing()).stdout(nothing()).stderr(nothing()).spawn().expect("no such daemon"));
+    let until = Instant::now() + Duration::from_secs(5);
+    while Client::connect_existing().is_err() { assert!(Instant::now() < until, "the other daemon doesn't answer"); std::thread::sleep(Duration::from_millis(20)); }
+}
+
+struct Test { on: Driver, view: Id, ids: Vec<(String, String)>, seed: u64, did: Vec<String>, began: Instant, guesses: bool }
+
+impl Test {
+    fn next(&mut self, most: u64) -> u64 {
+        self.seed ^= self.seed << 13;
+        self.seed ^= self.seed >> 7;
+        self.seed ^= self.seed << 17;
+        (self.seed >> 11) % most
+    }
+    fn note(&mut self, what: String) { let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |it| it.as_millis() % 1_000_000); self.did.push(format!("{at:6} {what}")); }
+
+    /// What is wrong with a session here, if anything is.
+    fn wrong(&self, id: &str, name: &str, turn: &str) -> Option<String> {
+        let Some(it) = app::attached(id) else { return None };
+        let Some(theirs) = daemons(id, it.cell()) else { return Some("the daemon gave no picture".to_owned()) };
+        let ours = it.term();
+        let sizes = ((ours.cols(), ours.rows()), (theirs.cols(), theirs.rows()));
+        if sizes.0 != sizes.1 { return Some(format!("GRID here {:?}, there {:?}", sizes.0, sizes.1)); }
+        let look = Look::new("Menlo", 13.0);
+        let areas = paint::changed_areas(&bare(&ours), &bare(&theirs), &look, rect(0.0, 0.0, 100.0, 100.0));
+        let mut said = String::new();
+        if !areas.is_empty() {
+            said += &format!("GRID {:?}: {} areas, cursor here {:?} there {:?}\n", sizes.0, areas.len(), (ours.cursor().row, ours.cursor().col), (theirs.cursor().row, theirs.cursor().col));
+            for n in 0..ours.rows() as isize { let (a, b) = (row(&ours, n), row(&theirs, n)); if a != b { said += &format!("  {n:3} here  {a}\n      there {b}\n"); } }
+        }
+        {
+            let of = |term: &Term| term.pictures(0..term.rows() as isize).iter().map(|it| format!("{it:?}")).collect::<Vec<String>>();
+            let (ours, theirs) = (of(&ours), of(&theirs));
+            for it in &ours { if !theirs.contains(it) { said += &format!("  only here  {it}\n"); } }
+            for it in &theirs { if !ours.contains(it) { said += &format!("  only there {it}\n"); } }
+        }
+        if ours.modes() != theirs.modes() { said += &format!("MODES here {:?} there {:?}\n", ours.modes(), theirs.modes()); }
+        if let Ok(truth) = std::fs::read_to_string(format!("{}/{name}.truth", home())) {
+            let mut lines = truth.lines();
+            if lines.next() != Some(turn) { return Some("the program didn't stop".to_owned()); }
+            // The next daemon has the output and not at which sizes it was written: see tarae's `Session::open`.
+            if let (Some(size), false) = (lines.next(), self.guesses) {
+                if size != format!("{} {}", theirs.cols(), theirs.rows()) { said += &format!("PROGRAM has {size}, the daemon {:?}\n", sizes.1); }
+                for n in 0..theirs.rows() as isize {
+                    let (a, b) = (row(&theirs, n), lines.next().unwrap_or_default());
+                    if a != b { said += &format!("PROGRAM {n:3} there {a}\n        meant {b}\n"); }
+                }
+            }
+        } else { return Some("the program said nothing".to_owned()); }
+        if said.is_empty() { None } else { Some(said) }
+    }
+
+    /// Whether the layer has what is drawn anew, and that is of the terminal as it is.
+    fn wrong_on_screen(&self) -> Option<String> {
+        if !view::is_up_to_date(self.view) { return Some("SCREEN the frame isn't the terminal's".to_owned()); }
+        // SAFETY: our window and view, on the main thread; a surface that nobody writes to now, and a context that is as large.
+        unsafe {
+            send(self.on.window, sel("displayIfNeeded\0"));
+            send(class("CATransaction\0"), sel("flush\0"));
+            let it = send(send(self.view, sel("layer\0")), sel("contents\0"));
+            if it.is_null() { return Some("SCREEN no surface".to_owned()); }
+            let scale = get_real(send(self.view, sel("layer\0")), sel("contentsScale\0"));
+            let bounds = get_rect(self.view, sel("bounds\0"));
+            let (w, h) = (get_int(it, sel("width\0")) as usize, get_int(it, sel("height\0")) as usize);
+            if (w, h) != ((bounds.size.w * scale).ceil() as usize, (bounds.size.h * scale).ceil() as usize) { return Some(format!("SCREEN the surface is {w}x{h}")); }
+            let space = send(send(self.on.window, sel("colorSpace\0")), sel("CGColorSpace\0"));
+            let anew = CGBitmapContextCreate(NIL, w, h, 8, w * 4, space, 6 | 2 << 12);
+            CGContextTranslateCTM(anew, 0.0, h as f64);
+            CGContextScaleCTM(anew, scale, -scale);
+            view::draw_anew(self.view, anew, bounds);
+            let (ours, across) = (send(it, sel("baseAddress\0")) as *const u8, get_int(it, sel("bytesPerRow\0")) as usize);
+            let theirs = CGBitmapContextGetData(anew);
+            let (mut count, mut first) = (0, None);
+            for y in 0..h {
+                let (a, b) = (std::slice::from_raw_parts(ours.add(y * across), w * 4), std::slice::from_raw_parts(theirs.add(y * w * 4), w * 4));
+                for (a, b) in a.chunks(4).zip(b.chunks(4)) {
+                    if a[2].abs_diff(b[2]).max(a[1].abs_diff(b[1])).max(a[0].abs_diff(b[0])) > 3 { count += 1; if first.is_none() { first = Some(y); } }
+                }
+            }
+            CFRelease(anew);
+            if count > 0 { Some(format!("SCREEN {count} pixels differ, from line {first:?} of {h}")) } else { None }
+        }
+    }
+
+    fn check(&mut self, round: u64) -> bool {
+        let turn = format!("{round}");
+        put(&format!("{}/still", home()), &turn);
+        self.on.wait(0.45);
+        let ids = self.ids.clone();
+        let mut good = true;
+        // One that is only late is right by the end of this.
+        for tries in 0..8 {
+            let mut all: Vec<String> = Vec::new();
+            for (id, name) in &ids { if let Some(why) = self.wrong(id, name, &turn) { all.push(format!("{name}: {why}")); } }
+            if let Some(why) = self.wrong_on_screen() { all.push(why); }
+            if all.is_empty() { break; }
+            if tries < 7 { self.on.wait(0.4); continue; }
+            good = false;
+            println!("WRONG  round {round}");
+            for it in &all { println!("{it}"); }
+            for (_, name) in &ids {
+                let sizes = std::fs::read_to_string(format!("{}/{name}.sizes", home())).unwrap_or_default();
+                let all: Vec<&str> = sizes.lines().collect();
+                println!("{name} heard {}", all[all.len().saturating_sub(12)..].join("; "));
+            }
+            println!("what happened:");
+            for it in &self.did { println!("{it}"); }
+        }
+        let _ = std::fs::remove_file(format!("{}/still", home()));
+        self.did.clear();
+        good
+    }
+}
+
+fn body(words: &[String]) -> bool {
+    let seed: u64 = words.first().and_then(|it| it.parse().ok()).unwrap_or(1);
+    let rounds: u64 = words.get(1).and_then(|it| it.parse().ok()).unwrap_or(10);
+    let without: Vec<String> = words.get(2).map(|it| it.split(',').map(|it| it.to_owned()).collect()).unwrap_or_default();
+    let has = |what: &str| !without.iter().any(|it| it == what);
+    CHAT_SIDE.set("right");
+    if has("chat") { CHAT_ON.set("1"); }
+    let kinds = [("main", true), ("full", true), ("main", false), ("full", false), ("flood", false), ("shell", true), ("pictures", false)];
+    let only = std::env::var("KINDS").unwrap_or_default();
+    let goes_on = std::env::var_os("ON").is_some();
+    other_daemon();
+    let ids: Vec<(String, String)> = kinds.iter().filter(|it| only.is_empty() || only.split(',').any(|one| one == it.0)).map(|(kind, record)| { let name = format!("{kind}{}", if *record { "-r" } else { "" }); (session(kind, &name, *record), name) }).collect();
+    let on = Driver::open();
+    on.resize(1300.0, 800.0);
+    on.until(8.0, || instant::is_ready());
+    // SAFETY: our window: the list, the terminal.
+    let view = unsafe { send_int(send(send(on.window, sel("contentView\0")), sel("subviews\0")), sel("objectAtIndex:\0"), 1) };
+    let mut t = Test { on, view, ids, seed: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, did: Vec::new(), began: Instant::now(), guesses: false };
+    for (id, _) in t.ids.clone() { app::show(&id); on.wait(0.3); }
+    let mut bad = usize::from(!t.check(0));
+    if bad > 0 && !goes_on { return false; }
+    let mut guest: Option<Guest> = None;
+    let (mut goes, mut others) = (0, 0);
+    for round in 1..=rounds {
+        for _ in 0..8 + t.next(16) {
+            match t.next(20) {
+                0 | 1 if has("window") => {
+                    let (w, h) = (700 + t.next(12) * 100, 500 + t.next(6) * 60);
+                    t.note(format!("window {w} {h}"));
+                    on.resize(w as f64, h as f64);
+                    others += 1;
+                }
+                2 if has("font") => {
+                    let what = ["largerText:\0", "smallerText:\0"][t.next(2) as usize];
+                    t.note(what.trim_end_matches('\0').to_owned());
+                    // SAFETY: the app's delegate has both.
+                    unsafe { send_id(send(on.app, sel("delegate\0")), sel(what), NIL); }
+                    others += 1;
+                }
+                3 if has("chat") => { t.note("chat".to_owned()); battle::chat_view::toggle(); others += 1; }
+                4 | 5 if has("guest") => {
+                    others += 1;
+                    if t.next(3) == 0 { t.note("guest leaves".to_owned()); guest = None; }
+                    else if let (Some(it), 0) = (&guest, t.next(2)) {
+                        let (cols, rows) = (40 + t.next(20), 30 + t.next(20));
+                        let on = it.on.clone();
+                        it.resize(cols as u16, rows as u16);
+                        t.note(format!("guest on {on} has {cols} {rows}"));
+                    } else {
+                        let at = t.next(t.ids.len() as u64) as usize;
+                        let (id, name) = t.ids[at].clone();
+                        let (cols, rows) = (40 + t.next(20), 30 + t.next(20));
+                        t.note(format!("guest on {id} {name} {cols} {rows}"));
+                        guest = Guest::new(&id, cols, rows);
+                    }
+                }
+                6 if has("daemon") && t.next(6) == 0 => {
+                    t.note("daemon killed".to_owned());
+                    t.guesses = true;
+                    let info = Client::connect().and_then(|mut c| c.call("daemon.info", Value::object([])));
+                    if let Some(pid) = info.ok().and_then(|it| it.ok()).and_then(|it| it["pid"].as_u64()) {
+                        // SAFETY: the daemon of this program's own TARAE_HOME.
+                        unsafe { tarae::sys::c::kill(pid as i32, 9); }
+                    }
+                    others += 1;
+                }
+                8 if has("scale") => {
+                    let scale = (1 + t.next(2)) as f64;
+                    t.note(format!("a screen with {scale} pixels to a point"));
+                    view::set_look(view, Look::main(&battle::look::letters()).on(scale));
+                    others += 1;
+                }
+                7 if has("keys") => { t.note("Page Up".to_owned()); on.key("\u{f72c}", 116, drive::SHIFT); on.key("\u{f72d}", 119, drive::SHIFT); }
+                _ => {
+                    let at = t.next(t.ids.len() as u64) as usize;
+                    let (id, name) = t.ids[at].clone();
+                    t.note(format!("to {id} {name}"));
+                    app::show(&id);
+                    goes += 1;
+                }
+            }
+            let nap = [0, 0, 5, 20, 60, 170, 260][t.next(7) as usize];
+            if nap > 0 { t.note(format!("  {nap} ms")); on.wait(nap as f64 / 1000.0); }
+        }
+        if t.next(2) == 0 { guest = None; }
+        if !t.check(round) {
+            println!("seed {seed}, {goes} times to another session");
+            bad += 1;
+            if !goes_on { return false; }
+        }
+    }
+    for (_, name) in t.ids.clone() { println!("       {name} heard of {} sizes", std::fs::read_to_string(format!("{}/{name}.sizes", home())).unwrap_or_default().lines().count()); }
+    if bad > 0 { println!("WRONG  {bad} of {} rounds, seed {seed}", rounds + 1); return false; }
+    println!("ok     seed {seed}: {rounds} rounds, {goes} times to another session, {others} other things, {:.0} s", t.began.elapsed().as_secs_f64());
+    true
+}

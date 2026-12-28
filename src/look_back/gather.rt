@@ -1,0 +1,188 @@
+//! Reads what was said in all conversations, the last day of each first and then what is before that, as far as somebody goes. Two are read at
+//! a time, after everything else that the Mac does, and nothing is written down. The words are in memory for as long as the screen is open.
+
+use crate::phone::chat::{Heard, Source};
+use crate::said;
+use std::lang::rust::native::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use tarae_vt::lists::{self, Grow, ToList};
+
+/// What the agents work with needs the rest of the Mac.
+const HANDS: usize = 2;
+pub const DAY: u64 = 24 * 3_600_000;
+/// A card has room for no more letters than this.
+const LETTERS: usize = 700;
+
+/// A picture by its line and its number there.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Shot { pub line: u64, pub n: usize }
+
+/// What somebody said, and what they gave with it.
+#[derive(Clone, Debug, Drop)]
+pub struct Word { pub is_me: bool, pub at: u64, pub line: u64, pub text: String, pub shots: Vec<Shot>, /** Links and files, by their names. */ pub things: Vec<(bool, String)> }
+
+/// What was read of a conversation: its place among those that were given, and its words, the last one first.
+#[derive(Drop)]
+pub struct Read { pub source: usize, pub words: Vec<Word> }
+
+/// What is told of a look: what was read of a conversation, or that all have been looked at, and whether there is something still older.
+#[derive(Drop)]
+pub enum Look { Read(Read), Over { has_more: bool } }
+
+#[derive(Drop)]
+struct Shared { sources: Vec<Source>, /** Where each look stopped, or 0 where there is nothing more. */ stopped: Vec<Mutex<u64>>, is_over: AtomicBool, tell: fn(u64, Look), turn: u64 }
+
+/// Reads as far back as it is told to, and stops at once when it is let go of.
+pub struct Reader { shared: Arc<Shared> }
+impl Drop for Reader { fn drop(&mut self) { self.shared.is_over.store(true, Ordering::Release); } }
+
+impl Reader {
+    /// `tell` is called in a thread for each that has something, and once when a look is over.
+    pub fn new(sources: Vec<Source>, turn: u64, tell: fn(u64, Look)) -> Reader {
+        let stopped = sources.iter().map(|_| Mutex::new(u64::MAX)).listed();
+        Reader { shared: Arc::new(Shared { sources, stopped, is_over: AtomicBool::new(false), tell, turn }) }
+    }
+    /// Everything since then that hasn't been read. Not while another look goes on.
+    pub fn look(&self, since: u64) {
+        let (next, left) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(HANDS)));
+        for _ in 0..HANDS {
+            let (it, next, left) = (Arc::clone(&self.shared), Arc::clone(&next), Arc::clone(&left));
+            crate::thread::aside(move || read(&it, since, &next, &left));
+        }
+    }
+}
+
+fn read(shared: &Shared, since: u64, next: &AtomicUsize, left: &AtomicUsize) {
+    crate::thread::wait_for_others();
+    let is_open = || !shared.is_over.load(Ordering::Acquire);
+    while is_open() {
+        let source = next.fetch_add(1, Ordering::AcqRel);
+        let Some(own) = shared.sources.get(source) else { break };
+        let before = *shared.stopped[source].lock();
+        // Nobody has written to it since then, so there is nothing.
+        if before == 0 || own.changed() < since { continue; }
+        let (words, stopped) = words(own, before, since, &is_open);
+        if !is_open() { break; }
+        *shared.stopped[source].lock() = stopped;
+        if !words.is_empty() { (shared.tell)(shared.turn, Look::Read(Read { source, words })); }
+    }
+    // The lines went through here, some with whole pictures in them.
+    super::lean();
+    if left.fetch_sub(1, Ordering::AcqRel) == 1 && is_open() { (shared.tell)(shared.turn, Look::Over { has_more: shared.stopped.iter().zip(&shared.sources).any(|(at, own)| *at.lock() != 0 && own.changed() > 0) }); }
+}
+
+/// What was said before a place and not before a time, and the place where the next look begins.
+fn words(source: &Source, before: u64, since: u64, goes_on: &dyn Fn() -> bool) -> (Vec<Word>, u64) {
+    let mut all: Vec<Word> = Vec::new();
+    // Given, with no words yet that it belongs to.
+    let (mut shots, mut files): (Vec<(u64, Shot)>, Vec<(u64, String)>) = (Vec::new(), Vec::new());
+    // Where the next look goes on, and how far back this one has come.
+    let (mut end, mut low) = (0, before);
+    source.every_before(before, goes_on, &mut |it| {
+        let (Heard::Said { line, .. } | Heard::Picture { line, .. } | Heard::File { line, .. } | Heard::Shown { line, .. }) = &it;
+        let line = *line;
+        match it {
+            Heard::Picture { line, n, path: _ } => shots.put((line, Shot { line, n })),
+            Heard::File { line, path } => files.put((line, path.rsplit('/').next().unwrap_or(&path).to_owned())),
+            Heard::Shown { line, shown } => files.put((line, shown.name().to_owned())),
+            Heard::Said { is_me, at, line, text } => {
+                // What came in the same line is of these words. An agent first gives something and then says what it is.
+                give(&mut all, &mut shots, &mut files, Some(line));
+                // These are for the next look, with what was given in their line.
+                if at > 0 && at < since { end = low; return false; }
+                if !is_said(is_me, &text) { return true; }
+                let things = said::links(&text).into_iter().map(|(url, name)| (true, if name.is_empty() { bare(&url) } else { name })).take(3).listed();
+                all.put(Word { is_me, at, line, text: plain(&text, LETTERS), shots: Vec::new(), things });
+                give(&mut all, &mut shots, &mut files, None);
+            }
+        }
+        low = low.min(line);
+        true
+    });
+    give(&mut all, &mut shots, &mut files, Some(u64::MAX));
+    (all, end)
+}
+
+/// Gives what waits to the last words that were put there: those of other lines than `but`, or those of the same one.
+fn give(all: &mut [Word], shots: &mut Vec<(u64, Shot)>, files: &mut Vec<(u64, String)>, but: Option<u64>) {
+    let Some(word) = all.last_mut() else { return };
+    let is_its = |line: u64| match but { Some(but) => line != but, None => line == word.line };
+    let own = shots.iter().filter(|it| is_its(it.0)).map(|it| it.1.clone()).listed();
+    let named = files.iter().filter(|it| is_its(it.0)).map(|it| (false, it.1.clone())).listed();
+    lists::keep(shots, |it| !is_its(it.0));
+    lists::keep(files, |it| !is_its(it.0));
+    word.shots.put_all(own.into_iter().rev());
+    word.things.put_all(named.into_iter().rev());
+}
+
+/// The bytes of a picture, from the record. All of them come from here.
+pub fn bytes(source: &Source, shot: &Shot) -> Option<Vec<u8>> { source.picture(shot.line, shot.n) }
+
+/// What Claude Code or another agent puts there in tags wasn't said by anybody.
+fn is_said(is_me: bool, text: &str) -> bool { !(is_me && text.trim_start().starts_with('<')) && text.chars().any(|c| !c.is_whitespace()) }
+
+fn bare(url: &str) -> String { url.split_once("://").map_or(url, |it| it.1).trim_end_matches('/').to_owned() }
+
+/// The words without the signs of Markdown, as far as a card has room for them. Paragraphs stay, and code and tables don't.
+pub fn plain(text: &str, most: usize) -> String {
+    let mut out = String::new();
+    let (mut count, mut is_code) = (0, false);
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with("```") { is_code = !is_code; continue; }
+        if is_code || line.starts_with('|') { continue; }
+        if line.is_empty() { if !out.is_empty() && !out.ends_with("\n\n") { out.push('\n'); } continue; }
+        let line = line.trim_start_matches('#').trim_start();
+        let (sign, line) = match line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) { Some(rest) => ("• ", rest), None => ("", line) };
+        out.push_str(sign);
+        let mut rest = line;
+        while let Some(c) = rest.chars().next() {
+            // [name](address)
+            if c == '[' && let Some((name, after)) = rest[1..].split_once("](") && !name.contains('[') && let Some((_, after)) = after.split_once(')') {
+                out.push_str(name);
+                count += name.chars().count();
+                rest = after;
+                continue;
+            }
+            rest = &rest[c.len_utf8()..];
+            if c == '`' || c == '*' && (rest.starts_with('*') || line.contains("**")) || c.is_control() { continue; }
+            out.push(c);
+            count += 1;
+            if count > most { out.push('…'); return out; }
+        }
+        out.push('\n');
+    }
+    // Something is there, or it wouldn't have been said: only code, or a table.
+    if out.trim().is_empty() { return text.lines().map(|it| it.trim()).filter(|it| !it.starts_with("```")).take(12).collect::<Vec<&str>>().join("\n").chars().take(most).collect(); }
+    out.trim_end().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn look_back_words_are_without_signs() {
+        assert_eq!(plain("## Done\n\nThe **night** tiles are in `out/`:\n- see [the map](https://a.com/x) now\n- 2 * 3\n\n\n```\ncode\n```\n| a | b |\n", LETTERS), "Done\n\nThe night tiles are in out/:\n• see the map now\n• 2 * 3");
+        assert_eq!(plain("```\nrm -r out\n```", LETTERS), "rm -r out");
+        assert_eq!(plain(&"가".repeat(2000), LETTERS).chars().count(), LETTERS + 2);
+    }
+
+    #[test]
+    fn look_back_reads_a_day_and_then_the_rest() {
+        let folder = format!("{}/battle-gather-{}", std::env::temp_dir().to_str().unwrap(), std::process::id());
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = format!("{folder}/a.jsonl");
+        let line = |day: u32, minute: u32, who: &str, content: &str| format!("{{\"type\":\"{who}\",{}\"timestamp\":\"2026-12-{day:02}T01:{minute:02}:00.000Z\",\"message\":{{\"id\":\"m{day}{minute}\",\"role\":\"{who}\",\"content\":{content}}}}}\n", if who == "user" { "\"promptSource\":\"typed\"," } else { "" });
+        let picture = "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}}";
+        let text = line(20, 1, "user", &format!("[{{\"type\":\"text\",\"text\":\"the first\"}},{picture}]")) + &line(21, 1, "assistant", "[{\"type\":\"text\",\"text\":\"see https://a.com/x\"}]") + &line(22, 1, "user", &format!("[{{\"type\":\"text\",\"text\":\"this one\"}},{picture}]")) + &line(22, 2, "assistant", "[{\"type\":\"text\",\"text\":\"the last\"}]");
+        std::fs::write(&path, text).unwrap();
+        let source = Source::at(crate::agent::Record::Claude, path).unwrap();
+        let time = |day: u64| (1_766_188_800 + 86_400 * (day - 20) + 365 * 86_400) * 1000;
+        let (late, stopped) = words(&source, u64::MAX, time(22), &|| true);
+        let (early, end) = words(&source, stopped, 0, &|| true);
+        let _ = std::fs::remove_dir_all(&folder);
+        let said = |all: &[Word]| all.iter().map(|it| format!("{} {} {}", it.text, it.shots.len(), it.things.len())).collect::<Vec<String>>().join("|");
+        assert_eq!((said(&late).as_str(), said(&early).as_str(), end), ("the last 0 0|this one 1 0", "see https://a.com/x 0 1|the first 1 0", 0));
+    }
+}

@@ -45,6 +45,9 @@ pub(crate) fn program() -> Option<String> {
     link.or_else(|| fs::canonicalize(std::env::current_exe().ok()?).ok())?.to_str().map(|it| it.to_owned())
 }
 
+/// Those of its tools that have the page as a file. The other words that artifacts have in common are many: `ArtifactData`, `list_artifacts`.
+const PUBLISHES: &str = "^(Artifact|mcp__.+__publish_files)$";
+
 fn string(value: &Value, key: &str) -> String { value.get(key).and_then(Value::as_str).unwrap_or("").to_owned() }
 
 // ---- The settings.
@@ -67,6 +70,10 @@ pub fn for_claude(status: Option<Value>) -> Option<String> {
         ("UserPromptSubmit", on(vec![run("prompt")])),
         ("PostToolBatch", on(vec![run("tools")])),
         ("Stop", on(vec![run("stop"), wait])),
+        // Only for the tools that publish an artifact. Claude Code doesn't wait for it, and hears of nothing that goes wrong.
+        ("PostToolUse", Value::Array(vec![Value::object([("matcher", PUBLISHES.into()), ("hooks", Value::Array(vec![Value::object([
+            ("type", "command".into()), ("command", format!("[ ! -x {program} ] || {program} hook shown 2> /dev/null || :").into()), ("timeout", 60u64.into()), ("async", true.into()),
+        ])]))])])),
         ("StopFailure", Value::Array(vec![Value::object([("matcher", "rate_limit".into()), ("hooks", Value::Array(vec![run("limit")]))])])),
     ]))]);
     if let (Value::Object(all), Some(Value::Object(mut line))) = (&mut all, status) {
@@ -100,6 +107,7 @@ fn happened(session: &str, event: &str) -> Option<Value> {
     let mut text = String::new();
     input.read_to_string(&mut text).ok()?;
     let it = json::parse(&text).ok()?;
+    if event == "shown" { shown(&text, &it); return None; }
     if it.get("agent_id").is_some() { return None; }
     if event == "limit" {
         if string(&it, "error") != "rate_limit" { return None; }
@@ -112,6 +120,10 @@ fn happened(session: &str, event: &str) -> Option<Value> {
         return None;
     }
     let mut facts = facts(session).unwrap_or_default();
+    // SAFETY: it only asks. The shell that began this has become it, so that is the agent.
+    let agent = unsafe { getppid() }.max(0) as u64;
+    if is_inner(&facts, &string(&it, "session_id"), agent, is_there) { return None; }
+    facts.agent = agent;
     facts.conversation = string(&it, "session_id");
     facts.transcript = string(&it, "transcript_path");
     match event {
@@ -138,6 +150,31 @@ fn happened(session: &str, event: &str) -> Option<Value> {
         }
         _ => None,
     }
+}
+
+/// Whether another agent says this, that the session's own one has begun in the middle of its turn. It has the same name for the session, and
+/// its end isn't the end here.
+fn is_inner(facts: &Facts, conversation: &str, agent: u64, is_there: fn(u64) -> bool) -> bool {
+    !facts.is_over && facts.turns + facts.asked > 0 && facts.agent > 1 && facts.agent != agent && facts.conversation != conversation && is_there(facts.agent)
+}
+
+fn is_there(process: u64) -> bool {
+    unsafe extern "C" { fn kill(pid: c_int, signal: c_int) -> c_int; }
+    // SAFETY: signal 0 does nothing but look.
+    c_int::try_from(process).is_ok_and(|pid| pid > 1 && unsafe { kill(pid, 0) } == 0)
+}
+
+/// Keeps what an artifact looks like, as its file can be gone in a minute. It belongs to the record that the call is in.
+fn shown(text: &str, it: &Value) {
+    let raw = |key: &str| record::field(text.as_bytes(), key);
+    let Some((path, _)) = raw("tool_name").zip(raw("tool_input")).and_then(|(name, input)| crate::phone::chat::published(name, input)) else { return };
+    let (mut of, agent) = (string(it, "transcript_path"), string(it, "agent_id"));
+    if !agent.is_empty() {
+        if !agent.bytes().all(|it| it.is_ascii_alphanumeric() || matches!(it, b'-' | b'_')) { return; }
+        of = format!("{}/subagents/agent-{agent}.jsonl", of.trim_end_matches(".jsonl"));
+    }
+    if path.is_empty() || crate::cover::shown(&of, &[(string(it, "tool_use_id"), path)]).is_none() { return; }
+    crate::thumbs::settle();
 }
 
 // ---- Waiting at rest.
@@ -256,6 +293,100 @@ pub(crate) mod tests {
         Some(String::from_utf8(said).unwrap().trim().to_owned())
     }
 
+    /// As Claude Code 2.1.358 gives it.
+    const STOP: &str = r#"{"background_tasks":[{"id":"buifvnec7","type":"shell","status":"running","description":"d","command":"sleep 20"}],
+        "session_crons":[{"id":"67e40e73","schedule":"*/7 * * * *","recurring":true,"prompt":"look again","next_fire_at":1798467325222.9592}]}"#;
+    const MINUTE: u64 = 60_000;
+
+    #[test]
+    fn what_runs_and_what_is_set_holds_a_turn() {
+        let said = |text: &str| json::parse(text).unwrap();
+        let mut it = Facts::default();
+        it.ask("go", None, None, 1_798_467_000_000);
+        it.end(&said(STOP), 1_798_467_010_000);
+        assert_eq!((it.wakes, it.running.as_slice()), (1_798_467_325_222, &[("buifvnec7".to_owned(), 1_798_467_010_000, "shell".to_owned())][..]));
+        assert!(it.held_until() == Some(1_798_467_010_000 + 45 * MINUTE) && !it.is_surely_theirs());
+        assert!(facts_in(&to_value(&it)) == it && it.may_serve().is_none());
+        // What it has set itself is no word of the person's.
+        assert!(!it.ask("look again", None, None, 1_798_467_326_000) && it.asked == 1_798_467_000_000);
+
+        let runs = |ids: &[&str]| said(&format!("{{\"background_tasks\":[{}]}}", ids.iter().map(|id| format!("{{\"id\":\"{id}\",\"type\":\"{}\",\"command\":\"c\"}}", if *id == "agent" { "subagent" } else { "shell" })).collect::<Vec<_>>().join(",")));
+        let mut it = Facts::default();
+        it.ask("start the server", None, None, 10);
+        it.end(&runs(&["server"]), 20);
+        assert_eq!(it.held_until(), Some(20 + 45 * MINUTE));
+        // It ran before they spoke again, so it isn't what the session waits for. But nobody is called where anything runs.
+        it.ask("now the page", None, None, 30);
+        it.end(&runs(&["server"]), 40);
+        assert!(it.held_until().is_none() && !it.is_surely_theirs() && it.running == [("server".to_owned(), 20, "shell".to_owned())]);
+        it.agent = 77;
+        assert!(it.may_serve() == Some((77, 1)) && it.runs_since().is_none());
+        it.ask("and test it", None, None, 50);
+        it.end(&runs(&["server", "test"]), 60);
+        assert!(it.may_serve() == Some((77, 2)) && it.runs_since() == Some(60));
+        // An agent has no port, and is always waited for.
+        let mut with_agent = it.clone();
+        with_agent.end(&runs(&["server", "agent"]), 61);
+        assert!(with_agent.may_serve().is_none());
+        assert_eq!(it.held_until(), Some(60 + 45 * MINUTE));
+        it.ask("<task-notification>", None, None, 70);
+        it.end(&runs(&["server"]), 80);
+        assert!(it.held_until().is_none());
+        it.end(&runs(&[]), 90);
+        assert!(it.held_until().is_none() && it.is_surely_theirs());
+
+        // A time that is far off holds nothing, though nobody is called; one without a time does for as long as a command.
+        let wakes = |more: &str| { let mut it = Facts::default(); it.ask("x", None, None, 1); it.end(&said(&format!("{{\"session_crons\":[{{\"id\":\"1\"{more}}}]}}")), 100); it };
+        let far = wakes(&format!(",\"next_fire_at\":{}", 100 + 61 * MINUTE));
+        assert!(far.held_until().is_none() && !far.is_surely_theirs());
+        assert_eq!(wakes(&format!(",\"next_fire_at\":{}", 100 + 50 * MINUTE)).held_until(), Some(100 + 55 * MINUTE));
+        assert_eq!(wakes("").held_until(), Some(100 + 45 * MINUTE));
+    }
+
+    #[test]
+    fn agents_that_write_to_each_other_call_nobody() {
+        let said = json::parse("{}").unwrap();
+        let mut it = Facts::default();
+        for (text, seal) in [("[battle mail] 1 letter.", Some("deadbeef".to_owned())), ("Another Claude session sent a message:\nx", None), ("<teammate-message teammate_id=\"a\">x", None)] {
+            it = Facts::default();
+            assert!(it.ask("go", None, None, 1) && !it.ask(text, seal, None, 5));
+            it.end(&said, 9);
+            assert!((it.asked, it.lettered) == (1, 5) && !it.is_surely_theirs());
+        }
+        // The person has spoken to it since.
+        it.ask("go", None, None, 10);
+        it.end(&said, 12);
+        assert!(it.is_surely_theirs());
+    }
+
+    #[test]
+    fn an_agent_within_a_turn_does_not_end_it() {
+        let outer = Facts { conversation: "a".to_owned(), agent: 50, asked: 1, turns: 3, is_over: false, ..Facts::default() };
+        assert!(is_inner(&outer, "b", 60, |_| true));
+        // The same one, also with a new conversation; another in the place of one that is gone; and one at rest, in whose terminal somebody else begins.
+        assert!(!is_inner(&outer, "a", 60, |_| true) && !is_inner(&outer, "b", 50, |_| true) && !is_inner(&outer, "b", 60, |_| false));
+        assert!(!is_inner(&Facts { is_over: true, ..outer.clone() }, "b", 60, |_| true) && !is_inner(&Facts { agent: 0, ..outer }, "b", 60, |_| true));
+        assert!(is_there(u64::from(std::process::id())) && !is_there(0) && !is_there(1) && !is_there(u64::MAX));
+    }
+
+    #[test]
+    fn when_the_person_spoke_last_is_known() {
+        let mut it = Facts::default();
+        let said = |text: &str| json::parse(text).unwrap();
+        assert!(it.ask("고쳐 줘", None, None, 5));
+        it.end(&said(r#"{"last_assistant_message":"done"}"#), 9);
+        assert_eq!((it.asked, it.since, it.wakes), (5, 9, 0));
+        // A command that came to its end and a letter begin turns too, but nobody has spoken.
+        assert!(!it.ask("<task-notification>x", None, None, 11) && !it.ask("letter", Some("s".to_owned()), None, 12));
+        it.end(&said(r#"{"background_tasks":[],"session_crons":[{"id":"1"}]}"#), 13);
+        assert_eq!((it.asked, it.lettered, it.wakes), (5, 12, SOME_TIME));
+        assert!(facts_in(&to_value(&it)) == it);
+        it.ask("more", None, None, 20);
+        assert_eq!((it.asked, it.wakes), (20, 0));
+        // As one before this wrote it.
+        assert_eq!(facts_in(&said(r#"{"is_over":true,"since":3}"#)).asked, 0);
+    }
+
     #[test]
     fn the_settings_name_only_hooks() {
         let text = for_claude(None).unwrap();
@@ -268,6 +399,10 @@ pub(crate) mod tests {
             let waits = all.iter().filter(|it| it.get("asyncRewake").is_some()).count();
             assert_eq!(waits, usize::from(matches!(name, "SessionStart" | "Stop")));
         }
+        // No program is started for all the other tools, and nobody waits for this one.
+        let after = &hooks.get("PostToolUse").and_then(Value::as_array).unwrap()[0];
+        assert!(string(&after["hooks"].as_array().unwrap()[0], "command").ends_with(" || :"));
+        assert!(string(after, "matcher") == PUBLISHES && after["hooks"].as_array().unwrap()[0].get("async").and_then(Value::as_bool) == Some(true));
     }
 
     #[test]

@@ -1,0 +1,634 @@
+//! Looking back over seven made-up days (`look_back.py` writes them as Claude Code would: no agent and no network), in a window of its own.
+//!
+//! `tools/drive.sh look_back DIR`    the checks, and pictures into DIR
+//! `… DIR film`                      DIR/look-back.mp4: 60 pictures a second, slowly, fast and back; needs ffmpeg
+//! `… DIR sheet FROM TO`             DIR/sheet.png: twelve pictures of that film, one after the other
+//! `… DIR at PART...`                DIR/at-PART.png: at rest at these parts of the bar
+//! `… DIR lanes`                     DIR/lanes-N.png: at rest, with N sessions at work together
+//! `… DIR whole`                     DIR/whole.png and DIR/card.png: what was said last, alone and on its card
+//! `… DIR words`                     what was read
+//! `… DIR hands`                     the pointer, the trackpad and what is told to who hears it
+//! `… DIR cost`                      memory after twenty times, and what it costs at rest; build with OPT=1
+//! `… DIR rest [ROOM]`               asked as by the screen: a second after it stops nothing is drawn or made; ROOM: bytes for words set ahead
+//! `… DIR app`                       in battle itself: the shortcut, the keys after it, and four other sessions that write
+//! `… DIR time`                      how long a picture takes; build with OPT=1
+//! After these: `size=900x600`, `light`, `ko`, and another story, `kind=day:36`, `kind=long`, `kind=first`,
+//! `kind=empty`, or `kind=real:CONFIG`: the person's own records, which are only read. With these DIR has to be out/real.
+#![dialect(Rust)]
+use battle::drive::{self, Driver};
+use battle::mac::objc::*;
+use battle::haptic::{self, Feel};
+use battle::{app, chords, find, look_back, options, view};
+use std::io::Write;
+use std::os::darwin::process::{Command, Stdio};
+use std::process::ExitCode;
+use std::lang::rust::native::sync::Mutex;
+use std::time::Instant;
+
+static WENT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static FELT: Mutex<Vec<Feel>> = Mutex::new(Vec::new());
+fn go(to: find::To) { WENT.lock().push(format!("{to:?}")); }
+
+fn main() -> ExitCode { drive::main(body) }
+
+unsafe extern "C" {
+    fn CGBitmapContextCreate(data: *mut u8, width: usize, height: usize, bits: usize, row: usize, space: Id, info: u32) -> Id;
+    fn CGColorSpaceCreateDeviceRGB() -> Id;
+    fn CFRelease(it: Id);
+    fn CGContextScaleCTM(context: Id, x: f64, y: f64);
+    fn CGContextTranslateCTM(context: Id, x: f64, y: f64);
+    fn CGBitmapContextCreateImage(context: Id) -> Id;
+    fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
+    #[link_name = "objc_msgSend"]
+    fn new_mouse(to: Id, sel: Sel, kind: usize, at: Point, flags: usize, time: f64, window: isize, context: Id, number: isize, clicks: isize, pressure: f32) -> Id;
+    fn clock_gettime_nsec_np(clock: u32) -> u64;
+    fn mach_timebase_info(info: *mut u32) -> i32;
+    #[link_name = "objc_msgSend"]
+    fn image_with(to: Id, sel: Sel, image: Id) -> Id;
+}
+
+/// The layers as they are, with so many pixels to a point: BGRA.
+struct Shot { w: usize, h: usize, bytes: Vec<u8>, context: usize }
+impl Shot {
+    fn new(size: Size, scale: f64) -> Shot {
+        let (w, h) = ((size.w * scale) as usize, (size.h * scale) as usize);
+        let mut bytes = vec![0u8; w * h * 4];
+        // SAFETY: the bytes stay where they are for as long as this does.
+        let context = unsafe {
+            let it = CGBitmapContextCreate(bytes.as_mut_ptr(), w, h, 8, w * 4, CGColorSpaceCreateDeviceRGB(), 2 | 2 << 12);
+            CGContextTranslateCTM(it, 0.0, h as f64);
+            CGContextScaleCTM(it, scale, -scale);
+            it as usize
+        };
+        Shot { w, h, bytes, context }
+    }
+    fn take(&self) {
+        look_back::put_in_order();
+        // SAFETY: our layers into our context.
+        unsafe { let pool = objc_autoreleasePoolPush(); send_id(look_back::layer_of(), sel("renderInContext:\0"), self.context as Id); objc_autoreleasePoolPop(pool); }
+    }
+    fn save(&self, path: &str) -> bool {
+        // SAFETY: an image of what is there.
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let image = CGBitmapContextCreateImage(self.context as Id);
+            let rep = image_with(send(class("NSBitmapImageRep\0"), sel("alloc\0")), sel("initWithCGImage:\0"), image);
+            let good = drive::save(rep, path);
+            send(rep, sel("release\0"));
+            CFRelease(image);
+            objc_autoreleasePoolPop(pool);
+            good
+        }
+    }
+}
+impl Drop for Shot { fn drop(&mut self) { unsafe { CFRelease(self.context as Id); } } }
+
+/// Where the hand is in the film, as a part of all of it: seconds, and the part. In between it goes smoothly.
+const FILM: [(f64, f64); 11] = [(0.0, 1.0), (1.3, 1.0), (3.6, 0.93), (4.2, 0.92), (6.0, 0.28), (6.8, 0.255), (7.6, 0.27), (8.9, 0.80), (9.6, 0.853), (10.4, 0.86), (11.0, 0.86)];
+fn hand(t: f64) -> f64 {
+    let n = FILM.iter().position(|it| it.0 > t).unwrap_or(FILM.len() - 1).max(1);
+    let (a, b) = (FILM[n - 1], FILM[n]);
+    let part = ((t - a.0) / (b.0 - a.0)).clamp(0.0, 1.0);
+    a.1 + (b.1 - a.1) * part * part * (3.0 - 2.0 * part)
+}
+
+struct Stage { on: Driver, dir: String, good: bool }
+impl Drop for Stage { fn drop(&mut self) {} }
+
+impl Stage {
+    fn check(&mut self, what: &str, good: bool) { println!("{} {what}", if good { "ok    " } else { "WRONG " }); self.good &= good; }
+    fn picture(&mut self, name: &str) {
+        let shot = Shot::new(self.size(), 2.0);
+        shot.take();
+        let path = format!("{}/{name}.png", self.dir);
+        if !shot.save(&path) { self.check(&format!("a picture of {name}"), false); }
+    }
+    // SAFETY: our window.
+    fn size(&self) -> Size { unsafe { get_rect(send(self.on.window, sel("contentView\0")), sel("bounds\0")).size } }
+    fn content(&self) -> Id { unsafe { send(self.on.window, sel("contentView\0")) } }
+    fn open(&mut self, is_empty: bool) -> f64 {
+        let started = Instant::now();
+        look_back::open(self.content(), NIL, go);
+        let on = self.on;
+        on.until(20.0, || is_empty || look_back::count().0 > 0);
+        let first = started.elapsed().as_secs_f64();
+        on.until(60.0, || look_back::is_read());
+        println!("       first words after {:.0} ms, all {} after {:.0} ms", first * 1000.0, look_back::count().0, started.elapsed().as_secs_f64() * 1000.0);
+        first
+    }
+    /// The window is behind all others, where the screen asks it for nothing. So it is asked here.
+    fn still(&self) -> bool {
+        let started = Instant::now();
+        while started.elapsed().as_secs_f64() < 20.0 {
+            let goes_on = look_back::tick(1.0 / 60.0).1;
+            self.on.wait(0.004);
+            if !goes_on && look_back::is_still() { return true; }
+        }
+        false
+    }
+}
+
+fn body(words: &[String]) -> bool {
+    let word = |n: usize| words.get(n).map_or("", |it| it.as_str());
+    let number = |n: usize, or: f64| word(n).parse::<f64>().unwrap_or(or);
+    let dir = if word(0).is_empty() { "." } else { word(0) }.to_owned();
+    let _ = std::fs::create_dir_all(&dir);
+    let home = std::env::var("TARAE_HOME").unwrap_or_default();
+    let what = word(1).to_owned();
+    let option = |name: &str| words.iter().find_map(|it| it.strip_prefix(name)).map(|it| it.to_owned());
+    battle::words::set_korean(words.iter().any(|it| it == "ko"));
+    let kind = option("kind=").unwrap_or_else(|| "week".to_owned());
+    if kind.starts_with("real") && !dir.trim_end_matches('/').ends_with("out/real") { eprintln!("the person's own records are only shown in out/real"); return false; }
+    let script = std::env::current_exe().ok().and_then(|it| Some(it.parent()?.parent()?.join("examples/look_back.py"))).and_then(|it| it.to_str().map(|it| it.to_owned())).unwrap_or_default();
+    let mut argv = vec!["python3", "-I", script.as_str(), home.as_str()];
+    for it in kind.splitn(2, ':') { argv.push(it); }
+    // The app would offer to go on with these, so there they come later.
+    if word(1) == "app" { return in_battle(&dir, &argv); }
+    let out = Command::new("/usr/bin/env").args(&argv).output();
+    let said = out.map(|it| (String::from_utf8_lossy(&it.stdout).into_owned(), String::from_utf8_lossy(&it.stderr).into_owned())).unwrap_or_default();
+    let Ok(now) = said.0.trim().parse::<u64>() else { eprintln!("look_back.py: {} {}", said.0, said.1); return false };
+    look_back::pretend(now);
+    // The bar is the same all the time, but where it is looked at how it grows.
+    if word(1) != "far" { look_back::no_further(7); }
+    let size = option("size=").unwrap_or_else(|| "1500x950".to_owned());
+    let (w, h) = size.split_once('x').and_then(|it| Some((it.0.parse::<f64>().ok()?, it.1.parse::<f64>().ok()?))).unwrap_or((1500.0, 950.0));
+    // SAFETY: calls as AppKit's headers have them, on the main thread. The app stays in the background.
+    let on = unsafe {
+        let app = send(class("NSApplication\0"), sel("sharedApplication\0"));
+        send_int(app, sel("setActivationPolicy:\0"), 1);
+        let window = new_window(send(class("NSWindow\0"), sel("alloc\0")), sel("initWithContentRect:styleMask:backing:defer:\0"), rect(60.0, 60.0, w, h), 15 | 1 << 15, 2, false);
+        send_flag(window, sel("setReleasedWhenClosed:\0"), false);
+        send(app, sel("finishLaunching\0"));
+        send_id(window, sel("orderBack:\0"), NIL);
+        Driver { app, window }
+    };
+    on.wear(!words.iter().any(|it| it == "light"));
+    let mut it = Stage { on, dir, good: true };
+    let is_empty = kind == "empty";
+    if what == "cost" { on.wait(2.0); println!("       memory: {:.0} MB before it was ever opened", memory()); }
+    let first = it.open(is_empty);
+    let still = it.still();
+    it.check("it comes to rest", still);
+    if is_empty { it.picture("empty"); return it.good; }
+    match what.as_str() {
+        "film" | "sheet" => { film(&mut it, if what == "sheet" { Some((number(2, 0.0), number(3, 11.0))) } else { None }); }
+        "time" => time(&mut it),
+        "far" => far(&mut it),
+        "hands" => hands(&mut it),
+        "cost" => cost(&mut it),
+        "rest" => { look_back::room(word(2).parse().ok()); rest(&mut it); }
+        // The one that was said last, as space shows it.
+        "whole" => { it.on.key(" ", 49, 0); it.on.wait(0.5); let is = look_back::seen().0; it.check("space shows all of it", is); it.picture("whole"); it.on.key(" ", 49, 0); it.still(); it.picture("card"); }
+        "words" => for one in look_back::all_words() { println!("{one}"); },
+        "at" => for part in words[2..].iter().map_while(|it| it.parse::<f64>().ok()) { look_back::hand(part); it.on.wait(0.3); let still = it.still(); it.check("it comes to rest there", still); it.picture(&format!("at-{part}")); },
+        "lanes" => lanes(&mut it),
+        _ => {
+            it.check("the first words are there after 0.3 s", first < 0.3);
+            let words = look_back::count().0;
+            let on = it.on;
+            let mut seen = Vec::new();
+            for (code, flags) in [(123, 0), (123, 0), (124, 0), (123, 1 << 19), (124, 1 << 19), (123, 1 << 20), (115, 0), (119, 0)] { on.key("", code, flags); it.still(); seen.push(look_back::shown().2); }
+            it.check("← and → go to the word before and after", words > 100 && seen[1] < seen[0] && seen[2] == seen[0]);
+            it.check("⌥← and ⌥→ go to where the piece of work before and after begins", seen[3] < seen[2] && seen[4] > seen[3]);
+            it.check("⌘← goes a day back, and Home and End to the ends", seen[5] + 40_000_000 < seen[4] && seen[6] < seen[5] && seen[7] >= seen[0]);
+            on.key("\r", 36, 0);
+            let went = WENT.lock().clone();
+            it.check(&format!("Return goes to what was said last, and closes it: {went:?}"), !look_back::is_open() && went.len() == 1);
+            it.open(false);
+            it.still();
+            on.key("\u{1b}", 53, 0);
+            it.check("Esc closes it", !look_back::is_open());
+            it.open(false);
+            it.still();
+            it.picture("now");
+            hands(&mut it);
+            lanes(&mut it);
+        }
+    }
+    it.good
+}
+
+/// Goes to many times and leaves it alone, with pictures only when the screen would ask for them.
+fn rest(it: &mut Stage) {
+    let on = it.on;
+    let go_on = |seconds: f64| { let began = Instant::now(); while began.elapsed().as_secs_f64() < seconds { look_back::as_the_screen(); on.wait(1.0 / 120.0); } };
+    let (mut made, mut drawn, mut slowest, mut stays) = (0, 0, 0.0f64, 0);
+    for n in 0..=24 {
+        // Mostly in the last hours, where there is the most.
+        look_back::hand(if n % 3 == 0 { 1.0 - f64::from(n) / 24.0 } else { 1.0 - f64::from(n) / 400.0 });
+        look_back::turn(0.0, 0, 0);
+        let began = Instant::now();
+        while look_back::as_the_screen() && began.elapsed().as_secs_f64() < 5.0 { on.wait(1.0 / 120.0); }
+        slowest = slowest.max(began.elapsed().as_secs_f64());
+        go_on(1.0);
+        let before = look_back::done();
+        go_on(1.0);
+        let now = look_back::done();
+        (made, drawn) = (made.max(now.0 - before.0), drawn.max(now.1 - before.1));
+        stays += usize::from(now != before);
+    }
+    let is_there = look_back::is_still();
+    it.check(&format!("a second after it stops nothing more is made or drawn: {made} and {drawn} at most, at {stays} of 25 times; it stopped after {slowest:.1} s at most"), (made, drawn) == (0, 0));
+    it.check("and all that is to be seen is there", is_there);
+    it.picture("rest");
+}
+
+/// The pointer at a place of the window, from its top left.
+fn at(it: &Stage, x: f64, y: f64) -> Id {
+    // SAFETY: an event of our own for our own window.
+    unsafe { new_mouse(class("NSEvent\0"), sel("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:\0"), 6, Point { x, y: it.size().h - y }, 0, 0.0, get_int(it.on.window, sel("windowNumber\0")), NIL, 0, 1, 1.0) }
+}
+fn hands(it: &mut Stage) {
+    haptic::tell_instead(|what| FELT.lock().push(what));
+    let taken = || std::mem::take(&mut *FELT.lock());
+    let (size, view) = (it.size(), look_back::view());
+    let bar = size.h - 60.0;
+    let press = |name: &str, event: Id| unsafe { send_id(view, sel(name), event); };
+    look_back::hand(0.5);
+    it.still();
+    drop(taken());
+    let before = look_back::shown();
+    // Slowly, as fingers do.
+    for _ in 0..240 { look_back::turn(1.0, 4, 0); look_back::tick(1.0 / 120.0); }
+    let slow = taken();
+    look_back::turn(0.0, 8, 0);
+    it.still();
+    it.check(&format!("two fingers turn the time, and feel something: {} times", slow.len()), look_back::shown().0 != before.0 && !slow.is_empty() && slow.len() <= 25);
+    for _ in 0..60 { look_back::turn(6.0, 0, 4); look_back::tick(1.0 / 120.0); }
+    look_back::turn(0.0, 0, 8);
+    it.still();
+    it.check("what rolls on by itself is not felt", taken().is_empty());
+    for _ in 0..600 { look_back::turn(-90.0, 4, 0); look_back::tick(1.0 / 120.0); }
+    it.still();
+    let fast = taken();
+    it.check(&format!("the end is felt once: {fast:?}"), fast.iter().filter(|it| **it == Feel::Stop).count() == 1);
+    let bar_view = |x: f64| at(it, x, bar);
+    press("mouseDown:\0", bar_view(size.w * 0.4));
+    let _ = look_back::tick(1.0 / 60.0);
+    for n in 0..30 { press("mouseDragged:\0", bar_view(size.w * (0.4 + n as f64 * 0.01))); look_back::tick(1.0 / 60.0); }
+    press("mouseUp:\0", bar_view(size.w * 0.69));
+    it.still();
+    let part = look_back::shown().0;
+    it.check(&format!("a mouse drags the bar, to {part:.2}, and feels nothing"), (part - 0.69).abs() < 0.03 && taken().is_empty());
+    it.on.key("", 48, 0);
+    it.still();
+    it.picture("chosen");
+    if let Some(name) = look_back::name_at() {
+        press("mouseMoved:\0", at(it, name.origin.x + 20.0, name.origin.y + 8.0));
+        let lit = look_back::seen().1;
+        it.still();
+        it.picture("project");
+        press("mouseExited:\0", NIL);
+        it.check(&format!("a name lights its project: {lit:?}"), lit.is_some() && look_back::seen().1.is_none());
+    } else { it.check("there is a name", false); }
+    let all = look_back::times_with(2, true);
+    if let Some(time) = all.get(all.len() / 2) {
+        look_back::hand_at(*time);
+        it.still();
+        it.on.key(" ", 49, 0);
+        it.on.wait(0.4);
+        let is = look_back::seen().0;
+        it.picture("closer");
+        it.on.key("\u{1b}", 53, 0);
+        it.check("space shows a picture alone, and Esc goes back to the rest", is && !look_back::seen().0 && look_back::is_open());
+    } else { it.check("there is a picture", false); }
+    // SAFETY: elements of ours, asked as AppKit asks them.
+    unsafe {
+        let all = send(view, sel("accessibilityChildren\0"));
+        let count = get_int(all, sel("count\0"));
+        let nth = |n: usize| send_int(all, sel("objectAtIndex:\0"), n as isize);
+        let words = |it: Id, name: &str| text_of(send(it, sel(name)));
+        let bar = nth(0);
+        let was = words(bar, "accessibilityValue\0");
+        let told = (words(bar, "accessibilityRole\0"), words(bar, "accessibilityLabel\0"), was.clone());
+        let card = (words(nth(1), "accessibilityRole\0"), words(nth(1), "accessibilityLabel\0"));
+        get_flag(bar, sel("accessibilityPerformDecrement\0"));
+        it.still();
+        let is = words(bar, "accessibilityValue\0");
+        it.check(&format!("who hears it has a slider and {} buttons: {told:?}, {is:?}, {:?} {:.60}", count - 1, card.0, card.1), told.0 == "AXSlider" && card.0 == "AXButton" && count as usize == look_back::told() + 1 && is != was);
+    }
+    options::SCREEN_MOTION.set(false);
+    look_back::hand(0.2);
+    look_back::tick(1.0 / 60.0);
+    let there = look_back::shown().0;
+    it.still();
+    it.check("with less motion it is there at once", (look_back::shown().0 - there).abs() < 0.001);
+    options::SCREEN_MOTION.set(true);
+    it.still();
+}
+
+/// Has all days on the bar, read to the end.
+fn all_of_it(it: &Stage) {
+    for _ in 0..3 { it.on.key("-", 27, 1 << 20); }
+    let began = Instant::now();
+    while began.elapsed().as_secs_f64() < 30.0 { let goes_on = look_back::tick(1.0 / 60.0).1; it.on.wait(0.008); if !goes_on && !look_back::is_looking() { break; } }
+    println!("       {:?} words, pieces of work and seconds; of {:?} conversations, days, and whether there is more", look_back::count(), look_back::reach());
+}
+
+/// What this thread has worked, in milliseconds: not what it waited while others had the processor.
+fn own_time() -> f64 {
+    // SAFETY: CLOCK_THREAD_CPUTIME_ID.
+    unsafe { clock_gettime_nsec_np(16) as f64 / 1e6 }
+}
+fn used() -> (f64, u64) {
+    let mut info = [0u64; 64];
+    let mut base = [0u32; 2];
+    // SAFETY: `rusage_info_v4` is 296 bytes, and two numbers of 32 bits.
+    unsafe { proc_pid_rusage(std::process::id() as i32, 4, info.as_mut_ptr()); mach_timebase_info(base.as_mut_ptr()); }
+    ((info[2] + info[3]) as f64 * f64::from(base[0]) / f64::from(base[1]) / 1e6, info[4])
+}
+/// Over all of it, then twenty times open and closed; and what it takes at rest.
+fn cost(it: &mut Stage) {
+    look_back::close();
+    it.on.wait(5.0);
+    let before = memory();
+    let pool = unsafe { objc_autoreleasePoolPush() };
+    it.open(false);
+    let mut most = 0.0f64;
+    all_of_it(it);
+    for n in 0..=1200 { look_back::hand((n as f64 / 600.0 - 1.0).abs()); look_back::tick(1.0 / 60.0); it.on.wait(0.008); if n % 200 == 0 { most = most.max(memory()); } }
+    it.still();
+    unsafe { objc_autoreleasePoolPop(pool); }
+    it.on.wait(1.0);
+    let (cpu, wakes) = used();
+    it.on.wait(10.0);
+    let now = used();
+    println!("       at rest: {:.1} ms of CPU and {} wakes in 10 s", now.0 - cpu, now.1 - wakes);
+    let mut slowest = 0.0f64;
+    let mut after = Vec::new();
+    for _ in 0..20 {
+        // As AppKit has it around each event.
+        let pool = unsafe { objc_autoreleasePoolPush() };
+        let began = Instant::now();
+        look_back::close();
+        slowest = slowest.max(began.elapsed().as_secs_f64() * 1000.0);
+        it.on.wait(0.5);
+        after.push(memory());
+        it.open(false);
+        it.still();
+        unsafe { objc_autoreleasePoolPop(pool); }
+    }
+    look_back::close();
+    it.on.wait(5.0);
+    let (cpu, wakes) = used();
+    it.on.wait(10.0);
+    let now = used();
+    println!("       closed: {:.1} ms of CPU and {} wakes in 10 s; closing takes {slowest:.1} ms at most", now.0 - cpu, now.1 - wakes);
+    println!("       memory: {before:.0} MB before, {most:.0} at most while it is turned, {:.0} after the first, {:.0} five seconds after the twentieth", after[0], memory());
+    if std::env::var("LEAKS").is_ok() { let pid = std::process::id().to_string(); let _ = Command::new("/usr/bin/leaks").args(&["--groupByType", pid.as_str()]).status(); let _ = Command::new("/usr/bin/vmmap").args(&["--summary", pid.as_str()]).status(); }
+}
+
+/// A key as the keyboard sends it: 10 goes down, or is still held, and 11 comes up.
+fn press(window: Id, kind: usize, text: &str, code: u16, again: bool) {
+    // SAFETY: an event of our own for our own window, sent to the app, where all that sees the keys first does.
+    unsafe {
+        let event = new_key(class("NSEvent\0"), sel("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:\0"),
+            kind, Point::default(), 0, 0.0, get_int(window, sel("windowNumber\0")), NIL, string(text), string(text), again, code);
+        send_id(send(class("NSApplication\0"), sel("sharedApplication\0")), sel("sendEvent:\0"), event);
+    }
+}
+/// What is held when it closes says nothing to the agent behind it, until it is pressed again.
+fn held(it: &mut Stage, terminal: Id) {
+    let on = it.on;
+    let count = || view::top_line(terminal).trim().parse::<u32>().unwrap_or(0);
+    let again = |text: &str, code: u16| for _ in 0..5 { press(on.window, 10, text, code, true); on.wait(0.01); };
+    for (name, text, code, has_words) in [("Esc", "\u{1b}", 53, false), ("Return", "\r", 36, false), ("Esc over all the words", "\u{1b}", 53, true)] {
+        let before = count();
+        // Return would go on with a made-up conversation in battle, which starts an agent. So it only says where it goes.
+        look_back::open(it.content(), terminal, go);
+        on.until(20.0, || look_back::is_read() && look_back::count().0 > 0);
+        it.still();
+        if has_words {
+            press(on.window, 10, " ", 49, false);
+            again(" ", 49);
+            let is = look_back::seen().0;
+            press(on.window, 11, " ", 49, false);
+            press(on.window, 10, text, code, false);
+            again(text, code);
+            it.check("space held shows them, and Esc held closes only them", is && look_back::is_open() && !look_back::seen().0);
+            press(on.window, 11, text, code, false);
+        }
+        press(on.window, 10, text, code, false);
+        again(text, code);
+        on.wait(0.2);
+        let is_closed = !look_back::is_open();
+        again(text, code);
+        on.wait(0.2);
+        it.check(&format!("{name}, held, closes it and says nothing to the terminal: {before}, {}", count()), is_closed && count() == before);
+        press(on.window, 11, text, code, false);
+        press(on.window, 10, text, code, false);
+        let goes = on.until(2.0, || count() == before + 1);
+        press(on.window, 11, text, code, false);
+        it.check("and pressed again it goes there", goes);
+    }
+}
+
+const COUNTS: &str = "$|=1; system('stty raw -echo'); my $n=0; print \"\\e[H\\e[2J0\"; while(sysread(STDIN,my $k,1)){ $n++; print \"\\e[H\\e[2J$n\" }";
+const WRITES: &str = "$|=1; my ($f)=@ARGV; my $n=0; while(1){ print 'the quick brown fox jumps over the lazy dog ' x 20, \"\\n\"; if(++$n % 500 == 0){ open my $o,'>',$f; print $o $n; close $o } }";
+fn in_battle(dir: &str, story: &[&str]) -> bool {
+    let on = Driver::open();
+    let mut it = Stage { on, dir: dir.to_owned(), good: true };
+    // SAFETY: our window. The terminal is the first to get keys.
+    let terminal = unsafe { send(on.window, sel("firstResponder\0")) };
+    let id = drive::session(&["/usr/bin/perl", "-e", COUNTS], "keys");
+    app::show(&id);
+    let ready = on.until(10.0, || view::top_line(terminal).trim() == "0");
+    it.check("a session counts keys", ready);
+    let told = Command::new("/usr/bin/env").args(story).output().ok().and_then(|it| String::from_utf8_lossy(&it.stdout).trim().parse::<u64>().ok());
+    it.check("the made-up days are there", told.is_some());
+    look_back::pretend(told.unwrap_or(0));
+    let keys = |it: &Stage| {
+        let mut took = Vec::new();
+        let first: u32 = view::top_line(terminal).trim().parse().unwrap_or(0);
+        for n in first + 1..=first + 100 {
+            let (began, want) = (Instant::now(), n.to_string());
+            it.on.key("x", 7, 0);
+            while view::top_line(terminal).trim() != want && began.elapsed().as_secs_f64() < 2.0 { it.on.wait(0.0002); }
+            took.push(began.elapsed().as_secs_f64() * 1e3);
+            it.on.wait(0.01);
+        }
+        let start = took[0];
+        took.sort_by(|a, b| a.total_cmp(b));
+        (took[50], took[98], start)
+    };
+    let was = keys(&it);
+    let font = options::FONT_SIZE.get();
+    let opened = on.command("y", 16);
+    it.check(&format!("{} opens it in battle", chords::key(chords::Do::Back)), opened && look_back::is_open());
+    let is_read = on.until(20.0, || look_back::is_read() && look_back::count().0 > 0);
+    it.check("it is read", is_read);
+    let before = view::top_line(terminal);
+    it.still();
+    let bar = look_back::on_bar();
+    on.key("=", 24, 1 << 20);
+    let shorter = look_back::on_bar();
+    on.key("-", 27, 1 << 20);
+    it.check(&format!("⌘+ and ⌘− change the time on the bar and not the letters: {bar:.0}, {shorter:.0}, {:.0}", look_back::on_bar()), shorter < bar && look_back::on_bar() > shorter && options::FONT_SIZE.get() == font);
+    for (text, code) in [("x", 7), ("\u{f702}", 123), ("x", 7)] { on.key(text, code, 0); }
+    on.wait(0.2);
+    it.check("no key goes to the terminal behind it", view::top_line(terminal) == before);
+    it.picture("in-battle");
+    let _ = on.picture(&format!("{dir}/in-battle-window.png"));
+    on.command("y", 16);
+    it.check("the shortcut closes it", !look_back::is_open());
+    let then = keys(&it);
+    println!("       a key takes {:.1} ms, 99 of 100 at most {:.1}; right after it was closed {:.1} and {:.1}, the first {:.1}", was.0, was.1, then.0, then.1, then.2);
+    it.check("keys go to the terminal again", then.0 < 100.0);
+    held(&mut it, terminal);
+    for (name, text, code) in [("⌘W", "w", 13), ("⌘,", ",", 43)] { on.command("y", 16); let is = look_back::is_open(); on.command(text, code); it.check(&format!("{name} closes it"), is && !look_back::is_open()); }
+    battle::settings_view::close();
+    let home = std::env::var("TARAE_HOME").unwrap_or_default();
+    let files: Vec<String> = (0..4).map(|n| format!("{home}/wrote-{n}")).collect();
+    let others: Vec<String> = files.iter().map(|it| drive::session(&["/usr/bin/perl", "-e", WRITES, it.as_str()], "writes")).collect();
+    let wrote = || files.iter().filter_map(|it| std::fs::read_to_string(it).ok()?.trim().parse::<u64>().ok()).sum::<u64>();
+    on.wait(3.0);
+    let mut rates = Vec::new();
+    for n in 0..6 {
+        let is_open = n % 2 == 1;
+        if is_open { on.command("y", 16); on.until(20.0, || look_back::is_read()); }
+        let (start, began) = (wrote(), Instant::now());
+        while began.elapsed().as_secs_f64() < 5.0 { if is_open { look_back::hand((began.elapsed().as_secs_f64() / 2.5 - 1.0).abs()); look_back::tick(1.0 / 60.0); } on.wait(0.012); }
+        rates.push((wrote() - start) as f64 / began.elapsed().as_secs_f64());
+        if is_open { println!("       asked by the screen {} times, {} left out", look_back::pace().0, look_back::pace().1); on.command("y", 16); }
+    }
+    println!("       four sessions write {:.0} lines a second, and {:.0} while it is turned", (rates[0] + rates[2] + rates[4]) / 3.0, (rates[1] + rates[3] + rates[5]) / 3.0);
+    for one in others.iter().chain([&id]) { let _ = battle::daemon::end(one).is_ok() && battle::daemon::forget(one).is_ok(); }
+    it.good
+}
+
+/// At rest with so many at work together, with a picture where there is one.
+fn lanes(it: &mut Stage) {
+    for lanes in 1..=40 {
+        let mut all = look_back::times_with(lanes, true);
+        if all.is_empty() { all = look_back::times_with(lanes, false); }
+        // Not the very first one, whose stack has only begun.
+        let Some(at) = all.get(all.len() * 2 / 3) else { continue };
+        look_back::hand_at(*at);
+        it.on.wait(0.3);
+        it.still();
+        it.picture(&format!("lanes-{lanes}"));
+        println!("       {lanes} at work together at {} times", all.len());
+    }
+}
+
+/// How long a picture takes while it goes over all of it, there and back.
+/// Goes back as far as there is something, with what that takes.
+fn far(it: &mut Stage) {
+    let on = it.on;
+    let mut most = (0.0f64, 0.0f64);
+    let (mut all, mut jumps) = (Vec::new(), 0);
+    for (code, name) in [(27, "a month"), (24, "a week"), (24, "three days")] {
+        on.key("-", code, 1 << 20);
+        let started = Instant::now();
+        while started.elapsed().as_secs_f64() < 60.0 { let (took, goes_on) = look_back::tick(1.0 / 60.0); all.push(took); let was = look_back::shown(); let slow = Instant::now(); on.wait(0.01); most.1 = most.1.max(slow.elapsed().as_secs_f64() * 1000.0); let is = look_back::shown(); if was.2 != is.2 { jumps += 1; } if !goes_on && !look_back::is_looking() { break; } }
+        let (who, days, has_more) = look_back::reach();
+        println!("       {name}: {:?} of {who} conversations, {days} days read, more: {has_more}, after {:.1} s; {:.0} MB", look_back::count(), started.elapsed().as_secs_f64(), memory());
+        it.picture(&format!("far-{code}-{name}"));
+    }
+    for n in 0..4000 {
+        let (took, _) = look_back::tick(1.0 / 60.0);
+        all.push(took);
+        if n % 3 == 0 { on.key("", 123, 1 << 19); }
+        let slow = Instant::now();
+        on.wait(0.008);
+        most.1 = most.1.max(slow.elapsed().as_secs_f64() * 1000.0);
+    }
+    all.sort_by(|a, b| a.total_cmp(b));
+    most.0 = all[all.len() - 1];
+    println!("       a picture takes {:.2} ms, 99 of 100 at most {:.2}, the longest {:.2}; between two pictures {:.1} at most; {:?}; {:.0} MB", all[all.len() / 2], all[all.len() * 99 / 100], most.0, most.1, look_back::reach(), memory());
+    it.check("what was looked at stayed there while more was read", jumps == 0);
+    it.still();
+    it.picture("far");
+}
+
+fn time(it: &mut Stage) {
+    all_of_it(it);
+    let (words, parts, long) = look_back::count();
+    println!("       {words} words in {parts} pieces of work, {long:.0} s; {:.0} MB before", memory());
+    for (name, seconds) in [("in 60 s", 60.0), ("in 10 s", 10.0), ("in 2 s", 2.0)] {
+        let (mut all, mut own) = (Vec::new(), 0.0f64);
+        let late = look_back::late();
+        let count = (seconds * 120.0) as usize;
+        for n in 0..count * 2 {
+            let part = n as f64 / count as f64;
+            look_back::hand(if part < 1.0 { 1.0 - part } else { part - 1.0 });
+            let was = look_back::late();
+            let used = own_time();
+            let took = look_back::tick(1.0 / 120.0).0;
+            let used = own_time() - used;
+            own = own.max(used);
+            if look_back::late() != was && n % 5 == 0 { println!("       late at {part:.3}: {}", look_back::lacks()); }
+            if took > 8.0 { println!("       {took:.1} ms at {part:.3}, {used:.1} of them its own"); }
+            all.push(took);
+            // Those beside it have as long as on a screen.
+            it.on.wait((1.0 / 120.0 - took / 1000.0).max(0.001));
+        }
+        all.sort_by(|a, b| a.total_cmp(b));
+        let at = |part: f64| all[((all.len() - 1) as f64 * part) as usize];
+        println!("       all of it {name}: a picture takes {:.2} ms, 95 of 100 at most {:.2}, 99 at most {:.2}, the longest {:.2} ({own:.2} without waiting for the Mac); {} times a card was late", at(0.5), at(0.95), at(0.99), at(1.0), look_back::late() - late);
+    }
+    println!("       {:.0} MB after, {:.0} MB closed", memory(), { look_back::close(); it.on.wait(1.0); memory() });
+}
+
+/// What the whole process holds, in megabytes.
+fn memory() -> f64 {
+    let pid = std::process::id().to_string();
+    Command::new("/usr/bin/footprint").args(&["-f", "bytes", pid.as_str()]).output().ok().and_then(|it| String::from_utf8_lossy(&it.stdout).split("Footprint: ").nth(1)?.split(' ').next()?.parse::<f64>().ok()).unwrap_or(0.0) / 1e6
+}
+
+fn film(it: &mut Stage, sheet: Option<(f64, f64)>) {
+    const RATE: f64 = 60.0;
+    let size = it.size();
+    // Every picture is read before.
+    for part in 0..=20 { look_back::hand(f64::from(part) / 20.0); it.still(); }
+    look_back::hand(1.0);
+    it.on.wait(0.3);
+    it.still();
+    let shot = Shot::new(size, if sheet.is_some() { 1.0 } else { 2.0 });
+    let path = format!("{}/look-back.mp4", it.dir);
+    let mut child = if sheet.is_some() { None } else {
+        Command::new("/usr/bin/env").args(&["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgra", "-s", &format!("{}x{}", shot.w, shot.h), "-r", "60", "-i", "-", "-vf", "scale=iw/2*1:-2:flags=lanczos", "-c:v", "libx264", "-crf", "17", "-preset", "medium", "-pix_fmt", "yuv420p", "-movflags", "+faststart", &path])
+            .stdin(Stdio::piped()).spawn().ok()
+    };
+    let count = (FILM[FILM.len() - 1].0 * RATE) as usize;
+    let (mut n, mut good) = (0, true);
+    let taken: Vec<usize> = sheet.map(|(from, to)| (0..12).map(|n| ((from + (to - from) * n as f64 / 11.0) * RATE) as usize).map(|it| it.min(count - 1)).collect()).unwrap_or_default();
+    let mut names = Vec::new();
+    let (mut most, mut deep) = (0, 0);
+    let mut late = look_back::late();
+    let mut before = look_back::fronts();
+    let (mut said, mut since, mut stays, mut comes) = (1, 0, (0, 0), Vec::new());
+    while n < count {
+        if look_back::late() != late { println!("       late at {:.2}: {}", n as f64 / RATE, look_back::lacks()); late = look_back::late(); }
+        look_back::hand(hand(n as f64 / RATE));
+        look_back::opening(n as f64 / RATE);
+        look_back::tick(1.0 / RATE);
+        most = most.max(look_back::seen_through());
+        deep = deep.max(look_back::cards());
+        said = said.max(look_back::words_on_a_card());
+        // How long one is in front while it goes fast, and how many come in a second.
+        let front = look_back::fronts();
+        if !look_back::is_fast() { since = n; before = front; } else if front.1 != before.1 { before = front; since = n; comes.push(n); } else if n - since > stays.0 { stays = (n - since, n); }
+        // What is done beside it has a picture's time, as on a screen.
+        it.on.wait(1.0 / RATE);
+        if sheet.is_none() || taken.contains(&n) {
+            shot.take();
+            if let Some(input) = child.as_mut().and_then(|it| it.stdin.as_mut()) { good &= input.write_all(&shot.bytes).is_ok(); }
+            if sheet.is_some() { let name = format!("{}/sheet-{n:03}.png", it.dir); good &= shot.save(&name); names.push(name); }
+        }
+        n += 1;
+    }
+    let many = comes.iter().map(|at| comes.iter().filter(|it| **it >= *at && **it < *at + RATE as usize).count()).max().unwrap_or(0);
+    it.check(&format!("a card has its words once, {said}"), said == 1);
+    println!("       while it goes fast {} cards were in front, at most {many} in a second, and one for {:.2} s at most, until {:.2}", comes.len(), stays.0 as f64 / RATE, stays.1 as f64 / RATE);
+    it.check(&format!("no card can be seen through, of {deep} at most"), most == 0);
+    if let Some(mut child) = child { drop(child.stdin.take()); good &= child.wait().is_ok_and(|it| it.success()); it.check(&format!("a film: {path}"), good); }
+    if sheet.is_some() {
+        let to = format!("{}/sheet.png", it.dir);
+        let mut argv = vec!["python3", "-I", "-c", "import sys\nfrom PIL import Image\nall=[Image.open(p).convert('RGB') for p in sys.argv[2:]]\nw,h=all[0].size\nout=Image.new('RGB',(3*w+24,4*h+30),'#777')\nfor n,it in enumerate(all): out.paste(it,(6+n%3*(w+6),6+n//3*(h+6)))\nout.save(sys.argv[1])", to.as_str()];
+        for name in &names { argv.push(name); }
+        good &= Command::new("/usr/bin/env").args(&argv).status().is_ok_and(|it| it.success());
+        for name in &names { let _ = std::fs::remove_file(name); }
+        it.check(&format!("a sheet: {to}"), good);
+    }
+}

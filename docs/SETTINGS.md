@@ -17,7 +17,7 @@
 |---|---|
 | 글자 | `font.name` 글꼴(여럿이면 쉼표로, 차례대로) · `font.korean` 0.2.0까지의 한글 글꼴 · `font.size` · `font.weight` 굵기 · `font.leading` 줄 간격(%) · `font.tracking` 자간(pt) · `font.korean.width` 한글이 두 칸을 채우는 만큼 · `font.ligatures` 합자 |
 | 색과 테마 | `theme.mode` Mac을 따라·밝게·어둡게 · `theme.light` · `theme.dark` · `theme.contrast` · `theme.ask` 기다림의 색 |
-| 화면 | `language` 언어(system·en·ko) · `screen.pad` 여백(8) · `cursor.shape` · `cursor.blink` · `sidebar.width` 목록의 너비(280) · `sidebar.resting` 쉬는 세션을 맨 아래 한 줄로, 또는 저장소마다 · `sidebar.bars` 일한 양 막대 · `chat.terminal` 지난 대화를 읽을 때 터미널을 제자리에(stays) 또는 함께 내려가게(goes) · `copy.tidy` 복사할 때 다듬기(기본 켬) · `screen.motion` 새로 기다릴 때의 움직임 |
+| 화면 | `language` 언어(system·en·ko) · `screen.pad` 여백(8) · `cursor.shape` · `cursor.blink` · `sidebar.width` 목록의 너비(280) · `sidebar.resting` 쉬는 세션을 맨 아래 한 줄로, 또는 저장소마다 · `sidebar.bars` 일한 양 막대 · `chat.side` 대화의 자리(above·left·right) · `chat.terminal` 지난 대화를 읽을 때 터미널을 제자리에(stays) 또는 함께 내려가게(goes) · `copy.tidy` 복사할 때 다듬기(기본 켬) · `screen.motion` 새로 기다릴 때의 움직임 |
 | 키보드 | `option.left` · `option.right` · `key.*` 단축키(아래) · `hints` ⌘를 누르고 있으면 단축키 보기(기본 켬) · `typing.ahead` 다른 기계의 세션에서 줄이 느리면 친 글자를 답이 오기 전에 보이기(기본 켬. `docs/WHY.md` 189) |
 | 알림 | `notify.question` 물음 · `notify.done` 끝남 · `notify.bell` 벨 · `notify.badge` 배지 · `notify.phone.done` 폰에 끝남도(기본 끔) · `notify.phone.quiet` Mac 앞에서는 폰 조용히 |
 | 세션 | `session.most` 세션 최대 수(기본 8, 0이면 제한 없음. 이만큼 열려 있으면 하나 더 열기 전에 묻고, 에이전트는 열지 못한다. 사람만 바꾼다) · `worktree.folder` worktree 자리 · `worktree.disposable` 지워도 되는 폴더 · `session.limits` 내 상태줄과 함께 한도 보기(기본 끔. 직접 만든 상태줄이 없으면 꺼져 있어도 목록 맨 아래에 한도가 보인다) · `session.full-access` 풀 액세스(기본 끔. 켜면 새 세션·되살린 세션·폰·리드가 묻지 않고 돈다) |
@@ -28,7 +28,7 @@
 
 없앤 이름: `session.program` · `session.model` · `session.folder` · `session.rest`(0.1.2까지 이름만 있고 한 일이 없다). 파일에 있어도 오류가 아니고 그대로 남는다. `battle config`가 예전 설정이라고 말한다(`options::GONE`).
 
-**단축키**: `key.new`(⌘N) · `key.close`(⌘W) · `key.past`(⇧⌘T) · `key.terminal`(⌘T) · `key.terminal.keep`(⌃⇧`) · `key.next`(⌘J) · `key.find`(⌘K) · `key.lead`(⇧⌘L) · `key.up`(⌘↑) · `key.down`(⌘↓) ·
+**단축키**: `key.new`(⌘N) · `key.close`(⌘W) · `key.past`(⇧⌘T) · `key.terminal`(⌘T) · `key.terminal.keep`(⌃⇧`) · `key.next`(⌘J) · `key.find`(⌘K) · `key.lead`(⇧⌘L) · `key.back`(⌘Y) · `key.up`(⌘↑) · `key.down`(⌘↓) ·
 `key.move`(⌥⇧⌘↑↓) · `key.focus`(⇧⌘F) · `key.chat`(⇧⌘C) · `key.chat.find`(⌘F) · `key.copy.plain`(⌥⌘C) · `key.phone`(⇧⌘P). `cmd+shift+f`처럼 적고, 글자는 미국 자판의 자리다. `none`이면 키가 없다. `key.move`의 `arrow`는 위아래 화살표다.
 ⌘가 꼭 들고, ⌘C나 ⌘Q처럼 굳은 키는 받지 않는다. 다른 것이 쓰는 키면 하나도 바꾸지 않고 누가 쓰는지 말한다. 옮기려면 한 번에 적는다: `battle config key.focus cmd+j key.next none`.
 규칙은 `docs/DESIGN.md`의 "단축키", 표는 `src/chords.rt`에 있다.

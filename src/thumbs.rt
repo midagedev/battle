@@ -1,0 +1,376 @@
+//! Small pictures of what an agent showed, kept on the disk, so that each is made once: `docs/WHY.md` 215.
+//!
+//! Nothing here knows what they are of. Whoever wants one says by a [`Key`] of what it is and how it is made, and gives a function that makes
+//! it ([`get`]). They are in a folder for caches: all of them can go at any time, and one that isn't whole is made anew. When what one was
+//! made of is gone, or has become another, the small one goes too. That is looked after on a thread, now and then.
+//!
+//! No thread of the screen may call this: it reads the disk, and it waits.
+
+use crate::record;
+use std::fs::{DirBuilder, File, Metadata, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::lang::rust::native::sync::{Arc, Condvar, Mutex};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime};
+use tarae_vt::lists::{self, Grow};
+
+/// All of them together. Those that nobody has looked at for longest go first, until there is some room again.
+const MOST: u64 = 50 << 20;
+const MOST_ONE: u64 = 4 << 20;
+/// So many are made at a time, of the quick ones and of the slow ones each.
+const AT_ONCE: usize = 2;
+/// The screen goes first.
+const LATER: Duration = Duration::from_millis(400);
+const AFTER_START: Duration = Duration::from_secs(300);
+const TIDY_EVERY: Duration = Duration::from_secs(1800);
+/// One that was looked at is marked so again after this long, and not each time.
+const SEEN_EVERY: Duration = Duration::from_secs(3600);
+/// What the files here begin with. Another number, and all of before are made anew.
+const FORM: &str = "battle-thumb 1";
+
+/// Of what a small picture is, and how it was made. It is written into its file as it is here.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Key { line: String, is_slow: bool }
+
+impl Key {
+    /// The picture at a place of a record: the line, and which one there. A record only grows, so the place stays what it is as long as the
+    /// file is the same one. `how`: which size and which way of making, with a number to change when that changes. None if there is no such file.
+    pub fn place(record: &str, line: u64, n: usize, how: &str) -> Option<Key> {
+        let about = std::fs::metadata(record).ok()?;
+        Key::new(&format!("place {} {line} {n}", about.ino()), how, record)
+    }
+    /// A file as it is now. `how` as above, and with it whatever else it looks different by, such as light and dark.
+    pub fn file(path: &str, how: &str) -> Option<Key> { Key::of(path, &std::fs::metadata(path).ok()?, how) }
+    /// The same for one that is open already.
+    pub fn of(path: &str, about: &Metadata, how: &str) -> Option<Key> { if about.is_file() { Key::new(&stamp(about), how, path) } else { None } }
+
+    /// The picture of what a call of a tool in a record made, for a call whose line nobody knows yet. It goes with the record, and not with the
+    /// file that it was made of, which can be gone in a minute.
+    pub fn call(record: &str, call: &str, how: &str) -> Option<Key> {
+        if call.is_empty() || !call.bytes().all(|it| it.is_ascii_alphanumeric() || b"_-.".contains(&it)) { return None; }
+        // By its real path: the agent and battle may come to the record by different links.
+        let record = std::fs::canonicalize(record).ok()?;
+        Key::new(&format!("call {} {call}", std::fs::metadata(&record).ok()?.ino()), how, record.to_str()?)
+    }
+    /// One that others make, and that can take its time. Those stand in a line of their own, and hold up no picture.
+    pub fn slow(self) -> Key { Key { is_slow: true, ..self } }
+
+    fn new(of: &str, how: &str, path: &str) -> Option<Key> {
+        if !path.starts_with('/') || path.contains(char::is_control) { return None; }
+        Some(Key { line: format!("{of} | {} | {path}", how.replace('|', " ")), is_slow: false })
+    }
+    fn name(&self) -> String { format!("{:016x}", record::id(self.line.as_bytes())) }
+}
+
+fn stamp(about: &Metadata) -> String { format!("file {} {}.{:09}", about.len(), about.mtime(), about.mtime_nsec()) }
+
+/// Whether what a line of a key speaks of is still there, and the same.
+fn is_there(line: &str) -> bool {
+    let mut parts = line.splitn(3, " | ");
+    let (Some(of), Some(_), Some(path)) = (parts.next(), parts.next(), parts.next()) else { return false };
+    match std::fs::metadata(path) {
+        Ok(about) if of.starts_with("place ") || of.starts_with("call ") => of.split(' ').nth(1).is_some_and(|it| it.parse::<u64>().ok() == Some(about.ino())),
+        Ok(about) => stamp(&about) == of,
+        // One that can't be looked at just now is no reason.
+        Err(why) => why.kind() != ErrorKind::NotFound,
+    }
+}
+
+// ---- Asking
+
+/// One that is being made. Whoever wants the same waits for it.
+#[derive(Drop)]
+struct Making { line: String, waiting: usize, made: Option<Option<Arc<Vec<u8>>>> }
+
+#[derive(Drop)]
+struct State { making: Vec<Making>, /** The quick ones and the slow ones. */ at_work: [usize; 2], /** Made, and not on the disk yet. */ new: Vec<(Key, Arc<Vec<u8>>)>, is_writing: bool, tidied: Option<Instant> }
+
+static STATE: Mutex<State> = Mutex::new(State { making: Vec::new(), at_work: [0; 2], new: Vec::new(), is_writing: false, tidied: None });
+static DONE: Condvar = Condvar::new();
+
+fn folder() -> Option<PathBuf> {
+    let set = |name: &str| std::env::var_os(name).filter(|it| !it.is_empty()).map(|it| PathBuf::from(it));
+    let above = match set("BATTLE_HOME") { Some(it) => it, None => set("HOME")?.join("Library/Caches/battle") };
+    Some(above.join("thumbs")).filter(|it| it.is_absolute())
+}
+
+/// The small picture, if it is there.
+pub fn look(key: &Key) -> Option<Arc<Vec<u8>>> {
+    let new = STATE.lock().new.iter().find(|it| it.0 == *key).map(|it| Arc::clone(&it.1));
+    new.or_else(|| read(&folder()?, key).map(|it| Arc::new(it)))
+}
+
+/// Whoever makes one. When it is through, however that ends, those that wait hear of it.
+struct Turn<'a> { key: &'a Key, is_at_work: bool, made: Option<Arc<Vec<u8>>> }
+impl Turn<'_> {
+    fn rest(&mut self) { if std::mem::replace(&mut self.is_at_work, false) { STATE.lock().at_work[usize::from(self.key.is_slow)] -= 1; } }
+}
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.rest();
+        {
+            let mut state = STATE.lock();
+            if let Some(at) = state.making.iter().position(|it| it.line == self.key.line && it.made.is_none()) {
+                if state.making[at].waiting == 0 { state.making.remove(at); } else { state.making[at].made = Some(self.made.clone()); }
+            }
+        }
+        DONE.notify_all();
+    }
+}
+
+/// The small picture, made by `make` if it isn't there. It is written down a little later, on another thread. None if `make` gives none, and
+/// nothing is remembered of that.
+pub fn get(key: &Key, make: &mut dyn FnMut() -> Option<Vec<u8>>) -> Option<Arc<Vec<u8>>> {
+    {
+        let mut state = STATE.lock();
+        if let Some(it) = state.making.iter_mut().find(|it| it.line == key.line) {
+            it.waiting += 1;
+            loop {
+                let Some(at) = state.making.iter().position(|it| it.line == key.line && it.made.is_some()) else { state = DONE.wait(state); continue };
+                let it = &mut state.making[at];
+                it.waiting -= 1;
+                let made = it.made.clone().flatten();
+                if it.waiting == 0 { state.making.remove(at); }
+                return made;
+            }
+        }
+        state.making.put(Making { line: key.line.clone(), waiting: 0, made: None });
+    }
+    let mut turn = Turn { key, is_at_work: false, made: look(key) };
+    if turn.made.is_none() {
+        let mut state = STATE.lock();
+        while state.at_work[usize::from(key.is_slow)] >= AT_ONCE { state = DONE.wait(state); }
+        state.at_work[usize::from(key.is_slow)] += 1;
+        turn.is_at_work = true;
+        drop(state);
+        turn.made = make().map(|it| Arc::new(it));
+        turn.rest();
+        if let Some(it) = &turn.made { write_later(key, it); }
+    }
+    turn.made.clone()
+}
+
+/// Waits until all that was made is on the disk, for a program that ends then.
+pub fn settle() { while { let state = STATE.lock(); state.is_writing || !state.new.is_empty() } { std::thread::sleep(LATER / 8); } }
+
+/// Once, some minutes after battle was opened: what is of a conversation or a file that is gone goes too when nothing new is made.
+pub fn look_after() {
+    static WAS: AtomicBool = AtomicBool::new(false);
+    if WAS.swap(true, Ordering::Relaxed) { return; }
+    crate::thread::aside(|| {
+        std::thread::sleep(AFTER_START);
+        let is_due = { let mut state = STATE.lock(); let is_due = state.tidied.is_none(); if is_due { state.tidied = Some(Instant::now()); } is_due };
+        if is_due && let Some(folder) = folder() { tidy(&folder, MOST); }
+    });
+}
+
+// ---- The files. Each has two lines before the picture: the form with how long the picture is and a sum of it, and the key.
+
+fn read(folder: &Path, key: &Key) -> Option<Vec<u8>> {
+    let mut file = File::open(folder.join(key.name())).ok()?;
+    let mut all = Vec::new();
+    (&mut file).take(MOST_ONE + (1 << 16)).read_to_end(&mut all).ok()?;
+    let (first, rest) = line_of(&all)?;
+    let (second, bytes) = line_of(rest)?;
+    if second != key.line || first != head(bytes) { return None; }
+    if file.metadata().ok()?.modified().ok()?.elapsed().is_ok_and(|it| it > SEEN_EVERY) { let _ = file.set_modified(SystemTime::now()); }
+    Some(bytes.to_vec())
+}
+fn line_of(bytes: &[u8]) -> Option<(&str, &[u8])> {
+    let end = bytes.iter().position(|it| *it == b'\n')?;
+    Some((std::str::from_utf8(&bytes[..end]).ok()?, &bytes[end + 1..]))
+}
+fn head(bytes: &[u8]) -> String { format!("{FORM} {} {:016x}", bytes.len(), record::id(bytes)) }
+
+fn write_later(key: &Key, bytes: &Arc<Vec<u8>>) {
+    if bytes.is_empty() || bytes.len() as u64 > MOST_ONE { return; }
+    let mut state = STATE.lock();
+    state.new.put((key.clone(), Arc::clone(bytes)));
+    if std::mem::replace(&mut state.is_writing, true) { return; }
+    drop(state);
+    crate::thread::aside(|| loop {
+        std::thread::sleep(LATER);
+        let all = STATE.lock().new.clone();
+        if let Some(folder) = folder() { for (key, bytes) in &all { let _ = write(&folder, key, bytes); } }
+        let is_due = {
+            let mut state = STATE.lock();
+            // Until here they were found in memory.
+            lists::keep(&mut state.new, |it| !all.iter().any(|old| old.0 == it.0));
+            if !state.new.is_empty() { continue; }
+            state.is_writing = false;
+            let is_due = state.tidied.is_none_or(|at| at.elapsed() > TIDY_EVERY);
+            if is_due { state.tidied = Some(Instant::now()); }
+            is_due
+        };
+        if is_due && let Some(folder) = folder() { tidy(&folder, MOST); }
+        return;
+    });
+}
+
+fn write(folder: &Path, key: &Key, bytes: &[u8]) -> Option<()> {
+    let (mut file, new) = new(folder, "")?;
+    let done = file.write_all(format!("{}\n{}\n", head(bytes), key.line).as_bytes()).and_then(|_| file.write_all(bytes)).and_then(|_| std::fs::rename(&new, folder.join(key.name())));
+    if done.is_err() { let _ = std::fs::remove_file(&new); return None; }
+    Some(())
+}
+
+/// A file with these bytes for as long as `act` takes. One that is left by a battle that ended meanwhile goes with the next tidying.
+pub fn lent<R>(bytes: &[u8], end: &str, act: impl FnOnce(&str) -> R + Drop) -> Option<R> {
+    struct Lent(PathBuf);
+    impl Drop for Lent { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
+    let (mut file, path) = new(&folder()?, end)?;
+    let it = Lent(path);
+    file.write_all(bytes).ok()?;
+    drop(file);
+    Some(act(it.0.to_str()?))
+}
+fn new(folder: &Path, end: &str) -> Option<(File, PathBuf)> {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    DirBuilder::new().recursive(true).mode(0o700).create(folder).ok()?;
+    if !std::fs::symlink_metadata(folder).ok()?.is_dir() { return None; }
+    let path = folder.join(format!("new-{}-{}{end}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
+    Some((OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).ok()?, path))
+}
+
+/// Takes out what is of something that is gone, what is no small picture, and then what nobody has looked at for longest.
+fn tidy(folder: &Path, most: u64) {
+    let Ok(all) = std::fs::read_dir(folder) else { return };
+    let (mut left, mut total) = (Vec::new(), 0);
+    for it in all.flatten() {
+        let (path, Ok(about)) = (it.path(), it.metadata()) else { continue };
+        if !about.is_file() { continue; }
+        let Ok(changed) = about.modified() else { continue };
+        let is_new = it.file_name().to_string_lossy().starts_with("new-");
+        // Another battle may be writing it.
+        if is_new && changed.elapsed().is_ok_and(|it| it < TIDY_EVERY) { continue; }
+        if is_new || !key_in(&path).is_some_and(|it| is_there(&it)) { let _ = std::fs::remove_file(&path); continue; }
+        total += about.len();
+        left.put((changed, about.len(), path));
+    }
+    if total <= most { return; }
+    left.sort();
+    for (_, size, path) in left {
+        // Not again for each one that comes.
+        if total <= most / 10 * 9 { break; }
+        if std::fs::remove_file(&path).is_ok() { total -= size; }
+    }
+}
+fn key_in(path: &Path) -> Option<String> {
+    let mut start = Vec::new();
+    File::open(path).ok()?.take(1 << 13).read_to_end(&mut start).ok()?;
+    let (first, rest) = line_of(&start)?;
+    if !first.starts_with(FORM) { return None; }
+    line_of(rest).map(|it| it.0.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicUsize;
+
+    fn own(name: &str) -> (PathBuf, PathBuf) {
+        let top = PathBuf::from(std::env::var_os("BATTLE_HOME").unwrap()).join(name);
+        let _ = std::fs::remove_dir_all(&top);
+        std::fs::create_dir_all(&top).unwrap();
+        (top.join("kept"), top)
+    }
+    fn count(folder: &Path) -> usize { std::fs::read_dir(folder).map_or(0, |it| it.count()) }
+    fn key(path: &Path, how: &str) -> Key { Key::file(path.to_str().unwrap(), how).unwrap() }
+
+    #[test]
+    fn thumbs_are_made_once_and_kept() {
+        let (_, top) = own("thumbs-once");
+        let file = top.join("a.html");
+        std::fs::write(&file, "one").unwrap();
+        let first = key(&file, "w 1");
+        let made = AtomicUsize::new(0);
+        let mut make = || { made.fetch_add(1, Ordering::Relaxed); Some(b"small".to_vec()) };
+        assert!(look(&first).is_none());
+        assert_eq!(get(&first, &mut make).unwrap().as_slice(), b"small");
+        // Before it is on the disk, and after.
+        assert!(get(&first, &mut make).is_some() && look(&first).is_some());
+        let kept = folder().unwrap();
+        for _ in 0..100 { if count(&kept) > 0 && STATE.lock().new.is_empty() { break; } std::thread::sleep(Duration::from_millis(50)); }
+        assert_eq!(get(&first, &mut make).unwrap().as_slice(), b"small");
+        assert_eq!(made.load(Ordering::Relaxed), 1);
+        let mode = |it: &Path| std::fs::metadata(it).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&kept), mode(&kept.join(first.name()))), (0o700, 0o600));
+        // Made another way, or of a file that was written anew, it is another one.
+        std::fs::write(&file, "two!").unwrap();
+        assert!(key(&file, "w 1") != first && key(&file, "w 2") != key(&file, "w 1") && look(&key(&file, "w 1")).is_none());
+        assert!(get(&key(&file, "none"), &mut || None).is_none() && Key::file("/nowhere/a", "w").is_none() && Key::file(top.to_str().unwrap(), "w").is_none());
+    }
+
+    #[test]
+    fn thumbs_wanted_twice_at_once_are_made_once() {
+        static MADE: AtomicUsize = AtomicUsize::new(0);
+        static NOW: AtomicUsize = AtomicUsize::new(0);
+        static MOST_NOW: AtomicUsize = AtomicUsize::new(0);
+        let (_, top) = own("thumbs-twice");
+        let keys: Vec<Key> = (0..5).map(|n| { let file = top.join(format!("{n}")); std::fs::write(&file, "x").unwrap(); key(&file, "w") }).collect();
+        let all: Vec<_> = (0..20).map(|n| { let key = keys[n % 5].clone(); std::thread::spawn(move || get(&key, &mut || {
+            MADE.fetch_add(1, Ordering::SeqCst);
+            MOST_NOW.fetch_max(NOW.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(60));
+            NOW.fetch_sub(1, Ordering::SeqCst);
+            Some(vec![1, 2, 3])
+        }).is_some()) }).collect();
+        for it in all { assert!(it.join().unwrap()); }
+        assert_eq!((MADE.load(Ordering::SeqCst), MOST_NOW.load(Ordering::SeqCst)), (5, AT_ONCE));
+        let state = STATE.lock();
+        assert!(state.making.is_empty() && state.at_work == [0; 2]);
+    }
+
+    #[test]
+    fn thumbs_that_fail_or_take_long_hold_up_nobody() {
+        let (_, top) = own("thumbs-fail");
+        let file = top.join("a");
+        std::fs::write(&file, "x").unwrap();
+        // Whoever waited for one that couldn't be made hears that. A panic is not tried here: it ends the whole program with this compiler.
+        let bad = key(&file, "bad");
+        let same = bad.clone();
+        let one = std::thread::spawn(move || get(&bad, &mut || { std::thread::sleep(Duration::from_millis(80)); None }).is_none());
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(get(&same, &mut || Some(vec![1])).is_none() && one.join().unwrap());
+        // Slow ones, all that there may be, and a quick one goes past them.
+        let slow: Vec<_> = (0..4).map(|n| { let it = key(&file, &format!("slow {n}")).slow(); std::thread::spawn(move || get(&it, &mut || { std::thread::sleep(Duration::from_millis(400)); Some(vec![1]) }).is_some()) }).collect();
+        std::thread::sleep(Duration::from_millis(50));
+        let began = Instant::now();
+        assert!(get(&key(&file, "quick"), &mut || Some(vec![2])).is_some() && began.elapsed() < Duration::from_millis(300));
+        for it in slow { assert!(it.join().unwrap()); }
+    }
+
+    #[test]
+    fn thumbs_go_with_what_they_are_of() {
+        let (kept, top) = own("thumbs-tidy");
+        let at = |name: &str| { let file = top.join(name); if std::fs::metadata(&file).is_err() { std::fs::write(&file, name).unwrap(); } file };
+        let place = |name: &str, line: u64| Key::place(at(name).to_str().unwrap(), line, 0, "w").unwrap();
+        for it in [key(&at("stays"), "w"), key(&at("goes"), "w"), key(&at("changes"), "w"), place("record", 7), place("lost", 7), Key::call(at("record").to_str().unwrap(), "toolu_1", "w").unwrap(), Key::call(at("lost").to_str().unwrap(), "toolu_1", "w").unwrap()] { assert!(write(&kept, &it, b"abc").is_some()); }
+        // Another picture in its place, one that was cut off, and one that isn't ours.
+        let stays = key(&at("stays"), "w");
+        let own = kept.join(stays.name());
+        let good = std::fs::read(&own).unwrap();
+        for bad in [&good[..good.len() - 1], b"", b"junk\nmore\n", &[&good[..], b"x"].concat()] { std::fs::write(&own, bad).unwrap(); assert!(read(&kept, &stays).is_none()); }
+        std::fs::write(&own, &good).unwrap();
+        assert!(read(&kept, &stays).as_deref() == Some(&b"abc"[..]));
+        std::fs::write(kept.join("junk"), "junk").unwrap();
+        // A record grows, and its places stay.
+        OpenOptions::new().append(true).open(at("record")).unwrap().write_all(b"more").unwrap();
+        std::fs::write(at("changes"), "changed").unwrap();
+        for it in ["goes", "lost"] { std::fs::remove_file(at(it)).unwrap(); }
+        tidy(&kept, MOST);
+        assert!(Key::call(at("record").to_str().unwrap(), "a b", "w").is_none());
+        assert!(count(&kept) == 3 && read(&kept, &stays).is_some() && read(&kept, &place("record", 7)).is_some());
+        // Too much of it: what was looked at last stays.
+        let old = SystemTime::now() - Duration::from_secs(9000);
+        for n in 0..5 { assert!(write(&kept, &place("record", 100 + n), &[1; 1000]).is_some()); }
+        for n in 0..5 { File::open(kept.join(place("record", 100 + n).name())).unwrap().set_modified(old + Duration::from_secs(n)).unwrap(); }
+        assert!(read(&kept, &place("record", 100)).is_some());
+        tidy(&kept, 3700);
+        let left: Vec<bool> = (0..5).map(|n| read(&kept, &place("record", 100 + n)).is_some()).collect();
+        assert_eq!(left, [true, false, false, false, true]);
+    }
+}

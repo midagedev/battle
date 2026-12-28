@@ -9,7 +9,7 @@ const battleChat = (() => {
   const kept = new Map();
   /// `fresh` counts what came while the person read further up.
   let fresh = 0;
-  const blank = (id, agent = "", name = "", main = null) => ({ id, agent, name, main, file: "", begin: 0, end: 0, said: [], ran: 0, edited: [], used: [], agents: [], letters: [], pictures: [], gave: [] });
+  const blank = (id, agent = "", name = "", main = null) => ({ id, agent, name, main, file: "", begin: 0, end: 0, said: [], ran: 0, edited: [], used: [], agents: [], letters: [], pictures: [], gave: [], shown: [], made: new Map() });
   const sent = element("div", "words");
   list.after(sent);
   let hooks = null, at = null, stuck = true, timer = 0, late = 0;
@@ -99,6 +99,87 @@ const battleChat = (() => {
       lines[(k + shown.length % 2) >> 1].append(tile);
     });
     return strip;
+  }
+
+  // ---- Files that a turn handed over, as they look. `said.rt` has the same rules: what was sent, a page that was written anew, and what was
+  // made or changed and then spoken of. One that came up more than once stands with the last turn.
+
+  const CARDS = 4, SEEN = /\.(html?|md|markdown|pdf|mp4|m4v|mov|svg|png|jpe?g|gif|webp|heic|heif|tiff?|bmp)$/i, isPage = path => /\.html?$/i.test(path);
+  const covers = new Map(), name = path => path.split("/").pop();
+  function hand(v) {
+    const had = new Set();
+    let until = Infinity, last = null;
+    // Artifacts: a call says what it publishes, and what it gave back where that is. Each stands once, where it was changed last.
+    const asked = new Map(), shown = new Map();
+    [...v.said, v].forEach((it, n) => { for (const [call, file, url, title] of it.shown || []) {
+      if (!url) { asked.set(call, [file, title]); continue; }
+      if (!asked.has(call)) continue;
+      const [path, name] = asked.get(call), had = shown.get(url);
+      asked.delete(call);
+      shown.delete(url);
+      shown.set(url, { url, n: Math.min(n, v.said.length - 1), title: title || name || (had ? had.title : ""), calls: [[call, path], ...had ? had.calls : []] });
+    } });
+    for (let end = v.said.length; end > 0;) {
+      let from = end - 1;
+      while (from > 0 && !begins(v.said[from])) from--;
+      const of = v.said.slice(from, end), its = of.filter(it => !it.me), began = of[0].at, isLast = end === v.said.length;
+      const gave = new Set([...of.flatMap(it => it.gave || []), ...isLast ? v.gave : []].map(it => it[0])), edited = new Set([...of.flatMap(it => it.edited || []), ...isLast ? v.edited : []]);
+      const found = [];
+      for (const [path, [born, moved]] of v.made) {
+        if (had.has(path) || !SEEN.test(path)) continue;
+        const isIn = at => at + 1000 >= began && at < until;
+        let place = null;
+        for (let n = its.length - 1; n >= 0 && !place; n--) { const at = its[n].text.indexOf(name(path)); if (at >= 0) place = [its.length - n, at]; }
+        if (gave.has(path) || isPage(path) && edited.has(path) && isIn(born) || place && (isIn(born) || isIn(moved) || edited.has(path))) found.push({ path, moved, place: place || [Infinity, 0] });
+      }
+      found.sort((a, b) => a.place[0] === b.place[0] ? a.place[1] - b.place[1] : a.place[0] - b.place[0]);
+      for (const it of found) had.add(it.path);
+      const own = [...shown.values()].filter(it => it.n >= from && it.n < end), all = [...own, ...found.filter(it => !own.some(one => one.calls.some(call => call[1] === it.path)))];
+      const row = its.length ? its[its.length - 1] : null;
+      for (const it of its) if (it !== row && it.cards) { it.cards.remove(); it.cards = null; }
+      if (row) cards(v, row, all);
+      [until, end] = [began, from];
+    }
+  }
+  /// Below the last words of a turn. The same ones stay as they are.
+  function cards(v, it, all) {
+    const now = JSON.stringify([all.map(it => it.url ? [it.url, it.title, it.calls[0][0]] : [it.path, it.moved]), !!it.opened]);
+    if (it.cards ? it.cards.its === now && it.cards.parentNode === it.row : !all.length) return;
+    const box = it.cards ||= element("div", "cards");
+    box.its = now;
+    if (box.parentNode !== it.row) it.row.append(box);
+    // Two in a row. In the place of a word for one more, that one can stand itself.
+    const more = all.length === CARDS + 1 ? 0 : all.length - CARDS, shown = it.opened || !more ? all : all.slice(0, CARDS);
+    box.replaceChildren(...shown.map(it => card(v, it)));
+    if (more > 0) box.append(button("more", it.opened ? t("Show less", "줄이기") : t(more + " more files", "파일 " + more + "개 더"), () => { it.opened = !it.opened; cards(v, it, all); }));
+    for (const row of it.row.querySelectorAll(".gave a")) row.hidden = all.some(it => it.path === row.dataset.name);
+  }
+  function card(v, { path, moved, url, title, calls }) {
+    const called = url ? title || t("Artifact", "아티팩트") : name(path), it = url ? hooks.link(url, "") : hooks.file(path, ""), sheet = element("span", "sheet"), img = element("img"), long = element("small"), dark = matchMedia("(prefers-color-scheme: dark)").matches;
+    img.alt = "";
+    sheet.append(img);
+    if (url) { sheet.append(element("b", "", called)); long.textContent = t("Artifact", "아티팩트"); }
+    it.append(sheet, element("span", "", called), long);
+    wanted.set(sheet, async () => {
+      const id = url ? [v.id, url, calls[0][0]].join() : [v.id, path, moved, dark].join();
+      if (!covers.has(id)) {
+        covers.set(id, hooks.cover(v.id, url || path, dark, calls, v.agent).then(([bytes, long]) => [URL.createObjectURL(bytes), long]));
+        covers.get(id).catch(() => covers.delete(id));
+        if (covers.size > KEPT) { const [old, had] = covers.entries().next().value; covers.delete(old); had.then(it => URL.revokeObjectURL(it[0]), () => {}); }
+      }
+      try {
+        const [address, [pages, seconds]] = await covers.get(id);
+        img.src = address;
+        await img.decode();
+        // One of nearly the same shape, such as a film, loses a little at its sides instead of having two thin bars.
+        const own = img.naturalWidth / img.naturalHeight / 1.6;
+        img.style.objectFit = Math.max(own, 1 / own) < 1.15 ? "cover" : "contain";
+        sheet.classList.add("there");
+        if (!url) long.textContent = pages ? t(pages + (pages === 1 ? " page" : " pages"), pages + "쪽") : seconds ? (seconds >= 3600 ? Math.floor(seconds / 3600) + ":" + String(Math.floor(seconds / 60) % 60).padStart(2, "0") : Math.floor(seconds / 60)) + ":" + String(seconds % 60).padStart(2, "0") : "";
+      } catch { }
+    });
+    near.observe(sheet);
+    return it;
   }
 
   /// Files that the agent sent: a press opens one, and from there a finger goes to the next.
@@ -281,6 +362,7 @@ const battleChat = (() => {
   function tail() {
     if (!at) return;
     now.hidden = !!at.agent || !hooks.pane() && !hooks.works();
+    hand(at);
     // What it sent and has said nothing after.
     sent.hidden = !at.gave.length;
     sent.replaceChildren(...at.gave.length ? [files(at.gave)] : []);
@@ -298,12 +380,13 @@ const battleChat = (() => {
   }
   function take(v, page) {
     if (!page.next || v.file !== page.file) {
-      Object.assign(v, { file: page.file, begin: page.begin, end: page.end, said: page.said, ran: page.ran, edited: page.edited, pictures: page.pictures || [], gave: page.gave || [], used: page.used, agents: page.agents, letters: page.letters });
+      Object.assign(v, { file: page.file, begin: page.begin, end: page.end, said: page.said, ran: page.ran, edited: page.edited, pictures: page.pictures || [], gave: page.gave || [], shown: page.shown || [], used: page.used, agents: page.agents, letters: page.letters, made: new Map((page.made || []).map(([path, ...at]) => [path, at])) });
       after(page);
       if (v === at) fill();
       return;
     }
     if (page.end === v.end) return;
+    for (const [path, ...at] of page.made || []) v.made.set(path, at);
     v.end = page.end;
     after(page, v.said[v.said.length - 1]);
     if (page.said.length) {
@@ -311,14 +394,14 @@ const battleChat = (() => {
       for (const name of ["edited", "used", "agents", "letters"]) page.said[0][name].unshift(...v[name]);
       // What the agent looked at belongs to its next words, also when the person said something meanwhile.
       const its = page.said.find(it => !it.me);
-      if (its) { its.pictures = [...v.pictures, ...its.pictures]; its.gave = [...v.gave, ...its.gave]; }
-      Object.assign(v, { ran: page.ran, edited: page.edited, used: page.used, agents: page.agents, letters: page.letters, pictures: its ? page.pictures : [...v.pictures, ...page.pictures], gave: its ? page.gave : [...v.gave, ...page.gave] });
+      if (its) { its.pictures = [...v.pictures, ...its.pictures]; its.gave = [...v.gave, ...its.gave]; its.shown = [...v.shown, ...its.shown || []]; }
+      Object.assign(v, { ran: page.ran, edited: page.edited, used: page.used, agents: page.agents, letters: page.letters, pictures: its ? page.pictures : [...v.pictures, ...page.pictures], gave: its ? page.gave : [...v.gave, ...page.gave], shown: its ? page.shown || [] : [...v.shown, ...page.shown || []] });
       v.said.push(...page.said);
       if (v === at) {
         list.append(...page.said.map(it => row(it, true)));
         if (!stuck) fresh += page.said.length;
       }
-    } else { v.ran += page.ran; for (const name of ["edited", "used", "agents", "letters"]) v[name].push(...page[name]); v.pictures.push(...page.pictures); v.gave.push(...page.gave); }
+    } else { v.ran += page.ran; for (const name of ["edited", "used", "agents", "letters"]) v[name].push(...page[name]); v.pictures.push(...page.pictures); v.gave.push(...page.gave); v.shown.push(...page.shown || []); }
     if (v === at) tail();
   }
 
@@ -359,15 +442,17 @@ const battleChat = (() => {
       const page = await hooks.ask(v.id, { ...own(v), file: v.file, before: v.begin, ...to === undefined ? {} : { to } });
       await rests();
       if (v === at && page.file === v.file && page.begin < v.begin) {
-        if (v.said.length) { v.said[0].ran += page.ran; for (const name of ["edited", "used", "agents", "letters"]) v.said[0][name].unshift(...page[name]); const its = v.said.find(it => !it.me); if (its) { its.pictures = [...page.pictures, ...its.pictures]; its.gave = [...page.gave, ...its.gave]; } }
+        if (v.said.length) { v.said[0].ran += page.ran; for (const name of ["edited", "used", "agents", "letters"]) v.said[0][name].unshift(...page[name]); const its = v.said.find(it => !it.me); if (its) { its.pictures = [...page.pictures, ...its.pictures]; its.gave = [...page.gave, ...its.gave]; its.shown = [...page.shown || [], ...its.shown || []]; } }
         after(page);
         // What stood there without its beginning may have it now, and stays open or shut as it was.
         const loose = v.loose, open = page.said.findLast(it => it.me);
         if (loose && page.said.length && !v.said[0]?.me) { loose.work?.remove(); if (open) { open.open = loose.open; v.loose = null; } }
         v.said.unshift(...page.said);
         v.begin = page.begin;
+        for (const [path, ...at] of page.made || []) if (!v.made.has(path)) v.made.set(path, at);
         const height = box.scrollHeight, top = box.scrollTop;
         list.prepend(...page.said.map((it, n) => row(it, isLast(v.said, n))));
+        hand(v);
         turns();
         $("chat-more").hidden = !v.begin;
         box.scrollTop = top + box.scrollHeight - height;

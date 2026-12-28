@@ -40,14 +40,16 @@ You find it, and no longer know what you had asked for.
 battle keeps track of that for you.
 
 - **One row turns yellow when an agent needs you.** ⌘J takes you there, and back to where you were.
+- **A session that has finished stays your turn**, until you tell it what is next or close it. Nothing is left lying because you had looked at it once.
 - **Come back to any session and pick it up.** What you asked for, what was done since and what it asks now are right there.
+- **Find what was said, in any of them.** ⌘K takes a few words of it, also from conversations that have ended. ⌘Y turns the time back.
 - **Close the window, quit the app, update it.** The agents go on.
 - **Close a session, and it is gone at once**, with its worktree. Open it again, and it is back, uncommitted work and all.
 - **Eight at once, unless you say otherwise.** Before a ninth, battle asks which one you are done with.
 - **Answer from your phone**, in the same terminal, over your own Tailscale network.
 - **One list for all your machines.** The sessions of your other Macs are in it too, and go on when the line is cut.
 - **Your agents, as they are.** Claude Code, Codex, OpenCode, pi, tongs, `agy`, or anything else that runs in a terminal, with its own interface.
-- **Small and private.** 9 MB, no web view, no telemetry, no account.
+- **Small and private.** 10 MB, no web view, no telemetry, no account.
 
 ## Made for minds that wander
 
@@ -85,15 +87,29 @@ the agent answered. Then it folds away. It is read from what Claude Code and Cod
 ## Read the conversation, write in the terminal
 
 <kbd>⇧⌘C</kbd> puts the conversation above the terminal: what you said, what was answered, how long it took, and the pictures and files in it. The
-terminal below is the agent's own, as ever. Drag the edge between them, choose in the View menu whether the terminal stays
-or goes down while you read back, and <kbd>⌘F</kbd> finds what was said, however long ago. On your phone each session opens like this.
+terminal below is the agent's own, as ever. Drag the edge between them, choose in the View menu whether the conversation stands above,
+at the left or at the right, and whether the terminal stays or goes down while you read back, and <kbd>⌘F</kbd> finds what was said, however long ago. On your phone each session opens like this.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/chat-dark.png">
   <img alt="The upper half of a session is a conversation: a request on the right, below it how long the answer took, then the answer with a table and code. The lower half is the terminal of the agent." src="docs/pictures/chat-light.png">
 </picture>
 
-It is read from the record that the agent keeps on this Mac, and works for Claude Code, Codex and Antigravity.
+It is read from the record that the agent keeps on this Mac, and works for Claude Code, Codex, `agy`, OpenCode, pi and tongs.
+
+## Find it, or turn back to it
+
+You remember what was said, but not where. Press <kbd>⌘K</kbd> and write a few words of it: battle looks through all sessions, also those that have
+ended, and Return goes to that very place. Below are the pictures, links and files that went to and fro.
+
+Or press <kbd>⌘Y</kbd> and turn the bar back with the trackpad. What you and your agents said in all sessions passes by, by its time, as far back as 30 days.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/back-in-time-dark.png">
+  <img alt="Thursday, with a stack of cards for each session that was at work then. Below is a bar with the days of the week, and a line for each piece of work." src="docs/pictures/back-in-time-light.png">
+</picture>
+
+Both read the agents' own records on this Mac while you look, and write nothing down.
 
 ## Done with it? Close it
 
@@ -106,8 +122,11 @@ settings, and 0 is no limit.
 
 ## Open what they made
 
-An agent says that it wrote a chart, a recording or a page. <kbd>⌘</kbd>-click the name in the terminal, and it opens in the app that your Mac has for
-it. Scripts and whatever else could run are only shown in the Finder.
+Web pages, Markdown, PDFs, recordings and pictures that an agent made or sent are below its answer in the conversation, as they look. So are the artifacts that
+Claude published, with their titles.
+
+In the terminal, click the name of one, and it opens in the app that your Mac has for it. Rest the
+pointer on the name to see it right there. Text and code open with <kbd>⌘</kbd>-click. Scripts and whatever else could run are only shown in the Finder.
 
 On your phone press the name, and you see it there: pictures, video, sound, text, source code and web pages. Files that often hold keys, such as
 `.env`, stay closed. The scripts of a page run, without a way to battle or your sessions; but on an iPhone they could send what is in that page to
@@ -175,7 +194,7 @@ minutes. This is one Mac on one day, and the apps don't all do the same: [docs/C
 measured, has more apps, and what speaks against battle. battle was measured there shortly before the release; the released one has
 133 MB in [our own test](docs/SIZE.md), which gives it more to hold.
 
-The app is 9.1 MB on disk and 4 MB to download. It is AppKit and CoreText, without a web view or a package. The terminal
+The app is 9.9 MB on disk and 4 MB to download. It is AppKit and CoreText, without a web view or a package. The terminal
 engine is [yeoul](https://github.com/midagedev/yeoul), and [tarae](https://github.com/midagedev/tarae) keeps the sessions.
 
 ## Install
@@ -205,7 +224,7 @@ brings it back. Then:
 3. Look at something else. When an agent asks, its row turns yellow, and the Dock shows how many wait.
 4. <kbd>⌘J</kbd> goes to the next one that waits. Answer it in its terminal. When none waits, it takes you back to where you were.
 5. <kbd>⌘T</kbd> pulls down a shell in the same folder. The same key puts it away. <kbd>⌃&#96;</kbd> does the same.
-6. <kbd>⌘K</kbd> finds a session by its name, its folder or what it asks. Hold <kbd>⌘</kbd> to see the other keys.
+6. <kbd>⌘K</kbd> finds a session by its name, its folder or anything that was said in it, also one that has ended. Hold <kbd>⌘</kbd> to see the other keys.
 7. Quit with <kbd>⌘Q</kbd> and open battle again. All of it is still there.
 
 <picture>
@@ -223,6 +242,9 @@ that hands work to the others and keeps the threads; you don't need it to begin 
 <kbd>⌘,</kbd> has the settings. They are a text file that an agent can change too, with `battle config` and `battle theme`, and the page
 says what it changed. battle reads the themes of Ghostty, and draws with several fonts in your order: one for Latin, then one for Hangul or for
 symbols.
+
+`battle://session/62` is the address of session 62, for a note or an issue: opening it brings battle to the front with that session.
+`battle://session/desk/3` is one on your machine *desk*. An address only chooses what you see. It can't type, start or end anything.
 
 ## More than one account
 

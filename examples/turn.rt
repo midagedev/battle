@@ -1,0 +1,333 @@
+//! Whose turn it is, in the whole app: a session that has ended its turn is the person's until they say something to it or close it.
+//! `SECONDS_MAX=240 tools/drive.sh turn DIR`; the pictures are those of 1, 12 and 40 sessions, in both looks and languages.
+#![dialect(Rust)]
+use battle::drive::{self, CMD, Driver, SHIFT};
+use battle::mac::objc::*;
+use battle::options::{LANGUAGE, SIDEBAR_WIDTH};
+use battle::sidebar::{self, Choice};
+use battle::theme::State;
+use battle::{app, daemon, focus, instant, notify, tidy};
+use std::lang::rust::native::sync::Mutex;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tarae::json::Value;
+
+const MINUTE: u64 = 60_000;
+static BAD: AtomicBool = AtomicBool::new(false);
+static TOLD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+fn told(it: &notify::Notice) { TOLD.lock().push(format!("{:?} {}", it.kind, it.body)); }
+/// Those that called, without the ends.
+fn calls() -> String { TOLD.lock().iter().filter(|it| it.starts_with("Turn")).cloned().collect::<Vec<_>>().join(", ") }
+fn check(what: &str, good: bool) {
+    println!("{} {what}", if good { "ok    " } else { "WRONG " });
+    if !good { BAD.store(true, Ordering::Relaxed); println!("       {:?} {:?}", sidebar::looks(), TOLD.lock()); }
+}
+
+fn main() -> ExitCode { drive::main(body) }
+
+fn home() -> String { std::env::var("TARAE_HOME").unwrap_or_default() }
+
+/// A session that says of itself what is put into a file of its name.
+fn session(folder: &str, name: &str, state: &str) -> String {
+    let cwd = format!("{}/{folder}", home());
+    let _ = std::fs::create_dir_all(&cwd);
+    let file = format!("{}/say-{}", home(), name.replace(' ', "-"));
+    let script = format!("stty -echo; say() {{ printf '\\033]7501;%s\\007' \"$1\"; }}; say '{state}'; printf '{name}\\r\\n'; while :; do if mv '{file}' '{file}.now' 2>/dev/null; then say \"$(cat '{file}.now')\"; fi; sleep 0.2; done");
+    daemon::run(&["/bin/sh".to_owned(), "-c".to_owned(), script], &cwd, Some(name), &battle::env::for_sessions()).unwrap()
+}
+fn says(name: &str, state: &str) {
+    // Its words are in base64 on the way.
+    let state = match state.split_once(":msg=") {
+        Some((state, words)) => format!("{state}:msg={}", base64(words.as_bytes())),
+        None => state.to_owned(),
+    };
+    let file = format!("{}/say-{}", home(), name.replace(' ', "-"));
+    let _ = std::fs::write(format!("{file}.new"), state);
+    let _ = std::fs::rename(format!("{file}.new"), &file);
+}
+fn base64(bytes: &[u8]) -> String {
+    let letters = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    bytes.chunks(3).map(|three| {
+        let n = (0..3).fold(0u32, |n, at| n << 8 | u32::from(three.get(at).copied().unwrap_or(0)));
+        (0..4).map(|at| if at <= three.len() { letters[(n >> (18 - 6 * at) & 63) as usize] as char } else { '=' }).collect::<String>()
+    }).collect()
+}
+/// What the hooks of a session have written down: that it said this so many minutes ago, some minutes after the person had spoken to it.
+fn has_said(id: &str, turns: u64, ago: u64, words: &str) {
+    let since = tidy::now() - ago * MINUTE;
+    let it = Value::object([("is_over", true.into()), ("since", since.into()), ("asked", (since - MINUTE).into()), ("turns", turns.into()), ("task", "go on".into()), ("said", words.into())]);
+    let folder = battle::hosts::own_folder(id).unwrap();
+    std::fs::write(folder.join("battle.json"), it.to_string()).unwrap();
+}
+fn ends(id: &str, name: &str, turns: u64, ago: u64, words: &str) { has_said(id, turns, ago, words); says(name, "state=done"); }
+/// The person has said this to it just now, and it works.
+fn told_to(id: &str, name: &str, turns: u64, words: &str) {
+    let it = Value::object([("is_over", false.into()), ("since", tidy::now().into()), ("asked", tidy::now().into()), ("turns", turns.into()), ("task", words.into())]);
+    std::fs::write(battle::hosts::own_folder(id).unwrap().join("battle.json"), it.to_string()).unwrap();
+    says(name, "state=working");
+}
+/// Its turn is over, but something that it has begun then runs on; `before` is for one that ran before the person's last word.
+fn runs_on(id: &str, name: &str, ago: u64, before: bool, words: &str) { run_on(id, name, ago, before, 1, words); }
+/// So many commands.
+fn run_on(id: &str, name: &str, ago: u64, before: bool, count: usize, words: &str) {
+    let (since, asked) = (tidy::now() - ago * MINUTE, tidy::now() - (ago + 1) * MINUTE);
+    let running = (0..count).map(|n| Value::Array(vec![format!("b{n}").as_str().into(), (if before { asked - MINUTE } else { since }).into(), "shell".into()])).collect();
+    let it = Value::object([("is_over", true.into()), ("since", since.into()), ("asked", asked.into()), ("turns", 2u64.into()), ("task", "go on".into()), ("said", words.into()),
+        ("background", Value::Array(vec!["npm run dev".into()])), ("running", Value::Array(running)), ("agent", u64::from(std::process::id()).into())]);
+    std::fs::write(battle::hosts::own_folder(id).unwrap().join("battle.json"), it.to_string()).unwrap();
+    says(name, "state=working:msg=1 shell still running");
+}
+/// A command as an agent leaves one running: a shell, here right under this process, which is the agent of `runs_on`.
+fn leaves(does: &str) -> std::os::darwin::process::Child {
+    let mut it = std::os::darwin::process::Command::new("/bin/sh");
+    it.args(&["-c", &format!("/usr/bin/perl -MIO::Socket::INET -e '{does}'; true")]).spawn().unwrap()
+}
+fn end(mut it: std::os::darwin::process::Child) {
+    let _ = std::os::darwin::process::Command::new("/usr/bin/pkill").args(&["-P", &it.id().to_string()]).status();
+    let _ = it.kill();
+    let _ = it.wait();
+}
+/// The same for one that has ended a turn before, and so has to work first.
+fn ends_again(on: &Driver, id: &str, name: &str, turns: u64, ago: u64, words: &str) {
+    told_to(id, name, turns - 1, "go on");
+    on.until(5.0, || look(id).0 == Some(State::Working));
+    ends(id, name, turns, ago, words);
+}
+
+fn look(id: &str) -> (Option<State>, String) { sidebar::looks().iter().find(|it| it.0 == id).map_or((None, String::new()), |it| (Some(it.1), it.2.clone())) }
+fn is(id: &str, state: State, said: &str) -> bool { look(id) == (Some(state), said.to_owned()) }
+fn yellow() -> usize { sidebar::looks().iter().filter(|it| it.1 == State::Call).count() }
+fn shown() -> String { sidebar::on_screen().unwrap_or_default() }
+fn badge(on: &Driver) -> String {
+    // SAFETY: the app's tile in the Dock.
+    unsafe { text_of(send(send(on.app, sel("dockTile\0")), sel("badgeLabel\0"))) }
+}
+
+/// Its timer, for a clock that was put forward.
+fn due(on: &Driver) {
+    // SAFETY: the app's delegate, on the main thread.
+    unsafe { send_id(send(on.app, sel("delegate\0")), sel("battleDue:\0"), NIL); }
+}
+fn offers(id: &str, words: &str) -> bool {
+    let menu = sidebar::menu(id);
+    // SAFETY: a menu of the app's.
+    unsafe { (0..get_int(menu, sel("numberOfItems\0"))).any(|at| { let item = send_int(menu, sel("itemAtIndex:\0"), at); text_of(send(item, sel("title\0"))) == words && get_flag(item, sel("isEnabled\0")) }) }
+}
+
+fn both(on: &Driver, dir: &str, name: &str) {
+    for (is_dark, word) in [(true, "dark"), (false, "light")] {
+        on.wear(is_dark);
+        on.wait(0.4);
+        drive::save(drive::image_of(on.frame(), 2.0), &format!("{dir}/turn-{name}-{word}.png"));
+    }
+}
+/// In both languages.
+fn all(on: &Driver, dir: &str, name: &str) {
+    for language in ["en", "ko"] {
+        LANGUAGE.set(language);
+        on.wait(0.8);
+        both(on, dir, &format!("{name}-{language}"));
+    }
+    LANGUAGE.set("en");
+    on.wait(0.5);
+}
+
+fn body(given: &[String]) -> bool {
+    let dir = given.first().cloned().unwrap_or_else(|| ".".to_owned());
+    let _ = std::fs::create_dir_all(&dir);
+    instant::use_shell("/bin/sh");
+    LANGUAGE.set("en");
+    notify::deliver_with(told);
+    // From noon on, as what was said before four in the morning is another day's, and calls nobody.
+    let noon = battle::quota::began_today(tidy::now()) + 8 * 60 * MINUTE;
+    tidy::ahead(if noon > tidy::now() { noon - tidy::now() } else { noon + 24 * 60 * MINUTE - tidy::now() });
+    let own = session("battle", "list look", "state=working");
+    let on = Driver::open();
+    on.resize(1100.0, 720.0);
+    check("one session is there", on.until(8.0, || sidebar::looks().len() == 1));
+    app::show(&own);
+    on.wait(0.5);
+    ends(&own, "list look", 1, 0, "The list says whose turn it is.");
+    check("the one on screen has said its last word", on.until(5.0, || is(&own, State::Turn, "Your turn now")));
+    all(&on, &dir, "1");
+    says("list look", "state=working");
+    on.until(5.0, || look(&own).0 == Some(State::Working));
+
+    let names = [("battle", "input"), ("battle", "paint"), ("gadak", "release notes"), ("gadak", "slow sync"), ("tarae", "keeper input"), ("tarae", "attach test"), ("yeoul", "parser"), ("yeoul", "speed"), ("yeoul", "images"), ("notes", "read"), ("notes", "write")];
+    let ids: Vec<String> = names.iter().map(|(folder, name)| session(folder, name, "state=working")).collect();
+    let [input, paint, notes, sync, keeper, attach, parser, speed, ..] = ids.as_slice() else { return false };
+    on.until(10.0, || sidebar::looks().len() == 12);
+    on.wait(1.0);
+    ends(input, "input", 3, 8, "Both ways of composing work. Shall I also look at the number pad?");
+    check("nine minutes are not enough", on.until(5.0, || is(input, State::News, "Your turn 8m")) && yellow() == 0 && badge(&on) == "1");
+    app::show(input);
+    on.wait(0.5);
+    app::show(&own);
+    on.wait(0.5);
+    check("seen, it is still the person's turn, and the Dock has it no more", is(input, State::Turn, "Your turn 8m") && badge(&on).is_empty());
+    ends(paint, "paint", 2, 9, "A frame takes 2.1 ms now, down from 3.4.");
+    ends(keeper, "keeper input", 5, 4, "Found it: the keeper read before it was asked to. Fixed, with a test.");
+    ends(parser, "parser", 1, 3, "All 212 tests pass.");
+    on.until(5.0, || [paint, keeper, parser].iter().all(|it| look(it).0 == Some(State::News)));
+    check("none calls yet", yellow() == 0 && is(paint, State::News, "Your turn 9m"));
+    all(&on, &dir, "12-before");
+    tidy::ahead(2 * MINUTE);
+    due(&on);
+    check("after ten minutes the one that nobody has seen calls", on.until(5.0, || is(paint, State::Call, "Your turn 11m")) && yellow() == 1 && is(input, State::Turn, "Your turn 10m"));
+    on.wait(2.5);
+    check("and that is told, as battle isn't in front", calls() == "Turn paint");
+    all(&on, &dir, "12");
+    says("slow sync", "state=blocked:kind=question:msg=Which of the two?");
+    check("a question calls first", on.until(5.0, || look(sync).0 == Some(State::Call)) && yellow() == 1 && look(paint).0 == Some(State::News));
+    says("release notes", "state=error:msg=The network is down");
+    on.until(5.0, || look(notes).0 == Some(State::Fail));
+    all(&on, &dir, "12-question");
+    let press = || { on.key("j", 38, CMD); on.wait(0.4); shown() };
+    let way = [press(), press(), press(), press()];
+    check("the key goes to the question, what failed, and those that wait longest", way == [sync.clone(), notes.clone(), paint.clone(), input.clone()]);
+    told_to(input, "input", 3, "Yes, and the number pad too");
+    on.until(5.0, || look(input).0 == Some(State::Working));
+    let way = [press(), press(), press(), press()];
+    check("then to the others, the question again, and back", way == [keeper.clone(), parser.clone(), sync.clone(), own.clone()]);
+    check("nothing is yellow after that", yellow() == 0);
+    says("slow sync", "state=working");
+    says("release notes", "state=working");
+    on.until(5.0, || look(sync).0 == Some(State::Working) && look(notes).0 == Some(State::Working));
+    tidy::ahead(30 * MINUTE);
+    due(&on);
+    on.wait(0.5);
+    runs_on(attach, "attach test", 12, false, "The tests run now. I'll say what comes out.");
+    runs_on(speed, "speed", 12, true, "The page is up at port 3000.");
+    check("while something runs that it has begun, the turn is the agent's", on.until(5.0, || is(attach, State::Working, "background 12m")));
+    check("what ran before the person's last word holds nothing up, but nobody is called", on.until(5.0, || is(speed, State::News, "Your turn 12m")) && yellow() == 0);
+    check("nor later for the same turns", yellow() == 0 && is(paint, State::Turn, "Your turn 41m") && calls() == "Turn paint");
+    all(&on, &dir, "12-seen");
+    tidy::ahead(34 * MINUTE);
+    due(&on);
+    check("after three quarters of an hour it is the person's all the same, and still doesn't call", on.until(5.0, || is(attach, State::News, "Your turn 46m")) && yellow() == 0);
+    // Out of the way of what follows.
+    for (id, name) in [(attach, "attach test"), (speed, "speed")] { told_to(id, name, 3, "Good, and now the slow one"); }
+    on.until(5.0, || look(attach).0 == Some(State::Working) && look(speed).0 == Some(State::Working));
+    // The daemon looks ten times a second, and tells nothing of what is again as it was then.
+    on.wait(0.5);
+    let quiet = leaves("sleep 100");
+    runs_on(attach, "attach test", 9, false, "The tests run again.");
+    on.until(5.0, || is(attach, State::Working, "background 9m"));
+    tidy::ahead(2 * MINUTE);
+    due(&on);
+    check("a command without a port is waited for", on.until(5.0, || is(attach, State::Working, "background 11m")) && yellow() == 0);
+    let server = leaves("$s = IO::Socket::INET->new(Listen => 1, LocalAddr => \"127.0.0.1\"); sleep 100");
+    on.wait(1.0);
+    runs_on(speed, "speed", 9, false, "The page is up at port 3000. Have a look.");
+    check("for nine minutes that isn't known of a server either", on.until(5.0, || is(speed, State::Working, "background 9m")) && yellow() == 0);
+    tidy::ahead(2 * MINUTE);
+    due(&on);
+    check("then a server that was left running calls", on.until(5.0, || is(speed, State::Call, "Your turn 11m")) && yellow() == 1);
+    all(&on, &dir, "server");
+    end(server);
+    on.wait(1.0);
+    due(&on);
+    on.wait(0.5);
+    check("and goes on calling when the server is gone", look(speed) == (Some(State::Call), "Your turn 11m".to_owned()) && yellow() == 1);
+    // One of each under one agent.
+    let server = leaves("$s = IO::Socket::INET->new(Listen => 1, LocalAddr => \"127.0.0.1\"); sleep 100");
+    told_to(speed, "speed", 3, "And the tests?");
+    on.until(5.0, || look(speed).0 == Some(State::Working));
+    on.wait(0.5);
+    run_on(speed, "speed", 9, false, 2, "The page is up, and the tests run.");
+    on.until(5.0, || is(speed, State::Working, "background 9m"));
+    tidy::ahead(2 * MINUTE);
+    due(&on);
+    check("with a command that has none beside it, it doesn't call", on.until(5.0, || is(speed, State::Working, "background 11m")) && yellow() == 0);
+    end(quiet);
+    end(server);
+    for (id, name) in [(attach, "attach test"), (speed, "speed")] { told_to(id, name, 4, "Good, and now the slow one"); }
+    on.until(5.0, || look(attach).0 == Some(State::Working) && look(speed).0 == Some(State::Working));
+    ends_again(&on, paint, "paint", 3, 12, "And 1.9 ms with the glyphs in one texture.");
+    check("another turn counts anew", on.until(5.0, || is(paint, State::Call, "Your turn 12m")));
+    on.key("F", 3, CMD | SHIFT);
+    on.wait(0.3);
+    check("while one focuses nothing calls", focus::is_on() && yellow() == 0);
+    on.key("F", 3, CMD | SHIFT);
+    on.wait(0.3);
+    check("and afterwards it does", yellow() == 1);
+
+    check("it can be put off", offers(paint, "Put Off for 30 Minutes"));
+    sidebar::choose(paint, Choice::HalfAnHour);
+    on.wait(0.8);
+    check("then it rests, and the key doesn't go there", look(paint).0 == Some(State::Resting) && yellow() == 0);
+    tidy::ahead(31 * MINUTE);
+    due(&on);
+    check("and calls once more", on.until(5.0, || look(paint).0 == Some(State::Call)));
+
+    sidebar::ask_with(Some(|it| { TOLD.lock().push(format!("asked {}", it.title)); true }));
+    check("the key begins with it", press() == *paint);
+    on.key("w", 13, CMD);
+    check("closing one goes on to the next", on.until(5.0, || shown() == *keeper) && sidebar::looks().iter().all(|it| it.0 != *paint));
+    on.key("w", 13, CMD);
+    check("and to the last", on.until(5.0, || shown() == *parser));
+    on.key("w", 13, CMD);
+    check("and then back to where they were", on.until(5.0, || shown() == own));
+
+    let (count, mut more) = (sidebar::looks().len(), Vec::new());
+    for n in 0..(40 - count) {
+        let name = format!("task {n}");
+        more.push((n, session(["battle", "gadak", "tarae", "yeoul"][n % 4], &name, "state=working"), name));
+    }
+    on.until(20.0, || sidebar::looks().len() == 40);
+    on.wait(1.0);
+    for (n, id, name) in &more { if n % 3 != 0 { ends(id, name, 1, 2 + 7 * *n as u64 % 240, "Done, with tests for both."); } }
+    check("one of forty calls", on.until(20.0, || sidebar::looks().len() == 40 && sidebar::looks().iter().filter(|it| it.1 == State::News || it.1 == State::Call).count() >= 18) && yellow() == 1);
+    on.wait(1.0);
+    all(&on, &dir, "40");
+    while yellow() == 1 { press(); }
+    for _ in 0..40 { if shown() == own { break; } press(); }
+    app::show(&own);
+    on.wait(0.5);
+    all(&on, &dir, "40-seen");
+    SIDEBAR_WIDTH.set(208);
+    on.wait(0.8);
+    all(&on, &dir, "40-narrow");
+    tidy::ahead(25 * 60 * MINUTE);
+    due(&on);
+    on.wait(1.0);
+    check("a day later they are folded", sidebar::looks().iter().all(|it| it.1 != State::Turn) && yellow() == 0);
+    SIDEBAR_WIDTH.set(280);
+    on.wait(0.8);
+    all(&on, &dir, "day");
+
+    // As the days of one person were, at four in the afternoon: some forty older ones, and of today four that have ended within the hour, twelve
+    // before that, three that work and two with something in the background.
+    let before: Vec<String> = sidebar::looks().iter().filter(|it| it.0 != own && it.1 == State::Working).map(|it| it.0.clone()).collect();
+    for id in &before {
+        let name = more.iter().find(|it| it.1 == *id).map(|it| it.2.clone()).or_else(|| ids.iter().position(|it| it == id).map(|at| names[at].1.to_owned()));
+        if let Some(name) = name { ends(id, &name, 9, 1, "Done."); }
+    }
+    on.wait(1.5);
+    for id in &before { app::show(id); on.wait(0.1); }
+    app::show(&own);
+    on.wait(0.5);
+    tidy::ahead(25 * 60 * MINUTE);
+    due(&on);
+    let today = ["checkout flow", "rate limiter", "offline mode", "night tiles", "image uploads", "search ranking", "dark mode", "flaky login", "release 2.4", "map labels", "csv export", "old invoices",
+        "icon sizes", "sync conflicts", "slow query", "webhooks", "font fallback", "api keys", "test runner", "crash on wake", "translations"];
+    let mut new = Vec::new();
+    for (n, name) in today.iter().enumerate() { new.push(session(["shop", "maps", "battle", "gadak"][n % 4], name, "state=working")); }
+    on.until(20.0, || today.len() + 5 < sidebar::looks().len());
+    on.wait(1.5);
+    for (n, (id, name)) in new.iter().zip(today).enumerate() {
+        match n {
+            0..=2 => told_to(id, name, 4, "Run all the tests, and fix what fails"),
+            3 | 4 => runs_on(id, name, 7 + n as u64, false, "The long test runs now. I'll say what comes out."),
+            _ => ends(id, name, 3, if n < 9 { 5 + 9 * (n as u64 - 5) } else { 70 + 60 * (n as u64 - 9) }, "Done, with tests for both."),
+        }
+    }
+    on.wait(2.0);
+    // Those from before the last hour have been seen.
+    for id in &new[8..] { app::show(id); on.wait(0.1); }
+    app::show(&own);
+    on.wait(1.0);
+    println!("       {:?}", sidebar::looks().iter().fold([0; 7], |mut n, it| { n[it.1 as usize] += 1; n }));
+    all(&on, &dir, "real");
+    !BAD.load(Ordering::Relaxed)
+}

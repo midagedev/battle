@@ -32,7 +32,7 @@ Then put battle.app in the Trash, and delete what is left:
 | Settings, themes, tasks, the allowed phones, the lead's notes, the link `bin/battle` | `~/Library/Application Support/battle` |
 | Folders of additional Claude accounts | the same, `accounts/`. Log out first (`claude auth logout` in a session of that account): the login itself is in the Keychain, where `claude` put it |
 | Sessions, letters between them, what it takes to bring them back | `~/.tarae` |
-| Pictures that you pasted or sent from the phone | `~/Library/Caches/battle` |
+| Pictures that you pasted or sent from the phone, and small ones of what is in your conversations | `~/Library/Caches/battle` |
 | What macOS notes for any app | `~/Library/Preferences/dev.midagedev.battle.plist`, `~/Library/Saved Application State/dev.midagedev.battle.savedState` |
 | Permissions | `tccutil reset All dev.midagedev.battle`, and *System Settings → Notifications* |
 
@@ -80,7 +80,7 @@ Homebrew로 깔았으면 battle을 끄고 `brew upgrade --cask battle`입니다.
 
 **지우기.** *폰 연결…* 을 켜 두었으면 먼저 battle에서 끕니다. 그래야 Tailscale이 그 주소를 계속 열어 두지 않습니다. 그다음 위의 영어 절에
 있는 명령을 돌립니다. **세션에서 도는 프로그램이 모두 끝납니다.** battle.app을 휴지통에 넣고 위 표의 자리를 지웁니다: 설정·테마·일·
-허락한 폰·더한 계정의 폴더(`~/Library/Application Support/battle`), 세션과 편지(`~/.tarae`), 붙여 넣은 그림(`~/Library/Caches/battle`),
+허락한 폰·더한 계정의 폴더(`~/Library/Application Support/battle`), 세션과 편지(`~/.tarae`), 붙여 넣은 그림과 대화의 작은 그림(`~/Library/Caches/battle`),
 macOS가 적어 둔 것과 권한. 더한 계정은 먼저 그 계정의 세션에서 `claude auth logout`을 합니다. 로그인은 `claude`가 키체인에 둔 것입니다.
 
 **남겨 둡니다. 사용자의 것입니다:** battle이 만든 worktree(따로 정하지 않았으면 저장소 옆)와 `~/.claude`의 대화. battle은 `~/.claude`에
