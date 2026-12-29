@@ -6,8 +6,8 @@ For people who find it hard to do things on time: a native Mac app that runs sev
 shows you one thing to answer at a time.
 
 <picture>
-  <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="docs/pictures/waiting-dark.png">
-  <source media="(prefers-reduced-motion: reduce)" srcset="docs/pictures/waiting-light.png">
+  <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="docs/pictures/waiting-dark.webp">
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/pictures/waiting-light.webp">
   <img alt="Demo sessions in the list of battle. The row of “checkout” turns yellow: it asks for permission. A click goes to its terminal, 1 answers, and the agent goes on." src="docs/pictures/film.webp">
 </picture>
 
@@ -81,7 +81,7 @@ the agent answered. Then it folds away. It is read from what Claude Code and Cod
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/back-dark.png">
-  <img alt="Under the terminal: “You, 42m ago: One client can starve the others…”, and the question that is open now: “Run load test against staging?”" src="docs/pictures/back-light.png">
+  <img alt="Under the terminal: “You, 42 min ago: One client can starve the others…”, and the question that is open now: “Run load test against staging?”" src="docs/pictures/back-light.png">
 </picture>
 
 ## Read the conversation, write in the terminal
@@ -139,8 +139,8 @@ Answer, start a task, open a terminal or close one. The sessions, the logins and
 server on the internet. **It needs [Tailscale](https://tailscale.com)** on both, with HTTPS turned on.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/phone-dark.png">
-  <img alt="The page on a phone: the list, with those that wait at the top, and a session that asks, with its terminal and buttons for the answers." src="docs/pictures/phone-light.png" width="560">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/phone-dark.webp">
+  <img alt="The page on a phone: the list, with those that wait at the top, and a session that asks, with its terminal and buttons for the answers." src="docs/pictures/phone-light.webp" width="560">
 </picture>
 
 Menu *battle → Connect a Phone…*, point the camera at the code, and allow the device on the Mac. Added to the home screen, the
@@ -195,7 +195,11 @@ minutes. This is one Mac on one day, and the apps don't all do the same: [docs/C
 measured, has more apps, and what speaks against battle. battle was measured there shortly before the release; the released one has
 133 MB in [our own test](docs/SIZE.md), which gives it more to hold.
 
-The app is 9.9 MB on disk and 4 MB to download. It is AppKit and CoreText, without a web view or a package. The terminal
+Going to another of ten open sessions takes 3 ms, a key is drawn 0.5 ms after it, and your sessions are there 0.2 seconds after a start. While nothing happens, battle uses about
+0.06 seconds of processor time in a minute. These are medians on a MacBook Pro with M4 Pro, 24 December 2026, with 10,000 lines in each session. They are battle's own part, until
+the picture is handed to macOS; the display adds its own. On an M1 Pro, going to another session takes about 10 ms. [All numbers](docs/SIZE.md) (in Korean).
+
+The app is 10 MB on disk and 5 MB to download. It is AppKit and CoreText, without a web view or a package. The terminal
 engine is [yeoul](https://github.com/midagedev/yeoul), and [tarae](https://github.com/midagedev/tarae) keeps the sessions.
 
 ## Install
@@ -289,8 +293,10 @@ For new versions, watch this repository's releases on GitHub (*Watch → Custom 
 
 - It is young. One person has built it and used it, on one Mac with macOS 27.
 - No diff view, no file editor and no browser. [Others do that well](#goes-well-with).
+- Another machine needs battle too, so a Linux server can't be in the list yet.
 - An agent that isn't named above runs too, but battle knows less of what it is doing.
-- The app speaks English and Korean. Most of the documents are in Korean only.
+- The app speaks nine languages, and no native speaker has read all of seven of them yet:
+  [tell us what sounds wrong](https://github.com/midagedev/battle/issues/new?template=words.yml). Most of the documents are in Korean only.
 - Nobody has worked with it in VoiceOver yet. [What is known](docs/ACCESS.md).
 
 ## Questions and problems

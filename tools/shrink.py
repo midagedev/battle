@@ -15,7 +15,8 @@ relocation, so here it is known what refers to what:
   3. Each function is written again with the same instructions in fewer places: the compiler leaves a word free after each
      conditional branch, jumps to what comes next anyway, and ends a function anew at each `return`. A few instructions in a
      row become fewer where those leave the same in each register, the flags and memory: FEWER has them. A function with
-     anything in it that isn't known here stays as it is.
+     anything in it that isn't known here stays as it is, and so does one of which same.py can't show that it still does the
+     same.
   4. The code is laid out here in units, one directly after the other, so that only what is referred to by an address, and not
      by a distance, starts at a multiple of 16. The link has to keep them so, and `linked` checks that it did.
   5. In what the link wrote, each reference to a constant has a relocation. So the constants can be moved: strings that are
@@ -24,9 +25,14 @@ relocation, so here it is known what refers to what:
 The format is what compiler/backend/object of the compiler writes, and nothing says that the next one keeps it. So this reads
 the objects of the compilers in KNOWN only, and says so of any other. docs/WHY.md 135 says why each step is sound."""
 import json
+import multiprocessing
 import os
 import struct
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import flow  # noqa: E402
+import same as checker  # noqa: E402
 
 # The hash of the compiler's sources, which each of its files starts with.
 KNOWN = {b"071f6618320a4390": "rattle-native-aarch64-macos-2026-12-22b"}
@@ -391,6 +397,15 @@ def is_jump(word):
     return word >> 26 == JUMP >> 26
 
 
+def by_condition(when):
+    """The jump for a condition: that of a b.cond, or the whole cbz, cbnz, tbz or tbnz but for where it leads."""
+    return WHEN | when if when < 16 else when
+
+
+def opposite(when):
+    return when ^ 1 if when < 16 else when ^ 1 << 24
+
+
 def is_when(word):
     return word & 0xFF000010 == WHEN
 
@@ -662,7 +677,7 @@ def leaving(known):
             return body[0][1][1]
 
     for at, (body, end) in known.items():
-        if end[0] == SPLITS:
+        if end[0] == SPLITS and end[1] < 16:
             _, when, there, on = end
             if routine(on):
                 known[at] = body, (LEAVES, when ^ 1, routine(on), there)
@@ -691,8 +706,8 @@ def written(known, first):
         elif end[0] == SPLITS:
             _, when, there, on = end
             if on in places and there not in places:
-                when, there, on = when ^ 1, on, there
-            jump(WHEN | when, there)
+                when, there, on = opposite(when), on, there
+            jump(by_condition(when), there)
         elif end[0] == LEAVES:
             _, when, routine, on = end
             references.append((4 * len(out), NEAR, routine))
@@ -708,23 +723,127 @@ def written(known, first):
         distance = places[to] - at
         if is_jump(out[at]):
             out[at] |= distance & 0x3FFFFFF
+        elif out[at] & 0x7E000000 == 0x36000000:
+            check(-(1 << 13) <= distance < 1 << 13, "a tbz doesn't reach")
+            out[at] |= (distance & 0x3FFF) << 5
         else:
             check(-(1 << 18) <= distance < 1 << 18, "a conditional branch doesn't reach")
             out[at] |= (distance & 0x7FFFF) << 5
     return struct.pack("<%dI" % len(out), *out), references
 
 
-def tighten(it):
+def tightened(it, is_lessened=False):
+    """The blocks of a function in fewer instructions, and the first of them, or None if something in it isn't known."""
     known = blocks(it) if it.contents else None
-    if known:
-        known, first = joined(known, 0)
-        known = {at: (merged(body), end) for at, (body, end) in known.items()}
-        share_ends(known)
-        leaving(known)
-        known, first = settled(known, first, {})
-        contents, references = written(known, first)
-        if len(contents) < len(it.contents):
-            it.contents, it.references = contents, references
+    if not known:
+        return None
+    known, first = joined(known, 0)
+    if is_lessened:
+        known, first = flow.lessened(known, first)
+    known = {at: (merged(body), end) for at, (body, end) in known.items()}
+    share_ends(known)
+    leaving(known)
+    return settled(known, first, {})
+
+
+class Alone:
+    """A function by itself, as same.py asks for it, before there is a link: at HERE, with the jumps to the runtime that it
+    needs behind it. What else it refers to has an address that nothing is at."""
+    HERE, ELSEWHERE = 4096, 1 << 40
+
+    def __init__(self, symbol, contents, references):
+        self.places, self.all, self.at, near = {symbol: self.HERE}, [], {}, {}
+        self.jumps = None
+        self.end = self.HERE + len(contents)
+        self.put(contents, references)
+        for offset, field, target in references:
+            if field == NEAR:
+                at = offset // 4
+                if target not in near:
+                    near[target] = len(self.all)
+                    self.put(struct.pack("<I", JUMP), [(0, BRANCH, target)])
+                self.all[at] |= (near[target] - at) << 5
+
+    def put(self, contents, references):
+        start = self.HERE + 4 * len(self.all)
+        self.all += struct.unpack("<%dI" % (len(contents) // 4), contents)
+        self.at.update((start + offset, target) for offset, field, target in references if field != NEAR)
+
+    def address(self, symbol):
+        return self.places.setdefault(symbol, self.ELSEWHERE + 16 * len(self.places))
+
+    def word(self, at):
+        number = (at - self.HERE) // 4
+        checker.check(0 <= number < len(self.all), "it goes on behind the function")
+        return self.all[number]
+
+    def after(self, at):
+        return self.end
+
+    def goes(self, at, word):
+        return self.address(self.at[at]) if at in self.at else at + 4 * signed(word & 0x3FFFFFF, 26)
+
+    def pointed(self, at):
+        return (self.address(self.at[at]),) * 2
+
+    def is_part(self, at):
+        return self.end <= at < self.ELSEWHERE
+
+    def met(self, start, end):
+        if self.jumps is None:
+            self.jumps = checker.met(self, start, end)
+        return self.jumps
+
+
+def does_same(symbol, before, after, stays=()):
+    """Whether same.py finds that a function does what it did. Both are the instructions and the references, and `stays` has
+    what is in place of a symbol by now, if it is another one."""
+    made = Alone(symbol, *after)
+    stays = dict(stays)
+    try:
+        checker.compared(checker.Before(*before), made, made.HERE, lambda target: [made.address(stays.get(target, target))])
+        return True
+    except checker.Differs:
+        return False
+
+
+def tighten(it):
+    """The blocks of a function and the first one, or None if something in it isn't known, and what to write in its place, if
+    that is less and does the same."""
+    was = it.contents, it.references
+    for is_lessened in (True, False):
+        try:
+            blocks_ = tightened(it, is_lessened)
+            now = blocks_ and written(*blocks_)
+        except Refused:
+            continue  # a jump doesn't reach
+        if now and len(now[0]) < len(was[0]) and does_same(it.symbol, was, now):
+            return blocks_, now
+    known = blocks(it) if it.contents else None
+    return known and joined(known, 0), None
+
+
+def renamed(known, stays):
+    """The blocks with the references to what is there now."""
+    return {at: ([(words, refers and (refers[0], stays.get(refers[1], refers[1]))) for words, refers in body], end)
+            for at, (body, end) in known.items()}
+
+
+class Workers:
+    """Runs a function on many arguments, in several processes. Each has what there was when this was made."""
+
+    def __init__(self, work):
+        Workers.work = work
+        self.pool = multiprocessing.get_context("fork").Pool(int(os.environ.get("JOBS") or 8))
+
+    @staticmethod
+    def one(what):
+        return Workers.work(what)
+
+    def all(self, those):
+        """The results in the same order. Those that take longest go first, so that the end waits for none."""
+        with self.pool as pool:
+            return pool.map(Workers.one, those, 8)
 
 
 # --- 4. where the code is
@@ -784,6 +903,39 @@ def resolve(code, at, field, distance):
         struct.pack_into("<I", code, at, (distance + 4) >> 32 & 0xFFFFFFFF)
 
 
+# The routines of the runtime that use no stack: Overflow and Panic end the process, and Copy, Fill, Compare and Remainder work
+# with registers only. The others call C.
+NO_STACK = {(RUNTIME, number, 0) for number in (1, 12, 7, 13, 14, 16)}
+
+
+def further(items, order, forms, was, stays, alike, apart):
+    """What needs to know of all functions: which don't have to look at the stack. Writes the functions in `forms` anew. Each
+    that isn't found to do the same as `was` of it, and of those in `alike` that it stands for, stays as it is."""
+    taken = {stays.get(target, target) for s in order for _, field, target in items[s].references
+             if items[s].kind != CODE or s[0] == RECIPE or field == ADDRESS}
+    forms = {s: (renamed(known, stays), first) for s, (known, first) in forms.items() if stays[s] == s}
+    flow.unchecked(forms, taken, apart, NO_STACK)
+
+    def look(symbol):
+        try:
+            now = written(*settled(*joined(*forms[symbol]), {}))
+        except Refused:
+            return None
+        if len(now[0]) >= len(items[symbol].contents):
+            return None
+        its = {was[o][0]: was[o] for o in (symbol, *alike.get(symbol, ())) if o in was}
+        return now if all(does_same(symbol, it, now, stays) for it in its.values()) else False
+
+    those = sorted(forms, key=lambda s: -len(items[s].contents))
+    stay = 0
+    for symbol, now in zip(those, Workers(look).all(those)):
+        stay += now is False
+        if now:
+            items[symbol].contents, items[symbol].references = now
+    if stay:
+        print(f"shrink.py: {stay} functions could be shorter, but it isn't clear that they would do the same", file=sys.stderr)
+
+
 def shrink(objects, crate):
     """Gives the crossings, the other definitions, the imports, and what `linked` needs to know."""
     items, imports = {}, {}
@@ -834,8 +986,14 @@ def shrink(objects, crate):
     for symbol in once:
         it = items[symbol]
         it.references = [(a, b, stays.get(t, t)) for a, b, t in it.references]
-        if it.kind == CODE and symbol[0] in (FUNCTION, THUNK):
-            tighten(it)
+    those = [s for s in once if items[s].kind == CODE and s[0] in (FUNCTION, THUNK)]
+    those.sort(key=lambda s: -len(items[s].contents))
+    forms, was = {}, {s: (items[s].contents, items[s].references) for s in those}
+    for symbol, (form, now) in zip(those, Workers(lambda symbol: tighten(items[symbol])).all(those)):
+        if form:
+            forms[symbol] = form
+        if now:
+            items[symbol].contents, items[symbol].references = now
     again = fold(items, once, outside)
     stays = {s: again.get(t, t) for s, t in stays.items()}
     for symbol in live:
@@ -846,6 +1004,7 @@ def shrink(objects, crate):
         if stays[symbol] != symbol:
             alike.setdefault(stays[symbol], []).append(symbol)
     order = [s for s in order if stays[s] == s]
+    further(items, order, forms, was, stays, alike, outside | {main})
     code = [s for s in order if items[s].kind == CODE]
 
     # The start code refers to the recipes of copies, and to those of statics that hold tables.

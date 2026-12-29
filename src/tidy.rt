@@ -10,14 +10,14 @@ use crate::talk::{self, Party};
 use crate::worktree::{self, Verdict};
 use crate::task::{self, State, Task};
 use crate::options::{RECENT_FOLDERS, REPOSITORIES};
-use crate::words::{plural, tr};
-use crate::{charge, daemon, hosts, later, meta, order, say};
+use crate::{charge, daemon, hosts, later, meta, order};
 use std::fs;
-use std::os::darwin::process::Command;
+use std::io::Read;
+use std::os::darwin::process::{Command, Stdio};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::lang::rust::native::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tarae::sys::c;
 use tarae_vt::lists::{Grow, ToList};
 
@@ -324,46 +324,61 @@ pub fn folders() -> Vec<String> {
     all
 }
 
-/// What the person is asked: which folders, and how large each is in KB.
+/// What the person is asked: which folders, and how large each is in KB, as far as that could be measured.
 #[derive(Clone, Debug, PartialEq, Eq, Drop)]
-pub struct Offer { pub folders: Vec<String>, pub sizes: Vec<u64> }
+pub struct Offer { pub folders: Vec<String>, pub sizes: Vec<Option<u64>> }
+/// So long it is measured, all folders together: the person has pressed and waits, and a disk can stop to answer.
+const PATIENCE: Duration = Duration::from_secs(30);
 
 fn size(kilobytes: u64) -> String {
     match kilobytes {
-        0..=1023 => format!("{kilobytes}KB"),
-        1024..=1_048_575 => format!("{}MB", kilobytes / 1024),
-        _ => format!("{:.1}GB", kilobytes as f64 / 1_048_576.0),
+        0..=1023 => say!("{n}KB", n = kilobytes),
+        1024..=1_048_575 => say!("{n}MB", n = kilobytes / 1024),
+        _ => say!("{n}GB", n = crate::words::decimal(kilobytes as f64 / 1_048_576.0, 1)),
     }
+}
+
+/// The first number that a program says, which says no more than a line. Not `output()`, which waits for ever for one that complains more
+/// than a pipe holds.
+fn number_from(program: &str, words: &[&str], until: Instant) -> Option<u64> {
+    let mut child = Command::new(program).args(words).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    while let Ok(None) = child.try_wait() {
+        if Instant::now() >= until {
+            // Even its end can take as long as the disk does.
+            crate::thread::aside(move || worktree::stop(&mut child));
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut said = String::new();
+    child.stdout.take()?.read_to_string(&mut said).ok()?;
+    said.split_whitespace().next()?.parse().ok()
 }
 
 /// Looks once more, and measures.
 pub fn offer() -> Offer {
     let folders = folders();
-    let sizes = folders.iter().map(|it| {
-        let said = Command::new("/usr/bin/du").args(&["-sk", "--", it]).output();
-        said.ok().and_then(|out| String::from_utf8_lossy(&out.stdout).split_whitespace().next().and_then(|it| it.parse().ok())).unwrap_or(0)
-    }).listed();
+    let until = Instant::now() + PATIENCE;
+    let sizes = folders.iter().map(|it| number_from("/usr/bin/du", &["-sk", "--", it], until)).listed();
     Offer { folders, sizes }
 }
 
 pub fn question(offer: &Offer) -> Question {
     const MOST: usize = 10;
     let count = offer.folders.len();
-    let all: u64 = offer.sizes.iter().sum();
+    let all: u64 = offer.sizes.iter().flatten().sum();
+    let all = format!("{}{}", size(all), if offer.sizes.contains(&None) { "+" } else { "" });
     let home = std::env::var("HOME").unwrap_or_default();
     let mut lines: Vec<String> = offer.folders.iter().zip(&offer.sizes).take(MOST).map(|(it, kilobytes)| {
         let branch = list::place(it).branch.map(|it| format!(" · {it}")).unwrap_or_default();
-        format!("{}{branch} · {}", sidebar::tilde(it, &home), size(*kilobytes))
+        let large = kilobytes.map(|it| format!(" · {}", size(it))).unwrap_or_default();
+        format!("{}{branch}{large}", sidebar::tilde(it, &home))
     }).listed();
-    if count > MOST { lines.put(say!(("and {} more", "외 {}개"), count - MOST)); }
-    let folders = plural(count, "folder", "folders");
+    if count > MOST { lines.put(say!("and {n} more", n = count - MOST)); }
     Question {
-        title: say!(("Delete {count} {folders} that nothing needs? ({})", "정리할 폴더 {count}개를 지울까요? ({})"), size(all)),
-        body: say!(("battle made these worktrees, no session uses them, and nothing in them is uncommitted or committed only there. The branches stay. \
-            Conversations that were had in these folders can't be gone on with.\n\n{}",
-            "battle이 만든 worktree인데 쓰는 세션이 없고, 커밋 안 한 것도 여기에만 있는 커밋도 없습니다. 브랜치는 남습니다. \
-            그 폴더에서 하던 대화는 이어 갈 수 없습니다.\n\n{}"), lines.join("\n")),
-        button: tr("Delete", "폴더 지우기").to_owned(),
+        title: many!("Delete {n} folder that nothing needs? ({size})", "Delete {n} folders that nothing needs? ({size})", n = count, size = all),
+        body: say!("battle made these worktrees, no session uses them, and nothing in them is uncommitted or committed only there. The branches stay. Conversations that were had in these folders can't be gone on with.\n\n{lines}", lines = lines.join("\n")),
+        button: tr!("Delete").to_owned(),
     }
 }
 
@@ -373,7 +388,7 @@ pub fn clear(offer: &Offer) -> Result<(), String> {
     for it in &offer.folders {
         let own = real(it);
         let lives = taken().is_none_or(|all| all.iter().any(|path| is_in(path, &own)));
-        let done = if lives { Err(tr("A program has begun to use it.", "그사이 쓰는 프로그램이 생겼습니다.").to_owned()) } else { worktree::remove_folder(it) };
+        let done = if lives { Err(tr!("A program has begun to use it.").to_owned()) } else { worktree::remove_folder(it) };
         if let Err(why) = done { wrong.put(format!("{it}: {why}")); }
     }
     if wrong.is_empty() { Ok(()) } else { Err(wrong.join("\n")) }
@@ -392,7 +407,7 @@ pub fn press() {
 /// On the main thread, after `sidebar::wake`.
 pub fn woken() {
     let (offer, wrong) = with(|it| (it.offer.take(), it.wrong.take()));
-    if let Some(why) = wrong { crate::app::complain(tr("Some folders could not be deleted", "지우지 못한 폴더가 있습니다"), &why); }
+    if let Some(why) = wrong { crate::app::complain(tr!("Some folders could not be deleted"), &why); }
     let Some(offer) = offer else { return };
     let count = offer.folders.len();
     if count == 0 || !sidebar::agrees(&question(&offer)) {
@@ -446,12 +461,23 @@ mod tests {
     }
 
     #[test]
+    fn tidy_measures_also_where_much_cannot_be_read() {
+        let sh = |script: &str, seconds: u64| number_from("/bin/sh", &["-c", script], Instant::now() + Duration::from_secs(seconds));
+        // More than fits into a pipe that nobody reads.
+        assert_eq!(sh("i=0; while [ $i -lt 4000 ]; do echo 'du: ./a/folder/that/cannot/be/read: Permission denied' >&2; i=$((i + 1)); done; printf '12\\t.\\n'; exit 1", 3600), Some(12));
+        // One that never answers is given up on.
+        assert_eq!(sh("sleep 3; echo 7", 0), None);
+    }
+
+    #[test]
     fn tidy_question_says_what_goes() {
-        crate::words::set_korean(true);
+        crate::words::speak("ko");
         let one = |n: usize| format!("/x/app-{n}");
-        let it = question(&Offer { folders: (0..12).map(|n| one(n)).collect(), sizes: vec![700_000; 12] });
+        let it = question(&Offer { folders: (0..12).map(|n| one(n)).collect(), sizes: vec![Some(700_000); 12] });
         assert!(it.title == "정리할 폴더 12개를 지울까요? (8.0GB)", "{}", it.title);
         assert!(it.body.contains("/x/app-0 · 683MB") && it.body.ends_with("외 2개"));
+        let it = question(&Offer { folders: vec![one(0), one(1)], sizes: vec![Some(2048), None] });
+        assert!(it.title.contains("(2MB+)") && it.body.contains("/x/app-0 · 2MB") && it.body.ends_with("/x/app-1"), "{} {}", it.title, it.body);
     }
 
     /// The same numbers each time.

@@ -7,7 +7,7 @@
 // it comes only once its place has been left alone for a moment. Nothing runs while nothing is drawn.
 
 const battleThumbs = (() => {
-  const layer = document.getElementById("thumbs"), ko = /^ko(-|$)/i.test(navigator.language || "");
+  const layer = document.getElementById("thumbs");
   /// A place has to be left alone for QUIET before a picture comes there. Names that are there still are asked for again after AGAIN,
   /// as a program may have written another file by the same name, and only if something was drawn since.
   const QUIET = 300, AGAIN = 5000;
@@ -154,7 +154,7 @@ const battleThumbs = (() => {
     const it = { ...name, at, box, off: 0 };
     box.type = "button";
     box.className = quietly ? "thumb" : "thumb comes";
-    box.setAttribute("aria-label", (ko ? "그림 " : "Picture ") + name.name);
+    box.setAttribute("aria-label", t("Picture {name}", { name: name.name }));
     image.alt = "";
     image.draggable = false;
     image.src = file.url;
@@ -308,8 +308,7 @@ const battleThumbs = (() => {
 
   // ---- From the Mac.
 
-  const post = (path, body) => fetch(path, { method: "POST", cache: "no-store", credentials: "omit", redirect: "error", signal: AbortSignal.timeout(30000),
-    headers: { ...on.headers(), "Content-Type": "application/json" }, body: JSON.stringify({ session: id, ...body }) });
+  const post = (path, body) => on.ask(path, { session: id, ...body });
 
   async function ask(found) {
     const mine = id;

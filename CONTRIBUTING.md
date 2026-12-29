@@ -50,7 +50,10 @@ sessions of the battle that you work in. The scripts take care of that.
   (`OPT=1 tools/bundle.sh`, and [docs/SIZE.md](docs/SIZE.md)).
 - What touches accounts, limits or permissions of Claude follows [docs/CLAUDE-TERMS.md](docs/CLAUDE-TERMS.md), ahead of any
   feature.
-- What a person reads is in English and Korean: `tr("English", "한국어")`.
+- What a person reads is English in the code, as whole sentences: `tr!("Closed")`, `say!("{n} waiting", n)`. After a change run
+  `tools/words.py sync`. Then fill in the empty lines of `words/ko.txt`, or say in the pull request that you can't.
+- A translation is as welcome as code, and needs none: the lines of `words/<language>.txt`, and `tools/words.py check`. For a language that
+  isn't there yet, open an issue first.
 - Don't copy code whose license doesn't allow it. If something new goes into the app, `resources/third-party.py` has to know.
 
 [docs/RATTLE.md](docs/RATTLE.md) has the traps of the language and of AppKit, which will save you a day.

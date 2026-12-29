@@ -21,6 +21,8 @@ COPYFILE_DISABLE=1 tar cf - --no-xattrs -s "#^$(basename "$here")/#battle/#" -s 
   ssh -o BatchMode=yes "$WIN_HOST" "mkdir -p '$WIN_FOLDER/src' && tar xmf - -C '$WIN_FOLDER/src'"
 # battle.exe itself is src/win/main.rt.
 exe=b/$(basename "${main/%src\/win\/main.rt/battle}" .rt).exe
+/usr/bin/python3 -I "$here/tools/words.py" pack "$version/words.bin" --made-up --windows
+ssh -o BatchMode=yes "$WIN_HOST" "mkdir -p '$WIN_FOLDER/b' && cat > '$WIN_FOLDER/b/words.bin'" < "$version/words.bin"
 ssh -o BatchMode=yes "$WIN_HOST" "cd '$WIN_FOLDER' && bash src/battle/tools/win/build.sh 'src/battle/$main' '$exe'"
 [ -z "${BUILD:-}" ] || exit 0
 ssh -o BatchMode=yes "$WIN_HOST" "cd '$WIN_FOLDER' && mkdir -p t && top=\$(wslpath -w .) &&

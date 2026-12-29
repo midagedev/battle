@@ -17,7 +17,7 @@ if [ $# = 0 ] && [ -z "${ALL:-}${CI:-}" ] && [ -n "$branch" ] && [ "$branch" != 
   picked=$(python3 -I "$here/tools/affected.py" --unit) || picked=all
   case $picked in
     all) picked= ;;
-    "") echo "test.sh: nothing that a test could notice differs from main. ALL=1 runs all" >&2; exit 0 ;;
+    "") echo "test.sh: nothing that a test could notice differs from main. ALL=1 runs all" >&2; exec /usr/bin/python3 -I "$here/tools/words.py" check ;;
     *) echo "test.sh: the $(($(wc -l <<< "$picked"))) tests that what differs from main can touch (tools/affected.py says why). ALL=1 runs all" >&2 ;;
   esac
 fi
@@ -26,6 +26,10 @@ if [ ${#words[@]} = 0 ] && [ -z "$picked" ] && [ -z "${BATTLE_TURN:-}" ] && [ -x
   echo "test.sh: one full run at a time; this one begins when the others are through" >&2
   ALL=1 BATTLE_TURN=1 exec /usr/bin/lockf -k "/tmp/battle-tests.$(id -u)" bash "$here/tools/test.sh"
 fi
+# The texts and their translations: a second, and it says more than a test would.
+/usr/bin/python3 -I "$here/tools/words.py" check
+# The styles of the phone's page without what nobody reads there.
+/usr/bin/python3 -I "$here/tools/test_pack.py"
 opt=${OPT:-}
 [ "$opt" != 0 ] || opt=
 work=$here/out/build-test${opt:+-opt}

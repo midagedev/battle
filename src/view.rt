@@ -15,7 +15,7 @@ use crate::paint::{self, Frame, Look};
 use crate::surface::{Stale, Surfaces};
 use crate::motion::{self, Motion};
 use crate::options::{COPY_TIDY, TYPING_AHEAD};
-use crate::{app, back_view, chat_view, clipboard, daemon, hosts, hover, image, link, look, say, select, sidebar, theme};
+use crate::{app, back_view, chat_view, clipboard, daemon, ended, hosts, hover, image, link, look, opening, select, sidebar, theme};
 use crate::select::Selection;
 use place::{Grain, Hold, Pick, Spot, Wheel};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -159,7 +159,7 @@ fn renew(view: Id) {
 }
 
 /// All of what was copied: after a change of the selection or the focus, which no frame has.
-fn redraw(view: Id) {
+pub fn redraw(view: Id) {
     with(view, |pane| pane.stale = Stale::everything());
     // SAFETY: one of our views, on the main thread.
     unsafe { send_flag(view, sel("setNeedsDisplay:\0"), true); }
@@ -379,6 +379,7 @@ pub fn refit(view: Id) {
     if view.is_null() { return; }
     fit(view);
     renew(view);
+    opening::lay(view);
 }
 
 /// A cell in the screen's pixels.
@@ -441,6 +442,7 @@ pub fn show(view: Id, attached: Option<Arc<Attached>>) {
 pub fn changed(view: Id) {
     // SAFETY: one of our views.
     let bounds = unsafe { get_rect(view, sel("bounds\0")) };
+    let typed = opening::waits(view).then(|| opening::typed());
     let news = with(view, |pane| {
         let attached = pane.attached.clone()?;
         if !attached.take_changed() { return None; }
@@ -464,12 +466,16 @@ pub fn changed(view: Id) {
                 paint::changed_areas(old, &frame, &pane.look, bounds),
             _ => vec![bounds],
         };
+        // The cursor may have been left out until now.
+        let areas = if typed.is_some() { vec![bounds] } else { areas };
+        let speaks = typed.is_some_and(|typed| frame.says_more_than(&typed));
         pane.shown = Some((frame, top));
         (pane.dark, pane.blinks) = (false, 0);
-        Some((areas, wait(pane)))
+        Some((areas, wait(pane), speaks))
     }).flatten();
-    let Some((areas, wait)) = news else { return };
+    let Some((areas, wait, speaks)) = news else { return };
     redraw_areas(view, &areas);
+    if speaks { opening::go(); }
     if let Some(wait) = wait { after(view, "battleAhead\0", wait); }
     chat_view::stir(view);
 }
@@ -522,6 +528,7 @@ pub fn set_look(view: Id, mut look: Look) {
 pub fn recolor(view: Id) {
     let Some(look) = with(view, |pane| pane.look.clone()) else { return };
     set_look(view, look);
+    opening::recolor(view);
 }
 
 /// The view went from light to dark or back, as the Mac or the app did. The app has other sessions to tell.
@@ -563,6 +570,9 @@ pub fn has_selection(view: Id) -> bool {
 /// Whether a cursor that blinks isn't there right now.
 pub fn cursor_is_dark(view: Id) -> bool { with(view, |pane| pane.dark) == Some(true) }
 
+/// Whether the cursor is to be seen, also with what is being composed at it.
+pub fn has_cursor(view: Id) -> bool { scene(view).is_some_and(|it| it.frame.is_some_and(|frame| frame.has_cursor() || !it.marked.is_empty())) }
+
 /// Whether the last picture has all that the session has said. Only a wake makes the next one.
 pub fn is_up_to_date(view: Id) -> bool {
     // SAFETY: one of our views.
@@ -571,11 +581,21 @@ pub fn is_up_to_date(view: Id) -> bool {
 }
 
 /// Whatever stands in this view covers all of it: the settings, a passing terminal, the first page.
-fn laid_over(view: Id, _: Id) { chat_view::veil(view, true); }
+fn laid_over(view: Id, _: Id) { chat_view::veil(view, true); ended::veil(view, true); }
 fn laid_bare(view: Id, _: Id) {
     // SAFETY: the view's own; the one that goes is still among them.
     let left = unsafe { get_int(send(view, sel("subviews\0")), sel("count\0")) };
-    if left <= 1 { chat_view::veil(view, false); }
+    if left <= 1 { chat_view::veil(view, false); ended::veil(view, false); }
+}
+
+/// How much of its lower part has nothing in it, in points.
+pub fn free_below(view: Id) -> f64 {
+    // SAFETY: one of our views.
+    let high = unsafe { get_rect(view, sel("bounds\0")) }.size.h;
+    with_term(view, |pane, _, term| {
+        let frame = paint::copy(term, pane.hold.scroll(term));
+        high - pane.look.at(0, term.rows() - frame.blank().min(term.rows())).1
+    }).unwrap_or(high)
 }
 
 /// The row of the cursor up to the cursor: as it is drawn, and as the terminal has it.
@@ -655,6 +675,7 @@ extern "C" fn resized(view: Id, it: Sel, to: Size) {
     unsafe { above_size(&[view, class("NSView\0")], it, to); }
     fit(view);
     renew(view);
+    opening::lay(view);
 }
 
 /// The window is on a screen with another number of pixels for each point.
@@ -666,13 +687,13 @@ extern "C" fn other_screen(view: Id, _: Sel) {
 }
 
 /// The surfaces are in the colours of the window, which `update_layer` compares.
-fn colours_changed(view: Id, _: Id) { redraw(view); }
+fn colours_changed(view: Id, _: Id) { redraw(view); opening::recolor(view); }
 
 // What goes to the program.
 
-fn send_bytes(view: Id, bytes: &[u8]) {
-    if bytes.is_empty() { return; }
-    with(view, |pane| if let Some(attached) = &pane.attached { attached.send(bytes); });
+/// Says whether they go to a program.
+fn send_bytes(view: Id, bytes: &[u8]) -> bool {
+    !bytes.is_empty() && with(view, |pane| pane.attached.as_ref().is_some_and(|it| it.send(bytes))) == Some(true)
 }
 
 /// Something that a person typed: they want to see where it goes.
@@ -688,7 +709,7 @@ fn type_bytes(view: Id, bytes: &[u8]) {
         else if let (Some(ahead), Some(row)) = (&mut pane.ahead, row) { ahead.typed(bytes, &row, crate::ahead::now()); }
         true
     }) == Some(true);
-    send_bytes(view, bytes);
+    if send_bytes(view, bytes) && opening::waits(view) { opening::nod(view, bytes); redraw(view); }
     if is_ahead { look_ahead(view); }
 }
 
@@ -751,6 +772,9 @@ impl Scene {
 
 fn scene(view: Id) -> Option<Scene> {
     let (look, focused, marked) = with(view, |pane| (pane.look.clone(), pane.focused, pane.ime.marked().to_owned()))?;
+    // Alone in an empty terminal it looks like something left behind. With the first letter it is there. Where a session is over it has nothing
+    // to say either.
+    let is_bare = opening::waits(view) && opening::typed().is_empty() || ended::is_deaf(view);
     let shown = with_term(view, |pane, _, term| {
         let (scroll, now) = (pane.hold.scroll(term), select::top(term));
         let (frame, then) = match &pane.shown {
@@ -766,7 +790,7 @@ fn scene(view: Id) -> Option<Scene> {
         let begins = focused && frame.blinks() && !pane.blinking && pane.blinks < BLINKS;
         pane.blinking |= begins;
         // What is being composed is where the cursor is.
-        let dark = pane.dark && marked.is_empty();
+        let dark = (pane.dark || is_bare) && marked.is_empty();
         // What was under the mouse may have gone on.
         let is_there = pane.link.as_ref().is_none_or(|it| {
             it.cells.first().is_some_and(|(line, columns)| link::find(term, *line, columns.start).as_ref() == Some(it)
@@ -1304,7 +1328,7 @@ fn open_file(view: Id, names: Vec<link::Name>, session: String) {
     if let Some(host) = hosts::apart(&session).0 {
         if let Some(it) = names.iter().rev().find(|it| it.name.contains(['.', '/', '\\'])) {
             let name = it.name.rsplit(['/', '\\']).next().unwrap_or("");
-            hint(view, &say!(("{name} is on {host}. battle can't open files there yet", "{name}: {host}에 있는 파일입니다. 아직 여기서 열지 못합니다")));
+            hint(view, &say!("{name} is on {host}. battle can't open files there yet", name, host));
         }
         return;
     }
@@ -1335,7 +1359,7 @@ extern "C" fn found(view: Id, _: Sel) {
         let path = match path {
             Ok(path) => path,
             Err(name) => {
-                hint(view, &say!(("{name} isn't on this Mac", "{name}: 이 Mac에 없는 파일입니다")));
+                hint(view, &say!("{name} isn't on this Mac", name));
                 continue;
             }
         };

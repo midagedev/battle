@@ -6,8 +6,8 @@
 보여 줍니다.
 
 <picture>
-  <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="docs/pictures/waiting-dark.png">
-  <source media="(prefers-reduced-motion: reduce)" srcset="docs/pictures/waiting-light.png">
+  <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="docs/pictures/waiting-ko-dark.webp">
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/pictures/waiting-ko-light.webp">
   <img alt="꾸며 낸 세션이 있는 battle의 목록. “checkout” 줄이 노래진다. 권한을 묻는 중이다. 눌러서 그 터미널로 가 1로 답하면 일을 잇는다." src="docs/pictures/film.webp">
 </picture>
 
@@ -105,8 +105,8 @@ battle이 없으면 먼저 설치해 줘. 그다음 Orca에 열려 있는 것을
 그 말이 나온 자리만 앞뒤 말과 함께 나란히 섭니다.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/back-in-time-dark.png">
-  <img alt="목요일. 그때 일하던 세션마다 카드가 한 무더기씩 있다. 아래에는 요일이 적힌 막대와, 일마다 선이 하나씩 있다." src="docs/pictures/back-in-time-light.png">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/back-in-time-ko-dark.png">
+  <img alt="목요일. 그때 일하던 세션마다 카드가 한 무더기씩 있다. 아래에는 요일이 적힌 막대와, 일마다 선이 하나씩 있다." src="docs/pictures/back-in-time-ko-light.png">
 </picture>
 
 둘 다 보는 동안에만 에이전트가 이 Mac에 남긴 기록을 읽고, 따로 적어 두지 않습니다.
@@ -135,8 +135,8 @@ git 저장소에서는 세션마다 worktree가 따로 생기니 금방 쌓입�
 **두 기기에 [Tailscale](https://tailscale.com)이 있어야 하고** HTTPS를 켜 두어야 합니다.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/phone-dark.png">
-  <img alt="폰의 화면 둘. 기다리는 세션이 위에 있는 목록과, 묻고 있는 세션의 터미널과 답 단추." src="docs/pictures/phone-light.png" width="560">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/phone-ko-dark.webp">
+  <img alt="폰의 화면 둘. 기다리는 세션이 위에 있는 목록과, 묻고 있는 세션의 터미널과 답 단추." src="docs/pictures/phone-ko-light.webp" width="560">
 </picture>
 
 메뉴 *battle → 폰 연결…* 에서 폰의 카메라로 코드를 비추고, Mac에서 그 기기를 허락합니다. 홈 화면에 추가하면 앱처럼 열립니다. 허락한 기기는
@@ -186,7 +186,11 @@ Claude Code, Codex, OpenCode 2, pi, tongs, `agy`는 일하는지, 묻는지, 끝
 잰 값이고, 앱마다 하는 일이 다릅니다. 잰 방법과 다른 앱들, battle에 불리한 점은 [docs/COMPARE.md](docs/COMPARE.md)에 있습니다. 거기의
 battle은 릴리스 조금 전의 판이고, 릴리스한 판은 담은 것이 더 많은 [자체 시험](docs/SIZE.md)에서 133MB입니다.
 
-앱은 디스크에서 9.9MB, 내려받을 때 4MB입니다. AppKit과 CoreText로 그리고, 웹뷰도 외부 패키지도 없습니다. 터미널 엔진은
+세션 열 개를 열어 두고 다른 세션으로 가는 데 3ms, 키를 누르고 글자를 그리기까지 0.5ms, 앱을 켜고 세션이 보이기까지 0.2초입니다. 아무 일이 없으면 1분 동안 CPU를 0.06초쯤 씁니다.
+M4 Pro MacBook Pro에서 2026년 12월 24일에 잰 가운데 값이고, 세션마다 1만 줄이 있습니다. 그린 것을 macOS에 넘길 때까지이고, 화면에 켜지는 시간은 더해집니다.
+M1 Pro에서는 세션을 바꾸는 데 10ms쯤입니다. [모든 값](docs/SIZE.md).
+
+앱은 디스크에서 10MB, 내려받을 때 5MB입니다. AppKit과 CoreText로 그리고, 웹뷰도 외부 패키지도 없습니다. 터미널 엔진은
 [여울](https://github.com/midagedev/yeoul), 세션을 쥐는 것은 [타래](https://github.com/midagedev/tarae)입니다.
 
 ## 설치
@@ -271,8 +275,10 @@ battle이 세션의 계정을 저절로 바꾸는 일은 없습니다. 직접 �
 - 갓 만든 앱입니다. 한 사람이 만들고 macOS 27인 Mac 한 대에서 써 봤습니다.
 - diff 보기, 파일 편집기, 브라우저가 없습니다.
   [그런 것을 잘하는 도구](#함께-쓰면-좋은-것)가 따로 있습니다.
+- 다른 기계에도 battle이 있어야 해서 Linux 서버는 아직 잇지 못합니다.
 - 위에 이름이 없는 에이전트도 돌지만, 무엇을 하는지는 덜 압니다.
-- 앱은 영어와 한국어로 나옵니다. 문서는 대부분 한국어뿐입니다.
+- 앱은 아홉 언어로 나오는데, 영어와 한국어가 아닌 일곱은 원어민이 다 읽어 보지 않았습니다.
+  [어색한 말을 알려 주세요](https://github.com/midagedev/battle/issues/new?template=words.yml). 문서는 대부분 한국어뿐입니다.
 - VoiceOver로 일해 본 사람이 아직 없습니다. [아는 것](docs/ACCESS.md).
 
 ## 문의와 문제 알리기

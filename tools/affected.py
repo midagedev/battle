@@ -4,7 +4,7 @@
   tools/affected.py            what to run for all that differs from main, for a person: the unit tests, the near drives, and why
   tools/affected.py --unit     the names of the unit tests, one per line, or `all`
   tools/affected.py --drives   the near drives as `tools/drive.sh` takes them, one per line, after `all` if it should be all.
-                               With --every all drives that check something
+                               With --every all drives that check something here, and on stderr which don't and why
   tools/affected.py --all      the drives that may be concerned as well, with why
   tools/affected.py --at REV BASE   as if REV were checked out, to look at the past
 
@@ -173,7 +173,8 @@ class Reader:
 
 def modules_of(files):
     """src/worktree/left.rt -> worktree::left, examples/keys.rt -> @keys, and @phone_page::phone_term for one that is part of another."""
-    whole = {name: path[9:-3] for path, source in files.items() if path.startswith("examples/") for name in re.findall(r"^mod (\w+);", source, re.M)}
+    common = {path[9:-3] for path in shared(files)}
+    whole = {name: path[9:-3] for path, source in files.items() if path.startswith("examples/") for name in re.findall(r"^mod (\w+);", source, re.M) if name not in common}
     modules = {}
     for path in files:
         root, _, rest = path.partition("/")
@@ -230,6 +231,7 @@ class Graph:
         """`files`: path -> source."""
         self.items, self.mods, self.notes = [], {""}, notes
         self.modules, tables = modules_of(files), []
+        self.common = {self.modules[path]: {self.modules[it] for it in users} for path, users in shared(files).items() if path in self.modules}
         for path in sorted(files):
             it = Reader(path, self.modules[path], files[path], notes)
             self.items += it.items
@@ -500,21 +502,41 @@ def compare(old, new):
 
 # Parts of a drive whose word there isn't the name of the file: `phone_page far` is battle on the other machine.
 WORDS = {"phone_far": "machines"}
-# What is no check: pictures for a person, or measuring.
-NO_CHECK = {"links_real", "scene", "film", "calm", "flood", "measure", "trees_time", "settings_time", "load_live", "bundle", "window",
-            "cover", "film4", "film4_start", "film41", "film41_back", "film41_turn", "film_chat", "win"}
+# Those that are in the file of the drive itself, and that it does only when it is asked for them.
+PARTS = {"hosts": ["hand"]}
+# What a run of all leaves out, and why.
+FILM, SPEED, EYES = "makes a film", "measures how fast something is, for tools/measure.sh or by hand", "draws for a person, and checks nothing"
+NO_CHECK = {"scene": FILM, "film": FILM, "film4": FILM, "film4_start": FILM, "film41": FILM, "film41_back": FILM, "film41_turn": FILM, "film_chat": FILM, "site_clip": FILM,
+            "calm": SPEED, "flood": SPEED, "measure": SPEED, "trees_time": SPEED, "settings_time": SPEED, "find_speed": SPEED,
+            "load_live": EYES, "bundle": EYES, "window": EYES, "cover": EYES, "drive": EYES, "felt": "plays something for a hand on the trackpad",
+            "links_real": "needs the real Claude Code", "hosts_real": "needs a real other machine"}
+WINDOWS = "examples/win/ runs on Windows: tools/win/window-check.sh, break-check.sh and tarae-check.sh"
+
+
+def shared(files):
+    """Files in examples/ that more than one drive has a `mod` of -> those drives."""
+    out = defaultdict(list)
+    for path, source in files.items():
+        if path.startswith("examples/"):
+            for name in re.findall(r"^mod (\w+);", source, re.M):
+                out[f"examples/{name}.rt"].append(path)
+    return {path: users for path, users in out.items() if len(users) > 1}
 
 
 def drives_of(modules, files):
     """How `tools/drive.sh` takes it -> its modules. `phone_page term` has what is in phone_term.rt."""
-    drives = {}
+    drives, common = {}, shared(files)
     for path, module in modules.items():
+        # Those for Windows, and what several of them share.
+        if path.startswith("examples/win/") or path in common:
+            continue
         if module.startswith("@") and not module.startswith("@@"):
             whole, _, part = module[1:].partition("::")
             if part:
                 drives[f"{whole} {WORDS.get(part, part.split('_')[-1])}"] = module
             elif re.search(r"^(?:pub )?fn main\(", files[path], re.M):
                 drives[whole] = module
+                drives.update({f"{whole} {part}": module for part in PARTS.get(whole, ())})
     return drives
 
 
@@ -594,6 +616,8 @@ def pick(new, old, others=(), notes=()):
     it = Answer()
     it.notes += notes
     # The phone's page is a source that the build makes: app.js is `web::APP_JS`.
+    # A translation is looked at by `tools/words.py check` and by nobody else, unless the code changed with it.
+    is_only_words = new == old and all(path.startswith(("words/", "docs/")) for path in others)
     pages = {re.sub(r"\W", "_", os.path.basename(path)).upper() for path in others if path.startswith(WEB)}
     if pages:
         new = {**new, "src/phone/web.rt": "".join(f"pub const {name}: u8 = 1;\n" for name in sorted(pages))}
@@ -606,6 +630,8 @@ def pick(new, old, others=(), notes=()):
     for path in sorted(set(new) | set(old)):
         if new.get(path) == old.get(path):
             continue
+        if path.startswith(("src/win/", "examples/win/")) and WINDOWS not in it.notes:
+            it.notes.append(WINDOWS)
         module = modules.get(path) or was.get(path) or ""
         before = Reader(path, module, old[path], []).items if path in old else []
         after = Reader(path, module, new[path], []).items if path in new else []
@@ -634,6 +660,9 @@ def pick(new, old, others=(), notes=()):
             changed |= users
             if not users and not path.startswith(WEB):
                 it.notes.append(f"{path} is named in no source: look yourself for what shows it")
+        elif path.startswith("words/") and not is_only_words:
+            # Which test looks at a translation isn't to be seen, but it has to choose the language.
+            changed |= {i.id for i in items if i.test and any(text.startswith(('"ko"', '"en-XA"')) for text in i.texts)}
         elif path.startswith("examples/"):
             name = os.path.basename(path)
             changed |= {i.id for i in items if i.module.startswith("@") and any(name in text for text in i.texts)}
@@ -730,6 +759,7 @@ def weigh(parts, names, has, drives):
 def rank(it, graph, drives, real, start, words):
     items = graph.items
     own = {items[n].module for n in start if items[n].module.startswith("@")}
+    own |= {user for module in own for user in graph.common.get(module, ())}
     parts, names, has = measure(graph, drives, real, words)
     much = weigh(parts, names, has, drives)
     sole = {d for _, part in parts for d, it in part.items() if it >= OWN}
@@ -832,6 +862,10 @@ def main(words):
         rows = it.units if "--unit" in options else [row[0] for row in it.near]
         if "--every" in options:
             rows = it.checks
+            for why in dict.fromkeys(NO_CHECK.values()):
+                left = ", ".join(name for name, its in NO_CHECK.items() if its == why)
+                print(f"affected.py: not among all, as it {why}: {left}", file=sys.stderr)
+            print(f"affected.py: not among all: {WINDOWS}", file=sys.stderr)
         # Of the drives the near ones too, as all of them take half an hour.
         rows = ["all"] * bool(whys) + rows * ("--unit" not in options or not whys)
         if rows:

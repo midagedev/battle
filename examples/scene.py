@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """The sessions of docs/film/first.html as programs in real terminals, for examples/scene.rt. No agent, no model, no network.
 
-scene.py plan [rows|back|crowd|ko]...  what there is and when it changes, one to a line, with tabs
+scene.py plan [rows|back|crowd|LANG]...  what there is and when it changes, one to a line, with tabs
 scene.py run NAME VARIANT...          the program of one session: it is as the film has it at the time that the file $SCENE_CLOCK
                                       says, and tells the terminal its state (OSC 7501)
 
 The clock has a time of the film, "12", or "play 0 START" with the time at which it began: then it runs, and a question is open
 until somebody types a digit. The lines are those of the film; change them there first.
 """
-import base64, datetime, json, math, os, select, signal, subprocess, sys, termios, time, tty
+import base64, datetime, json, math, os, re, select, signal, subprocess, sys, termios, time, tty, unicodedata
 
 # The first character of a line says what it is: > the person, o a tool, . the agent, "," more of it, ~ a result, + and - a change.
 FILM = [
@@ -69,37 +69,76 @@ MINUTES = [3, 8, 2, 0, 12, 5, 1, 6]
 RESTING = [("size chart", "shop"), ("gift cards", "shop"), ("tax rounding", "shop"), ("export to PDF", "notes"), ("dark icons", "notes"),
            ("tag colors", "notes"), ("pagination", "api"), ("key rotation", "api"), ("health check", "api")]
 WEEK = 7 * 24 * 60
-KOREAN = {
-    "checkout flow": "결제 흐름", "search ranking": "검색 순위", "image uploads": "이미지 올리기", "sync resume": "동기화 이어 하기",
-    "offline mode": "오프라인", "rate limiter": "요청 제한", "release notes": "릴리스 노트", "flaky login test": "가끔 깨지는 시험",
-    "size chart": "치수표", "gift cards": "기프트 카드", "tax rounding": "세금 반올림", "export to PDF": "PDF로 내보내기", "dark icons": "어두운 아이콘",
-    "tag colors": "태그 색", "pagination": "쪽 나누기", "key rotation": "키 교체", "health check": "상태 점검",
-    "Drop the legacy coupon column?": "예전 쿠폰 열을 지울까요?", "Yes, and keep a backup": "네, 백업은 남기고", "Yes": "네", "No": "아니요",
-    "Keep the originals too?": "원본도 남길까요?", "Keep both": "둘 다", "Only the resized": "줄인 것만",
-    "Run load test against staging?": "스테이징에 부하 시험을 돌릴까요?", "Rank by stock as well?": "재고도 순위에 넣을까요?",
-    "How long may a note stay offline?": "노트를 며칠까지 오프라인에 둘까요?",
-    "Why do some clients see 429 at night?": "밤에 429를 받는 고객이 있어요. 왜죠?", "One client can starve the others": "고객 하나가 한도를 다 써요. 키마다 따로 나눠 주세요",
-    "The nightly import uses up the shared bucket by": "밤마다 도는 가져오기가 00:03이면 함께 쓰는 한도를", "00:03, and everyone else waits for the refill.": "다 써서, 나머지가 모두 기다립니다.",
-    "One bucket for all. Giving each key its own.": "한도가 하나뿐이네요. 키마다 따로 줍니다.", "Running it.": "돌립니다.",
-    "Resume a sync that was cut off": "끊긴 동기화를 이어서 하게 해 주세요", "The offset is saved after the batch, so a": "위치를 묶음 뒤에 저장해서, 죽으면",
-    "crash sends it twice. Saving both at once.": "두 번 보냅니다. 한 번에 저장합니다.",
-}
 SELECT = [(0, 3), (2.4, 2), (4.6, 5), (11.2, 0)]
 KEYS = [(2.4, "j"), (3.2, "2"), (4.6, "j"), (5.4, "1"), (11.2, "j"), (12.2, "1")]
 
 
+def made_up(words):
+    """What is said in the language of the picture, by its English: examples/scene/LANG.txt."""
+    for word in words:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scene", word + ".txt")
+        if not os.path.exists(path): continue
+        with open(path, encoding="utf-8") as file: return dict(re.findall(rf"^en: (.+)\n{re.escape(word)}: (.+)$", file.read(), re.M))
+    return {}
+
+
+def cells(text): return sum(2 if unicodedata.east_asian_width(it) in "WF" else 1 for it in text)
+
+
+HAN = re.compile("[\u2e80-\ua4cf\uff00-\uffef]")
+
+
+def broken(text, wide):
+    """Between words, and in Japanese and Chinese between any two letters, but none begins with what belongs to the one before it."""
+    rows = [""]
+    for it in re.findall(r"\s+|[\u2e80-\ua4cf][\u3001\u3002\uff01-\uff1f\u300d\uff09\u30fc\u3005ぁぃぅぇぉっゃゅょァィゥェォッャュョ]*|[^\s\u2e80-\ua4cf]+", text):
+        if rows[-1] and cells(rows[-1] + it.rstrip()) > wide: rows.append("")
+        rows[-1] += it if rows[-1] or it.strip() else ""
+    return [it.rstrip() for it in rows]
+
+
+def narrowed(lines, wide):
+    """What people and agents say, as an agent breaks it in a terminal that is narrower than the film's."""
+    out, lines = [], list(lines)
+    while lines:
+        kind, text = lines[0][:1], lines.pop(0)[1:]
+        if not kind or kind not in ">.!": out.append(kind + text); continue
+        more = []
+        while kind == "." and lines and lines[0][:1] == ",": more.append(lines.pop(0))
+        if all(cells(it) <= wide - 2 for it in [text] + [it[1:] for it in more]): out += [kind + text] + more; continue
+        for it in more: text += ("" if HAN.match(text[-1:]) or HAN.match(it[1:]) else " ") + it[1:]
+        first, *rest = broken(text, wide - (0 if kind == "!" else 2))
+        out += [kind + first] + [{".": ",", ">": "!  ", "!": "!"}[kind] + it for it in rest]
+    return out
+
+
+def said(lines, book):
+    """What the agent says in more than one line is one text, and is broken anew."""
+    out, lines = [], list(lines)
+    while lines:
+        kind, text = lines[0][:1], lines.pop(0)[1:]
+        more = []
+        while kind == "." and lines and lines[0][:1] == ",": more.append(lines.pop(0))
+        whole = " ".join([text] + [it[1:] for it in more])
+        if whole not in book: out += [kind + text] + more; continue
+        rows = broken(book[whole], 48 if kind == "." else 999)
+        out += [kind + rows[0]] + ["," + it for it in rows[1:]]
+    return out
+
+
 def film(words):
     """The sessions, what is chosen and the keys, as the film has them with `?back` and `?crowd`, or as
-    `rows.html` has them. With `ko` the people and the agents write Korean."""
+    `rows.html` has them. With a language, such as `ko`, the people and the agents write in it."""
     out = moments(words)
-    if "ko" in words:
+    book = made_up(words)
+    if book:
         for it in FILM:
             ask = it.get("ask")
-            if ask: it["ask"] = ask[:3] + [KOREAN.get(ask[3], ask[3]), [KOREAN.get(one, one) for one in ask[4]], ask[5]]
+            if ask: it["ask"] = ask[:3] + [book.get(ask[3], ask[3]), [book.get(one, one) for one in ask[4]], ask[5]]
             for part in ("old", "said", "live", "after"):
-                if part in it: it[part] = [line[:1] + KOREAN.get(line[1:], line[1:]) for line in it[part]]
-            it["name"] = KOREAN[it["name"]]
-        RESTING[:] = [(KOREAN[name], repo) for name, repo in RESTING]
+                if part in it: it[part] = said(it[part], book)
+            it["name"] = book.get(it["name"], it["name"])
+        RESTING[:] = [(book.get(name, name), repo) for name, repo in RESTING]
     return out
 
 
@@ -109,11 +148,12 @@ def moments(words):
         del FILM[6]["done"]
         return [(0, 3)], []
     if "crowd" in words:
-        asks = {1: "Rank by stock as well?", 4: "How long may a note stay offline?"}
+        asks = {1: "Rank by stock as well?", 4: "Keep for 30 days?"}
         for at, since in ((0, 3.2), (1, 1.2), (2, 5.2), (4, .4), (5, 2.2)):
             old = FILM[at].get("ask") or [0, 0, "question", asks.get(at), ["Yes", "No"], 0]
             FILM[at]["ask"] = [since, 99] + old[2:5] + [0]
-        return [(0, 3)], []
+        # One of those that wait has been gone to, and the next one calls.
+        return [(0, 3)] + ([(6, 5)] if "back" in words else []), []
     if "back" in words:
         FILM[5]["ask"][:2] = [-9, 7]
         for at in (0, 2): del FILM[at]["ask"]
@@ -217,7 +257,8 @@ def drawn(lines):
     """All of the screen: the newest lines, a rule, and the line to type in with the cursor."""
     wide, high = os.get_terminal_size()
     room = max(1, high - 2)
-    lines = lines[-room:]
+    # In a low one a row stays free below the question, as in the high ones.
+    lines = narrowed(lines, wide)[-(room - 1 if high < 18 else room):]
     rows = [styled(it, wide) for it in lines] + [""] * (room - len(lines)) + [f"\x1b[{DIM}m" + "─" * wide + "\x1b[m", f"\x1b[{DIM}m›\x1b[m"]
     return "\x1b[?2026h\x1b[H" + "\r\n".join(it + "\x1b[K" for it in rows) + f"\x1b[{high};3H\x1b[?2026l"
 

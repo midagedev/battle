@@ -1,13 +1,14 @@
 "use strict";
-// Shows that something waits. It keeps nothing: no page, no answer of the server, and there is no "fetch" here at all.
+// Shows that something waits. It keeps nothing but its words: no page, no answer of the server, and there is no "fetch" here at all.
+
+importScripts("/said.js");
 
 addEventListener("install", () => skipWaiting());
 addEventListener("activate", event => event.waitUntil(clients.claim()));
 
 // Whatever came, a notification has to be shown: Safari takes the permission away from a page that stays silent.
 addEventListener("push", event => {
-  const isKorean = /^ko(-|$)/i.test(navigator.language || "");
-  event.waitUntil(registration.showNotification("battle", { body: isKorean ? "확인할 것이 있습니다" : "Something needs you", tag: "waiting", renotify: true, lang: isKorean ? "ko" : "en" }));
+  event.waitUntil(registration.showNotification("battle", { body: t("Something needs you"), tag: "waiting", renotify: true, lang: battleLanguage }));
 });
 
 // The page finds out what it is, and goes there: this knows nothing.

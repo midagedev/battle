@@ -4,9 +4,9 @@
 
 /// The two buttons that lead to the file before and the one after, and the number of this one. `it`: `{ n, of, go }`, or none.
 const battleBeside = box => {
-  const said = document.createElement("span"), ko = /^ko(-|$)/i.test(navigator.language || "");
+  const said = document.createElement("span");
   let its = null;
-  const [before, after] = [["‹", -1, ko ? "앞의 것" : "Before"], ["›", 1, ko ? "다음 것" : "Next"]].map(([sign, by, label]) => {
+  const [before, after] = [["‹", -1, t("Before", { as: "the file before this one" })], ["›", 1, t("Next", { as: "the file after this one" })]].map(([sign, by, label]) => {
     const it = document.createElement("button");
     it.type = "button";
     it.textContent = sign;
@@ -28,7 +28,7 @@ const battleBeside = box => {
 /// `speak` puts it into what one writes, or none. The Mac may only have the path once it is asked for, and a browser copies nothing but
 /// in the press itself, so it gets the promise.
 const battleSpeak = box => {
-  const ko = /^ko(-|$)/i.test(navigator.language || ""), words = ko ? ["주소 복사", "이걸로 말하기"] : ["Copy path", "Talk about it"];
+  const words = [t("Copy path"), t("Talk about it")];
   let its = null, turn = 0;
   const [copy, speak] = words.map(text => { const it = document.createElement("button"); it.type = "button"; it.textContent = text; box.append(it); return it; });
   copy.setAttribute("aria-live", "polite");
@@ -41,7 +41,7 @@ const battleSpeak = box => {
       else await navigator.clipboard.writeText(await path);
     } catch { try { await navigator.clipboard.writeText(await path); } catch { isIn = false; } }
     if (mine !== turn) return;
-    copy.textContent = isIn ? ko ? "복사했습니다" : "Copied" : ko ? "복사하지 못했습니다" : "Not copied";
+    copy.textContent = isIn ? t("Copied", { as: "the path of a file" }) : t("Not copied");
     setTimeout(() => { if (mine === turn) copy.textContent = words[0]; }, 1800);
   });
   speak.addEventListener("click", () => its && its.speak());
@@ -126,7 +126,7 @@ const battlePicture = (() => {
 
   // ---- To keep it on the phone. The bytes are here already, unless the Mac had to make it smaller.
 
-  function saves(text, isReady) { save.textContent = text || t("Save", "저장"); save.classList.toggle("ready", !!isReady); }
+  function saves(text, isReady) { save.textContent = text || t("Save"); save.classList.toggle("ready", !!isReady); }
   const ENDINGS = { "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp", "image/heic": "heic", "image/svg+xml": "svg" };
   /// By its own name, with the ending of what it is. "Picture 3 / 6" has none.
   function named(name, type) {
@@ -154,9 +154,9 @@ const battlePicture = (() => {
     } catch (error) {
       if (at !== mine) return;
       // To put the sheet away is no mistake.
-      if (error.name === "NotAllowedError" && !mine.isTold) { mine.isTold = true; saves(t("Save now", "지금 저장"), true); return; }
+      if (error.name === "NotAllowedError" && !mine.isTold) { mine.isTold = true; saves(t("Save now"), true); return; }
       saves("");
-      if (error.name !== "AbortError") hooks.say(t("It couldn't be saved.", "저장하지 못했습니다."));
+      if (error.name !== "AbortError") hooks.say(t("It couldn't be saved."));
     } finally { mine.isSaving = false; }
   });
   const close = () => { if (history.state && history.state.picture) history.back(); else hide(); };

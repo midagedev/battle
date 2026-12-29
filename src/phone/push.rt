@@ -16,7 +16,7 @@ use crate::daemon;
 use crate::{focus, hosts, later, tidy};
 use crate::list::Session;
 use crate::mac::objc::*;
-use crate::phone::devices;
+use crate::phone::{devices, looks};
 use crate::options::{NOTIFY_PHONE_DONE, NOTIFY_PHONE_QUIET};
 use crate::settings;
 use std::fs::{self, DirBuilder, OpenOptions};
@@ -36,7 +36,7 @@ const SETTLE: u64 = 3_000;
 const APART: u64 = 15_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Drop)]
-struct Wait { id: String, state: String, kind: Option<String>, since: u64, told: bool }
+struct Wait { id: String, state: String, kind: Option<String>, since: u64, told: Option<u64> }
 
 /// Follows the sessions. Times are milliseconds from any start.
 #[derive(Debug, Drop)]
@@ -59,7 +59,8 @@ impl Watch {
             self.waits.put(match before.iter().find(same) {
                 Some(wait) => wait.clone(),
                 None => Wait {
-                    id: s.id.clone(), state: s.state.clone(), kind: s.blocked_kind.clone(), since: now, told: !self.begun || hosts::apart(&s.id).0.is_some_and(|host| !known.iter().any(|it| it == host)),
+                    id: s.id.clone(), state: s.state.clone(), kind: s.blocked_kind.clone(), since: now,
+                    told: (!self.begun || hosts::apart(&s.id).0.is_some_and(|host| !known.iter().any(|it| it == host))).then_some(0),
                 },
             });
         }
@@ -68,20 +69,26 @@ impl Watch {
 
     /// Whether there is something to tell now. It stays so until `due` is asked.
     fn ripe(&self, now: u64) -> bool {
-        self.waits.iter().any(|w| !w.told && now.saturating_sub(w.since) >= SETTLE)
+        self.waits.iter().any(|w| w.told.is_none() && now.saturating_sub(w.since) >= SETTLE)
             && !self.last.is_some_and(|last| now.saturating_sub(last) < APART)
     }
 
     /// Whether to tell now. One notice is for all that wait by then.
     fn due(&mut self, now: u64) -> bool {
         if !self.ripe(now) { return false; }
-        for wait in &mut self.waits { wait.told = true; }
+        for wait in &mut self.waits { if wait.told.is_none() { wait.told = Some(now); } }
         self.last = Some(now);
         true
     }
 
     /// Whether a notice still has a use.
     fn waits(&self) -> bool { !self.waits.is_empty() }
+
+    /// When each that still waits was told.
+    fn told(&self) -> Vec<u64> { self.waits.iter().filter_map(|w| w.told).listed() }
+
+    /// A phone was told later than the others, and that is a notice like any.
+    fn rang(&mut self, at: u64) { self.last = Some(self.last.map_or(at, |last| last.max(at))); }
 }
 
 // ---- Whether the person is here.
@@ -288,23 +295,6 @@ pub fn subscribe(device: &str, endpoint: &str) -> Result<(), Refused> {
 }
 
 pub fn unsubscribe(device: &str) -> Result<(), String> { Store::open()?.forget(device, None) }
-
-static HERE: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-/// As long as it lives, the person is looking at the page on that phone, and it isn't told.
-pub struct Here { device: String }
-
-pub fn here(device: &str) -> Here {
-    HERE.lock().put(device.to_owned());
-    Here { device: device.to_owned() }
-}
-
-impl Drop for Here {
-    fn drop(&mut self) {
-        let mut all = HERE.lock();
-        if let Some(at) = all.iter().position(|it| *it == self.device) { all.swap_remove(at); }
-    }
-}
 
 // ---- The signature.
 
@@ -583,9 +573,15 @@ pub fn post(it: &Post) -> Answer {
 
 // ---- Sending.
 
-/// A phone that is still to be told.
+/// A phone that is still to be told of what has waited `since` then. One that seems to be looked at is owed it too, until it is heard: its
+/// network may be gone, and nobody knows that yet.
 #[derive(Clone, Debug, PartialEq, Eq, Drop)]
-struct Owed { device: String, tries: u32, at: u64 }
+struct Owed { device: String, since: u64, tries: u32, at: u64 }
+
+impl Owed {
+    /// Not once all of it is over, nor if the page was on screen after it came there. `told` is [`Watch::told`].
+    fn is_due(&self, told: &[u64], heard: Option<u64>) -> bool { told.iter().any(|at| *at >= self.since && heard.is_none_or(|heard| heard < *at)) }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Next { Done, Forget, Again(u64), GiveUp }
@@ -616,6 +612,8 @@ struct Sender {
     post: fn(&Post) -> Answer,
     live: fn() -> Vec<String>,
     owed: Vec<Owed>,
+    /// When a phone was last sent something.
+    rang: Option<u64>,
     /// The key, when it was signed, and the header.
     signed: Option<(Vec<u8>, u64, String)>,
 }
@@ -630,20 +628,23 @@ impl Sender {
         Ok(text)
     }
 
-    /// Everyone but those who are looking has to be told.
-    fn tell(&mut self, now: u64) -> Result<(), String> {
-        let here = HERE.lock().clone();
+    /// Everyone has to be told what became due at `since`, and in the same notice what they are owed from before.
+    fn tell(&mut self, since: u64) -> Result<(), String> {
         let phones = self.store.current(&(self.live)())?.map(|state| state.phones.clone()).unwrap_or_default();
-        self.owed = phones.iter().filter(|p| !here.contains(&p.device))
-            .map(|p| Owed { device: p.device.clone(), tries: 0, at: now }).listed();
+        let before = std::mem::take(&mut self.owed);
+        self.owed = phones.iter().map(|p| {
+            let since = before.iter().find(|it| it.device == p.device).map_or(since, |it| it.since);
+            Owed { device: p.device.clone(), since, tries: 0, at: since }
+        }).listed();
         Ok(())
     }
 
-    /// Tells those whose time it is.
-    fn send(&mut self, now: u64) -> Result<(), String> {
+    /// Tells those whose time it is. `told` is [`Watch::told`].
+    fn send(&mut self, now: u64, told: &[u64]) -> Result<(), String> {
         let mut trouble = Ok(());
         for mut owed in std::mem::take(&mut self.owed) {
-            if owed.at > now { self.owed.put(owed); continue; }
+            if !owed.is_due(told, looks::last(&owed.device)) { continue; }
+            if owed.at > now || looks::is_looking(&owed.device, now) { self.owed.put(owed); continue; }
             let began = Instant::now();
             let next = self.send_one(&owed).unwrap_or_else(|why| { trouble = Err(why); Next::Again(30_000) });
             if let Next::Again(wait) = next {
@@ -656,13 +657,13 @@ impl Sender {
     }
 
     fn send_one(&mut self, owed: &Owed) -> Result<Next, String> {
-        // Asked anew each time: the phone may have been revoked, or may have looked by itself.
+        // Asked anew each time: the phone may have been revoked.
         let Some(state) = self.store.current(&(self.live)())? else { return Ok(Next::Done) };
         let Some(phone) = state.phones.iter().find(|p| p.device == owed.device) else { return Ok(Next::Done) };
-        if HERE.lock().contains(&owed.device) { return Ok(Next::Done); }
         let header = self.authorization(&state.key, seconds())?;
         let answer = (self.post)(&request(&phone.endpoint, &header));
         let next = next(&answer, owed.tries);
+        if next == Next::Done { self.rang = Some(now()); }
         if next == Next::Forget { self.store.forget(&owed.device, Some(&phone.endpoint))?; }
         if next == Next::GiveUp { super::note(&format!("push: refused with {} {}", answer.status, reason(&answer.body))); }
         Ok(next)
@@ -678,7 +679,8 @@ fn reason(body: &[u8]) -> String {
 
 fn seconds() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
 
-fn now() -> u64 {
+/// Milliseconds since this process first asked.
+pub(super) fn now() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
@@ -725,8 +727,8 @@ pub fn start_with(post: fn(&Post) -> Answer, still: fn() -> bool) {
     daemon::watch(changed);
     crate::thread::aside(move || {
         let live = || devices::live();
-        let mut sender = Sender { store, post, live, owed: Vec::new(), signed: None };
-        let (mut looked, mut untold) = (0, false);
+        let mut sender = Sender { store, post, live, owed: Vec::new(), rang: None, signed: None };
+        let (mut looked, mut untold) = (0, None);
         let (mut asked, mut held) = (None, false);
         loop {
             std::thread::sleep(Duration::from_millis(500));
@@ -734,24 +736,27 @@ pub fn start_with(post: fn(&Post) -> Answer, still: fn() -> bool) {
             take_again();
             let now = now();
             let (ripe, waits) = { let watch = WATCH.lock(); (watch.ripe(now), watch.waits()) };
-            if !waits { sender.owed.clear(); }
-            untold &= waits;
+            if !waits { sender.owed.clear(); untold = None; }
             // Also for what a phone is still owed, as from before the Mac slept.
-            if !ripe && !untold && sender.owed.is_empty() {
+            if !ripe && untold.is_none() && sender.owed.is_empty() {
                 (asked, held) = (None, false);
             } else if asked.is_none_or(|at| now - at >= ASKED) {
                 asked = Some(now);
                 held = still();
             }
-            if !held { untold |= WATCH.lock().due(now); }
+            if !held && WATCH.lock().due(now) { untold = untold.or(Some(now)); }
             // A phone that was revoked is forgotten also when there is nothing to tell.
             let mut done = Ok(());
             if now - looked >= 60_000 { looked = now; done = sender.store.current(&(sender.live)()).map(drop); }
-            if untold && !held && done.is_ok() {
-                done = sender.tell(now);
-                untold = done.is_err();
+            if let Some(since) = untold && !held && done.is_ok() {
+                done = sender.tell(since);
+                if done.is_ok() { untold = None; }
             }
-            if !held && done.is_ok() { done = sender.send(now); }
+            if !held && done.is_ok() {
+                let told = WATCH.lock().told();
+                done = sender.send(now, &told);
+                if let Some(at) = sender.rang.take() { WATCH.lock().rang(at); }
+            }
             if let Err(why) = done {
                 super::note(&format!("push: {why}"));
                 std::thread::sleep(Duration::from_secs(5));
@@ -937,22 +942,64 @@ mod tests {
     }
 
     #[test]
-    fn who_looks_or_is_out_is_not_told_and_a_token_is_used_again() {
+    fn who_is_out_is_not_told_and_a_token_is_used_again() {
         let store = temp("who");
         for id in ["a", "b", "c"] { store.subscribe(id, &format!("https://web.push.apple.com/{id}")).unwrap(); }
         let live = || vec!["a".to_owned(), "b".to_owned()];
-        let mut sender = Sender { store: store.clone(), post: note, live, owed: Vec::new(), signed: None };
-        let looks = here("a");
-        sender.tell(0).unwrap();
-        sender.send(0).unwrap();
-        assert!(SENT.lock().len() == 1);
-        assert!(store.read().unwrap().unwrap().phones.len() == 2);
-        drop(looks);
+        let mut sender = Sender { store: store.clone(), post: note, live, owed: Vec::new(), rang: None, signed: None };
         sender.tell(1).unwrap();
-        sender.send(1).unwrap();
+        sender.send(1, &[1]).unwrap();
+        assert!(SENT.lock().len() == 2 && sender.owed.is_empty() && sender.rang.is_some());
+        assert!(store.read().unwrap().unwrap().phones.len() == 2);
+        sender.tell(2).unwrap();
+        // What it was about is over.
+        sender.send(2, &[1]).unwrap();
+        assert!(SENT.lock().len() == 2 && sender.owed.is_empty());
+        sender.tell(3).unwrap();
+        sender.send(3, &[1, 3]).unwrap();
         let sent = SENT.lock().clone();
-        assert!(sent.len() == 3 && sent[0] == sent[1] && sent[1] == sent[2]);
+        assert!(sent.len() == 4 && sent.iter().all(|it| *it == sent[0]));
         fs::remove_dir_all(&store.dir).unwrap();
+    }
+
+    #[test]
+    fn who_looks_is_owed_it_until_the_phone_is_heard() {
+        let store = temp("looks");
+        store.subscribe("lost", "https://web.push.apple.com/lost").unwrap();
+        let mut sender = Sender { store: store.clone(), post: note, live: || vec!["lost".to_owned()], owed: Vec::new(), rang: None, signed: None };
+        let sent = || SENT.lock().len();
+        let look = looks::open("lost", looks::Kind::Events);
+        let at = now() + 1;
+        // It asks and nobody knows whether it is seen: the phone is silent since. The next notice begins no other debt.
+        for due in [at, at + 20_000] {
+            sender.tell(due).unwrap();
+            sender.send(due, &[at, at + 20_000]).unwrap();
+            assert!(sent() == 0 && sender.owed.len() == 1 && sender.owed[0].since == at);
+        }
+        // The first one was answered meanwhile, and the other waits on.
+        sender.send(at + 60_000, &[at + 20_000]).unwrap();
+        assert!(sent() == 1 && sender.owed.is_empty());
+        sender.send(at + 61_000, &[at + 20_000]).unwrap();
+        assert!(sent() == 1);
+        // This time the phone says something, so the question is on its page. That it is put away then calls nobody.
+        let at = now();
+        sender.tell(at).unwrap();
+        looks::hear("lost");
+        drop(look);
+        sender.send(at + 60_000, &[at]).unwrap();
+        assert!(sent() == 1 && sender.owed.is_empty());
+        fs::remove_dir_all(&store.dir).unwrap();
+    }
+
+    #[test]
+    fn a_notice_that_came_late_keeps_the_next_one_apart() {
+        let mut watch = Watch::new();
+        watch.update(0, &[], false);
+        watch.update(1_000, &[session("1", "blocked")], false);
+        assert!(watch.due(4_000) && watch.told() == [4_000]);
+        watch.rang(39_000);
+        watch.update(40_000, &[session("1", "blocked"), session("2", "blocked")], false);
+        assert!(!watch.due(43_000) && watch.due(39_000 + APART) && watch.told() == [4_000, 39_000 + APART]);
     }
 
     /// What comes from the system and from the file, with bytes changed.

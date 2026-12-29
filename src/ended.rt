@@ -1,0 +1,375 @@
+//! Where a session that is over is spoken of, in one shape for each way in which it is: `docs/DESIGN.md`, "끝났거나 닫은 세션", and
+//! `docs/WHY.md` 228.
+//!
+//! What a program has left on its screen stays to be read, so one that has ended, or can't be reached, has only a strip below that. One that is
+//! closed has no screen any more: the three of the icon sit there ([`opening::rest`]) with closed eyes, with its name and what can be done.
+//! [`says`] alone decides on the words and the buttons.
+
+use crate::knob::{self, Kind};
+use crate::mac::objc::*;
+use crate::motion::ENDED_QUIET as QUIET;
+use crate::theme::{self, APART, BUTTON, EDGE, Face, From, NEAR, Piece, Role, TIGHT};
+use crate::{aloud, frame, opening, view};
+use std::lang::rust::native::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+use tarae_vt::lists::{self, Grow, ToList};
+
+/// What has become of it.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub enum How {
+    Ended,
+    /// By macOS, as an app that ran in it ended.
+    ByMac,
+    /// By something else, on that machine if it isn't this Mac.
+    ByOther(Option<String>),
+    Closed,
+    LeadClosed,
+    /// The line to it is made anew by itself.
+    Joining(String),
+    /// It is cut, with why. The person can have it tried again.
+    Cut(String, bool),
+}
+
+/// What opening it again would do.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub enum Back {
+    Talk,
+    /// Nothing was said in it.
+    Fresh,
+    Shell,
+    /// Why it can't be.
+    No(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub enum Act { Again, Lead, Join, Close, Go(String) }
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Says {
+    pub name: String,
+    pub title: String,
+    /// Small words, if there is more to know.
+    pub more: String,
+    /// The first is the one that is meant.
+    pub acts: Vec<(Act, String)>,
+    /// There is no screen of it.
+    pub is_closed: bool,
+    /// It goes on by itself, and nobody has to be told.
+    pub is_calm: bool,
+}
+
+/// `next`: where the person could go from a closed one, with its name.
+pub fn says(name: &str, how: How, back: Back, next: Option<(String, String)>) -> Says {
+    let is_closed = matches!(how, How::Closed | How::LeadClosed);
+    let is_calm = matches!(how, How::Joining(_));
+    let (title, why) = match &how {
+        How::Ended => (tr!("This session has ended").to_owned(), String::new()),
+        How::ByMac => (tr!("This session has ended").to_owned(), tr!("An app that ran in this session ended, and macOS ended the session with it.").to_owned()),
+        How::ByOther(None) => (tr!("This session has ended").to_owned(), tr!("Something else on the Mac ended this session.").to_owned()),
+        How::ByOther(Some(host)) => (tr!("This session has ended").to_owned(), say!("Something else on {host} ended this session.", host)),
+        How::Closed => (tr!("This session is closed").to_owned(), String::new()),
+        How::LeadClosed => (tr!("This session is closed").to_owned(), tr!("Its notes stay.").to_owned()),
+        How::Joining(host) if host.is_empty() => (tr!("Reconnecting…").to_owned(), tr!("What you type now will be thrown away soon.").to_owned()),
+        How::Joining(host) => (say!("Connecting to {host}…", host), String::new()),
+        How::Cut(why, _) => (tr!("Disconnected").to_owned(), why.clone()),
+    };
+    let mut acts = Vec::new();
+    let mut more = why;
+    match &how {
+        How::LeadClosed => acts.put((Act::Lead, tr!("Open the Lead").to_owned())),
+        How::Cut(_, true) => acts.put((Act::Join, tr!("Reconnect").to_owned())),
+        How::Cut(..) | How::Joining(_) => {}
+        How::Ended | How::ByMac | How::ByOther(_) | How::Closed => {
+            let then = match back {
+                Back::Talk => tr!("The conversation goes on.").to_owned(),
+                Back::Fresh => tr!("A new conversation begins, as nothing was said in this one.").to_owned(),
+                Back::Shell => tr!("Only a new shell opens, in the same folder.").to_owned(),
+                Back::No(ref why) => why.clone(),
+            };
+            if !matches!(back, Back::No(_)) { acts.put((Act::Again, tr!("Open Again").to_owned())); }
+            more = crate::words::sentences(&[&more, &then]);
+        }
+    }
+    if matches!(how, How::Ended | How::ByMac | How::ByOther(_)) { acts.put((Act::Close, tr!("Close").to_owned())); }
+    if let Some((id, name)) = next.filter(|_| is_closed) { acts.put((Act::Go(id), say!("Go to “{name}”", name = short(&name)))); }
+    Says { name: name.to_owned(), title, more, acts, is_closed, is_calm }
+}
+
+/// Two buttons stand beside each other below the three.
+fn short(name: &str) -> String {
+    const LONGEST: usize = 20;
+    if name.chars().count() <= LONGEST { return name.to_owned(); }
+    let cut: String = name.chars().take(LONGEST - 1).collect();
+    format!("{}…", cut.trim_end())
+}
+
+// ---- On screen
+
+#[derive(Drop)]
+struct Shown {
+    view: usize,
+    terminal: usize,
+    does: fn(Act),
+    session: String,
+    says: Option<Says>,
+    buttons: Vec<usize>,
+    more: usize,
+    /// When it came, or a key was last pressed at it.
+    since: Option<Instant>,
+    /// Something covers the terminal.
+    is_veiled: bool,
+    is_strip: bool,
+    /// How far the terminal goes up for the strip, so that its last rows can be read.
+    lift: f64,
+}
+
+static SHOWN: Mutex<Shown> = Mutex::new(Shown { view: 0, terminal: 0, does: nothing, session: String::new(), says: None, buttons: Vec::new(), more: 0, since: None, is_veiled: false, is_strip: false, lift: 0.0 });
+/// Asked at each key and at each wake.
+static IS_ON: AtomicBool = AtomicBool::new(false);
+
+fn nothing(_: Act) {}
+
+/// `f` must not call AppKit.
+fn with<R>(f: impl FnOnce(&mut Shown) -> R + Drop) -> R { f(&mut SHOWN.lock()) }
+
+/// Once, after the terminal is in the window.
+pub fn begin(content: Id, terminal: Id, does: fn(Act)) {
+    // SAFETY: a class of ours, and one view of it that stays, on the main thread.
+    unsafe {
+        let it = subclass("NSView\0", "BattleEnded\0");
+        let ok = add_draw(it, sel("drawRect:\0"), draw, types::DRAW.as_ptr()) & add_flag(it, sel("isFlipped\0"), yes, types::FLAG.as_ptr()) & add_action(it, "battleDoes:\0", pressed);
+        assert!(ok, "a method was not added");
+        objc_registerClassPair(it);
+        let view = send_rect(send(it, sel("alloc\0")), sel("initWithFrame:\0"), Rect::default());
+        send_flag(view, sel("setClipsToBounds:\0"), true);
+        send_flag(view, sel("setHidden:\0"), true);
+        send_flag(view, sel("setAccessibilityElement:\0"), true);
+        send_id(view, sel("setAccessibilityRole:\0"), string("AXGroup"));
+        send_id(content, sel("addSubview:\0"), view);
+        let more = theme::paragraph("", Face::Small, Role::Quiet);
+        send_int(more, sel("setAlignment:\0"), 1);
+        send_id(view, sel("addSubview:\0"), more);
+        with(|it| (it.view, it.terminal, it.more, it.does) = (view as usize, terminal as usize, more as usize, does));
+    }
+}
+
+/// What there is to say of the session on screen, or nothing. Nothing is done if that is said already.
+pub fn say(session: &str, new: Option<Says>) {
+    if new.is_none() && !IS_ON.load(Ordering::Acquire) { return; }
+    let Some((view, before, is_new)) = with(|it| {
+        if it.view == 0 || it.says == new && (new.is_none() || it.session == session) { return None; }
+        let is_new = new.as_ref().is_some_and(|new| it.session != session || it.says.as_ref().is_none_or(|old| old.title != new.title));
+        // Only one that was looked at for a while is opened by a key.
+        if is_new { it.since = Some(Instant::now()); }
+        (it.session, it.says) = (session.to_owned(), new.clone());
+        Some((it.view as Id, std::mem::take(&mut it.buttons), is_new))
+    }) else { return };
+    IS_ON.store(new.is_some(), Ordering::Release);
+    // With or without its cursor.
+    view::redraw(with(|it| it.terminal) as Id);
+    // SAFETY: our views, on the main thread. One of the buttons may be what was pressed just now, so it stays until that is done.
+    unsafe {
+        for it in before { send(send(it as Id, sel("retain\0")), sel("autorelease\0")); send(it as Id, sel("removeFromSuperview\0")); }
+        if let Some(new) = &new {
+            let mut buttons = Vec::new();
+            for (n, (act, words)) in new.acts.iter().enumerate() {
+                let is_meant = n == 0 && matches!(act, Act::Again | Act::Lead | Act::Join);
+                let button = knob::button(if is_meant { Kind::First } else { Kind::Button }, words, view, "battleDoes:\0");
+                send_id(view, sel("addSubview:\0"), button);
+                buttons.put(button as usize);
+            }
+            with(|it| it.buttons = buttons);
+            send_id(with(|it| it.more) as Id, sel("setStringValue:\0"), string(&new.more));
+            let all = words(new).join(". ");
+            send_id(view, sel("setAccessibilityLabel:\0"), string(&all));
+            send_id(view, sel("setToolTip:\0"), string(&new.more));
+            if is_new && !new.is_calm { aloud::announce(send(view, sel("window\0")), &all); }
+        }
+    }
+    frame::lay();
+}
+
+fn words(it: &Says) -> Vec<String> {
+    let mut all = vec![it.name.clone(), it.title.clone(), it.more.trim_end_matches('.').to_owned()];
+    lists::keep(&mut all, |it| !it.is_empty());
+    all
+}
+
+/// The closed one that is spoken of, if it is one.
+pub fn closed() -> Option<String> {
+    if !IS_ON.load(Ordering::Acquire) { return None; }
+    with(|it| it.says.as_ref().filter(|it| it.is_closed).map(|_| it.session.clone()))
+}
+
+/// Whether nobody hears what is typed in this terminal, as its session is over or cut.
+pub fn is_deaf(terminal: Id) -> bool { IS_ON.load(Ordering::Acquire) && with(|it| it.terminal == terminal as usize && it.says.as_ref().is_some_and(|it| !it.is_calm)) }
+
+/// Something is laid over the terminal, or no longer.
+pub fn veil(terminal: Id, is: bool) {
+    if with(|it| it.terminal != terminal as usize || std::mem::replace(&mut it.is_veiled, is) == is) { return; }
+    if IS_ON.load(Ordering::Acquire) { frame::lay(); }
+}
+
+/// The terminal's last picture may have more rows than the one before.
+pub fn settle() { if IS_ON.load(Ordering::Acquire) { frame::lay(); } }
+
+/// How far the terminal stands above the window's lower edge.
+pub fn lift() -> f64 {
+    if !IS_ON.load(Ordering::Acquire) { return 0.0; }
+    let (terminal, is_strip) = with(|it| (it.terminal as Id, it.says.is_some() && !it.is_veiled));
+    let is_strip = is_strip && !is_seated(terminal);
+    // Only as far as there is something to read there.
+    // SAFETY: our view.
+    let lift = if is_strip { (rows(unsafe { get_rect(terminal, sel("frame\0")) }.size.w).map_or(0.0, |it| it.high) - view::free_below(terminal)).max(0.0).ceil() } else { 0.0 };
+    with(|it| (it.is_strip, it.lift) = (is_strip, lift));
+    lift
+}
+
+/// Where all of the strip stands. It has one row, and more where the words need them.
+struct Rows { high: f64, /** The middle of the title's row, and where the title ends. */ title: (f64, f64), buttons: Point, more: Rect, /** Not after the buttons. */ is_below: bool }
+
+fn rows(wide: f64) -> Option<Rows> {
+    let (says, buttons, more) = with(|it| (it.says.clone(), it.buttons.clone(), it.more as Id));
+    let says = says?;
+    let taken: f64 = buttons.iter().map(|it| knob::size(*it as Id).w + NEAR).sum();
+    let end = NEAR + theme::width(&says.title, Face::Strong).ceil();
+    // The buttons have a row of their own if they can't all stand after the title.
+    let is_apart = end + APART + taken > wide;
+    let top = if is_apart { NEAR + Face::Strong.line() + TIGHT } else { NEAR / 2.0 };
+    let title = if is_apart { (NEAR + Face::Strong.line() / 2.0, wide - NEAR) } else { (top + BUTTON / 2.0, end) };
+    let first = if is_apart { NEAR } else { end + APART };
+    let high = top + BUTTON + NEAR / 2.0;
+    let after = first + taken + if buttons.is_empty() { 0.0 } else { TIGHT };
+    let is_below = is_apart || after + theme::width(&says.more, Face::Small).ceil() > wide - EDGE;
+    let has_more = !says.more.is_empty();
+    let place = if is_below { rect(NEAR, high, wide - NEAR - EDGE, if has_more { theme::laid(more, wide - NEAR - EDGE) } else { 0.0 }) } else { rect(after, top, wide - EDGE - after, BUTTON) };
+    Some(Rows { high: if is_below && has_more { high + place.size.h + NEAR } else { high }, title, buttons: Point { x: first, y: top }, more: place, is_below })
+}
+
+/// Whether the three have room there, with the buttons and one line below them.
+fn is_seated(terminal: Id) -> bool {
+    with(|it| it.says.as_ref().is_some_and(|it| it.is_closed)) && room(terminal).is_some()
+}
+/// What is left of the terminal below the words of the three, in its own points.
+fn room(terminal: Id) -> Option<Rect> {
+    let at = opening::below(terminal)?;
+    (at.size.h >= EDGE + BUTTON + NEAR + Face::Small.line() * 2.0).then_some(at)
+}
+
+/// Puts it where it belongs. The terminal has its place already.
+pub fn lay() {
+    let (view, terminal, more, buttons, says, is_veiled, is_strip) = with(|it| (it.view as Id, it.terminal as Id, it.more as Id, it.buttons.clone(), it.says.clone(), it.is_veiled, it.is_strip));
+    if view.is_null() { return; }
+    let says = says.filter(|_| !is_veiled);
+    // SAFETY: our views, on the main thread. What is in the window counts from the bottom, what is in this one from the top.
+    unsafe {
+        send_flag(view, sel("setHidden:\0"), says.is_none());
+        let Some(says) = says else { return };
+        let all = get_rect(terminal, sel("frame\0"));
+        send_flag(view, sel("setNeedsDisplay:\0"), true);
+        let rows = if is_strip { rows(all.size.w) } else { None };
+        send_flag(more, sel("setHidden:\0"), says.more.is_empty() || rows.as_ref().is_some_and(|it| !it.is_below));
+        // To the left in the strip, and in the middle below the three.
+        send_int(more, sel("setAlignment:\0"), if is_strip { 0 } else { 1 });
+        if let Some(rows) = rows {
+            opening::rises();
+            send_rect(view, sel("setFrame:\0"), rect(all.origin.x, 0.0, all.size.w, rows.high));
+            let Point { mut x, y } = rows.buttons;
+            for it in buttons {
+                let wide = knob::size(it as Id).w;
+                send_rect(it as Id, sel("setFrame:\0"), rect(x, y, wide, BUTTON));
+                x += wide + NEAR;
+            }
+            if rows.is_below { theme::lay(more, rows.more.origin.x, rows.more.origin.y, rows.more.size.w); }
+            return;
+        }
+        let Some(at) = room(terminal) else { return };
+        opening::rest(terminal, &says.name, &says.title);
+        let wide = (at.size.w - EDGE * 2.0).min(theme::wrap_wide());
+        send_rect(view, sel("setFrame:\0"), rect(all.origin.x + at.origin.x + ((at.size.w - wide) / 2.0).floor(), all.origin.y + all.size.h - at.origin.y - at.size.h, wide, at.size.h));
+        let sizes: Vec<f64> = buttons.iter().map(|it| knob::size(*it as Id).w).listed();
+        let (mut x, mut y) = (((wide - sizes.iter().sum::<f64>() - NEAR * sizes.len().saturating_sub(1) as f64) / 2.0).floor(), EDGE);
+        // Below each other, where they have no room beside each other.
+        let is_narrow = x < 0.0;
+        for (it, own) in buttons.iter().zip(&sizes) {
+            if is_narrow { x = ((wide - own) / 2.0).max(0.0).floor(); }
+            send_rect(*it as Id, sel("setFrame:\0"), rect(x, y, own.min(wide), BUTTON));
+            if is_narrow { y += BUTTON + TIGHT; } else { x += own + NEAR; }
+        }
+        if !is_narrow && !buttons.is_empty() { y += BUTTON; }
+        theme::lay(more, 0.0, y + if buttons.is_empty() { 0.0 } else { NEAR }, wide);
+    }
+}
+
+extern "C" fn yes(_: Id, _: Sel) -> bool { true }
+
+extern "C" fn draw(view: Id, _: Sel, _: Rect) {
+    let (says, is_strip) = with(|it| (it.says.clone(), it.is_strip));
+    let Some(says) = says.filter(|_| is_strip) else { return };
+    // SAFETY: our view, while AppKit draws it.
+    let (all, line) = unsafe { (get_rect(view, sel("bounds\0")).size, theme::pixel(send(view, sel("window\0")))) };
+    theme::fill(Role::Page, rect(0.0, 0.0, all.w, all.h), 0.0);
+    theme::fill(Role::Line, rect(0.0, 0.0, all.w, line), 0.0);
+    let Some(rows) = rows(all.w) else { return };
+    let write = |text: &str, face: Face, role: Role, x: f64, middle: f64, room: f64| { theme::write(&Piece::plain(text), face, role, From::Left, x, theme::base(middle, 0.0, face), room); };
+    write(&says.title, Face::Strong, if says.is_calm { Role::Quiet } else { Role::Name }, NEAR, rows.title.0, rows.title.1 - NEAR + TIGHT);
+    if !rows.is_below { write(&says.more, Face::Small, Role::Quiet, rows.more.origin.x, rows.title.0, rows.more.size.w); }
+}
+
+fn pressed(_: Id, button: Id) {
+    let act = with(|it| { let at = it.buttons.iter().position(|it| *it == button as usize)?; it.says.as_ref()?.acts.get(at).map(|it| it.0.clone()) });
+    if let Some(act) = act { does(act); }
+}
+fn does(act: Act) { let f = with(|it| it.does); f(act); }
+
+/// A key at the terminal. Return opens it again, but not one that was meant for the program that was there a moment ago.
+pub fn key(code: u16, is_plain: bool, is_repeated: bool) -> bool {
+    if !IS_ON.load(Ordering::Acquire) { return false; }
+    let act = with(|it| {
+        let is_quiet = it.since.replace(Instant::now()).is_none_or(|at| at.elapsed().as_secs_f64() >= QUIET);
+        if !matches!(code, 36 | 76) || !is_plain || is_repeated || !is_quiet || it.is_veiled { return None; }
+        it.says.as_ref()?.acts.first().map(|it| it.0.clone()).filter(|it| matches!(it, Act::Again | Act::Lead))
+    });
+    let Some(act) = act else { return false };
+    does(act);
+    true
+}
+
+// ---- For tests
+
+/// Whether it is the strip, all that it says, and the words of the buttons.
+pub fn now() -> Option<(bool, String, Vec<String>)> {
+    with(|it| it.says.as_ref().filter(|_| !it.is_veiled).map(|says| (it.is_strip, words(says).join(" | "), says.acts.iter().map(|it| it.1.clone()).listed())))
+}
+/// As the mouse would.
+pub fn press(at: usize) {
+    // SAFETY: a button of ours.
+    if let Some(it) = with(|it| it.buttons.get(at).copied()) { unsafe { send_id(it as Id, sel("performClick:\0"), NIL); } }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn acts(it: &Says) -> Vec<Act> { it.acts.iter().map(|it| it.0.clone()).collect() }
+
+    #[test]
+    fn each_way_has_at_most_two_buttons_and_the_one_that_is_meant_is_first() {
+        let next = || Some(("4".to_owned(), "a name that is much longer than a button".to_owned()));
+        let no = || Back::No("gone".to_owned());
+        let of = |how: How, back: Back| says("one", how, back, next());
+        for how in [How::Ended, How::ByMac, How::ByOther(None), How::ByOther(Some("desk".to_owned()))] {
+            assert_eq!(acts(&of(how.clone(), Back::Talk)), [Act::Again, Act::Close]);
+            assert_eq!(acts(&of(how, no())), [Act::Close]);
+        }
+        let closed = of(How::Closed, Back::Shell);
+        assert!(acts(&closed) == [Act::Again, Act::Go("4".to_owned())] && closed.is_closed && closed.acts[1].1.chars().count() < 30, "{closed:?}");
+        let gone = of(How::Closed, no());
+        assert!(acts(&gone) == [Act::Go("4".to_owned())] && gone.more == "gone");
+        assert_eq!(acts(&of(How::LeadClosed, no()))[0], Act::Lead);
+        // Nobody can open one on another machine again from here, but its line is no end.
+        assert_eq!(acts(&of(How::Cut("no answer".to_owned(), true), no())), [Act::Join]);
+        assert!(of(How::Joining("desk".to_owned()), no()).acts.is_empty() && of(How::Cut("gone".to_owned(), false), no()).acts.is_empty());
+    }
+}

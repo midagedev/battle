@@ -1,0 +1,279 @@
+//! The clip of looking back for the site: battle itself with a made-up week (`docs/film/clip/week.py`; no agent, no model, no network), taken 60 times a second.
+//! `tools/drive.sh site_clip DIR TALKS PICTURES en|ko [light] [phone]`   DIR/take.mkv without loss, two dots a point, and DIR/marks.json: at which picture each step
+//! begins and where the field is. `docs/film/clip/clip.sh` calls it and makes the clip of it.
+//! `phone`: a window as wide as a phone's page, where it is one card at a time; there it goes from the place found back to now, as beside the list a
+//! conversation has no room. Nothing in it is of the Mac that takes it.
+//! It fails if what is looked for isn't found in at least four places, or Return doesn't lead to the picture that was sent there.
+#![dialect(Rust)]
+use battle::drive::{self, Driver};
+use battle::mac::objc::*;
+use battle::options::{CHAT_ON, CURSOR_BLINK, LANGUAGE, SIDEBAR_BARS, SIDEBAR_WIDTH};
+use battle::{app, chat_view, daemon, env, hosts, look_back, sidebar};
+use std::fs;
+use std::io::Write;
+use std::os::darwin::process::{Child, Command, Stdio};
+use std::process::ExitCode;
+use std::time::Instant;
+use tarae::json::Value;
+
+mod tongue;
+
+const WIDE: (f64, f64) = (1200.0, 750.0);
+const PHONE: (f64, f64) = (480.0, 600.0);
+const KEYS: usize = 1 << 23 | 1 << 21;
+const MINUTE: u64 = 60_000;
+
+fn main() -> ExitCode { drive::main(body) }
+fn home() -> String { std::env::var("TARAE_HOME").unwrap_or_default() }
+
+unsafe extern "C" {
+    fn CGBitmapContextCreate(data: *mut u8, width: usize, height: usize, bits: usize, row: usize, space: Id, info: u32) -> Id;
+    fn CGColorSpaceCreateDeviceRGB() -> Id;
+    fn CGContextScaleCTM(context: Id, x: f64, y: f64);
+    fn CGContextTranslateCTM(context: Id, x: f64, y: f64);
+    fn CGContextSaveGState(context: Id);
+    fn CGContextRestoreGState(context: Id);
+    fn CGContextDrawImage(context: Id, area: Rect, image: Id);
+}
+
+/// What is taken: BGRA, two dots a point, straight to ffmpeg.
+struct Take { on: Driver, high: f64, w: usize, h: usize, bytes: Vec<u8>, context: usize, to: Child, good: bool, count: usize, marks: Vec<(String, usize)> }
+impl Drop for Take { fn drop(&mut self) {} }
+impl Take {
+    fn new(on: Driver, (wide, high): (f64, f64), path: &str) -> Take {
+        let (w, h) = (wide as usize * 2, high as usize * 2);
+        let mut bytes = vec![0u8; w * h * 4];
+        // SAFETY: the bytes stay where they are for as long as this does.
+        let context = unsafe {
+            let it = CGBitmapContextCreate(bytes.as_mut_ptr(), w, h, 8, w * 4, CGColorSpaceCreateDeviceRGB(), 2 | 2 << 12);
+            CGContextTranslateCTM(it, 0.0, h as f64);
+            CGContextScaleCTM(it, 2.0, -2.0);
+            it as usize
+        };
+        let to = Command::new("/usr/bin/env").args(&["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgra", "-s", &format!("{w}x{h}"), "-r", "60", "-i", "-", "-c:v", "libx264rgb", "-qp", "0", "-preset", "ultrafast", path]).stdin(Stdio::piped()).spawn().expect("no ffmpeg");
+        Take { on, high, w, h, bytes, context, to, good: true, count: 0, marks: Vec::new() }
+    }
+    fn mark(&mut self, name: &str) { self.marks.push((name.to_owned(), self.count)); }
+    /// A view at its place in the window, from the top.
+    fn put(&self, view: Id, x: f64, top: f64) {
+        // SAFETY: a view of the open window, drawn into our context, whose y goes down.
+        unsafe {
+            let (image, size) = (drive::image_of(view, 2.0), get_rect(view, sel("bounds\0")).size);
+            CGContextSaveGState(self.context as Id);
+            CGContextTranslateCTM(self.context as Id, x, top + size.h);
+            CGContextScaleCTM(self.context as Id, 1.0, -1.0);
+            CGContextDrawImage(self.context as Id, rect(0.0, 0.0, size.w, size.h), send(image, sel("CGImage\0")));
+            CGContextRestoreGState(self.context as Id);
+            send(image, sel("release\0"));
+        }
+    }
+    /// The window as it is now.
+    fn look(&mut self) {
+        // SAFETY: our layers and views, on the main thread.
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            if look_back::is_open() {
+                look_back::put_in_order();
+                send_id(look_back::layer_of(), sel("renderInContext:\0"), self.context as Id);
+                if let Some(at) = field() { self.put(look_back::field().unwrap().1, at.origin.x, at.origin.y); }
+                // The window's own buttons lie over all of it.
+                for n in 0..3 {
+                    let it = send_int(self.on.window, sel("standardWindowButton:\0"), n);
+                    if it.is_null() { continue; }
+                    let at = send_rect_from(it, sel("convertRect:toView:\0"), get_rect(it, sel("bounds\0")), NIL);
+                    self.put(it, at.origin.x, self.high - at.origin.y - at.size.h);
+                }
+            } else {
+                // What this Mac has to do is no one's business. The app says it again and again, so it is taken away right before.
+                sidebar::set_load(None);
+                self.put(self.on.frame(), 0.0, 0.0);
+            }
+            objc_autoreleasePoolPop(pool);
+        }
+    }
+    fn keep(&mut self) {
+        if let Some(to) = self.to.stdin.as_mut() { self.good &= to.write_all(&self.bytes).is_ok(); }
+        self.count += 1;
+    }
+    /// So many seconds of looking back, in each picture of which something is done.
+    fn go(&mut self, seconds: f64, f: &mut dyn FnMut(f64)) {
+        let count = (seconds * 60.0).round() as usize;
+        for n in 0..count {
+            f((n + 1) as f64 / count as f64);
+            look_back::tick(1.0 / 60.0);
+            self.on.wait(1.0 / 60.0);
+            self.look();
+            self.keep();
+        }
+    }
+    fn rest(&mut self, seconds: f64) { self.go(seconds, &mut |_| {}); }
+    /// The app itself, which moves by the clock: each picture is kept for as long as it took.
+    fn live(&mut self, seconds: f64) {
+        let (began, count) = (Instant::now(), (seconds * 60.0) as usize);
+        let mut done = 0;
+        while done < count {
+            self.on.wait(0.004);
+            self.look();
+            let due = ((began.elapsed().as_secs_f64() * 60.0) as usize + 1).min(count);
+            while done < due { self.keep(); done += 1; }
+        }
+    }
+}
+
+unsafe extern "C" {
+    #[link_name = "objc_msgSend"]
+    fn send_rect_from(to: Id, sel: Sel, it: Rect, view: Id) -> Rect;
+}
+
+/// Where the field is that is written into, from the top, if it is to be seen.
+fn field() -> Option<Rect> {
+    let (_, it) = look_back::field()?;
+    // SAFETY: a view of the open window.
+    unsafe {
+        let (at, on) = (get_rect(it, sel("frame\0")), send(it, sel("superview\0")));
+        let high = get_rect(on, sel("bounds\0")).size.h;
+        let top = if get_flag(on, sel("isFlipped\0")) { at.origin.y } else { high - at.origin.y - at.size.h };
+        if top < 0.0 { None } else { Some(rect(at.origin.x, top, at.size.w, at.size.h)) }
+    }
+}
+fn still(on: &Driver) {
+    for _ in 0..2500 { let goes_on = look_back::tick(1.0 / 60.0).1; on.wait(0.004); if !goes_on && look_back::is_still() { return; } }
+}
+
+fn body(given: &[String]) -> bool {
+    let own = format!("{}/person", home());
+    if std::env::var("HOME").ok().as_deref() != Some(own.as_str()) {
+        let _ = fs::create_dir_all(&own);
+        let me = std::env::args_os().next().and_then(|it| it.into_string().ok()).unwrap_or_default();
+        let words: Vec<&str> = given.iter().map(|it| it.as_str()).collect();
+        return Command::new(&me).args(&words).env("HOME", &own).status().is_ok_and(|it| it.success());
+    }
+    let [dir, talks, pictures, lang, ..] = given else { eprintln!("DIR TALKS PICTURES en|ko [light] [phone]"); return false };
+    let is_light = given.iter().any(|it| it == "light");
+    let is_phone = given.iter().any(|it| it == "phone");
+    let size = if is_phone { PHONE } else { WIDE };
+    let _ = fs::create_dir_all(dir);
+    let mut good = true;
+    let mut check = |what: &str, is: bool| { println!("{} {what}", if is { "ok    " } else { "WRONG " }); good &= is; };
+    let script = format!("{}/week.py", talks.rsplit_once('/').map_or(".", |it| it.0));
+    let out = Command::new("/usr/bin/env").args(&["python3", "-I", &script, &home(), &own, talks, pictures]).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    let mut lines = said.lines();
+    let (wanted, now) = (lines.next().unwrap_or("").to_owned(), lines.next().and_then(|it| it.parse::<u64>().ok()).unwrap_or(0));
+    if now == 0 { eprintln!("week.py: {}", String::from_utf8_lossy(&out.stderr)); return false; }
+
+    LANGUAGE.set(lang);
+    tongue::speak(lang);
+    CURSOR_BLINK.set(false);
+    SIDEBAR_WIDTH.set(280);
+    SIDEBAR_BARS.set(false);
+    let on = Driver::open();
+    on.resize(size.0, size.1);
+    on.wear(!is_light);
+    on.wait(0.5);
+    let (mut kept, mut ids) = (Vec::new(), Vec::new());
+    for (n, line) in lines.enumerate() {
+        let [name, repo, branch, state, talk, ended] = line.split('\t').collect::<Vec<_>>()[..] else { return false };
+        let is_on = state == "on";
+        let id = if is_on { daemon::run(&[format!("{}/bin/claude", home()), "--session-id".to_owned(), talk.to_owned()], &format!("{own}/{repo}"), Some(name), &env::for_sessions()).expect("no session") } else { format!("9{n}") };
+        let mark = if is_on { hosts::own_mark(&id).unwrap_or_default() } else { format!("mark-{n}") };
+        kept.push(format!("{{\"id\":\"{id}\",\"mark\":\"{mark}\",\"pid\":1,\"started\":1,\"program\":\"{}/bin/claude\",\"options\":[],\"cwd\":\"{own}/{repo}\",\"branch\":\"{branch}\",\"label\":\"{name}\",\"asks\":true,\"config\":\"{own}/.claude\",\"conversation\":\"{talk}\",\"spoke\":false,\"talks\":true,\"state\":\"{}\",\"ended\":{},\"asked\":true,\"told\":true}}", home(), if is_on { "running" } else { "closed" }, if is_on { "0" } else { ended }));
+        if is_on { ids.push(id); }
+    }
+    let _ = fs::create_dir_all(&format!("{}/restore", home()));
+    fs::write(&format!("{}/restore/sessions.json", home()), &format!("[{}]", kept.join(","))).unwrap();
+    check("the sessions are in the list", on.until(10.0, || sidebar::looks().len() >= ids.len()));
+    CHAT_ON.set("1");
+    // Each was seen before, as its pictures are read when it is first shown.
+    for id in &ids { app::show(id); on.wait(1.2); chat_view::set_part(0.3); }
+    on.wait(1.0);
+
+    // Once without a take, so that every card was set and drawn before.
+    look_back::pretend(now);
+    look_back::no_further(7);
+    check("⌘Y opens it", on.command("y", 16) && look_back::is_open());
+    on.until(30.0, || look_back::is_read());
+    still(&on);
+    // Saturday, half past ten: the first word of a talk. Further on in one the app shows the words before it one after the other until it stands.
+    let then = now - 5 * 24 * 60 * MINUTE - 289 * MINUTE;
+    look_back::hand_at(then);
+    still(&on);
+    let end = look_back::shown().0;
+    for part in 0..=30 { look_back::hand(f64::from(part) / 30.0); still(&on); }
+    // Opened anew, as it is at the end, so that the last picture and the first are the same.
+    on.command("y", 16);
+    on.command("y", 16);
+    on.until(30.0, || look_back::is_read());
+    still(&on);
+
+    // On the screen the app would go on by itself between two pictures of the take, and all would seem slower than it is. So the window is put away, and is
+    // there only while a key goes to it; and who has the keys is who had them.
+    let has_keys = std::cell::Cell::new(NIL);
+    // SAFETY: our window and a view in it, which stays for as long as looking back is open.
+    let away = |is: bool| unsafe {
+        if is { has_keys.set(send(on.window, sel("firstResponder\0"))); send_id(on.window, sel("orderOut:\0"), NIL); }
+        else { send_id(on.window, sel("orderBack:\0"), NIL); send_id(on.window, sel("makeFirstResponder:\0"), has_keys.get()); }
+    };
+    let press = |text: &str, code: u16, flags: usize| { away(false); on.wait(0.02);
+        // Straight to the window: the application has forgotten which one has this number.
+        Driver { app: on.window, window: on.window }.key(text, code, flags); on.wait(0.02); away(true); };
+    // A take that broke off may have left its own behind.
+    check("the list has these and no others", sidebar::looks().len() == ids.len());
+    away(true);
+    let mut to = Take::new(on, size, &format!("{dir}/take.mkv"));
+    to.mark("now");
+    to.rest(1.3);
+    // The days go by, so fast that the app shows them as one stack: half way between fast and slow it would have neither.
+    to.mark("turn");
+    // The phone's bar is less than half as wide, so the same way has to take less time. It comes near to what `is_fast` asks and not to it, and
+    // is one stack by then: look at the pictures there. In 1.7 seconds it is none, and has empty pictures.
+    let long = if is_phone { 0.95 } else { 2.0 };
+    let (up, down) = (0.15, 0.5);
+    let way = |t: f64| (if t < up { t * t / up / 2.0 } else if t < 1.0 - down { t - up / 2.0 } else { 1.0 - up / 2.0 - down / 2.0 - (1.0 - t) * (1.0 - t) / down / 2.0 }) / (1.0 - up / 2.0 - down / 2.0);
+    let mut fast = 0;
+    to.go(long, &mut |t| { fast += usize::from(look_back::is_fast()); look_back::hand(1.0 + (end - 1.0) * way(t)) });
+    check(&format!("{fast} pictures of the turn are of the one stack"), is_phone || fast > 40);
+    look_back::hand_at(then);
+    to.mark("there");
+    to.rest(1.7);
+    to.mark("write");
+    for c in wanted.chars() { press(&c.to_string(), 200, 0); to.rest(0.14); }
+    let at = field();
+    to.mark("found");
+    let read = if is_phone { 2.1 } else { 1.7 };
+    to.rest(read);
+    let found = look_back::found();
+    check(&format!("it is found in some places: {found:?}"), found.count >= 4 && !found.is_near);
+    to.mark("next");
+    press("\u{f703}", 124, KEYS);
+    to.rest(read);
+    println!("       {:?}", look_back::found());
+    if is_phone { on.command("y", 16); } else {
+        to.mark("return");
+        away(false);
+        Driver { app: on.window, window: on.window }.key("\r", 36, 0);
+        // The conversation opens at its end, and goes to the place when it was read. That moment isn't in the take, as it is longer while all of it is drawn here.
+        let began = Instant::now();
+        let is_there = on.until(5.0, || chat_view::is_shown() && !chat_view::is_looking() && chat_view::count().starts_with("1 / "));
+        println!("       {:.2} s until it was at the place", began.elapsed().as_secs_f64());
+        on.wait(0.4);
+        to.live(2.5);
+        check("Return leads there", is_there && !look_back::is_open());
+    }
+    // And it begins again.
+    to.mark("again");
+    on.command("y", 16);
+    away(true);
+    let began = to.count;
+    on.until(20.0, || look_back::is_read());
+    for n in 0..75 { look_back::opening(f64::from(n) / 60.0); to.go(1.0 / 60.0, &mut |_| {}); }
+    println!("       opened in {} pictures", to.count - began);
+    to.mark("end");
+    drop(to.to.stdin.take());
+    check("the take is written", to.to.wait().is_ok_and(|it| it.success()) && to.good);
+    let at = at.unwrap_or_default();
+    let marks = Value::object([("marks", Value::Array(to.marks.iter().map(|it| Value::Array(vec![it.0.as_str().into(), (it.1 as u64).into()])).collect())), ("size", Value::Array(vec![(size.0 as u64).into(), (size.1 as u64).into()])), ("field", Value::Array([at.origin.x, at.origin.y, at.size.w, at.size.h].iter().map(|it| (*it as u64).into()).collect()))]);
+    fs::write(&format!("{dir}/marks.json"), &marks.to_string()).unwrap();
+    for id in &ids { let _ = daemon::end(id); }
+    good
+}

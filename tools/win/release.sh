@@ -47,6 +47,7 @@ print("".join(name for name in sys.argv[2:] if name.lower().encode("utf-16-le") 
 PY
 )
 [ -z "$found" ] || stop "the executable has names from a machine in it: $(printf %s "$found" | head -c 300)"
+/usr/bin/python3 -I "$out/src/battle/tools/words.py" pack "$out/$name/words.bin" --windows
 cp "$here/LICENSE" "$out/$name/LICENSE.txt"
 cp "$here/resources/windows/THIRD_PARTY.txt" "$out/$name/"
 sed "s/VERSION/$version/" "$here/resources/windows/README.txt" > "$out/$name/README.txt"

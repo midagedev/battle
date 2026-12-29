@@ -17,15 +17,13 @@ const battleChat = (() => {
   /// What is near is told by how long ago it was, and what is further away by its time, with its day if that isn't today.
   /// Beside something of the same day, `by`, the day isn't said again.
   const clock = (at, now = Date.now(), by = 0) => {
-    const seconds = Math.floor((now - at) / 1000), minutes = Math.floor(seconds / 60);
-    if (seconds < 10) return t("just now", "방금");
-    if (seconds < 60) return t(Math.floor(seconds / 10) * 10 + " s ago", Math.floor(seconds / 10) * 10 + "초 전");
-    if (minutes < 60) return t(minutes + " min ago", minutes + "분 전");
-    const it = new Date(at), days = Math.round((new Date(now).setHours(0, 0, 0, 0) - new Date(at).setHours(0, 0, 0, 0)) / 86400000), language = t("en-US", "ko-KR");
+    const minutes = Math.floor((now - at) / 60000);
+    if (minutes < 60) return ago(at, now);
+    const it = new Date(at), days = Math.round((new Date(now).setHours(0, 0, 0, 0) - new Date(at).setHours(0, 0, 0, 0)) / 86400000), language = battleLocale;
     const time = it.toLocaleTimeString(language, { hour: "numeric", minute: "2-digit" });
     if (days < 1 || by && new Date(by).toDateString() === it.toDateString()) return time;
-    if (days === 1) return t("yesterday ", "어제 ") + time;
-    return it.toLocaleDateString(language, { month: t("short", "long"), day: "numeric", year: it.getFullYear() === new Date(now).getFullYear() ? undefined : "numeric" }) + " " + time;
+    if (days === 1) return t("yesterday {time}", { time: time });
+    return it.toLocaleDateString(language, { month: "short", day: "numeric", year: it.getFullYear() === new Date(now).getFullYear() ? undefined : "numeric" }) + " " + time;
   };
   const when = (at, by = 0) => { const it = element("time", "", clock(at, undefined, by)); it.dateTime = new Date(at).toISOString(); it.its = at; it.by = by; return it; };
   const button = (name, text, act) => { const it = element("button", name, text); it.type = "button"; it.addEventListener("click", act); return it; };
@@ -33,14 +31,17 @@ const battleChat = (() => {
     if (!at || document.hidden) return;
     for (const it of list.querySelectorAll("time")) { const text = clock(it.its, undefined, it.by); if (it.textContent !== text) it.textContent = text; }
   }, 10000);
-  const count = (n, one, many, korean) => t(n === 1 ? "1 " + one : n + " " + many, korean + " " + n);
   const long = ms => {
     const s = Math.max(1, Math.round(ms / 1000)), m = Math.floor(s / 60), h = Math.floor(m / 60);
-    if (h) return t(h + " h " + m % 60 + " min", h + "시간 " + m % 60 + "분");
-    if (m && !(s % 60)) return t(m + " min", m + "분");
-    return m ? t(m + " min " + s % 60 + " s", m + "분 " + s % 60 + "초") : t(s + " s", s + "초");
+    if (h) return t("{h} h {m} min", { h, m: m % 60 });
+    if (m && !(s % 60)) return t("{n} min", { n: m });
+    return m ? t("{m} min {s} s", { m, s: s % 60 }) : t("{n} s", { n: s });
   };
-  const short = n => n < 1000 ? String(n) : n < 1e6 ? (n < 1e5 ? (n / 1000).toFixed(1).replace(/\.0$/, "") : Math.round(n / 1000)) + "k" : (n / 1e6).toFixed(1).replace(/\.0$/, "") + "M";
+  const tenths = n => n.toLocaleString(battleLocale, { maximumFractionDigits: 1, useGrouping: false });
+  // The steps that `words::steps` has.
+  const [SMALL, LARGE] = /^(ko|ja|zh)/.test(battleLanguage) ? [1e4, 1e8] : [1e3, 1e6];
+  const few = n => n < 100 ? tenths(n) : String(Math.round(n));
+  const short = n => n < SMALL ? String(n) : n < LARGE ? t("{much}k", { much: few(n / SMALL) }) : t("{much}M", { much: few(n / LARGE) });
   const bare = text => text.replace(/\s+/g, " ").trim();
 
   // ---- Pictures, out of the record: what the person sent, and what the agent looked at. A place has its size before the picture is there,
@@ -72,7 +73,7 @@ const battleChat = (() => {
   }
   function large(v, all, n) {
     const get = (n, whole) => hooks.picture(v.id, { ...own(v), file: v.file, line: all[n][0], n: all[n][1], ...whole });
-    hooks.among(all.map((_, n) => (next, isTurn) => hooks.show({ file: get(n), whole: () => get(n, { whole: 1 }), name: t("Picture ", "그림 ") + (n + 1) + " / " + all.length, next, isTurn })), n);
+    hooks.among(all.map((_, n) => (next, isTurn) => hooks.show({ file: get(n), whole: () => get(n, { whole: 1 }), name: t("Picture {n} / {count}", { n: n + 1, count: all.length }), next, isTurn })), n);
   }
   function pictures(it) {
     const v = at, all = it.pictures || [], strip = element("div", "pictures");
@@ -83,7 +84,7 @@ const battleChat = (() => {
     shown.forEach((one, k) => {
       const tile = element("button", ""), img = element("img");
       tile.type = "button";
-      tile.setAttribute("aria-label", t("Picture ", "그림 ") + (from + k + 1) + " / " + all.length);
+      tile.setAttribute("aria-label", t("Picture {n} / {count}", { n: from + k + 1, count: all.length }));
       img.alt = "";
       tile.append(img);
       tile.style.aspectRatio = shape(one);
@@ -151,14 +152,14 @@ const battleChat = (() => {
     // Two in a row. In the place of a word for one more, that one can stand itself.
     const more = all.length === CARDS + 1 ? 0 : all.length - CARDS, shown = it.opened || !more ? all : all.slice(0, CARDS);
     box.replaceChildren(...shown.map(it => card(v, it)));
-    if (more > 0) box.append(button("more", it.opened ? t("Show less", "줄이기") : t(more + " more files", "파일 " + more + "개 더"), () => { it.opened = !it.opened; cards(v, it, all); }));
+    if (more > 0) box.append(button("more", it.opened ? t("Show less") : many("{n} more file", "{n} more files", { n: more }), () => { it.opened = !it.opened; cards(v, it, all); }));
     for (const row of it.row.querySelectorAll(".gave a")) row.hidden = all.some(it => it.path === row.dataset.name);
   }
   function card(v, { path, moved, url, title, calls }, by = near) {
-    const called = url ? title || t("Artifact", "아티팩트") : name(path), it = url ? hooks.link(url, "") : hooks.file(path, ""), sheet = element("span", "sheet"), img = element("img"), long = element("small"), dark = matchMedia("(prefers-color-scheme: dark)").matches;
+    const called = url ? title || t("Artifact") : name(path), it = url ? hooks.link(url, "") : hooks.file(path, ""), sheet = element("span", "sheet"), img = element("img"), long = element("small"), dark = matchMedia("(prefers-color-scheme: dark)").matches;
     img.alt = "";
     sheet.append(img);
-    if (url) { sheet.append(element("b", "", called)); long.textContent = t("Artifact", "아티팩트"); }
+    if (url) { sheet.append(element("b", "", called)); long.textContent = t("Artifact"); }
     it.append(sheet, element("span", "", called), long);
     wanted.set(sheet, async () => {
       const id = url ? [v.id, url, calls[0][0]].join() : [v.id, path, moved, dark].join();
@@ -175,7 +176,7 @@ const battleChat = (() => {
         const own = img.naturalWidth / img.naturalHeight / 1.6;
         img.style.objectFit = Math.max(own, 1 / own) < 1.15 ? "cover" : "contain";
         sheet.classList.add("there");
-        if (!url) long.textContent = pages ? t(pages + (pages === 1 ? " page" : " pages"), pages + "쪽") : seconds ? (seconds >= 3600 ? Math.floor(seconds / 3600) + ":" + String(Math.floor(seconds / 60) % 60).padStart(2, "0") : Math.floor(seconds / 60)) + ":" + String(seconds % 60).padStart(2, "0") : "";
+        if (!url) long.textContent = pages ? many("{n} page", "{n} pages", { n: pages }) : seconds ? (seconds >= 3600 ? Math.floor(seconds / 3600) + ":" + String(Math.floor(seconds / 60) % 60).padStart(2, "0") : Math.floor(seconds / 60)) + ":" + String(seconds % 60).padStart(2, "0") : "";
       } catch { }
     });
     by.observe(sheet);
@@ -187,7 +188,7 @@ const battleChat = (() => {
     const out = element("div", "gave");
     for (const [path, size] of all) {
       const it = hooks.file(path, "");
-      it.append(element("span", "", path.split("/").pop()), element("small", "", size >= 1e6 ? (size / 1e6).toFixed(1) + " MB" : Math.max(1, Math.round(size / 1000)) + " KB"));
+      it.append(element("span", "", path.split("/").pop()), element("small", "", size >= 1e6 ? t("{n} MB", { n: decimal(size / 1e6) }) : t("{n} KB", { n: Math.max(1, Math.round(size / 1000)) })));
       out.append(it);
     }
     return out;
@@ -250,9 +251,9 @@ const battleChat = (() => {
     return box;
   }
   function whose({ mine, kind, id, who }) {
-    const it = who || (id ? t("session ", "세션 ") + id : t("somebody outside", "세션 밖"));
-    if (mine) return kind === "question" ? t("Question to " + it, it + "에게 물음") : kind === "answer" ? t("Answer to " + it, it + "에게 답함") : t("Letter to " + it, it + "에게 보낸 편지");
-    return kind === "question" ? t("Question from " + it, it + "의 물음") : kind === "answer" ? t("Answer from " + it, it + "의 답") : t("Letter from " + it, it + "의 편지");
+    const it = who || (id ? t("session {id}", { id: id }) : t("somebody outside"));
+    if (mine) return kind === "question" ? t("Question to {name}", { name: it }) : kind === "answer" ? t("Answer to {name}", { name: it }) : t("Letter to {name}", { name: it });
+    return kind === "question" ? t("Question from {name}", { name: it }) : kind === "answer" ? t("Answer from {name}", { name: it }) : t("Letter from {name}", { name: it });
   }
   function letter(it) {
     // Its row is made anew when it moves from the end to the text after it.
@@ -265,9 +266,9 @@ const battleChat = (() => {
     head.append(mark, element("b", "", whose(it)), when(it.at));
     const words = element("div", "text"), text = it.text.trim(), isLong = text.length > 280 || text.split("\n").length > 5;
     const show = open => { row.classList.toggle("long", !open); words.replaceChildren(open || !isLong ? battleWords.make(text, { id: at.id, root: box }) : text.replace(/[*`#]/g, "").replace(/\n\s*\n/g, "\n").slice(0, 400)); };
-    if (text) show(!isLong); else words.textContent = t("Its text is not kept any more", "글은 더 이상 남아 있지 않습니다");
+    if (text) show(!isLong); else words.textContent = t("Its text is not kept any more");
     row.append(head, words);
-    if (isLong) { const more = button("more", t("Show all", "모두 보기"), () => { const open = row.classList.contains("long"); show(open); more.textContent = open ? t("Show less", "줄이기") : t("Show all", "모두 보기"); }); row.append(more); }
+    if (isLong) { const more = button("more", t("Show all"), () => { const open = row.classList.contains("long"); show(open); more.textContent = open ? t("Show less") : t("Show all"); }); row.append(more); }
     return row;
   }
   function work(v, { me, its }, isNow, isLast) {
@@ -287,13 +288,13 @@ const battleChat = (() => {
     const line = element("p", "small"), panel = element("div", "panel"), parts = [];
     // The time of the only text stands here, not once more above it.
     if (its.length === 1) parts.push(when(last.at, me ? me.at : 0));
-    if (took) parts.push(element("span", "", t("Took ", "") + long(took) + t("", " 걸림")));
-    if (used) parts.push(element("span", "", t(short(used) + " tokens", "토큰 " + short(used))));
-    if (ran) parts.push(element("span", "", count(ran, "command", "commands", "명령")));
+    if (took) parts.push(element("span", "", t("Took {time}", { time: long(took) })));
+    if (used) parts.push(element("span", "", t("{much} tokens", { much: short(used) })));
+    if (ran) parts.push(element("span", "", many("{n} command", "{n} commands", { n: ran })));
     const opens = (name, text) => { const it = button("", text, () => { key.panel = key.panel === name ? "" : name; turns(); }); it.setAttribute("aria-expanded", String(key.panel === name)); parts.push(it); };
-    if (edited.length) opens("files", count(edited.length, "edit", "edits", "고침"));
-    if (agents.length) opens("agents", count(agents.length, "agent", "agents", "에이전트"));
-    if (its.length > 1) { const it = button("", count(its.length - 1, "text between", "texts between", "사이의 말"), () => { key.open = !key.open; turns(); }); it.setAttribute("aria-expanded", String(key.open)); parts.push(it); }
+    if (edited.length) opens("files", many("{n} edit", "{n} edits", { n: edited.length }));
+    if (agents.length) opens("agents", many("{n} agent", "{n} agents", { n: agents.length }));
+    if (its.length > 1) { const it = button("", many("{n} text between", "{n} texts between", { n: its.length - 1 }), () => { key.open = !key.open; turns(); }); it.setAttribute("aria-expanded", String(key.open)); parts.push(it); }
     line.append(...parts);
     box.hidden = !parts.length;
     box.replaceChildren(line);
@@ -313,10 +314,10 @@ const battleChat = (() => {
     try { all = await hooks.agents(v.id, agents.map(it => it[0])); } catch { return; }
     const now = Date.now();
     panel.replaceChildren(...agents.map(([call, name]) => {
-      const it = all.find(it => it.call === call), title = name || t("Agent", "에이전트");
+      const it = all.find(it => it.call === call), title = name || t("Agent");
       if (!it) return element("p", "", title);
       const row = button("agent", "", () => enter(it.id, title));
-      const how = it.over ? [t("done", "끝남"), it.began && it.moved ? long(it.moved - it.began) : ""] : [t("last moved ", "마지막 움직임 ") + clock(it.moved || now, now)];
+      const how = it.over ? [t("done"), it.began && it.moved ? long(it.moved - it.began) : ""] : [t("last moved {time}", { time: clock(it.moved || now, now) })];
       row.append(element("span", "", title), element("small", "", how.filter(Boolean).join(" · ")));
       return row;
     }));
@@ -339,7 +340,7 @@ const battleChat = (() => {
     stuck = true;
     fresh = 0;
     of.hidden = !v.agent;
-    of.firstElementChild.textContent = t("‹ Back", "‹ 돌아가기");
+    of.firstElementChild.textContent = t("‹ Back");
     of.lastElementChild.textContent = v.name;
     fill();
     look();
@@ -495,7 +496,7 @@ const battleChat = (() => {
     seeks.hidden = !finds;
     up.disabled = !mine().length || box.scrollTop < 8 && !(at && at.begin);
     down.classList.toggle("fresh", fresh > 0);
-    down.textContent = fresh ? t(fresh + " new ↓", "새 말 " + fresh + " ↓") : t("Newest ↓", "맨 아래로 ↓");
+    down.textContent = fresh ? t("{n} new ↓", { n: fresh }) : t("Newest ↓");
   }
   let seen = 0, size = "";
   box.addEventListener("scroll", () => {
@@ -648,17 +649,17 @@ const battleChat = (() => {
     for (const it of hits.querySelectorAll("p")) it.remove();
     for (let n = hits.childNodes.length; n < f.hits.length; n++) {
       // What isn't marked and what is, in turns.
-      const it = f.hits[n], line = element("span"), about = element("small", "", it.me ? t("You · ", "나 · ") : t("Agent · ", "에이전트 · "));
+      const it = f.hits[n], line = element("span"), about = element("small", "", it.me ? t("You") + " · " : t("Agent") + " · ");
       line.append(...it.text.map((text, n) => n % 2 ? element("b", "", text) : text));
       about.append(clock(it.at));
       const row = button("", "", () => go(n));
       row.append(about, line);
       hits.append(row);
     }
-    const said = f.is === "failed" ? t("The Mac didn't answer. Search again.", "Mac이 답하지 않았습니다. 다시 찾아 주세요.") : f.is === "looks" ? t("Looking further back…", "더 앞을 찾는 중…") : f.hits.length ? "" : t("Nobody said that here.", "이 대화에 그런 말이 없습니다.");
+    const said = f.is === "failed" ? t("The Mac didn't answer. Search again.") : f.is === "looks" ? t("Looking further back…", { as: "on the phone" }) : f.hits.length ? "" : t("Nobody said that here.");
     if (said) hits.append(element("p", "small", said));
     // Next to the field, as it is about what stands in that.
-    if (f.isNear && f.hits.length) hits.prepend(element("p", "small", f.read ? t("Found as “" + f.read + "”", "“" + f.read + "”(으)로 찾음") : t("Only close matches", "비슷한 것만 있음")));
+    if (f.isNear && f.hits.length) hits.prepend(element("p", "small", f.read ? t("Found as “{words}”", { words: f.read }) : t("Only close matches")));
     if (f.n < 0) hits.hidden = false;
   }
   /// To one of them.
@@ -756,7 +757,7 @@ const battleChat = (() => {
     if (first.length) await Promise.race([Promise.all(first.map(it => { const sheet = it.querySelector(".sheet"); sight.unobserve(sheet); return wanted.get(sheet)(); })), new Promise(done => setTimeout(done, 300))]);
     if (isOn && !isOn()) return;
     given.its = now;
-    given.setAttribute("aria-label", t("Pictures, files and links", "그림, 파일, 링크"));
+    given.setAttribute("aria-label", t("Pictures, files and links"));
     for (const it of given.querySelectorAll(".sheet")) sight.unobserve(it);
     given.replaceChildren(...tiles);
     given.scrollLeft = 0;
@@ -786,7 +787,7 @@ const battleChat = (() => {
       // Its host stands above that.
       it.append(sheet, element("span", "", picture ? said || (one.at ? clock(one.at) : "") : url && !more ? name.slice(host.length + 1) || host : name));
     }
-    it.setAttribute("aria-label", [name, more, one.at ? clock(one.at) : "", said].filter(Boolean).join(", "));
+    it.setAttribute("aria-label", [name, more, one.at ? clock(one.at) : "", said].filter(Boolean).join(COMMA));
     // Before what a press on it does elsewhere. With ⌘, where there is a keyboard, it does that.
     it.addEventListener("click", event => { if (event.metaKey) return; event.preventDefault(); event.stopImmediatePropagation(); goGiven(one, it); }, true);
     return it;

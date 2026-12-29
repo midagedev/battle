@@ -17,7 +17,7 @@
 |---|---|
 | 글자 | `font.name` 글꼴(여럿이면 쉼표로, 차례대로) · `font.korean` 0.2.0까지의 한글 글꼴 · `font.size` · `font.weight` 굵기 · `font.leading` 줄 간격(%) · `font.tracking` 자간(pt) · `font.korean.width` 한글이 두 칸을 채우는 만큼 · `font.ligatures` 합자 |
 | 색과 테마 | `theme.mode` Mac을 따라·밝게·어둡게 · `theme.light` · `theme.dark` · `theme.contrast` · `theme.ask` 기다림의 색 |
-| 화면 | `language` 언어(system·en·ko) · `screen.pad` 여백(8) · `cursor.shape` · `cursor.blink` · `sidebar.width` 목록의 너비(280) · `sidebar.resting` 쉬는 세션을 맨 아래 한 줄로, 또는 저장소마다 · `sidebar.bars` 일한 양 막대 · `chat.side` 대화의 자리(above·left·right) · `chat.terminal` 지난 대화를 읽을 때 터미널을 제자리에(stays) 또는 함께 내려가게(goes) · `copy.tidy` 복사할 때 다듬기(기본 켬) · `screen.motion` 새로 기다릴 때의 움직임 |
+| 화면 | `language` 언어(system과 아홉 언어의 코드. 그 아래 줄이 번역을 고치자는 양식을 연다) · `screen.pad` 여백(8) · `cursor.shape` · `cursor.blink` · `sidebar.width` 목록의 너비(280) · `sidebar.resting` 쉬는 세션을 맨 아래 한 줄로, 또는 저장소마다 · `sidebar.bars` 일한 양 막대 · `chat.side` 대화의 자리(above·left·right) · `chat.terminal` 지난 대화를 읽을 때 터미널을 제자리에(stays) 또는 함께 내려가게(goes) · `copy.tidy` 복사할 때 다듬기(기본 켬) · `screen.motion` 새로 기다릴 때의 움직임 |
 | 키보드 | `option.left` · `option.right` · `key.*` 단축키(아래) · `hints` ⌘를 누르고 있으면 단축키 보기(기본 켬) · `typing.ahead` 다른 기계의 세션에서 줄이 느리면 친 글자를 답이 오기 전에 보이기(기본 켬. `docs/WHY.md` 189) |
 | 알림 | `notify.question` 물음 · `notify.done` 끝남 · `notify.bell` 벨 · `notify.badge` 배지 · `notify.phone.done` 폰에 끝남도(기본 끔) · `notify.phone.quiet` Mac 앞에서는 폰 조용히 |
 | 세션 | `session.most` 세션 최대 수(기본 8, 0이면 제한 없음. 이만큼 열려 있으면 하나 더 열기 전에 묻고, 에이전트는 열지 못한다. 사람만 바꾼다) · `worktree.folder` worktree 자리 · `worktree.disposable` 지워도 되는 폴더 · `session.limits` 내 상태줄과 함께 한도 보기(기본 끔. 직접 만든 상태줄이 없으면 꺼져 있어도 목록 맨 아래에 한도가 보인다) · `session.full-access` 풀 액세스(기본 끔. 켜면 새 세션·되살린 세션·폰·리드가 묻지 않고 돈다) |
@@ -83,7 +83,7 @@ battle look out.png [--theme …] [font.size=14 …]      견본을 그림으로
 - 읽기: `options::FONT_SIZE.get()`, `NOTIFY_BELL.is_on()`. 화면에서 바꾸기: `.set(…)`, 기본값으로: `.reset()`. 화면의 이어진 조작은 1분 안이면 한 묶음이 된다.
 - 새 설정은 `src/options.rt`의 표에 한 줄. 표에 이름만 있고 효과가 아직 없으면 `ready: false`이고 CLI가 `not in this version of battle yet`이라며 받지 않는다. 효과를 만들면 그것을 지우고
   `app.rt`의 `follow`에 바뀌었을 때 할 일을 더한다.
-- 제목·설명·묶음·고르는 말은 `(영어, 한국어)` 쌍이다. 화면은 `options::said(it.title)`로 읽는다. 받는 값과 틀린 까닭(`accepts`, `check`)도 앱에서는 앱의 언어로 나온다.
+- 제목·설명·묶음·고르는 말은 `word!("영어")`다. 화면은 `it.title.said()`로 읽는다. 받는 값과 틀린 까닭(`accepts`, `check`)도 앱에서는 앱의 언어로 나온다.
   `battle config`가 내는 글은 늘 영어다. 설정을 찾는 것은 두 언어 모두로 된다.
 - 앱만 기억하는 것(최근 폴더와 거기서 worktree를 껐는지, 리드의 세션, 폰의 포트)은 같은 파일의 `Memory`다. `battle config`에도 되돌리기에도 없다.
 - 켜진 앱은 kqueue로 파일과 폴더, 링크가 가리키는 곳을 본다. 읽기는 메모리에서 한다. 앱이 아닌 프로세스는 읽을 때마다 파일이 그대로인지만 묻는다.

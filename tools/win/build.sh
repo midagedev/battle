@@ -38,7 +38,7 @@ compile() { # compile NAME ROOT SOURCES [OPTION]...
 }
 s=src/battle/src
 # The Mac's modules that know no system. src/win/lib.rt says why they are copied.
-for it in agent/plain agent/opencode/plain attach back/plain/opening boxes brief brief/plain charge clean daemon far/once hook/facts hook/kept hook/pi hook/say hosts/branch/plain hosts/post keys last later launch/leave link/plain list load/plain menu/contact meta most/plain motion notify/watch order pace/plain provider provider/form quota/plain record/plain select settings/text sidebar/said skill/plain talk theme/plain view/place worktree/plain; do
+for it in agent/plain agent/opencode/plain attach back/plain/opening boxes brief brief/plain charge clean daemon far/once hook/facts hook/kept hook/pi hook/say hosts/branch/plain hosts/post keys last later launch/leave link/plain list load/plain menu/contact meta most/plain motion notify/watch order pace/plain provider provider/form quota/plain record/plain select settings/text sidebar/said skill/plain talk theme/plain view/place words words/tests words/units worktree/plain; do
   case $it in view/*) to=${it##*/};; *) to=$it;; esac
   mkdir -p "$(dirname "$s/win/$to")"
   cp -p "$s/$it.rt" "$s/win/$to.rt"

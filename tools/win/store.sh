@@ -12,7 +12,7 @@ IFS=. read -r major minor patch <<< "${version%%-*}"
 case $version in *-beta.*) nth=${version##*-beta.};; *-*) echo "store.sh: $version: only -beta.N is known" >&2; exit 1;; *) nth=99;; esac
 number=$((major + 1)).$minor.$((patch * 100 + nth)).0
 rm -rf "$out"; mkdir -p "$out/in/Assets"
-cp "$exe" "$out/in/battle.exe"; cp "$here/LICENSE" "$out/in/LICENSE.txt"; cp "$here/resources/windows/THIRD_PARTY.txt" "$out/in/"
+cp "$exe" "$out/in/battle.exe"; /usr/bin/python3 -I "$here/tools/words.py" pack "$out/in/words.bin" --windows; cp "$here/LICENSE" "$out/in/LICENSE.txt"; cp "$here/resources/windows/THIRD_PARTY.txt" "$out/in/"
 sed "s/Version=\"VERSION\"/Version=\"$number\"/" "$here/resources/windows/store/AppxManifest.xml" > "$out/in/AppxManifest.xml"
 icon() { sips -s format png -z "$1" "$1" "$here/resources/battle.icns" --out "$out/in/Assets/$2.png" > /dev/null; }
 for it in 100 200 400; do icon $((150 * it / 100)) Square150x150Logo.scale-$it; icon $((44 * it / 100)) Square44x44Logo.scale-$it; icon $((50 * it / 100)) StoreLogo.scale-$it; done

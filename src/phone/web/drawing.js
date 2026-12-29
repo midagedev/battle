@@ -111,10 +111,10 @@ const battleDrawing = (() => {
     let isNear = false, url = "", turn = 0, isSource = false, shown = "";
     const words = said => element("small", "", said);
     function source(...more) { it.replaceChildren(box, foot); foot.replaceChildren(...more); foot.hidden = !more.length; }
-    const ask = said => source(plain(t("Draw", "그리기"), load), words(said || t("Once, about 1 MB from cdn.jsdelivr.net. Then it stays on this phone.", "처음 한 번만 cdn.jsdelivr.net에서 약 1MB를 받아 이 폰에 둡니다.")));
+    const ask = said => source(plain(t("Draw"), load), words(said || t("Once, about 1 MB from cdn.jsdelivr.net. Then it stays on this phone.")));
     async function load() {
-      source(words(t("Getting what draws it…", "그리는 도구를 받는 중…")));
-      try { await get(); } catch { ask(t("It didn't come. Is the phone on the internet?", "받지 못했습니다. 인터넷 연결을 확인하고 다시 눌러 주세요.")); return; }
+      source(words(t("Getting what draws it…")));
+      try { await get(); } catch { ask(t("It didn't come. Is the phone on the internet?")); return; }
       for (const one of live) one();
     }
     async function show() {
@@ -126,10 +126,10 @@ const battleDrawing = (() => {
       try {
         const made = await draw(text, vars);
         if (mine !== turn || !it.isConnected) return;
-        if (made.bad) { source(words(t("Mermaid doesn't understand this one.", "Mermaid가 읽지 못하는 글입니다."))); return; }
-        const img = element("img"), button = plain("", () => battleWords.show(made.bytes, t("Diagram", "다이어그램"))), old = url;
+        if (made.bad) { source(words(t("Mermaid doesn't understand this one."))); return; }
+        const img = element("img"), button = plain("", () => battleWords.show(made.bytes, t("Diagram"))), old = url;
         url = img.src = URL.createObjectURL(made.bytes);
-        img.alt = t("Diagram", "다이어그램");
+        img.alt = t("Diagram");
         // The picture itself is twice as large, to stay sharp when it is made larger.
         img.width = Math.ceil(made.width);
         img.height = Math.ceil(made.height);
@@ -139,9 +139,9 @@ const battleDrawing = (() => {
         if (old) URL.revokeObjectURL(old);
         if (mine !== turn) return;
         shown = key;
-        const picture = () => { isSource = false; it.replaceChildren(button, foot); foot.hidden = false; foot.replaceChildren(quiet(t("Source", "소스"), () => { isSource = true; source(quiet(t("Diagram", "그림"), picture)); })); };
+        const picture = () => { isSource = false; it.replaceChildren(button, foot); foot.hidden = false; foot.replaceChildren(quiet(t("Source"), () => { isSource = true; source(quiet(t("Diagram", { as: "beside its source" }), picture)); })); };
         picture();
-      } catch { if (mine === turn) source(plain(t("Draw", "그리기"), () => { shown = ""; show(); }), words(t("It couldn't be drawn.", "그리지 못했습니다."))); }
+      } catch { if (mine === turn) source(plain(t("Draw"), () => { shown = ""; show(); }), words(t("It couldn't be drawn."))); }
     }
     source();
     battleWords.near(root, it, is => {

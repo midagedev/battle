@@ -1,5 +1,29 @@
 # Changes
 
+## 0.5.0 · 2026-12-30
+
+battle in nine languages, and a phone that finds every project. This is about the Mac and the phone. Of it, the beta for Windows has the languages.
+
+- **battle speaks nine languages**: English, 한국어, 日本語, 简体中文, 繁體中文, Deutsch, Français, Español and Português (Brasil), on the Mac, on Windows and on your phone. It goes by the language of your system, and the settings have the others. Dates, numbers, quotation marks and dictation are as each language has them, and Chinese characters have the shapes of the language that they are in. No native speaker has read all of it yet: if something sounds wrong, [tell us](https://github.com/midagedev/battle/issues/new?template=words.yml).
+- **A new session from your phone can go to any of your projects**, also to one whose sessions are all closed. Those that you used last are there to press, and *Project* opens a page with all of them, the last ones first, and a field to find one: with a slip, by a shortened name, or written with the keyboard in the other language. Below them are the other repositories in the same folders, which battle has never opened. Worktrees are left out.
+- **Your phone loads less.** What was said and the list go to it compressed, and the page is only loaded again if it has changed.
+- **Looking back shows at a glance who said what**: what you said is to the right and what the agent said to the left, as in the conversation, also for the cards further back.
+- **The words at your hand stay in the middle while you look back**, always as wide, and the other sessions stand beside them. When another session has its turn, its card comes to the middle from the side. What was said before and after is in larger letters, with one more above in a high window.
+- **While a session is on its way, the three of battle's icon keep you company** if it takes more than a moment. They make way as soon as the program shows anything, the one in the middle nods at each letter that goes to the new session, and when it takes long or fails they say so.
+- **A session that is over says so in one place, with what you can do.** One that has ended keeps its screen, with a strip below it. One that you closed, on your phone for example, can be opened again right there, also with <kbd>Return</kbd>, and it says beforehand whether the conversation goes on. If it can't be opened again, it says why.
+
+### Fixed
+
+- **A phone that had lost its network for a while could miss a notification.** battle counted it as looking, and told it nothing. It is told once it has been silent for 35 seconds, of what still waits.
+- **A session that wrote a great deal stopped on your phone**, after about 76 MB, until it was opened again.
+- **Changing what the lead runs on from your phone** could leave the Mac at the old one, with *This session is closed*, while the new one ran. battle goes along with the new lead now.
+- **A `settings.txt` that is a link to a file elsewhere**, as with dotfiles, could go unwatched from the moment the link was made, so that changes there weren't taken over until battle was started again.
+- ***Opening the session…* stayed over the terminal** after a session couldn't be started, or when the new one had the name of the one before it.
+- **A new session was sometimes not written down**, if battle looked in the moment in which it was being started. Until another one was opened or closed it was missing from what can be brought back after a crash, and once closed it wasn't among the past sessions. battle looks again now until it knows the new one.
+- **The conversation that a session had changed to**, with `/clear` or `/resume`, wasn't noted if that couldn't be written just then, as on a full disk. After a crash the one before came back. battle tries again now until it is written.
+- **Pressing an old notification** could lead to another session, if its own had been closed and a new one had its number since. Such a press only brings battle to the front now, and so does one on a notification of a version before this one.
+- **The line about folders that nothing needs could stop answering** until battle was opened again, if much in such a folder couldn't be read or its disk didn't answer. Measuring takes half a minute at most now, and a folder whose size isn't known by then is named without it.
+
 ## 0.4.2 · 2026-12-29
 
 Finding, by the same rules everywhere, and links that open. This is about the Mac and the phone. Of it, the beta for Windows has only that links to the web stay links after battle is opened again.

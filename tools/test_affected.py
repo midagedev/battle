@@ -177,6 +177,40 @@ class Test(unittest.TestCase):
         for new in BASE, change("src/ink.rt", "self.left - 1", "self.left - 2"), change("examples/desk.rt", "desk::work();", "desk::high();"):
             self.assertEqual(affected.pick(new, BASE).checks, ["desk", "draw", "press"])
 
+    def test_a_translation_alone_is_left_to_the_tool(self):
+        base = {**BASE, "src/words.rt": 'mod tests {\n    #[test]\n    fn both() { speak("ko"); }\n}\n'}
+        for others in ["words/ko.txt"], ["words/de.txt", "docs/WHY.md"]:
+            it = affected.pick(base, base, others)
+            self.assertEqual((it.units, it.near, it.maybe, it.all), ([], [], [], []))
+        self.assertEqual(tests(change("src/table.rt", "WIDE = 4", "WIDE = 5", base), base, ["words/ko.txt"]) & WORDS, WORDS)
+
+    def test_what_several_drives_share(self):
+        base = {**BASE, "examples/tongue.rt": "pub fn it() -> usize { 1 }\n", **{f"examples/{it}.rt": "mod tongue;\n" + BASE[f"examples/{it}.rt"] for it in ("draw", "desk")}}
+        it = affected.pick(change("examples/tongue.rt", "1", "2", base), base)
+        self.assertEqual(sorted(row[0] for row in it.near), ["desk", "draw"])
+        self.assertEqual(it.checks, ["desk", "draw", "press"])
+
+    def test_the_drives_that_there_are(self):
+        """Each that a run of all takes can be run here, and what is only for Windows is run by the tools there."""
+        files = affected.on_disk([])
+        it = affected.pick(files, files)
+        self.assertGreater(len(it.checks), 80)
+        self.assertIn("hosts hand", it.checks)
+        for name in [*it.checks, *affected.NO_CHECK]:
+            self.assertRegex(files[f"examples/{name.split()[0]}.rt"], r"(?m)^(pub )?fn main\(", name)
+        folder = os.path.join(affected.HERE, "tools", "win")
+        said = ""
+        for name in os.listdir(folder):
+            if name.endswith((".sh", ".py")):
+                with open(os.path.join(folder, name), encoding="utf-8") as it:
+                    said += it.read()
+        programs = [path for path in files if path.startswith("examples/win/") and "\nfn main(" in files[path]]
+        self.assertGreater(len(programs), 3)
+        for path in programs:
+            self.assertIn(os.path.basename(path), said)
+        for part in affected.re.findall(r'Some\("(\w+)"\) => (?:check_\w+::(?!inside)|\w+\()', files["examples/win/window_check.rt"]):
+            self.assertRegex(said, rf"\b{part}\b")
+
 
 if __name__ == "__main__":
     unittest.main()

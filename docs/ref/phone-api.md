@@ -11,6 +11,7 @@
 - `session`은 목록이 준 `id` 문자열이다(`"12"`). 이름(label)으로는 부를 수 없다.
 - 본문은 1MB까지다(`/api/upload`는 32MB). 너무 크거나(413) 연결이 너무 많으면(503) 서버가 JSON이 아닌 답을 줄 수 있다. 그때는 상태만 본다.
 - 모르는 필드가 답에 더 있어도 무시한다.
+- 요청이 `Accept-Encoding: gzip`을 받으면 1,400바이트부터는 `Content-Encoding: gzip`으로 답하고, 두 스트림은 길이와 상관없이 눌러 조각마다 바로 풀린다. `Vary: Accept-Encoding`이 붙는다. `/api/pair`·`/api/home`·`/api/handover`는 누르지 않는다(`docs/WHY.md` 240).
 
 | 상태 | `error` | 뜻과 페이지가 할 일 |
 |---|---|---|
@@ -88,6 +89,9 @@
 
 끝나지 않는 답이다(`application/x-ndjson`). 줄마다 JSON 하나이고, 15초 동안 할 말이 없으면 빈 줄이 온다. 빈 줄은 건너뛴다.
 30초 동안 아무것도 안 오면 끊긴 것이니 다시 연다. 다시 열면 지금 상태부터 온다. 토큰이 해지되면 1초 안에 끊기고, 다시 열면 401이다.
+화면에 보이는 동안만 열어 둔다. 열려 있는 폰은 사람이 보고 있는 것으로 치고 알림을 보내지 않는다.
+**무엇이든 받았는데 10초 넘게 아무것도 묻지 않았으면 `POST /api/here`를 보낸다.** 35초 동안 아무 요청도 없으면 망이 끊긴 것으로 보고 이 스트림을 끊고, 그동안 못 알린 것을 알린다(`docs/WHY.md` 229).
+한 기기에 둘까지. 셋째를 열면 가장 오래된 것이 끊긴다.
 
 ```json
 {"type": "sessions", "sessions": [ …위와 같은 모양… ]}
@@ -100,6 +104,10 @@
   없는 세션이면 오지 않는다(`sessions`에서 빠진 것으로 안다). `output`의 수에는 뜻이 없다.
   `turn`이 앞의 것과 다르면 마지막 말이나 첫 글이 바뀌었을 수 있다. 터미널을 보이는 페이지는 화면을 스트림으로 받으므로 이것이 바뀔 때만 읽으면 된다.
 - `down`: 데몬이 없어졌다. 돌아오면 `sessions`가 다시 온다.
+
+## `POST /api/here`
+
+`{}` → 200 `{}`. 폰이 있다는 말뿐이다. 다른 요청도 같은 말을 하므로 묻는 것이 있을 때는 보내지 않는다. 열린 `events`나 `screen`이 없으면 아무 뜻이 없다.
 
 ## `GET /api/read?session=3&history=200`
 
@@ -197,7 +205,7 @@
 세션이 이름으로 말한 다른 파일. 셋 가운데 하나를 한다.
 
 - **연다**: `/api/picture`와 같은 `session`과 `lines`(또는 `url`) → 200 `{"is": "video", "name": "demo.mp4", "size": 104857600, "ticket": "32자리 16진수"}`. `is`는 `video` `sound` `text` `html`, 그리고 표 없이 `picture`(이때는 `/api/picture`로 다시 묻는다). 이름에 줄이 붙어 있고 그 줄이 있으면 `line`과 그 줄이 시작하는 바이트 `at`이 함께 온다.
-- **글을 읽는다**: `{"ticket": "…", "from": 0, "to": 65536}` → 그 바이트들. 256KB까지이고 `text`와 `html`에만. `File-Size`가 지금의 크기다. 작아지면 `Content-Encoding: deflate`다. 줄과 글자의 경계는 페이지가 맞춘다.
+- **글을 읽는다**: `{"ticket": "…", "from": 0, "to": 65536}` → 그 바이트들. 256KB까지이고 `text`와 `html`에만. `File-Size`가 지금의 크기다. 줄과 글자의 경계는 페이지가 맞춘다.
 - **닫는다**: `{"ticket": "…", "close": true}` → 200 `{}`. 모르는 표여도 같다.
 
 | 오류 | 뜻 |
@@ -243,7 +251,7 @@ sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' 'unsafe-ev
 
 ## `GET /api/voice?lang=ko` · `POST /api/voice?lang=ko`
 
-말을 받아쓸 수 있는지. 답은 `{"state": "ready", "cues": {"send": ["보내 줘"], "again": ["다시"], "stop": ["그만"]}}`. `lang`은 `ko`나 `en`.
+말을 받아쓸 수 있는지. 답은 `{"state": "ready", "cues": {"send": ["보내 줘"], "again": ["다시"], "stop": ["그만"]}, "own": "ko"}`. `lang`은 battle의 아홉 언어 가운데 하나의 코드이고, 모르는 것이면 Mac에서 쓰는 battle의 언어다. `own`은 그 언어다. `cues`는 설정에 적은 것이 없으면 `lang`의 말이다.
 
 `state`: `ready` · `ask` 이 Mac에서 아직 묻지 않음 · `denied` 사람이 거절함 · `restricted` Mac이 막음 · `no_language` 이 언어를 Mac 안에서 받아쓸 수 없음 · `unsupported`. `POST`는 `ask`일 때 Mac의 화면에 묻는 창을 띄운다. 그 밖에는 `GET`과 같다.
 
@@ -326,25 +334,26 @@ sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' 'unsafe-ev
 ## `GET /api/choices`
 
 ```json
-{"list": "5c…", "folders": [{"n": 0, "name": "app", "path": "/src/app"}],
+{"list": "5c…", "folders": [{"n": 1, "name": "app", "path": "/src/app", "at": 1767000000000}, {"n": 0, "name": "api", "path": "/src/api", "at": 1766000000000, "near": true}],
  "accounts": [{"n": 0, "name": "회사"}], "programs": [{"n": 0, "name": "claude", "title": "Claude"}, {"n": 1, "name": "pi", "title": "pi"}, {"n": 2, "name": "shell", …}],
  "providers": [{"n": 0, "id": "home", "name": "집 서버", "program": "pi", "lacks": null, "models": ["qwen3-coder"]}],
  "recent": [{"folder": 0, "program": "pi", "provider": 0, "model": 0}], "full_access": true}
 ```
 
 `full_access`: 새 세션이 허락을 묻지 않고 도는가(Mac의 설정 `session.full-access`.). 보여 주기만 하고, 폰에서 바꿀 수 없다.
+`folders`는 보여 줄 차례다. `n`은 경로의 차례라서 자리와 다르고, 다른 프로젝트를 쓰는 동안에도 그대로다. `at`은 마지막에 쓴 때(ms)이고 모르면 없다. `near`면 거기서 시작한 적은 없고 쓴 것과 같은 부모 폴더에 있는 저장소이며, `at`은 마지막으로 작업한 때다. 까닭은 `docs/WHY.md` 235.
 각각 첫 번째가 권하는 것이다. `folders`가 비었으면 Mac에서 먼저 한 번 시작해야 한다. `accounts`가 비었으면 계정을 묻지 않는다.
 `programs`의 `never_asks`는 늘 묻지 않고 하는 프로그램이다(pi). 페이지는 그렇다고 말한다. `programs`의 `shell`은 이름이 아니라 Mac에서 쓰는 셸이다(`start::shell`, Mac의 새 세션에서 "셸"을 고른 것과 같다). 페이지는 "터미널"이라고 부른다. 늘 맨 끝이다.
 나머지는 이 Mac에 있는 에이전트이고 최근에 쓴 것이 먼저다. 사람에게는 `title`을 보인다. 하나도 없으면 `claude`가 있다.
 `providers`는 `program`이 쓸 수 있는 것이다. `lacks`가 `null`이 아니면 지금 쓸 수 없는 까닭의 글이다. `recent`는 그 폴더에서 그 프로그램으로 마지막에 고른 것이다.
 
-`?host=desk`를 붙이면 그 기계의 것이다. 앱의 줄로 그 기계에 묻고, 답은 2분 동안 기억한다(번호가 그동안 같은 것을 가리켜야 한다). 최근 폴더가 넷보다 적으면 그 기계의 홈 폴더에 있는 것을 더한다: 폰은 경로를 쓸 수 없다.
+`?host=desk`를 붙이면 그 기계의 것이다. 앱의 줄로 그 기계에 묻고, 답은 2분 동안 기억한다(번호가 그동안 같은 것을 가리켜야 한다). 그 기계의 battle이 옛것이면 `at`과 `near`가 없고 최근 폴더뿐이다. 최근 폴더가 넷보다 적으면 그 기계의 홈 폴더에 있는 것을 더한다: 폰은 경로를 쓸 수 없다.
 `accounts`·`providers`도 그 기계의 것이다. 계정이 하나여도 있고, `first`가 거기의 기본이며, `no_login`이 참이면 시작한 뒤 로그인을 묻는다. 이름에 이메일은 없다. 없는 기계면 404 `no_such_machine`, 닿지 않으면 503 `offline`.
 늘 `host`(누구의 것인가, 이 Mac이면 `null`)와 `machines`(`[{"name": "desk", "away": false, "load": {…}}]`, 켜 둔 기계만)가 있다. `load`는 아래 `gauges`의 숫자와 같고, 아직 모르거나 끊겼으면 `null`이다.
 
 ## `POST /api/run`
 
-`{"request": "…", "list": "5c…", "folder": 0, "account": 0, "program": 0, "provider": 0, "model": 0, "text": "첫 글"}`
+`{"request": "…", "list": "5c…", "folder": 1, "account": 0, "program": 0, "provider": 0, "model": 0, "text": "첫 글"}`
 
 - 번호는 `choices`의 `n`, `list`는 그 답의 `list`. `account`는 없거나 `null`이면 계정을 정하지 않는다. `program`이 없으면 0.
   `text`가 없거나 비었으면 시작만 한다. 계정은 `claude`에만 쓰인다.
@@ -415,8 +424,12 @@ sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' 'unsafe-ev
 
 ## 페이지 파일
 
-`/`, `/app.css`, `/app.js`, `/chat.js`, `/drawing`, `/drawing.js`, `/file.js`, `/lead.js`, `/link.js`, `/picture.js`, `/push.js`, `/sw.js`, `/term.js`, `/thumbs.js`, `/voice.js`, `/words.js`(여기까지는 `src/phone/api.rt`의 표 `PAGE`)와 `/theme.css`, `/icon.png`, `/manifest.webmanifest`, `/home.webmanifest`, `/yeoul.wasm`, `/view.js`. 파일을 더하면 표와 여기에 적는다. 빠지면 시험이 실패한다. `/theme.css`는 Mac의 두 테마(밝음·어두움)에서 그때 만든 색이다.
-`/view.js`와 `/yeoul.wasm`은 여울을 묶은 것이다(`src/phone/engine.rt`, `tools/phone-web.sh`가 만든다). gzip으로만 나가고 `ETag`가 맞으면 304다. 비밀이 없어 토큰 없이 준다.
+`/`, `/app.css`, `/app.js`, `/chat.js`, `/drawing`, `/drawing.js`, `/file.js`, `/folders.js`, `/lead.js`, `/link.js`, `/picture.js`, `/push.js`, `/said.js`, `/sw.js`, `/term.js`, `/thumbs.js`, `/voice.js`, `/words.js`(여기까지는 `src/phone/api.rt`의 표 `PAGE`)와 `/theme.css`, `/icon.png`, `/manifest.webmanifest`, `/home.webmanifest`, `/yeoul.wasm`, `/view.js`. 파일을 더하면 표와 여기에 적는다. 빠지면 시험이 실패한다. `/said.js`는 페이지의 글이고, 폰이 보낸 `Accept-Language`에서 우리가 가진 첫 언어 하나만 담겨 간다. `/theme.css`는 Mac의 두 테마(밝음·어두움)에서 그때 만든 색이다.
+`/view.js`와 `/yeoul.wasm`은 여울을 묶은 것이다(`src/phone/engine.rt`, `tools/phone-web.sh`가 만든다). 비밀이 없어 토큰 없이 준다.
+
+`/theme.css`와 두 매니페스트를 뺀 모두에 `ETag`와 `Cache-Control: private, no-cache`가 붙는다. 브라우저가 두고 쓰되 열 때마다 같은지 묻고, 같으면 본문 없는 304다. 판이 바뀌면 바이트가 달라서 바로 새 파일이 간다.
+`ETag`는 바이트를 센 것이다. `/said.js`에는 `Vary: Accept-Language`가 붙고 언어마다 `ETag`가 다르다. `/icon.png`는 그대로, `/yeoul.wasm`과 `/view.js`는 `br`로(받지 않으면 풀어서), 나머지는 gzip으로만 나간다. API의 답은 모두 `no-store`다.
+
 주소의 `#/s/<id>`는 그 세션, `#/next`는 기다리는 것 가운데 맨 앞이다(알림을 누르면 여기로 온다). CSP가 이렇게 붙는다. 인라인 스크립트와 `style=""` 속성은 막힌다(CSSOM은 된다). `'wasm-unsafe-eval'`은 wasm을 돌리는 것만 풀고 글을 스크립트로 돌리는 것은 여전히 막는다.
 
 터미널 속의 주소는 `link.js`가 가린다. `http` `https` `mailto`만 새 탭으로 열고(`noopener noreferrer`), 표시된 글과 가는 곳이 다르면 먼저 보인다. `localhost`와 보일 수 없는 파일은 "Mac에 있는 것"이라 하고 복사만 한다. 그림 파일(`.png` `.jpg` `.jpeg` `.gif` `.webp` `.heic`)의 이름과 `file:` 주소는 `POST /api/picture`로, 다른 파일의 이름은 `POST /api/file`로 가져와 크게 보인다. 누름이 Mac에서 여는 것은 없다.

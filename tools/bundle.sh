@@ -48,11 +48,11 @@ app=$new/$name.app
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 opt=${OPT:-}
 [ "$opt" != 0 ] || opt=
-WORK=$here/out/build-$name${opt:+-opt} bash "$here/tools/build.sh" "$app/Contents/MacOS/battle"
+WORDS=$app/Contents/Resources/words.bin WORK=$here/out/build-$name${opt:+-opt} bash "$here/tools/build.sh" "$app/Contents/MacOS/battle"
 # The names of functions, which only a crash report would show: a seventh of the file. out/build-$name*/linked.o has them.
 strip -x "$app/Contents/MacOS/battle" 2> /dev/null
 cp "$here/resources/battle.icns" "$here/LICENSE" "$here/resources/THIRD_PARTY.txt" "$app/Contents/Resources/"
-cp -R "$here/resources/en.lproj" "$here/resources/ko.lproj" "$app/Contents/Resources/"
+/usr/bin/python3 -I "$here/tools/words.py" strings "$app/Contents/Resources"
 plist=$app/Contents/Info.plist
 cp "$here/resources/Info.plist" "$plist"
 commit_of() { # the commit of a checkout, with a + if it isn't quite that

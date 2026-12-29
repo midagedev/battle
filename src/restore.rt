@@ -10,16 +10,17 @@
 //! Nothing comes back by itself. Of `claude`'s command only what is in `KEPT` is written down, and from another's what turns off
 //! questions is taken out. A program that said nothing doesn't run again: its folder gets a shell.
 
+use crate::ended::Back;
 use crate::mac::objc::*;
 use crate::start::Request;
 use crate::options::SESSION_FULL_ACCESS;
 use crate::talk::Party;
-use crate::words::tr;
 use crate::phone::chat::Source;
 use crate::record::{self, codex};
 use crate::load_window::usage::Ran;
 use crate::worktree::{self, Away};
-use crate::{account, agent, clipboard, daemon, finish, hook, launch, list, meta, order, provider, quota, say, switch, tidy};
+use crate::{account, agent, clipboard, daemon, finish, hook, launch, list, meta, order, provider, quota, switch, theme, tidy};
+use crate::words;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -414,7 +415,7 @@ pub fn closed(account: &str, since: u64) -> Vec<Ran> {
         let Some(conversation) = r.conversation.as_deref() else { continue };
         let Some(folder) = transcript(&r.config, conversation, r.place.as_deref().unwrap_or(&r.cwd)) else { continue };
         out.put(Ran {
-            id: r.id.clone(), name: name(r), account: account.to_owned(), word: tr("Ended", "종료됨").to_owned(), is_there: false,
+            id: r.id.clone(), name: name(r), account: account.to_owned(), word: tr!("Ended").to_owned(), is_there: false,
             record: format!("{}/projects/{folder}/{conversation}.jsonl", r.config),
         });
     }
@@ -499,6 +500,8 @@ enum Fact {
 
 /// How long the rest of the Mac has to outlive a program that was told to end, for that not to have been a shutdown.
 const SETTLE: Duration = Duration::from_secs(10);
+/// So long after its folder was made a session may take to be in the daemon's list.
+const STARTS: Duration = Duration::from_secs(60);
 
 /// What becomes of a session. `witnessed`: this process saw it run, and has been here since. `waited`: for `SETTLE`, too.
 ///
@@ -565,6 +568,43 @@ fn describe(it: &Listed) -> Option<Record> {
     })
 }
 
+/// Which conversation a program says that it is in.
+#[derive(Clone, Debug, Drop)]
+enum Heard { Claude(Talk), Opencode(String), Codex(codex::Talk) }
+
+impl Heard {
+    fn put_in(&self, r: &mut Record) {
+        match self {
+            Heard::Claude(talk) => take(r, talk.clone()),
+            Heard::Opencode(conversation) => r.conversation = Some(conversation.clone()),
+            Heard::Codex(talk) => { r.conversation = Some(talk.number.clone()); r.config = talk.home.clone(); }
+        }
+    }
+}
+
+/// `said` is what is new since it was written down last, if anything is: it may have gone back to that.
+fn note(unwritten: &mut Vec<(String, Heard)>, mark: &str, said: Option<Heard>) {
+    lists::keep(unwritten, |it| it.0 != mark);
+    if let Some(said) = said { unwritten.put((mark.to_owned(), said)); }
+}
+
+/// The records can't be written, as on a full disk: until when nothing is tried again, and how long that was.
+#[derive(Default, Drop)]
+struct Trouble { until: Option<Instant>, pause: Duration }
+
+impl Trouble {
+    fn rests(&self) -> bool { self.until.is_some_and(|it| Instant::now() < it) }
+    /// Says it the first time.
+    fn learn(&mut self, done: Result<(), String>) -> Result<(), String> {
+        let Err(why) = done else { *self = Trouble::default(); return Ok(()) };
+        // Not `eprintln!`, which ends the program if nobody reads the log any more.
+        if self.until.is_none() { let _ = std::io::stderr().write_all(format!("battle: what brings sessions back isn't written down, and is tried again: {why}\n").as_bytes()); }
+        self.pause = (self.pause * 2).clamp(Duration::from_secs(1), Duration::from_secs(30));
+        self.until = Some(Instant::now() + self.pause);
+        Err(why)
+    }
+}
+
 /// What a process has seen of the sessions itself.
 #[derive(Default, Drop)]
 struct Witness {
@@ -576,6 +616,9 @@ struct Witness {
     /// The files as they were at the last look, and for each session that of its conversation.
     stamp: String,
     talks: Vec<(String, String)>,
+    /// What those said and isn't written down yet, by the session's mark. Kept here, as a program that ends takes its file away.
+    unwritten: Vec<(String, Heard)>,
+    trouble: Trouble,
     records: (String, Vec<Record>),
 }
 
@@ -589,15 +632,14 @@ fn sync(store: &Store, witness: &mut Witness, client: &mut Client) -> Result<(),
     let answer = daemon::sessions(client)?;
     let all: Vec<Listed> = answer.as_array().map(|all| all.iter().filter_map(listed).listed()).unwrap_or_default();
     let same = witness.daemon == daemon;
-    witness.daemon = daemon;
     for it in &all {
         let ran = witness.seen.iter().any(|(mark, ran)| *mark == it.mark && *ran);
         if it.fact == Fact::Running { lists::keep(&mut witness.leaving, |(mark, _)| *mark != it.mark); }
         else if ran && !witness.leaving.iter().any(|(mark, _)| *mark == it.mark) { witness.leaving.put((it.mark.clone(), Instant::now())); }
     }
-    let there = std::mem::take(&mut witness.seen);
+    let there = witness.seen.clone();
     let leaving = witness.leaving.clone();
-    store.change(|records| {
+    let done = store.change(|records| {
         for it in &all {
             if it.fact == Fact::Running && !records.iter().any(|r| r.mark == it.mark) && let Some(new) = describe(it) { records.put(new); }
         }
@@ -628,7 +670,10 @@ fn sync(store: &Store, witness: &mut Witness, client: &mut Client) -> Result<(),
             if r.state == State::Running && state != r.state { r.ended = now(); }
             r.state = state;
         }
-    })?;
+    });
+    // Otherwise the next look has to see the same as this one.
+    witness.trouble.learn(done)?;
+    witness.daemon = daemon;
     lists::keep(&mut witness.leaving, |(mark, at)| at.elapsed() < SETTLE && all.iter().any(|it| it.mark == *mark));
     witness.seen = all.iter().map(|it| (it.mark.clone(), it.fact == Fact::Running)).listed();
     Ok(())
@@ -645,9 +690,6 @@ fn tick(store: &Store, witness: &mut Witness) -> Result<(), String> {
     let home = tarae::home::dir().map_err(|e| e.to_string())?;
     let home = home.to_str().ok_or("the folder's name isn't text")?;
     let mut now = format!("{}{}", stamp(&format!("{home}/sessions")), stamp(&format!("{home}/daemon.sock")));
-    let mut changed: Vec<(String, Talk)> = Vec::new();
-    let mut held: Vec<(String, codex::Talk)> = Vec::new();
-    let mut heard: Vec<(String, String)> = Vec::new();
     // Its program is seen to have ended before the daemon knows it. Nothing else changes afterwards, so it is asked until it does.
     let mut is_behind = false;
     for r in witness.records.1.iter().filter(|r| r.state == State::Running) {
@@ -656,15 +698,19 @@ fn tick(store: &Store, witness: &mut Witness) -> Result<(), String> {
         now.push_str(&format!("{}{}{}{runs};", stamp(&format!("{home}/sessions/{}/label", r.id)), stamp(&format!("{home}/sessions/{}/resume", r.id)),
             stamp(&format!("{home}/sessions/{}/{}", r.id, launch::ASKS))));
         now.push_str(&stamp(&format!("{home}/sessions/{}/{}", r.id, provider::GIVEN)));
-        if runs && is_codex(&r.program) && r.command.is_none() && let Some(talk) = codex::held(r.pid as i32) && r.conversation.as_ref() != Some(&talk.number) {
-            held.put((r.mark.clone(), talk));
+        if runs && is_codex(&r.program) && r.command.is_none() && let Some(talk) = codex::held(r.pid as i32) {
+            let is_new = r.conversation.as_ref() != Some(&talk.number);
+            note(&mut witness.unwritten, &r.mark, is_new.then(|| Heard::Codex(talk)));
         }
         if runs && is_opencode(&r.program) {
             let file = stamp(&format!("{home}/sessions/{}/battle.json", r.id));
             if witness.talks.iter().any(|(mark, before)| *mark == r.mark && *before == file) { continue; }
             lists::keep(&mut witness.talks, |(mark, _)| *mark != r.mark);
             witness.talks.put((r.mark.clone(), file));
-            if let Some(it) = hook::facts(&r.id).filter(|it| record::is_named(it) && is_opencodes(&it.conversation)) && r.conversation.as_ref() != Some(&it.conversation) { heard.put((r.mark.clone(), it.conversation.clone())); }
+            if let Some(it) = hook::facts(&r.id).filter(|it| record::is_named(it) && is_opencodes(&it.conversation)) {
+                let is_new = r.conversation.as_ref() != Some(&it.conversation);
+                note(&mut witness.unwritten, &r.mark, is_new.then(|| Heard::Opencode(it.conversation.clone())));
+            }
         }
         if !runs || !is_claude(&r.program) { continue; }
         let file = stamp(&talk_file(r));
@@ -673,31 +719,36 @@ fn tick(store: &Store, witness: &mut Witness) -> Result<(), String> {
         let Some(talk) = talk_of(r) else { continue };
         lists::keep(&mut witness.talks, |(mark, _)| *mark != r.mark);
         witness.talks.put((r.mark.clone(), file));
-        if r.conversation.as_ref() != Some(&talk.conversation) || r.place != talk.place { changed.put((r.mark.clone(), talk)); }
+        let is_new = r.conversation.as_ref() != Some(&talk.conversation) || r.place != talk.place;
+        note(&mut witness.unwritten, &r.mark, is_new.then(|| Heard::Claude(talk)));
     }
-    if !changed.is_empty() {
-        store.change(|all| for (mark, talk) in &changed {
-            if let Some(r) = all.iter_mut().find(|r| r.mark == *mark) { take(r, talk.clone()); }
-        })?;
-    }
-    if !heard.is_empty() {
-        store.change(|all| for (mark, conversation) in &heard {
-            if let Some(r) = all.iter_mut().find(|r| r.mark == *mark) { r.conversation = Some(conversation.clone()); }
-        })?;
-    }
-    if !held.is_empty() {
-        store.change(|all| for (mark, talk) in &held {
-            if let Some(r) = all.iter_mut().find(|r| r.mark == *mark) { r.conversation = Some(talk.number.clone()); r.config = talk.home.clone(); }
-        })?;
+    if witness.trouble.rests() { return Ok(()); }
+    if !witness.unwritten.is_empty() {
+        let new = &witness.unwritten;
+        let done = store.change(|all| for (mark, said) in new {
+            if let Some(r) = all.iter_mut().find(|r| r.mark == *mark) { said.put_in(r); }
+        });
+        witness.trouble.learn(done)?;
+        witness.unwritten.clear();
     }
     let due = witness.leaving.iter().any(|(_, at)| at.elapsed() >= SETTLE);
     if now != witness.stamp || due || is_behind {
         // Without a daemon there is nothing to learn, and it isn't started for this.
         let mut client = Client::connect_existing().map_err(|e| e.to_string())?;
         sync(store, witness, &mut client)?;
-        witness.stamp = now;
+        // tarae makes the folder of a new session first and has it in its list a moment later. Nothing may change after that.
+        witness.stamp = if starts(&format!("{home}/sessions"), &witness.seen) { String::new() } else { now };
     }
     Ok(())
+}
+
+/// Whether there is a folder of a session that the daemon hasn't told of yet. One that is older than [`STARTS`] is only left over.
+fn starts(folder: &str, seen: &[(String, bool)]) -> bool {
+    let Ok(all) = fs::read_dir(folder) else { return false };
+    all.filter_map(|it| it.ok()?.metadata().ok()).any(|it| {
+        let mark = format!("{}.{}", it.dev(), it.ino());
+        it.is_dir() && it.modified().ok().and_then(|at| at.elapsed().ok()).is_some_and(|it| it < STARTS) && !seen.iter().any(|(seen, _)| *seen == mark)
+    })
 }
 
 /// Starts the thread that writes the sessions down. For the app and for the daemon, which sees them while there is no app; the
@@ -711,6 +762,7 @@ pub fn recorder() {
         };
         let mut witness = Witness::default();
         loop {
+            // Without a daemon it fails too, and that is nothing to speak of. What can't be written has been said by `Trouble`.
             let _ = tick(&store, &mut witness);
             std::thread::sleep(Duration::from_secs(1));
         }
@@ -741,6 +793,22 @@ pub fn comes_back(id: &str) -> bool {
     match plan(&r, &Away::none()).1 { Way::Talk => true, Way::Fresh => r.conversation.is_some(), _ => false }
 }
 
+/// What opening this one again would do, whoever ended it, also when it is in no list any more. It reads a few files, as above.
+pub fn back(own: &str) -> Back {
+    let all = Store::open().and_then(|it| it.read()).unwrap_or_default();
+    let Some(mut r) = all.iter().find(|r| r.mark == own).cloned() else { return Back::No(tr!("It has been opened again already, or battle knows nothing about it any more.").to_owned()) };
+    if is_claude(&r.program) && let Some(talk) = talk_of(&r) { take(&mut r, talk); }
+    let talk = thread(&r);
+    if talk.is_some() && all.iter().any(|it| it.mark != r.mark && it.state == State::Running && thread(it) == talk) { return Back::No(tr!("This conversation is open in another session").to_owned()); }
+    match plan(&r, &Away::look()) {
+        (_, Way::Talk) => Back::Talk,
+        (_, Way::Fresh) => Back::Fresh,
+        (_, Way::Shell) => Back::Shell,
+        (_, Way::Command) => Back::No(tr!("It would run a command again. Past Sessions shows which, and runs it if you want.").to_owned()),
+        (cwd, Way::NoFolder) => { let cwd = crate::sidebar::tilde(&cwd, &std::env::var("HOME").unwrap_or_default()); Back::No(say!("The folder is gone: {cwd}", cwd)) }
+    }
+}
+
 // ---- Going on with another account ----
 
 /// A session as it is written down, with the conversation that it has now.
@@ -769,9 +837,9 @@ pub fn may_go_on(own: &str, account: &str) -> Result<(), String> {
     // Once the program is gone nobody can ask it, and the recorder comes by only once a second.
     Store::open()?.change(|all| for it in all.iter_mut().filter(|it| it.mark == own) { (it.conversation, it.place) = (r.conversation.clone(), r.place.clone()); })?;
     let is_there = r.conversation.as_deref().is_some_and(|it| transcript(&to.folder, it, r.place.as_deref().unwrap_or(&r.cwd)).is_some());
-    if is_there { Ok(()) } else { Err(say!(("‘{}’ doesn't share its conversations", "‘{}’ 계정은 대화를 함께 쓰지 않습니다"), account::shown(account))) }
+    if is_there { Ok(()) } else { Err(say!("‘{name}’ doesn't share its conversations", name = account::shown(account))) }
 }
-fn no_talk() -> String { tr("Its conversation isn't known", "어느 대화인지 알 수 없습니다").to_owned() }
+fn no_talk() -> String { tr!("Its conversation isn't known").to_owned() }
 
 /// Whether a `claude` still has the conversation of this session open.
 pub fn is_open(own: &str) -> bool {
@@ -791,7 +859,7 @@ pub fn was_ended_by_person(own: &str) -> bool { Store::open().and_then(|it| it.r
 pub fn go_on_as(own: &str, account: &str, model: Option<&str>, runs: &mut dyn FnMut(&str)) -> Result<String, String> {
     let store = Store::open()?;
     let _held = store.hold("start")?;
-    again(&store, own, Some((account, model, runs)))
+    again(&store, own, Some((account, model, runs)), true)
 }
 
 /// The conversation that a `claude` was started with.
@@ -886,8 +954,8 @@ fn offers(all: &[Record], open: &[String]) -> Vec<Record> {
 }
 
 /// Starts one again and gives the new session's id: as the account that it had, or as `other`, which the person has chosen. The caller
-/// holds `start`.
-fn again(store: &Store, mark_of: &str, other: Option<(&str, Option<&str>, &mut dyn FnMut(&str))>) -> Result<String, String> {
+/// holds `start`. `in_place`: the person pressed it at that very session, so its row becomes the new one's whatever it showed.
+fn again(store: &Store, mark_of: &str, other: Option<(&str, Option<&str>, &mut dyn FnMut(&str))>, in_place: bool) -> Result<String, String> {
     let (other, model, runs) = match other { Some((account, model, runs)) => (Some(account), model, Some(runs)), None => (None, None, None) };
     // What closing it had begun is done first, or the folder would go from under it.
     finish::wait_for(mark_of)?;
@@ -897,24 +965,24 @@ fn again(store: &Store, mark_of: &str, other: Option<(&str, Option<&str>, &mut d
     }
     let away = Away::look();
     let all = store.read()?;
-    let r = all.iter().find(|r| r.mark == mark_of && r.state != State::Running).ok_or(tr("It is open again already", "이미 다시 열었습니다"))?.clone();
+    let r = all.iter().find(|r| r.mark == mark_of && r.state != State::Running).ok_or(tr!("It is open again already"))?.clone();
     let (cwd, way) = plan(&r, &away);
-    if way == Way::NoFolder { return Err(say!(("The folder is gone: {cwd}", "폴더가 없어졌습니다: {cwd}"))); }
+    if way == Way::NoFolder { return Err(say!("The folder is gone: {cwd}", cwd)); }
     // Battle was quit when it had just started that.
     let there = match (&r.conversation, other.and_then(|it| account::find(it))) {
         (Some(conversation), Some(to)) if is_claude(&r.program) => {
             let all = started_with(conversation)?;
             // With another account it is no less open.
-            if all.iter().any(|it| it.1 != to.folder) { return Err(tr("This conversation is open in another session", "이 대화는 다른 세션에 열려 있습니다").to_owned()); }
+            if all.iter().any(|it| it.1 != to.folder) { return Err(tr!("This conversation is open in another session").to_owned()); }
             all.into_iter().next().map(|it| it.0)
         }
         _ => None,
     };
     if there.is_none() && let Some(conversation) = &r.conversation && open_now(&all).contains(conversation) {
-        return Err(tr("This conversation is open somewhere else", "이 대화는 다른 곳에 열려 있습니다").to_owned());
+        return Err(tr!("This conversation is open somewhere else").to_owned());
     }
     let own = thread(&r);
-    if there.is_none() && own.is_some() && all.iter().any(|it| it.state == State::Running && thread(it) == own) { return Err(tr("This conversation is open in another session", "이 대화는 다른 세션에 열려 있습니다").to_owned()); }
+    if there.is_none() && own.is_some() && all.iter().any(|it| it.state == State::Running && thread(it) == own) { return Err(tr!("This conversation is open in another session").to_owned()); }
     // Another account is for a conversation, and never for a new one in its place.
     if other.is_some() && (!is_claude(&r.program) || way != Way::Talk) { return Err(no_talk()); }
     let mut config = r.config.clone();
@@ -929,7 +997,7 @@ fn again(store: &Store, mark_of: &str, other: Option<(&str, Option<&str>, &mut d
     if !is_claude(&r.program) && account::has_several(&r.program) {
         // Said also for the usual login, as what is the default now is for new ones. A shell gets it for what is typed there.
         let id = r.account.clone().unwrap_or_else(|| account::usual(&r.program));
-        request.account = Some(account::find(&id).ok_or_else(|| { let name = account::shown(&id); say!(("The account isn't in the list: {name}", "계정이 목록에 없습니다: {name}")) })?.id.clone());
+        request.account = Some(account::find(&id).ok_or_else(|| { let name = account::shown(&id); say!("The account isn't in the list: {name}", name) })?.id.clone());
     }
     if way == Way::Shell {
         let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/zsh".to_owned());
@@ -950,7 +1018,7 @@ fn again(store: &Store, mark_of: &str, other: Option<(&str, Option<&str>, &mut d
             Some(id) => accounts.iter().find(|a| a.id == id),
             None => accounts.iter().find(|a| a.folder == r.config).or_else(|| accounts.iter().find(|a| Some(&a.id) == r.account.as_ref())),
         };
-        let own = own.ok_or_else(|| say!(("The account isn't in the list: {}", "계정이 목록에 없습니다: {}"), other.or(r.account.as_deref()).map_or(r.config.as_str(), account::shown)))?;
+        let own = own.ok_or_else(|| say!("The account isn't in the list: {account}", account = other.or(r.account.as_deref()).map_or(r.config.as_str(), account::shown)))?;
         request.account = Some(own.id.clone());
         if other.is_some() { config = own.folder.clone(); }
         request.argv.put(if fs::metadata(r.program.as_str()).is_ok() { r.program.clone() } else { "claude".to_owned() });
@@ -962,7 +1030,7 @@ fn again(store: &Store, mark_of: &str, other: Option<(&str, Option<&str>, &mut d
     // Not for the shell that is there in place of a program.
     if way != Way::Shell && let Some(choice) = &r.provider { request.provider = provider::going_on(&request.argv[0], choice); }
     if away.has(&request.cwd) && let Some(why) = worktree::bring_back(&request.cwd)? {
-        crate::app::tell_failure(tr("Something is missing in the worktree", "worktree에 빠진 것이 있습니다"), why);
+        crate::app::tell_failure(tr!("Something is missing in the worktree"), why);
     }
     let lead = if way == Way::Shell { None } else { meta::again(&r.mark)? };
     // Others are told in `launch.rt`, whatever starts them.
@@ -1000,8 +1068,8 @@ fn again(store: &Store, mark_of: &str, other: Option<(&str, Option<&str>, &mut d
             all.put(new);
         }
     })?;
-    // The conversation is in the new one. What a shell showed is nowhere else, so that stays.
-    if way != Way::Shell && mark(&r.id).as_ref() == Some(&r.mark) { let _ = daemon::forget(&r.id); }
+    // The conversation is in the new one. What a shell showed is nowhere else, so that stays, unless the person was looking at just that.
+    if (in_place || way != Way::Shell) && mark(&r.id).as_ref() == Some(&r.mark) { let _ = daemon::forget(&r.id); }
     if let Some(pause) = pause { pause.until_told(); }
     Ok(id)
 }
@@ -1117,7 +1185,7 @@ fn bring(marks: Vec<String>) {
         let ready = Store::open().and_then(|store| { let held = store.hold("start")?; Ok((store, held)) });
         let mut ids = Vec::new();
         for it in marks {
-            let done = match &ready { Ok((store, _)) => again(store, &it, None), Err(why) => Err(why.clone()) };
+            let done = match &ready { Ok((store, _)) => again(store, &it, None, false), Err(why) => Err(why.clone()) };
             if let Ok(id) = &done { ids.put(id.clone()); }
             tell(News::Done(it, done));
         }
@@ -1130,7 +1198,7 @@ pub fn open_again(id: &str) -> Result<String, String> {
     let store = Store::open()?;
     let own = mark(id).ok_or_else(|| no_talk())?;
     let _held = store.hold("start")?;
-    again(&store, &own, None)
+    again(&store, &own, None, true)
 }
 
 /// A conversation that can be gone to: that of a session that runs, or one that ended and goes on when it is opened again.
@@ -1176,7 +1244,7 @@ fn began(r: &Record) -> Option<String> {
 pub fn go_on(mark: &str) -> Result<String, String> {
     let store = Store::open()?;
     let _held = store.hold("start")?;
-    again(&store, mark, None)
+    again(&store, mark, None, true)
 }
 
 /// The same from its row in the list or the line over its terminal.
@@ -1193,7 +1261,7 @@ fn rows_of(all: Vec<Offer>) -> Vec<Row> {
     for one in all {
         if before != Some(one.record.state) {
             before = Some(one.record.state);
-            rows.put(Row::Head(if one.record.state == State::Lost { tr("To Bring Back", "되살릴 것") } else { tr("Closed", "닫은 것") }));
+            rows.put(Row::Head(if one.record.state == State::Lost { tr!("To Bring Back") } else { tr!("Closed") }));
         }
         rows.put(Row::One(one));
     }
@@ -1327,6 +1395,7 @@ unsafe fn label(words: &str, kind: &str, color: &str, font: &str, size: f64) -> 
         send_id(it, sel("setTextColor:\0"), send(class("NSColor\0"), sel(color)));
         send_id(it, sel("setFont:\0"), send_real(class("NSFont\0"), sel(font), size));
         send_flag(it, sel("setSelectable:\0"), false);
+        theme::as_spoken(it);
         it
     }
 }
@@ -1355,7 +1424,7 @@ fn show(all: Vec<Offer>, asked: bool) {
         let sheet = new_window(send(class("BattleRestorePanel\0"), sel("alloc\0")),
             sel("initWithContentRect:styleMask:backing:defer:\0"), rect(0.0, 0.0, WIDTH, height), 1, 2, false);
         send_flag(sheet, sel("setReleasedWhenClosed:\0"), false);
-        send_id(sheet, sel("setTitle:\0"), string(tr("Past Sessions", "지난 세션")));
+        send_id(sheet, sel("setTitle:\0"), string(tr!("Past Sessions")));
         let body = made("BattleRestoreBody\0");
         send_id(sheet, sel("setContentView:\0"), body);
         let table = made("NSTableView\0");
@@ -1374,18 +1443,22 @@ fn show(all: Vec<Offer>, asked: bool) {
         send_id(table, sel("setDelegate:\0"), help);
         send_id(table, sel("setTarget:\0"), help);
         send_sel(table, sel("setDoubleAction:\0"), sel("battleRow:\0"));
-        send_id(table, sel("setAccessibilityLabel:\0"), string(tr("Past Sessions", "지난 세션")));
+        send_id(table, sel("setAccessibilityLabel:\0"), string(tr!("Past Sessions")));
         let scroll = made("NSScrollView\0");
         send_int(scroll, sel("setBorderType:\0"), 1);
         send_flag(scroll, sel("setHasVerticalScroller:\0"), true);
         send_flag(scroll, sel("setAutohidesScrollers:\0"), true);
         send_id(scroll, sel("setDocumentView:\0"), table);
-        let button = |title: &str| new_button(class("BattleRestoreButton\0"), sel("buttonWithTitle:target:action:\0"), string(title), help, sel("battlePress:\0"));
-        let (remove, close, one, all) = (button(tr("Remove", "빼기")), button(tr("Close", "닫기")), button(tr("Only This", "고른 것만")), button(tr("Bring Back All", "모두 되살리기")));
+        let button = |title: &str| {
+            let it = new_button(class("BattleRestoreButton\0"), sel("buttonWithTitle:target:action:\0"), string(title), help, sel("battlePress:\0"));
+            theme::as_spoken(it);
+            it
+        };
+        let (remove, close, one, all) = (button(tr!("Remove")), button(tr!("Close")), button(tr!("Only This")), button(tr!("Bring Back All")));
         send_id(remove, sel("setToolTip:\0"), string("⌘⌫"));
         send_id(one, sel("setToolTip:\0"), string("⌘Return"));
         send_id(close, sel("setKeyEquivalent:\0"), string("\u{1b}"));
-        let head = label(tr("Past Sessions", "지난 세션"), PLAIN, "labelColor\0", "boldSystemFontOfSize:\0", 13.0);
+        let head = label(tr!("Past Sessions"), PLAIN, "labelColor\0", "boldSystemFontOfSize:\0", 13.0);
         let words = label("", WRAPPED, "secondaryLabelColor\0", "systemFontOfSize:\0", 11.0);
         for view in [head, scroll, words, remove, close, one, all] { send_id(body, sel("addSubview:\0"), view); }
         let order = [table, remove, close, one, all];
@@ -1444,26 +1517,25 @@ fn fill() {
 fn words(sheet: &Sheet) -> (String, bool) {
     if let Some((_, why)) = sheet.wrong.iter().find(|(mark, _)| *mark == sheet.picked) { return (why.clone(), true); }
     let Some(it) = sheet.offers().into_iter().find(|it| it.record.mark == sheet.picked) else {
-        return (tr("There is nothing to bring back, and nothing was closed.", "되살릴 것도, 닫은 것도 없습니다.").to_owned(), false);
+        return (tr!("There is nothing to bring back, and nothing was closed.").to_owned(), false);
     };
     let program = list::base(&it.record.program);
     // One that ended by itself or that the person ended is off the list once it was seen; there is no other way to get here.
-    let why = if it.record.state == State::Closed { tr("It ended, so it isn't in the list any more. ", "끝난 세션이라 목록에서 내려왔습니다. ") } else { "" };
+    let why = if it.record.state == State::Closed { tr!("It ended, so it isn't in the list any more.") } else { "" };
     let rights = if SESSION_FULL_ACCESS.is_on() && !it.record.asks && agent::of(program).is_some_and(|it| it.has_full()) {
-        tr("It gets full access, as is set.", "설정대로 풀 액세스로 엽니다.")
-    } else { tr("Options that skip permissions don't come back.", "권한을 건너뛰는 옵션은 되살리지 않습니다.") };
-    match it.way {
-        Way::NoFolder => (say!(("The folder is gone: {}", "폴더가 없어졌습니다: {}"), it.record.cwd), true),
-        Way::Talk if !is_claude(&it.record.program) => (say!(("{why}Goes on with the conversation in the same folder. {rights}", "{why}같은 폴더에서 대화를 이어 갑니다. {rights}")), false),
-        Way::Command => (say!(("{why}The program gave this command. Read it, and ⌘Return runs it in that folder.\n{}", "{why}프로그램이 알려 준 명령입니다. 읽어 보고 ⌘Return을 누르면 그 폴더에서 돌립니다.\n{}"),
-            shown(&it.record.program, it.record.command.as_ref().map_or(&[], |all| all.as_slice()))), false),
-        Way::Talk => (say!(("{why}Goes on with the conversation in the same folder and account. {rights}", "{why}같은 폴더와 계정에서 대화를 이어 갑니다. {rights}")), false),
-        Way::Fresh => (say!(("{why}Nothing was said in it, so a new conversation begins.", "{why}주고받은 말이 없어 새 대화로 엽니다.")), false),
-        Way::Shell if program.ends_with("sh") => (say!(("{why}Opens a shell in that folder.", "{why}그 폴더에서 셸을 엽니다.")), false),
-        Way::Shell if is_codex(program) => (say!(("{why}Codex didn't tell which conversation it had, so only a shell opens in that folder. `codex resume` there has them all.",
-            "{why}어느 대화였는지 Codex가 알려 주지 않아 그 폴더에서 셸만 엽니다. 거기서 `codex resume`을 치면 고를 수 있습니다.")), false),
-        Way::Shell => (say!(("{why}Opens only a shell in that folder. {program} doesn't run again.", "{why}그 폴더에서 셸만 엽니다. {program} 명령은 다시 돌리지 않습니다.")), false),
-    }
+        tr!("It gets full access, as is set.")
+    } else { tr!("Options that skip permissions don't come back.") };
+    let what = match it.way {
+        Way::NoFolder => return (say!("The folder is gone: {folder}", folder = it.record.cwd), true),
+        Way::Talk if !is_claude(&it.record.program) => words::sentences(&[tr!("Goes on with the conversation in the same folder."), rights]),
+        Way::Command => say!("The program gave this command. Read it, and ⌘Return runs it in that folder.\n{command}", command = shown(&it.record.program, it.record.command.as_ref().map_or(&[], |all| all.as_slice()))),
+        Way::Talk => words::sentences(&[tr!("Goes on with the conversation in the same folder and account."), rights]),
+        Way::Fresh => tr!("Nothing was said in it, so a new conversation begins.").to_owned(),
+        Way::Shell if program.ends_with("sh") => tr!("Opens a shell in that folder.").to_owned(),
+        Way::Shell if is_codex(program) => tr!("Codex didn't tell which conversation it had, so only a shell opens in that folder. `codex resume` there has them all.").to_owned(),
+        Way::Shell => say!("Opens only a shell in that folder. {program} doesn't run again.", program),
+    };
+    (words::sentences(&[why, &what]), false)
 }
 
 fn arrange() {
@@ -1487,18 +1559,19 @@ fn arrange() {
         place(p.words, 20.0, y, WIDTH - 40.0, WORDS);
         let y = y + WORDS + 12.0;
         send_flag(p.all as Id, sel("setHidden:\0"), lost == 0);
-        title(p.all, &if busy { tr("Bringing Back…", "되살리는 중…").to_owned() } else { say!(("Bring Back All ({lost})", "모두 되살리기 ({lost})")) });
-        title(p.one, if lost == 0 { tr("Open Again", "다시 열기") } else { tr("Only This", "고른 것만") });
+        title(p.all, &if busy { tr!("Bringing Back…").to_owned() } else { say!("Bring Back All ({lost})", lost) });
+        title(p.one, if lost == 0 { tr!("Open Again") } else { tr!("Only This") });
         // Return is for the larger one of the two.
         send_id(p.all as Id, sel("setKeyEquivalent:\0"), string(if default == Some(p.all) { "\r" } else { "" }));
         send_id(p.one as Id, sel("setKeyEquivalent:\0"), string(if default == Some(p.one) { "\r" } else { "" }));
         allow(p.all, !busy);
         allow(p.one, !busy && able);
         allow(p.remove, !busy && chosen);
-        place(p.remove, 20.0, y, 84.0, 28.0);
+        place(p.remove, 20.0, y, crate::theme::button_wide(p.remove, 84.0), 28.0);
         let mut right = WIDTH - 20.0;
         for (view, wide, on) in [(p.all, 148.0, lost > 0), (p.one, 96.0, true), (p.close, 84.0, true)] {
             if !on { continue; }
+            let wide = crate::theme::button_wide(view, wide);
             place(view, right - wide, y, wide, 28.0);
             right -= wide + 8.0;
         }
@@ -1618,14 +1691,7 @@ extern "C" fn row_count(_: Id, _: Sel, _: Id) -> isize { with(|s| s.rows.len()).
 extern "C" fn is_head(_: Id, _: Sel, _: Id, at: isize) -> bool { with(|s| matches!(s.rows.get(at.max(0) as usize), Some(Row::Head(_)))) == Some(true) }
 extern "C" fn is_one(_: Id, _: Sel, _: Id, at: isize) -> bool { !is_head(NIL, sel("battleRow:\0"), NIL, at) }
 
-pub(crate) fn ago(then: u64, now: u64) -> String {
-    match now.saturating_sub(then) / 60_000 {
-        0 => tr("now", "방금").to_owned(),
-        m if m < 60 => say!(("{m} min ago", "{m}분 전")),
-        m if m < 60 * 24 => say!(("{} h ago", "{}시간 전"), m / 60),
-        m => say!(("{} d ago", "{}일 전"), m / 60 / 24),
-    }
-}
+pub(crate) use crate::sidebar::ago;
 
 fn name(r: &Record) -> String { r.label.clone().unwrap_or_else(|| format!("{} · {}", list::base(&r.cwd), list::base(&r.program))) }
 
@@ -1642,8 +1708,8 @@ fn place(r: &Record) -> String {
 
 fn way_words(way: &Way) -> &'static str {
     match way { 
-        Way::Talk => tr("Goes on", "대화 이어서"), Way::Fresh => tr("New talk", "새 대화"), Way::Command => tr("Its command", "명령 다시"),
-        Way::Shell => tr("Shell", "셸"), Way::NoFolder => tr("No folder", "폴더 없음"),
+        Way::Talk => tr!("Goes on"), Way::Fresh => tr!("New talk"), Way::Command => tr!("Its command"),
+        Way::Shell => tr!("Shell"), Way::NoFolder => tr!("No folder"),
     }
 }
 
@@ -1664,8 +1730,8 @@ extern "C" fn cell(_: Id, _: Sel, _: Id, column: Id, at: isize) -> Id {
                     // The end of a name is cut, and the middle of a path.
                     "place" => (place(&it.record), gray, 5),
                     "time" => (ago(it.record.ended, now()), gray, 4),
-                    _ if busy => (tr("Opening…", "여는 중…").to_owned(), gray, 4),
-                    _ if wrong => (tr("Didn't open", "못 열었습니다").to_owned(), "systemRedColor\0", 4),
+                    _ if busy => (tr!("Opening…").to_owned(), gray, 4),
+                    _ if wrong => (tr!("Didn't open").to_owned(), "systemRedColor\0", 4),
                     _ => (way_words(&it.way).to_owned(), if red { "systemRedColor\0" } else { gray }, 4),
                 };
                 (words, color, "systemFontOfSize:\0", cut)
@@ -1718,6 +1784,70 @@ mod tests {
         r.program = "/x/grok".to_owned();
         assert!(number_of(&r).is_none());
         for bad in ["ses_", "ses_../../x", "ses_a b cd", "x"] { assert!(!is_opencodes(bad), "{bad}"); }
+    }
+
+    #[test]
+    fn restore_writes_down_later_what_could_not_be_written_at_once() {
+        const TWO: &str = "22222222-2222-4222-8222-222222222222";
+        const THREE: &str = "33333333-3333-4333-8333-333333333333";
+        let home = tarae::home::dir().unwrap().to_str().unwrap().to_owned();
+        let store = Store::at(&format!("{home}/written")).unwrap();
+        // This process stands for the `claude`.
+        let mut r = record("1", State::Running, 0);
+        (r.pid, r.config) = (std::process::id() as u64, format!("{home}/config"));
+        r.started = born(r.pid).unwrap();
+        store.write(&[r.clone()]).unwrap();
+        fs::create_dir_all(format!("{}/sessions", r.config)).unwrap();
+        let says = |it: &str| fs::write(talk_file(&r), format!("{{\"sessionId\":\"{it}\",\"startedAt\":{}}}", r.started)).unwrap();
+        let kept = || store.read().unwrap()[0].conversation.clone().unwrap_or_default();
+        let mut witness = Witness::default();
+        says(ONE);
+        let _ = tick(&store, &mut witness);
+        assert_eq!(kept(), ONE);
+        // Nothing can be written while this is in the way.
+        let blocker = format!("{}.new/x", store.path());
+        fs::create_dir_all(&blocker).unwrap();
+        says(TWO);
+        let _ = tick(&store, &mut witness);
+        says(THREE);
+        for _ in 0..2 { let _ = tick(&store, &mut witness); }
+        assert_eq!(kept(), ONE);
+        assert!(witness.trouble.until.is_some());
+        // It isn't tried with each look, but it is read.
+        witness.trouble.until = Some(Instant::now() + Duration::from_secs(3600));
+        // It has ended, and with it what it said.
+        fs::remove_file(talk_file(&r)).unwrap();
+        fs::remove_dir_all(format!("{}.new", store.path())).unwrap();
+        let _ = tick(&store, &mut witness);
+        assert_eq!(kept(), ONE);
+        witness.trouble.until = Some(Instant::now());
+        let _ = tick(&store, &mut witness);
+        assert_eq!(kept(), THREE);
+        assert!(witness.trouble.until.is_none() && witness.unwritten.is_empty());
+    }
+
+    #[test]
+    fn restore_asks_again_while_a_session_is_on_its_way() {
+        let folder = format!("{}/battle-restore-starts-{}", std::env::temp_dir().to_str().unwrap(), std::process::id());
+        let _ = fs::remove_dir_all(folder.as_str());
+        assert!(!starts(&folder, &[]));
+        fs::create_dir_all(format!("{folder}/1").as_str()).unwrap();
+        let it = fs::metadata(format!("{folder}/1").as_str()).unwrap();
+        // tarae has made the folder, and the daemon's list doesn't have it yet.
+        assert!(starts(&folder, &[]) && starts(&folder, &[("1.1".to_owned(), true)]));
+        assert!(!starts(&folder, &[(format!("{}.{}", it.dev(), it.ino()), true)]));
+        // What a daemon has left behind isn't waited for.
+        File::open(format!("{folder}/1").as_str()).unwrap().set_modified(SystemTime::now() - STARTS * 2).unwrap();
+        assert!(!starts(&folder, &[]));
+        fs::remove_dir_all(folder.as_str()).unwrap();
+    }
+
+    #[test]
+    fn restore_tries_less_often_the_longer_nothing_can_be_written() {
+        let mut it = Trouble::default();
+        let pauses = (0..7).map(|_| { let _ = it.learn(Err("full".to_owned())); it.pause.as_secs() }).listed();
+        assert_eq!(pauses, [1, 2, 4, 8, 16, 30, 30]);
+        assert!(it.rests() && it.learn(Ok(())).is_ok() && !it.rests());
     }
 
     #[test]
@@ -1986,7 +2116,7 @@ mod tests {
     #[test]
     fn restore_says_when() {
         let minute = 60_000;
-        crate::words::set_korean(true);
+        crate::words::speak("ko");
         assert_eq!([ago(0, 10), ago(0, 5 * minute), ago(0, 120 * minute), ago(0, 3000 * minute)].join(" "), "방금 5분 전 2시간 전 2일 전");
     }
 

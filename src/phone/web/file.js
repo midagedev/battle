@@ -133,11 +133,11 @@ const battleFile = (() => {
           if (played) it.play().catch(() => {});
           return;
         } catch { /* said below */ }
-        if (at === mine) { it.remove(); said(t("It stopped coming.", "더 오지 않습니다."), t("Try again", "다시"), plays); }
+        if (at === mine) { it.remove(); said(t("It stopped coming."), t("Try again", { as: "a small button, on the phone" }), plays); }
         return;
       }
       it.remove();
-      said(t("This browser can't play it.", "이 브라우저가 틀 수 없는 형식입니다."));
+      said(t("This browser can't play it."));
     });
     body.className = "plays";
     body.append(it);
@@ -147,21 +147,21 @@ const battleFile = (() => {
   // Elsewhere, and if it is too long to be held by a page, the browser loads it by itself.
 
   const HELD = 200 << 20, STEP = 8 << 20;
-  function saves(text, isReady) { save.textContent = text || t("Save", "저장"); save.classList.toggle("ready", !!isReady); }
+  function saves(text, isReady) { save.textContent = text || t("Save"); save.classList.toggle("ready", !!isReady); }
   /// Nothing may be waited for before `share`: it only opens for a finger that was there just now.
   function share(mine) {
     navigator.share({ files: [mine.kept] }).then(() => { if (at === mine) saves(""); }, error => {
       if (at !== mine) return;
       // To put the sheet away is no mistake.
       if (error.name === "AbortError") { mine.isTold = false; saves(""); }
-      else if (error.name === "NotAllowedError" && !mine.isTold) { mine.isTold = true; saves(t("Save now", "지금 저장"), true); }
+      else if (error.name === "NotAllowedError" && !mine.isTold) { mine.isTold = true; saves(t("Save now"), true); }
       else unsaved();
     });
   }
   function unsaved() {
     saves("");
     for (const it of body.querySelectorAll(".unsaved")) it.remove();
-    said(t("It couldn't be saved.", "저장하지 못했습니다.")).classList.add("unsaved");
+    said(t("It couldn't be saved.")).classList.add("unsaved");
   }
   save.addEventListener("click", async () => {
     const mine = at;
@@ -187,7 +187,7 @@ const battleFile = (() => {
         // The browser keeps a blob where it likes, and an array in the page's memory.
         if (done || held > STEP) { parts.push(new Blob(some)); some = []; held = 0; }
         if (done) break;
-        if (at === mine) saves(Math.floor(came / about.size * 100) + "%");
+        if (at === mine) saves(percentOf(Math.floor(came / about.size * 100)));
       }
       if (at !== mine) return;
       if (came !== about.size) throw new Error("short");
@@ -210,7 +210,7 @@ const battleFile = (() => {
     body.className = "page";
     body.append(it);
     end.hidden = true;
-    other.textContent = t("Source", "소스");
+    other.textContent = t("Source");
   }
   other.addEventListener("click", () => {
     const isDrawn = body.className === "page" || body.className === "marked";
@@ -225,7 +225,7 @@ const battleFile = (() => {
   function marked(top) {
     at.turn = {};
     body.className = "marked";
-    other.textContent = t("Source", "소스");
+    other.textContent = t("Source");
     end.hidden = true;
     get(async () => {
       let all = "", from = 0;
@@ -312,7 +312,7 @@ const battleFile = (() => {
     try { await act(); } catch (error) {
       if (at === mine && at.turn === turn) {
         const isGone = error.message === "gone";
-        said(isGone ? t("The file has changed since. ", "그사이 파일이 바뀌었습니다. ") : t("The rest didn't come. ", "나머지가 오지 않았습니다. "), isGone ? t("Open it again", "다시 열기") : t("Try again", "다시"),
+        said(isGone ? t("The file has changed since.") + " " : t("The rest didn't come.") + " ", isGone ? t("Open it again") : t("Try again", { as: "a small button, on the phone" }),
           () => { if (isGone) anew(); else get(act); });
       }
     }
@@ -320,7 +320,7 @@ const battleFile = (() => {
   }
   async function anew() {
     const mine = at;
-    try { const about = await mine.again(); if (at !== mine) return; mine.about = about; const isDrawn = body.className === "marked"; empty(); if (isDrawn) marked(); else text(); } catch { if (at === mine) said(t("It isn't there any more.", "이제 없습니다.")); }
+    try { const about = await mine.again(); if (at !== mine) return; mine.about = about; const isDrawn = body.className === "marked"; empty(); if (isDrawn) marked(); else text(); } catch { if (at === mine) said(t("It isn't there any more.")); }
   }
   async function down() {
     const last = at.pieces[at.pieces.length - 1];
@@ -343,7 +343,7 @@ const battleFile = (() => {
     at.isEnd = !!isEnd;
     body.className = PROSE.test(kind) ? "text wraps" : "text";
     at.grammar = PROSE.test(kind) ? null : battleWords.grammar(kind);
-    other.textContent = t("Page", "화면");
+    other.textContent = t("Page");
     at.watch = new IntersectionObserver(all => {
       if (!at || at.turn !== turn) return;
       for (const it of all) {
@@ -364,10 +364,10 @@ const battleFile = (() => {
       const some = await read(start, Math.min(start + PIECE, about.size), true, !isEnd);
       if (!some) return;
       end.hidden = !isEnd && some.to >= at.about.size;
-      end.textContent = isEnd ? t("Start ↑", "처음 ↑") : t("End ↓", "끝 ↓");
-      if (!at.about.size) { said(t("The file is empty.", "빈 파일입니다.")); return; }
+      end.textContent = isEnd ? t("Start ↑") : t("End ↓");
+      if (!at.about.size) { said(t("The file is empty.")); return; }
       if (some.from) {
-        const button = element("button", "plain", t("Earlier lines", "지난 줄 더 보기"));
+        const button = element("button", "plain", t("Earlier lines"));
         button.type = "button";
         button.addEventListener("click", () => get(() => up(button)));
         body.append(button);

@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """test_shrink.py                  tests of shrink.py on made-up objects
+test_shrink.py spoil FOLDER [N]  changes N single bits of what that build made, and says which of the changes the next one lets through
+test_shrink.py run FOLDER [N]    runs N functions before and after with the same made-up numbers: see runs.py
 test_shrink.py FOLDER           after an OPT=1 build into FOLDER, such as out/build-opt: whether FOLDER/linked.o is the program
                                 that the crates' objects are, item by item
 
@@ -8,17 +10,26 @@ the link wrote, and follows both: the instructions are the same, and each refere
 before. In a function they are the same in the order in which they run, wherever a jump goes. An item has one place, and two
 items that something can tell apart by their addresses have two."""
 import bisect
+import collections
 import glob
+import multiprocessing
 import os
+import random
 import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import flow  # noqa: E402
+import runs  # noqa: E402
+import same  # noqa: E402
 import shrink as s  # noqa: E402
 
 RET, STEP = struct.pack("<I", 0xD65F03C0), struct.pack("<I", 0x91000400)  # ret, and add x0, x0, #1
 CALL, JUMP = struct.pack("<I", 0x94000000), struct.pack("<I", 0x14000000)
 TAKE = struct.pack("<II", 0x90000000, 0x91000000)  # adrp and add
+
+
+SAYS_ALL = os.environ.get("ALL")  # goes on after a function that differs, and says at the end which do
 
 
 # --- made-up objects
@@ -177,10 +188,10 @@ def words(*those):
     return struct.pack("<%dI" % len(those), *those)
 
 
-def tightened(code, references=()):
-    it = function(1, code, references)
-    s.tighten(it)
-    return it.contents, it.references
+def tightened(code, references=(), is_lessened=False):
+    blocks = s.tightened(function(1, code, references), is_lessened)
+    now = blocks and s.written(*blocks)
+    return now if now and len(now[0]) < len(code) else (code, list(references))
 
 
 def equal(over):
@@ -217,16 +228,19 @@ def ends_are_shared():
 
 def runtime_is_near():
     # cmp x6, x27; b.ge over the jump to a routine
-    looks = words(0xEB1B00DF, 0x5400004A, 0x14000000)
-    routine = s.RUNTIME, 3, 0
-    far = [function(n, looks + words(*[A + n] * 150_000, R), [(8, s.BRANCH, routine)]) for n in range(1, 4)]
+    # sub x6, sp, #4096; cmp x6, x27; b.ge over the jump; sub sp, sp, #4096
+    looks = words(0xD14007E6, 0xEB1B00DF, 0x5400004A, 0x14000000, 0xD14007FF)
+    routine = s.RUNTIME, 1, 0
+    # Then movk x0, #number, lsl #n, never the same few in a row.
+    far = [function(n, looks + words(*(0xF2800000 | (k * (2 * n + 1) & 0x3FFFF) << 5 for k in range(150_000)), 0x914007FF, R),
+                    [(12, s.BRANCH, routine)]) for n in range(1, 4)]
     _, rest, _, known = program(*far, calls=[f(1), f(2), f(3)])
     text, places, jumps = b"".join(it.contents for it in rest[:len(known["units"])]), {}, []
     for _, _, those in known["units"]:
         places.update((called[0], at) for at, called in those)
     near = {at for name, at in places.items() if name.startswith("near#")}
     for n in range(1, 4):
-        at = places["f%d" % n] + 4
+        at = places["f%d" % n] + 8
         word = struct.unpack_from("<I", text, at)[0]
         assert word & 0xFF00001F == 0x5400000B, hex(word)  # b.lt
         jumps.append(at + distance(word))
@@ -240,6 +254,22 @@ def tables_stay():
     assert tightened(code)[0] == words(0x10000068, 0x8B060908, 0xD61F0100, over(2), over(2), R, A, R)
 
 
+def do_alike(those, others):
+    """Whether instructions that follow each other leave all registers, flags and memory as the others do."""
+    t, sides = same.Terms(), []
+    for some in (those, others):
+        side = same.Side()
+        side.x, side.v = [t.make(64, "start", r) for r in range(33)], [t.make(128, "given", r) for r in range(32)]
+        side.stack, side.writes, side.reads, side.count = {}, t.make(0, "nothing"), t.make(0, "nothing"), 0
+        sides.append(side)
+    start = sides[0].x[31]
+    for some, side in zip((those, others), sides):
+        for word in some:
+            same.does(t, side, same.MEANING(word), start, set())
+    one, other = sides
+    return (one.x, one.v, one.writes, one.reads) == (other.x, other.v, other.writes, other.reads)
+
+
 def few_become_one():
     zero = [0xCA0500A5, 0xEA0500BF, 0xD3407CA5]  # eor x5, x5, x5; tst x5, x5; ubfx x5, x5, #0, #32
     upper = [0x6E044418, 0x6E0C6418, 0x6E144418, 0x6E1C6418]  # mov.s v24[0], v0[2] and on
@@ -247,17 +277,17 @@ def few_become_one():
     load = [0x3DC00861, 0x3DC00462]  # ldr q1, [x3, #32]; ldr q2, [x3, #16]
     for those, one in ((zero, 0xEA1F03E5), (upper, 0x4E180418), (store, 0xA9008BE1), (store[::-1], 0xA9008BE1), (load, 0xAD408462)):
         assert tightened(words(*those, R))[0] == words(one, R), hex(one)
-        assert those in stands_for(one), hex(one)
+        assert do_alike(those, [one]), hex(one)
     move = 0xAA0303E1  # mov x1, x3; and lsr x1, x1, #1, subs x1, x1, x2, and csel x1, x1, x2, hs become those of x3
     for word, one in ((0xD341FC21, 0xD341FC61), (0xEB020021, 0xEB020061), (0x9A822021, 0x9A822061)):
         assert tightened(words(move, word, R))[0] == words(one, R), hex(one)
-        assert [move, word] in stands_for(one), hex(one)
+        assert do_alike([move, word], [one]), hex(one)
     for those, few in (([move, 0xEA01003F], [0xEA030061]),  # mov x1, x3; tst x1, x1
                        ([0x0B0263E1, 0x6A01003F], [0x2B0263E1]),  # add w1, wzr, w2, lsl #24; tst w1, w1
                        ([0xF2401461, 0xD3407C21], [0xF2401461]),  # ands x1, x3, #0x3f; ubfx x1, x1, #0, #32
                        ([0xD2800001, 0x1A9F07F1, 0xB3401E21], [0x1A9F07F1, 0x1A9F07E1])):  # mov x1, #0; cset w17, ne; bfxil x1, x17, #0, #8
         assert tightened(words(*those, R))[0] == words(*few, R), hex(few[0])
-        assert those in stands_for(*few), hex(few[0])
+        assert do_alike(those, few), hex(few[0])
     for those in ([0xF2408061, 0xD3407C21], [0xF24014C1, 0xD3407C22], [0xAA0303E1, 0x6A01003F], [0xD2800001, 0x1A9F07F0, 0xB3401E21],
                   [0xD2800011, 0x1A9F07F1, 0xB3401E31]):  # 33 ones, another register, half of it, and another in between
         assert tightened(words(*those, R))[0] == words(*those, R), hex(those[1])
@@ -267,7 +297,7 @@ def few_become_one():
     for those in (zero[:2] + [0xD3407CA6], upper[:3] + [0x6E1C6438], [store[0], 0xF9000FE2], [store[0], 0xF9000862],
                   [0xF9400063, 0xF9400461], [0xF9400061, 0xF9400461], [0xF9010000, 0xF9010401]):
         assert tightened(words(*those, R))[0] == words(*those, R), those
-    assert stands_for(0xA9400463) == [[0xF9400461, 0xF9400063]], "ldp x3, x1, [x3]"
+    assert not do_alike([0xF9400063, 0xF9400461], [0xA9400463]), "ldp x3, x1, [x3]"
     code = words(store[0], store[1], equal(-1), R)
     assert tightened(code)[0] == code
 
@@ -278,6 +308,147 @@ def unknown_stays():
         assert tightened(code)[0] == code, hex(odd)
     for code in (words(NOP, A), words(NOP, over(9), R), words(NOP, over(-2), R)):
         assert tightened(code)[0] == code
+
+
+class Made:
+    """A function at 4096 for same.py, that refers to nothing."""
+
+    def __init__(self, *all):
+        self.all = all
+
+    def word(self, at):
+        return self.all[(at - 4096) // 4]
+
+    def after(self, at):
+        return 4096 + 4 * len(self.all)
+
+    def goes(self, at, word):
+        return at + distance(word)
+
+    def is_part(self, at):
+        return False
+
+    def met(self, start, end):
+        return ()
+
+
+def room_is_kept():
+    """That test_shrink itself sees when a look at the stack is missing."""
+    def one(address, asks, deepest, *leads, lost=False):
+        it = Found.__new__(Found)
+        it.address, it.asks, it.deepest, it.leads, it.lost, it.name = address, asks, deepest, set(leads), lost, b"%d" % address
+        return it
+
+    def holds(*all):
+        try:
+            room(all, {3}, {1}, {90})
+            return True
+        except AssertionError:
+            return False
+
+    main, last = one(1, 64, 64, (2, 64), (90, 64)), one(3, None, 500, lost=True)
+    assert holds(main, one(2, None, 1000, (3, 1000), (90, 1000), lost=True), last)
+    assert holds(main, one(2, 1000, 1000, (3, 1000), (2, 1000), (80, 1000)), last), "it looks, so all is as before"
+    for at, bad in enumerate((one(2, None, 1000, (80, 0), lost=True),  # to C
+                              one(2, None, 1000, (2, 0), lost=True), one(2, None, 2900, (3, 2600), lost=True),
+                              one(2, None, 1000, (None, 2600), lost=True), one(2, 999, 1000, lost=True), one(2, None, 3073))):
+        assert not holds(main, bad, last), at
+    assert not holds(one(1, None, 64, lost=True), last), "C calls it"
+
+
+PUSH, POP = 0xA9BF7BFD, 0xA8C17BFD  # stp x29, x30, [sp, #-16]! and the ldp
+
+
+def less_is_done():
+    """What goes on around an instruction, and that it does the same."""
+    cset, cmp = 0x9A9F17E1, 0xF100041F  # cset x1, eq; cmp x0, #1
+    for before, after in (
+            ([0xAA0003E9, 0x91000520, R], [0x91000400, R]),  # mov x9, x0; add x0, x9, #1: of x0 itself
+            ([0xD2800021, 0xD2800021, R], [0xD2800021, R]),  # mov x1, #1, twice
+            ([0xD2800049, 0xCB090000, R], [0xD1000800, R]),  # mov x9, #2; sub x0, x0, x9: with the number
+            ([0xF100001F, equal(2), A, R], [0xB4000040, A, R]),  # cmp x0, #0; b.eq: cbz
+            ([cmp, 0x9A9F17E9, 0xF100013F, equal(2), A, R], [cmp, 0x54000041, A, R]),  # cset x9, eq; cmp x9, #0; b.eq: b.ne
+            ([0xF100001F, 0x5400004B, A, R], [0xB7F80040, A, R]),  # cmp x0, #0; b.lt: tbnz x0, #63
+            ([0xF90003E0, 0xF94003E9, 0x8B090021, R], [0xF90003E0, 0x8B000021, R]),  # str x0, [sp]; ldr x9, [sp]; add x1, x1, x9
+            ([0xB9400009, 0xD3407D21, R], None),  # ldr w9, [x0]; ubfx x1, x9, #0, #32: a load isn't left out, but x1 is x9
+            ([0xF9400009, R], None), ([0xF9000020, 0xF9000020, R], None),  # what isn't on its own stack is read and written
+            ([cset, 0xF100043F, R], None)):  # x1 can be of use to whoever called
+        now = tightened(words(*before), is_lessened=True)[0]
+        assert after is None or now == words(*after), [hex(word) for word in struct.unpack("<%dI" % (len(now) // 4), now)]
+        start = [0xF100001F] if before[0] == cset else []  # some flags
+        assert is_same(start + before, start + [*struct.unpack("<%dI" % (len(now) // 4), now)]), [hex(word) for word in before]
+        assert after or before == [*struct.unpack("<%dI" % (len(now) // 4), now)] or before[0] in (0xB9400009, cset)
+
+
+def looks_go():
+    """Which functions still look whether the stack has room."""
+    def looking(name, size, *calls, called=None):
+        # sub x6, sp, #size; cmp x6, x27; b.ge over the jump; then push, and make room
+        code = [0xD10003E6 | size + 16 << 10, 0xEB1B00DF, 0x5400004A, 0, PUSH, 0xD10003FF | size << 10, *[0x94000000] * len(calls),
+                0x910003FF | size << 10, POP, R]
+        return function(name, words(*code[:3], JUMPS, *code[4:]), [(12, s.BRANCH, (s.RUNTIME, 1, 0))] +
+                        [(24 + 4 * n, s.BRANCH, it) for n, it in enumerate(calls)], called=called)
+
+    puts = s.FUNCTION, s.child(s.root(b"extern"), b"c::puts::adapter")
+    fill = s.RUNTIME, 13, 0
+    those = [looking(1, 1008, f(2), fill), looking(2, 512, called=b"top::two"), looking(3, 32, puts), looking(4, 32, f(4)), looking(5, 1600, f(1)),
+             looking(6, 32, f(3))]
+    _, rest, _, known = program(*those, calls=[f(n) for n in range(1, 7)])
+    text, looks = b"".join(it.contents for it in rest[:len(known["units"])]), {}
+    for _, _, its in known["units"]:
+        for at, called in its:
+            for name in called:
+                looks[name] = struct.unpack_from("<I", text, at)[0] & 0xFF8003FF == 0xD10003E6
+    assert not looks["f1"] and not looks["top::two"], "they are shallow, and so is what they call"
+    assert looks["f3"] and not looks["f6"], "one leads to C, and what calls that is shallow"
+    assert looks["f4"] and looks["f5"], "one calls itself, and one goes too deep"
+
+
+def is_same(before, after):
+    try:
+        same.Function(same.Before(words(*before), []), Made(*after), 4096, lambda symbol: []).check()
+        return True
+    except same.Differs:
+        return False
+
+
+def same_sees():
+    """That same.py takes what does the same for that, and nothing else. Each is a function, before and after."""
+    push, pop = PUSH, POP
+    keep, back = 0xF90007F3, 0xF94007F3  # str x19, [sp, #8]; ldr x19, [sp, #8]
+    room, gone, put = 0xD10043FF, 0x910043FF, 0xAA0003F3  # sub sp, sp, #16; add sp, sp, #16; mov x19, x0
+    uses = [push, room, keep, put, 0x91000660, back, gone, pop, R]  # with add x0, x19, #1
+    assert is_same(uses, uses)
+    for at in range(len(uses) - 1):
+        assert not is_same(uses, uses[:at] + uses[at + 1:]), f"without {uses[at]:#x}"
+    assert not is_same(uses, uses[:5] + [0xF94003F3] + uses[6:]), "x19 from another place"
+    assert not is_same(uses, uses[:4] + [0x91000A60] + uses[5:]), "another number"
+    add, one, other = 0x91000400, 0xF9000001, 0xF9000002  # add x0, x0, #1; str x1, [x0]; str x2, [x0]
+    for before, after, holds in (
+            ([one, other, R], [other, one, R], False),  # which is written last
+            ([one, other, R], [other, R], False),  # what is written over could have been read by another
+            ([one, 0xF9000402, R], [0xF9000402, one, R], True),  # next to each other, so stp does both
+            ([0xF9400003, R], [R], False),  # a load is seen, even if nothing uses it
+            ([0xF9400003, 0xF9400003, R], [0xF9400003, R], False),
+            ([0xD2800009, R], [R], True),  # x9 is of use to nobody
+            ([0xD2800001, R], [R], False),  # x1 can be a part of what it gives
+            ([0x8B0903E0, R], [0x8B0903E0, R], False),  # it reads x9, which nobody has set: add x0, xzr, x9
+            ([0xF100001F, 0x9A9F17E0, R], [0xEA00001F, 0x9A9F17E0, R], True),  # cmp x0, #0 and tst, and then eq
+            ([0xF100001F, 0x9A9F37E0, R], [0xEA00001F, 0x9A9F37E0, R], False),  # and then hs, as only cmp says so
+            ([0x54000040, add, R], [0x54000040, add, R], False),  # a condition that nobody has set
+            ([0xB4000040, add, R], [0xB4000040, add, R], True),  # cbz
+            ([0xB4000040, add, R], [0xB5000040, add, R], False),
+            ([0xEA00001F, equal(2), add, R], [0xB4000040, add, R], True),
+            ([0x2A0003E0, 0xB4000040, add, R], [0x34000060, 0x2A0003E0, add, R], False),  # mov w0, w0 is left out on one way
+            ([0xD1000400, 0xB5FFFFE0, R], [0xD1000400, 0xB5FFFFE0, R], True),  # a loop
+            ([0xD1000400, 0xB5FFFFE0, R], [0xD1000800, 0xB5FFFFE0, R], False),
+            ([0xD2800000, JUMPS, R], [0xD2800000, JUMPS, R], True),  # it stays there for ever
+            ([0xD2800000, JUMPS, R], [0xD2800000, R], False),
+            ([0xD2800012, R], [0xD2800012, R], False)):  # x18
+        assert is_same(before, after) == holds, [hex(word) for word in before + after]
+
+
+JUMPS = 0x14000000  # to itself
 
 
 # --- a real one
@@ -305,6 +476,9 @@ class Object:
                 self.names.setdefault(value, set()).add(name)
                 self.named.setdefault(name, set()).add(value)
         self.starts = sorted(self.names)
+        start, size, offset = self.sections[0][:3]
+        self.text, self.words = start, struct.unpack_from("<%dI" % (size // 4), data, offset)
+        self.last = None, ()
         for address, _, _, _, relocations, number in self.sections:
             for n in range(number):
                 place, word = struct.unpack_from("<iI", data, relocations + 8 * n)
@@ -316,7 +490,7 @@ class Object:
         return self.starts[bisect.bisect(self.starts, address)]
 
     def word(self, address):
-        return struct.unpack("<I", self.bytes(address, 4))[0]
+        return self.words[(address - self.text) // 4]
 
     def goes(self, address, word):
         """Where a jump or call leads."""
@@ -329,6 +503,28 @@ class Object:
                 return self.data[offset + address - start:offset + address - start + size]
         raise AssertionError(f"nothing is written at {address:#x}")
 
+    def has(self, address, contents):
+        return any(start <= address and address + len(contents) <= start + size
+                   and self.data.startswith(contents, offset + address - start) for start, size, offset, _, _, _ in self.sections[:2])
+
+    # What same.py asks
+
+    def pointed(self, address):
+        """Where the two instructions there that take an address lead to."""
+        (_, to), = self.at[address]
+        (_, low), = self.at[address + 4]
+        return to, low
+
+    def is_part(self, address):
+        """Whether what is there was a part of the functions that go there: shrink.py gives those a name of its own."""
+        return any(name.startswith((b"outlined#", b"near#")) for name in self.names.get(address, ()))
+
+    def met(self, address, end):
+        """Where a jump leads to, in a function."""
+        if self.last[0] != address:
+            self.last = address, same.met(self, address, end)
+        return self.last[1]
+
 
 def distance(word):
     """In bytes, of a b, bl or b.cond."""
@@ -337,150 +533,178 @@ def distance(word):
     return 4 * (value - (1 << bits) if value >> bits - 1 else value)
 
 
-def stands_for(word, after=0):
-    """The instructions that shrink.py writes this one for, in each order that they can have had. For one it writes two, and
-    `after` is the second."""
-    first, base, second, place = word & 31, word & 0x3E0, word >> 10 & 31, word >> 15 & 127
-    if word & 0xFFFFFFE0 == 0xEA1F03E0:  # ands x, xzr, xzr
-        return [[0xCA000000 | first * 0x10021, 0xEA00001F | first * 0x10020, 0xD3407C00 | first * 0x21]]
-    source = base >> 5
-    if source != first and 31 not in (source, first) and (word & 0xFFC00000 in (0xD3400000, 0x93400000) or word >> 16 & 31 != first and (
-            word & 0x9F200000 == 0x8B000000 & 0x9F200000 or word & 0xFFE00C00 == 0x9A800000)):
-        return [[0xAA0003E0 | source << 16 | first, word & ~0x3E0 | first << 5]]  # mov a, b, and then the same with a
-    if word & 0xFFE0FC00 == 0xEA000000 and word >> 16 & 31 == source and 31 not in (source, first):  # ands a, b, b
-        return [[0xAA0003E0 | source << 16 | first, 0xEA00001F | first << 16 | first << 5]]
-    if word & 0xFFE003E0 == 0x2B0003E0 and first != 31:  # adds a, wzr, b, lsl #n
-        return [[word & ~(1 << 29), 0x6A00001F | first << 16 | first << 5]]
-    if word & 0xFFFF0FE0 == 0x1A9F07E0 and first == 17:  # cset w17: with the one behind it
-        return [[0xD2800000 | after & 31, word, 0xB3401E20 | after & 31]] if after & ~31 == word & ~31 and after & 31 not in (17, 31) else []
-    if word & 0xFFFF8000 == 0xF2400000 and first != 31:  # ands a, b, #ones, up to 32 of them
-        return [[word, 0xD3407C00 | first << 5 | first]]
-    if word & 0xFFFFFC00 == 0x4E180400:  # dup.2d a, b[1]
-        return [[lane | base | first for lane in (0x6E044400, 0x6E0C6400, 0x6E144400, 0x6E1C6400)]] if base >> 5 != first else []
-    for pair, one in ((0xA9000000, 0xF9000000), (0x29000000, 0xB9000000), (0xAD000000, 0x3D800000),
-                      (0x6D000000, 0xFD000000), (0x2D000000, 0xBD000000)):
-        if word & 0xFF800000 == pair and place < 64:
-            one |= word & 1 << 22 | base
-            low, high = one | place << 10 | first, one | place + 1 << 10 | second
-            if not word & 1 << 22:
-                return [[low, high], [high, low]]
-            # What the first one loads isn't where the second one looks, nor where it goes.
-            general = not word & 1 << 26
-            return [those for those in ([low, high], [high, low]) if first != second and not (general and those[0] & 31 == base >> 5)]
-    return []
-
-
-def runs_alike(it, made, address, meet):
-    """Follows a function's instructions in both, as they run, and gives how many there are. At a condition it follows both
-    ways, and it ends where it has been with the same two places."""
-    code, end = struct.unpack("<%dI" % (len(it.contents) // 4), it.contents), made.after(address)
-    refers = {offset // 4: (field, target) for offset, field, target in it.references}
-    pending, been = [(0, address)], set()
-
-    def nothing(word):
-        return word == NOP or word & 0xFFE0FFE0 == 0xAA0003E0 and word & 31 == word >> 16 & 31
-
-    def cuts(word):
-        """ubfx x, x, #0, #32, of what it makes."""
-        return 0xD3407C00 | (word & 31) * 0x21
-
-    def follows(there):
-        return made.word(there + 4) if there + 4 < end else 0
-
-    def past(here):
-        """The next instruction that does something, or None if there never is one."""
-        seen = set()
-        while nothing(code[here]) or code[here] >> 26 == 5 and here not in refers:
-            if here in seen:
-                return None
-            seen.add(here)
-            here += distance(code[here]) // 4 if code[here] >> 26 == 5 else 1
-        return here
-
+def told_apart(items, made, it, address):
+    """For the symbols that a function takes the addresses of, the places that its new code points to and that have what the
+    symbol has, by content or by name."""
+    end, places, pending, been = made.after(address), set(), [address], set()
     while pending:
-        here, there = pending.pop()
-        led = there
-        # Past what does nothing, and past jumps in the function. One that never leaves those has to be so in both.
-        here = past(here)
-        seen, begins = set(), False
-        while address <= there < end and there not in seen:
-            word = made.word(there)
-            if word >> 26 != 5 and not nothing(word) or word >> 26 == 5 and not address <= (made.goes(there, word)) < end:
-                break
-            seen.add(there)
-            there = made.goes(there, word) if word >> 26 == 5 else there + 4
-            begins = begins or there == address
-        if here is None:
-            assert there in seen, f"{it.name} goes on for ever only before"
+        start = pending.pop()
+        if start in been:
             continue
-        if not address <= there < end and there == led:
-            # A condition led to a jump elsewhere, and the function itself has that jump.
-            assert made.word(there) >> 26 == code[here] >> 26 == 5 and here in refers, f"{it.name} leaves at {there:#x}"
-            meet(refers[here][1], made.goes(there, made.word(there)))
-            continue
-        if (here, there) in been:
-            continue
-        been.add((here, there))
-        word = code[here]
-        if word >> 26 == 5 and begins:
-            meet(refers[here][1], address)  # it is the function itself, or one that is the same
-            continue
-        assert address <= there < end and there not in seen, f"{it.name} leaves at {there:#x}"
-        other = made.word(there)
-        if word & 0xFF000010 == 0x54000000:
-            ways = here + distance(word) // 4, here + 1
-            if other & 0xFF000010 == 0x54000000 and (other ^ word) & 15 < 2:
-                if (other ^ word) & 1:
-                    ways = ways[::-1]
-                pending += (ways[0], there + distance(other)), (ways[1], there + 4)
-            else:
-                pending += (ways[0], there), (ways[1], there)  # then both have to go on alike
-        elif here in refers:
-            field, target = refers[here]
-            if field == s.BRANCH:
-                assert other >> 26 == word >> 26, it.name
-                meet(target, made.goes(there, other))
-                step = 1
-            else:
-                assert field == s.ADDRESS and (word, code[here + 1]) == (other, made.word(there + 4)), it.name
-                (_, to), = made.at[there]
-                (_, low), = made.at[there + 4]
-                assert to == low, it.name
-                meet(target, to)
-                step = 2
-            if word >> 26 != 5:
-                pending.append((here + step, there + 4 * step))
-        elif word != other and (few := next((those for those in stands_for(other, follows(there)) if those[0] == word), None)):
-            for expected in few:
-                here = past(here)
-                assert here is not None and here not in refers and code[here] == expected, f"{it.name} differs at {4 * here:#x}"
-                here += 1
-            assert there not in made.at, it.name
-            pending.append((here, there + (8 if few[0] >> 23 == 0x1A5 else 4)))  # the two that start with a mov x, #0
+        been.add(start)
+        for at in range(start, end if start == address else made.after(start), 4):
+            word = made.word(at)
+            if word & 0x9F000000 == 0x90000000 and at in made.at:
+                places.add(made.pointed(at)[0])
+            elif word >> 26 & 31 == 5 and made.is_part(to := made.goes(at, word)):
+                pending.append(to)
+
+    def alike(symbol):
+        its = items.get(symbol)
+        if its is None:
+            return list(places)
+        if its.kind == s.CONSTANT and not its.references:
+            fit = [a for a in places if made.has(a, its.contents)]
         else:
-            assert word == other and there not in made.at, f"{it.name} differs at {4 * here:#x} and {there - address:#x}"
-            if word & 0xFFFFFC1F == 0xD61F0000:
-                # From the adr on, both are the same, so both have their table right behind.
-                back = next(n for n in range(1, 9) if code[here - n] & 0x9F000000 == 0x10000000)
-                assert code[here - back] & 0xFFFFE0 == (back + 1) << 5, it.name
-                assert all(made.word(there - 4 * n) == code[here - n] for n in range(1, back + 1)), it.name
-                one, two = here + 1, there + 4
-                while one < len(code) and code[one] >> 26 == 5 and one not in refers:
-                    assert two < end and made.word(two) >> 26 == 5, it.name
-                    pending.append((one, two))
-                    one, two = one + 1, two + 4
-            elif word != 0xD65F03C0 and stands_for(word)[:1] == [[word, cuts(word)]] and code[here + 1] == cuts(word) != follows(there):
-                pending.append((here + 2, there + 4))  # cutting what is short anyway
-            elif word != 0xD65F03C0 and word & 0xFFE0001F != 0xD4200000 and word >> 16:
-                pending.append((here + 1, there + 4))
-    return 4 * len(code)
+            name = its.name + (b".shortcut" if symbol[0] == s.SHORTCUT else b"")
+            fit = [a for a in places if name in made.names.get(a, ())]
+        return fit or list(places)
+
+    return alike
 
 
-def compare(folder):
+class Found:
+    """What same.py found of a function: for each reference where it leads now, and what same.Function says."""
+    def __init__(self, it, address, found):
+        self.leads_to = [found.meets.get(target) for _, _, target in it.references]
+        self.address, self.name, self.contents = address, it.name, it.contents
+        self.leads, self.deepest, self.lost, self.asks = found.leads, found.deepest, found.lost, found.asks
+
+
+def check_function(items, made, it, address):
+    try:
+        found = same.compared(same.Before(it.contents, it.references), made, address, told_apart(items, made, it, address))
+    except same.Differs as why:
+        raise AssertionError(f"{it.name.decode()} at {address:#x}: {why}")
+    return Found(it, address, found)
+
+
+UNCHECKED = 3072  # what the compiler lets a function use below a stack's limit without a look at that
+
+
+def room(found, taken, by_c, no_stack):
+    """Whether each function in C still has the room on the stack that it had, and nothing else can go down past the pages that
+    guard its end. The stack's limit lies 100 KiB above those, for the sake of C. A function that looks at it has all of what
+    it takes above it. So this goes over the ways from one that looks to all that don't: they may take UNCHECKED together, as
+    each alone always could, may not lead to C if a look was there before, and may not go in a circle.
+    `taken` are the functions that a call by an address can lead to, `by_c` those that C may call, which have to look, and
+    `no_stack` those of the runtime that take none."""
+    known = {}
+    for it in found:
+        one = known.setdefault(it.address, it)
+        one.lost = one.lost or it.lost  # the same code, of which one didn't look before either
+    looks = {at for at, it in known.items() if it.asks is not None}
+    for at, it in known.items():
+        # One that still looks wherever it did is as it was, also if it takes as much as a value says.
+        assert it.asks is None or not it.lost or it.deepest <= it.asks, f"{it.name.decode()} takes {it.deepest} bytes and asks for {it.asks}"
+        assert not it.lost or at not in by_c, f"{it.name.decode()} is called by C and doesn't look at the stack"
+    free = {at for at in known if at not in looks}
+    leads = {at: [(to, depth) for where, depth in known[at].leads for to in ([where] if where is not None else sorted(taken))] for at in free}
+    to_c = {at for at in free if any(to not in known and to not in no_stack for to, _ in leads[at])}
+    more = True
+    while more:
+        those = {at for at in free - to_c if any(to in to_c for to, _ in leads[at])}
+        to_c |= those
+        more = bool(those)
+    for at in to_c:
+        assert not known[at].lost, f"{known[at].name.decode()} doesn't look at the stack, and leads to C"
+    deep, open_ = {}, set()
+
+    def depth(at):
+        """The most that it and all it leads to take, up to the next look."""
+        if at not in free:
+            return 0
+        if at not in deep:
+            assert at not in open_, f"{known[at].name.decode()} leads to itself and nothing looks at the stack"
+            open_.add(at)
+            deep[at] = max([known[at].deepest] + [down + (by_address if to is None else depth(to)) for to, down in known[at].leads])
+            open_.discard(at)
+        return deep[at]
+
+    sys.setrecursionlimit(100_000)
+    # What is called by an address takes this much, with all that it calls: that is so if it follows from itself.
+    by_address = 0
+    most = max(free, key=depth)
+    while (own := max(map(depth, free & taken), default=0)) > by_address and depth(most) <= UNCHECKED:
+        by_address = own
+        deep.clear()
+        most = max(free, key=depth)
+    assert depth(most) <= UNCHECKED, f"{known[most].name.decode()} takes {depth(most)} bytes without a look at the stack"
+    return (f"{len(looks)} functions look whether the stack has room, and {sum(known[at].lost for at in free)} no longer do: "
+            f"at most {depth(most)} bytes are taken without a look")
+
+
+def is_clean(made, address):
+    """Whether what the link or the runtime has there reads none of what same.py doesn't compare before a call: x9-x17 and the
+    flags. That is what it counts on for code that isn't a function of the crates."""
+    pending, been = [(address, flow.SCRATCH)], set()
+    while pending:
+        at, unset = pending.pop()
+        while (at, unset) not in been:
+            been.add((at, unset))
+            word = made.word(at)
+            it = same.MEANING(word)
+            if it is None:
+                return False
+            kind, (reads, changes, _, _) = it[0], flow.about(word) or (0, 0, (), 0)
+            if kind in (same.CALL, same.TRAP) or kind == same.JUMP and at in made.at:
+                break
+            if kind in (same.WHEN, same.ZERO, same.BIT):
+                reads = flow.FLAGS if kind == same.WHEN else flow.bit(it[3])
+            elif kind == same.REGISTER:
+                reads = 1 << it[2]
+            elif kind == same.PAGE:
+                changes = 1 << it[1]
+            if reads & unset:
+                return False
+            if kind == same.REGISTER:
+                break
+            unset &= ~changes
+            if kind in (same.WHEN, same.ZERO, same.BIT):
+                pending.append((at + 4 * it[-1], unset))
+            at += 4 * it[1] if kind == same.JUMP else 4
+    return True
+
+
+class Workers:
+    """Looks at functions in several processes, each of which has all of the objects as they were when it began."""
+    def __init__(self, items, made):
+        Workers.has, self.known = (items, made), {}
+        self.pool = multiprocessing.get_context("fork").Pool(int(os.environ.get("JOBS") or 8))
+
+    @staticmethod
+    def one(what):
+        symbol, address = what
+        try:
+            return check_function(*Workers.has, Workers.has[0][symbol], address)
+        except AssertionError as why:
+            return str(why)
+
+    def look(self, those):
+        """For symbols and their addresses. Those that have the same code and are at one place are looked at once: where
+        their references lead has to be right for each."""
+        items, new = Workers.has[0], {}
+        for symbol, address in those:
+            it = items[symbol]
+            key = address, it.contents, tuple((o, f, t if t[0] == s.RUNTIME else None) for o, f, t in it.references)
+            new.setdefault(key, []).append(symbol)
+        more = [key for key in new if key not in self.known]
+        more.sort(key=lambda key: -len(key[1]))
+        told = self.pool.imap(Workers.one, [(new[key][0], key[0]) for key in more], max(1, min(16, len(more) // 100)))
+        self.known.update(zip(more, told))
+        return [(symbol, self.known[key]) for key, symbols in new.items() for symbol in symbols]
+
+
+def read(folder):
+    """All that the crates' objects define."""
     here = os.path.dirname(os.path.dirname(os.path.abspath(folder)))
     paths = [p for it in "core os access global alloc heap std".split() for p in glob.glob(f"{here}/out/library-opt/{it}-*.rto")]
     paths += [f"{folder}/{it}.rto" for it in "yeoul tarae_ring tarae_vt tarae battle battle_main".split()]
-    items = {it.symbol: it for path in paths for it in s.read(path)[1]}
+    return {it.symbol: it for path in paths for it in s.read(path)[1]}
+
+
+def compare(folder):
+    items = read(folder)
     made = Object(f"{folder}/linked.o")
     crossings = [s.Crossing(it) for it in items.values() if s.is_crossing(it)]
     adapters = {it.adapter(): it for it in crossings}
@@ -499,12 +723,30 @@ def compare(folder):
 
     main = min(made.named[b"battle_main::main"])  # its recipe and its descriptor have the same name
     meet((s.FUNCTION, s.child(s.root(b"battle_main"), b"main")), main)
-    size = 0
+    size, workers, wrong = 0, Workers(items, made), []
+    those = {}  # what was found of each function
 
     def follow():
+        waiting = []
+        while pending or waiting:
+            if not pending:
+                for symbol, found in workers.look([(symbol, places[symbol]) for symbol in waiting]):
+                    if isinstance(found, str):
+                        if not SAYS_ALL:
+                            raise AssertionError(found)
+                        wrong.append(found)
+                        continue
+                    those[symbol] = found
+                    for (_, _, target), to in zip(items[symbol].references, found.leads_to):
+                        if to is not None:
+                            meet(target, to)
+                waiting = []
+                continue
+            follow_one(pending.pop(), waiting)
+
+    def follow_one(symbol, waiting):
         nonlocal size
-        while pending:
-            symbol = pending.pop()
+        for _ in (0,):
             address = places[symbol]
             if symbol in adapters:
                 it = adapters[symbol]
@@ -536,7 +778,8 @@ def compare(folder):
             if it.kind > s.VARIABLE:
                 continue
             if symbol[0] in (s.FUNCTION, s.THUNK) and it.contents:
-                size += runs_alike(it, made, address, meet)
+                waiting.append(symbol)
+                size += len(it.contents)
                 continue
             found, skip = bytearray(made.bytes(address, len(it.contents))), []
             size += len(found)
@@ -647,16 +890,126 @@ def compare(folder):
         if symbol[0] in (s.RECIPE, s.DESCRIPTORS, s.LOCAL, s.SHORTCUT, s.RUNTIME) or symbol[0] == s.STATIC and is_named:
             assert address not in apart, f"{symbol} and {apart[address]} are at one place"
             apart[address] = symbol
+    for symbol in [symbol for symbol in those if symbol not in places]:
+        del those[symbol]  # it was only tried
+    workers.pool.terminate()
+    for why in wrong:
+        print(why)
+    assert not wrong, f"{len(wrong)} functions differ"
+    taken = {places[target] for symbol in places if symbol in items for _, field, target in items[symbol].references
+             if target in places and (field != s.BRANCH or symbol[0] == s.RECIPE)
+             and (target in adapters or target[0] in (s.FUNCTION, s.THUNK, s.RUNTIME, "C"))}  # the others are data
+    by_c = {places[(s.FUNCTION, it.function)] for it in crossings
+            if it.role in (s.ENTRY, s.ENDS_THREAD) and (s.FUNCTION, it.function) in places}
+    addresses = {it.address for it in those.values()}
+    for to in {to for it in those.values() for to, _ in it.leads if to is not None} - addresses:
+        assert is_clean(made, to), f"{made.names.get(to)} reads what a call leaves open"
+    print(room(those.values(), taken, by_c | {main}, {places[it] for it in s.NO_STACK if it in places}))
     print(f"{len(places)} items, {size} bytes before they were joined: each is where its references lead")
 
 
+def spoilt(what):
+    """What check_function says once one bit of one instruction of the function is another. That a reference leads elsewhere now
+    is what `compare` sees, as each symbol has one place."""
+    symbol, address, number, bit = what
+    items, made = Workers.has
+    was, leads_to = made.words, check_function(items, made, items[symbol], address).leads_to
+    made.words, made.last = list(was), (None, ())
+    made.words[number] ^= 1 << bit
+    try:
+        now = check_function(items, made, items[symbol], address).leads_to
+        return what, None if now == leads_to else "it leads elsewhere"
+    except AssertionError as why:
+        return what, str(why)
+    except Exception as why:  # it goes to where there is nothing
+        return what, repr(why)
+    finally:
+        made.words, made.last = was, (None, ())
+
+
+def known_functions(items, made):
+    """Those whose name says where they are, with where they begin and end."""
+    start, size = made.sections[0][:2]
+    names = collections.Counter(it.name for it in items.values() if it.kind == s.CODE and it.symbol[0] == s.FUNCTION)
+    known = []
+    for it in items.values():
+        its = [a for a in made.named.get(it.name, ()) if start <= a < start + size]
+        if it.kind == s.CODE and it.symbol[0] == s.FUNCTION and it.contents and names[it.name] == 1 and its:
+            known.append((it.symbol, min(its), made.after(min(its))))
+    return known
+
+
+def spoil(folder, count):
+    """Changes single bits in the functions that the link wrote, and in the parts that they go to, and says which of the
+    changes nothing sees."""
+    items, made = read(folder), Object(f"{folder}/linked.o")
+    known, start = known_functions(items, made), made.text
+    random.seed(int(os.environ.get("SEED") or 1))
+    workers, tries = Workers(items, made), []
+    those = random.choices(known, [end - address for _, address, end in known], k=count)
+    good = dict(workers.look({(symbol, address) for symbol, address, _ in those}))
+    for symbol, address, end in those:
+        if not isinstance(good[symbol], str):
+            at = random.randrange(address, end, 4)
+            if made.word(at) >> 26 & 31 == 5 and made.is_part(part := made.goes(at, made.word(at))):
+                at = random.randrange(part, made.after(part), 4)
+            tries.append((symbol, address, (at - start) // 4, random.randrange(32)))
+    seen, unseen = collections.Counter(), []
+    for (symbol, _, number, bit), why in workers.pool.imap_unordered(spoilt, tries, 8):
+        if why is None:
+            unseen.append((items[symbol].name.decode(), number, bit))
+        seen[why is not None] += 1
+    workers.pool.terminate()
+    for name, number, bit in sorted(unseen):
+        word = made.words[number]
+        print(f"not seen: {name} at {start + 4 * number:#x}: {word:#010x} became {word ^ 1 << bit:#010x}")
+    print(f"{len(tries)} changes of one bit, {seen[True]} seen")
+
+
+def ran(symbol):
+    """What runs.py finds of a function, if same.py takes it for the same."""
+    items, made = Workers.has
+    it, address = items[symbol[0]], symbol[1]
+    try:
+        found = check_function(items, made, it, address)
+    except AssertionError:
+        return None
+    leads = {target: to for (_, _, target), to in zip(it.references, found.leads_to) if to is not None}
+    for seed in range(4):
+        try:
+            differs = runs.differ(it.contents, it.references, made, address, leads, seed)
+        except same.Differs as why:
+            differs = why
+        if differs:
+            return f"{it.name.decode()} at {address:#x}, run {seed}: {str(differs)[:300]}"
+    return ""
+
+
+def run_some(folder, count):
+    """Runs functions before and after with made-up numbers: see runs.py."""
+    items, made = read(folder), Object(f"{folder}/linked.o")
+    random.seed(int(os.environ.get("SEED") or 1))
+    known = known_functions(items, made)
+    workers = Workers(items, made)
+    told = workers.pool.map(ran, [it[:2] for it in random.sample(known, min(count, len(known)))], 16)
+    workers.pool.terminate()
+    odd = [it for it in told if it]
+    print("\n".join(odd[:20]))
+    assert not odd, f"{len(odd)} functions do something else in a run"
+    print(f"{len(told)} functions of {len(known)} did the same in 4 runs each, {told.count(None)} of them not looked at")
+
+
 if __name__ == "__main__":
-    if len(sys.argv) > 1:
+    if len(sys.argv) > 2 and sys.argv[1] == "spoil":
+        spoil(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 2000)
+    elif len(sys.argv) > 2 and sys.argv[1] == "run":
+        run_some(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 2000)
+    elif len(sys.argv) > 1:
         compare(sys.argv[1])
     else:
         for test in (unused_goes, same_becomes_one, identity_stays, calls_lead_there, copies_wait, one_adapter, constants_pack,
                      free_words_go, ends_are_shared, runtime_is_near, tables_stay,
-                     few_become_one, unknown_stays,
+                     few_become_one, unknown_stays, same_sees, less_is_done, looks_go, room_is_kept,
                      another_compiler, written_as_read):
             test()
             print("ok ", test.__name__)

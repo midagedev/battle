@@ -1,0 +1,319 @@
+//! The projects that a session can be started in, however they became known: first those that something runs or ran in, by when that was,
+//! and then the repositories beside them, by when somebody worked there. `docs/WHY.md` 235.
+//!
+//! Nothing of it is kept but `recent.folders`: to look through two folders with 187 repositories takes less than to read an index.
+//! It reads disks, so not on the main thread.
+
+use crate::options::{RECENT_FOLDERS, REPOSITORIES};
+use crate::{daemon, env, list, settings};
+use std::fs;
+use std::path::Path;
+use std::time::UNIX_EPOCH;
+use tarae::client::Client;
+use tarae::json::{self, Value};
+use tarae_vt::lists::{self, Grow, ToList};
+
+/// How many folders are remembered as used last.
+pub const MOST_RECENT: usize = 30;
+/// How many projects anybody is shown.
+const MOST: usize = 300;
+/// In how many folders is looked for others, and at how many things in each.
+const MOST_ABOVE: usize = 24;
+const MOST_BESIDE: usize = 2000;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+pub struct Project {
+    pub path: String,
+    /// When it was used last, or if it `is_near`, when somebody last worked in it. In milliseconds since 1970, and 0 if nothing says so.
+    pub at: u64,
+    /// Nothing is known to have been started in it: it is only beside one where something was.
+    pub is_near: bool,
+}
+
+/// All that are known, in the order in which they are offered.
+pub fn known() -> Vec<Project> { gather(&Traces::now(), &Around::now()) }
+
+/// Remembers that something was started in this folder. `launch.rt` calls it, which every way to a session goes through.
+pub fn note(folder: &str) {
+    let around = Around::now();
+    let own = around.without_worktree(folder);
+    if !around.may_be_offered(&own) || RECENT_FOLDERS.list().first() == Some(&own) { return; }
+    RECENT_FOLDERS.put_first(&own, MOST_RECENT);
+}
+
+// ---- What says that a folder was used.
+
+#[derive(Clone, Debug, Default, Drop)]
+struct Traces {
+    /// What was started in last, newest first.
+    recent: Vec<String>,
+    /// Where sessions are or were, and when that was. The same folder may be there many times.
+    sessions: Vec<(String, u64)>,
+    /// Those that battle has made worktrees of.
+    repositories: Vec<String>,
+}
+
+impl Traces {
+    fn now() -> Traces {
+        let mut sessions = records();
+        // Only one that runs already: to look at a list starts no program.
+        let open = Client::connect_existing().ok().and_then(|mut it| daemon::list_from(&mut it).ok()).unwrap_or_default();
+        sessions.put_all(open.iter().map(|it| (it.cwd.clone(), it.asked.max(it.ended).unwrap_or(0))).listed());
+        Traces { recent: RECENT_FOLDERS.list(), sessions, repositories: REPOSITORIES.list() }
+    }
+}
+
+/// Of the sessions that `restore.rt` has written down, open and closed: only where and when, as the rest of it takes long to find out.
+fn records() -> Vec<(String, u64)> {
+    let Some(file) = tarae::home::dir().ok().map(|it| it.join("restore/sessions.json")) else { return Vec::new() };
+    let all = fs::read(&file).ok().and_then(|it| json::parse(&String::from_utf8_lossy(&it)).ok()).unwrap_or(Value::Null);
+    let number = |it: &Value, key: &str| it.get(key).and_then(Value::as_u64).unwrap_or(0);
+    all.as_array().map(|all| all.iter().filter_map(|it| Some((it.get("cwd")?.as_str()?.to_owned(), number(it, "ended").max(number(it, "started"))))).listed()).unwrap_or_default()
+}
+
+// ---- What is around them.
+
+#[derive(Clone, Debug, Default, Drop)]
+struct Around {
+    home: String,
+    /// Folders for what doesn't last, and battle's own: no project is in there.
+    left_out: Vec<String>,
+    /// The disks that are there now.
+    disks: Vec<String>,
+}
+
+/// Where a disk can be that is slow, or far away and gone: to look there may never end.
+const DISKS: &str = "/volumes";
+const AWAY: [&str; 6] = [DISKS, "/network", "/net", "/mnt", "/media", "/run/media"];
+/// In the home folder: where macOS asks the person first, with a window, or what isn't theirs to begin with.
+const ASKED: [&str; 9] = ["desktop", "documents", "downloads", "library", "movies", "music", "pictures", "public", ".trash"];
+/// Links that every Mac has.
+const LINKS: [&str; 3] = ["/tmp", "/var", "/etc"];
+
+fn is_in(folder: &str, above: &str) -> bool { folder.strip_prefix(above).is_some_and(|it| it.is_empty() || it.starts_with('/')) }
+
+impl Around {
+    fn now() -> Around {
+        let own = settings::folder().and_then(|it| it.to_str().map(|it| it.to_owned())).unwrap_or_default();
+        let mut left_out = ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", "/var/folders", "/private/var/folders"].iter().map(|it| (*it).to_owned()).listed();
+        // What keeps battle's own files is meant to last. So it is in a test.
+        let real = fs::canonicalize(own.as_str()).ok().and_then(|it| it.to_str().map(|it| it.to_owned())).unwrap_or_else(|| own.clone());
+        lists::keep(&mut left_out, |it| !is_in(&own, it) && !is_in(&real, it));
+        if !own.is_empty() { left_out.put(own); }
+        // Their names alone, which asks none of the disks.
+        let disks = fs::read_dir("/Volumes").into_iter().flatten().filter_map(|it| it.ok()?.file_name().to_str().map(|it| it.to_owned())).listed();
+        Around { home: env::home().unwrap_or_default(), left_out, disks }
+    }
+
+    /// Nothing is read there. That it is there may be asked, and nothing else.
+    fn is_guarded(&self, folder: &str) -> bool {
+        let (small, home) = (folder.to_lowercase(), self.home.to_lowercase());
+        AWAY.iter().any(|it| is_in(&small, it))
+            || !home.is_empty() && small.strip_prefix(home.as_str()).and_then(|it| it.strip_prefix('/')).and_then(|it| it.split('/').next()).is_some_and(|it| ASKED.contains(&it))
+    }
+
+    fn may_be_offered(&self, folder: &str) -> bool {
+        folder.starts_with('/') && !folder.contains(|c: char| c.is_control()) && !self.left_out.iter().any(|it| is_in(folder, it))
+    }
+
+    fn is_there(&self, folder: &str) -> bool {
+        if is_in(&folder.to_lowercase(), DISKS) { return folder.split('/').nth(2).is_some_and(|it| self.disks.iter().any(|own| own == it)); }
+        Path::new(folder).is_dir()
+    }
+
+    /// The repository around a folder, or else the folder itself.
+    fn project_of(&self, folder: &str) -> String { if self.is_guarded(folder) { folder.to_owned() } else { list::place(folder).root } }
+
+    /// The folder itself, but of a worktree its repository: a worktree goes when its work is done.
+    fn without_worktree(&self, folder: &str) -> String {
+        if !folder.starts_with('/') || self.is_guarded(folder) { return folder.to_owned(); }
+        let place = list::place(folder);
+        if place.linked { place.root } else { folder.to_owned() }
+    }
+
+    /// The folder that has this one, if others in it may be looked at. A home folder has too much that isn't a project.
+    fn beside<'a>(&self, folder: &'a str) -> Option<&'a str> {
+        let above = folder.rsplit_once('/')?.0;
+        if above.is_empty() || is_in(&self.home, above) || self.is_guarded(above) || !self.may_be_offered(above) || list::place(folder).below.is_some() { return None; }
+        // From the top, or something behind a link would be asked already.
+        let steps = above.match_indices('/').map(|it| it.0).skip(1).chain([above.len()]).map(|end| &above[..end]).filter(|it| !is_in(&self.home, it) && !LINKS.contains(it)).listed();
+        steps.into_iter().all(|it| fs::symlink_metadata(it).is_ok_and(|it| it.is_dir())).then_some(above)
+    }
+}
+
+// ---- Both together.
+
+fn gather(traces: &Traces, around: &Around) -> Vec<Project> {
+    let mut all = used(traces, around);
+    let near = near(&all, &traces.repositories, around);
+    all.put_all(near);
+    all.truncate(MOST);
+    all
+}
+
+/// Puts one in, or if it is there, only the later time.
+fn add(all: &mut Vec<Project>, path: &str, at: u64, is_near: bool) {
+    match all.iter_mut().find(|it| it.path == path) { Some(it) => it.at = it.at.max(at), None => all.put(Project { path: path.to_owned(), at, is_near }) }
+}
+
+fn used(traces: &Traces, around: &Around) -> Vec<Project> {
+    // Most were in a few folders.
+    let mut folders: Vec<Project> = Vec::new();
+    for (folder, at) in traces.sessions.iter().filter(|it| around.may_be_offered(&it.0)) { add(&mut folders, folder, *at, false); }
+    let mut all: Vec<Project> = Vec::new();
+    for it in &folders { add(&mut all, &around.project_of(&it.path), it.at, false); }
+    let mut recent: Vec<String> = Vec::new();
+    for it in &traces.recent { let own = around.without_worktree(it); if !recent.contains(&own) { add(&mut all, &own, 0, false); recent.put(own); } }
+    lists::keep(&mut all, |it| around.may_be_offered(&it.path) && around.is_there(&it.path));
+    // One without a time stands before the next one in the list of recent folders that has one.
+    let mut ranks: Vec<(String, u64, usize)> = Vec::new();
+    let mut next = 0;
+    for (n, path) in recent.iter().enumerate().rev() {
+        let Some(it) = all.iter().find(|it| it.path == *path) else { continue };
+        if it.at > 0 { next = it.at; }
+        ranks.put((path.clone(), next, n));
+    }
+    lists::sort_by_key(&mut all, |it| ranks.iter().find(|own| own.0 == it.path).map_or((u64::MAX - it.at, usize::MAX), |own| (u64::MAX - own.1, own.2)));
+    all
+}
+
+/// When something was last done with a repository: its own record of where `HEAD` was.
+fn worked(git: &str) -> u64 {
+    let changed = |name: &str| fs::metadata(format!("{git}/{name}").as_str()).and_then(|it| it.modified()).ok()?.duration_since(UNIX_EPOCH).ok();
+    changed("logs/HEAD").or_else(|| changed("HEAD")).map_or(0, |it| it.as_millis() as u64)
+}
+
+/// The repositories beside those that were used, without them.
+fn near(used: &[Project], repositories: &[String], around: &Around) -> Vec<Project> {
+    let mut all: Vec<Project> = Vec::new();
+    for it in repositories.iter().filter(|it| around.may_be_offered(it) && !around.is_guarded(it) && around.is_there(it)) { add(&mut all, it, worked(&format!("{it}/.git")), true); }
+    let mut above: Vec<String> = Vec::new();
+    for it in used.iter().chain(&all) {
+        if above.len() == MOST_ABOVE { break; }
+        if let Some(it) = around.beside(&it.path) && !above.iter().any(|own| own == it) { above.put(it.to_owned()); }
+    }
+    for above in &above {
+        for entry in fs::read_dir(above.as_str()).into_iter().flatten().take(MOST_BESIDE).filter_map(|it| it.ok()) {
+            // Not what a link leads to.
+            if !entry.file_type().is_ok_and(|it| it.is_dir()) { continue; }
+            let Some(name) = entry.file_name().to_str().map(|it| it.to_owned()).filter(|it| !it.starts_with('.')) else { continue };
+            let path = format!("{above}/{name}");
+            let dot = format!("{path}/.git");
+            let Ok(kind) = fs::symlink_metadata(dot.as_str()) else { continue };
+            if kind.is_dir() { add(&mut all, &path, worked(&dot), true); }
+            else if kind.is_file() {
+                let place = list::place(&path);
+                let git = fs::read_to_string(dot.as_str()).ok().and_then(|it| it.strip_prefix("gitdir:").map(|it| it.trim().to_owned()));
+                if let (true, false, Some(git)) = (place.linked, around.is_guarded(&place.root), git) { add(&mut all, &place.root, worked(&git), true); }
+            }
+        }
+    }
+    lists::keep(&mut all, |it| !used.iter().any(|own| own.path == it.path) && around.may_be_offered(&it.path) && around.is_there(&it.path));
+    lists::sort_by_key(&mut all, |it| u64::MAX - it.at);
+    all
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A home folder of its own, with nothing that is left out.
+    fn made(name: &str) -> Around {
+        let home = format!("/private/tmp/battle-projects-{name}-{}", std::process::id());
+        let _ = fs::remove_dir_all(home.as_str());
+        fs::create_dir_all(home.as_str()).unwrap();
+        Around { home, left_out: Vec::new(), disks: vec!["Stick".to_owned()] }
+    }
+    fn repository(path: &str) { fs::create_dir_all(format!("{path}/.git/logs").as_str()).unwrap(); fs::write(format!("{path}/.git/HEAD").as_str(), "ref: refs/heads/main\n").unwrap(); }
+    fn worktree(path: &str, of: &str) {
+        let git = format!("{of}/.git/worktrees/{}", list::base(path));
+        fs::create_dir_all(git.as_str()).unwrap();
+        fs::create_dir_all(path).unwrap();
+        fs::write(format!("{path}/.git").as_str(), &format!("gitdir: {git}\n")).unwrap();
+    }
+    fn names(all: &[Project], around: &Around) -> String { all.iter().map(|it| format!("{}{}", if it.is_near { "+" } else { "" }, it.path.replace(&format!("{}/", around.home), ""))).listed().join(" ") }
+    fn at(around: &Around, name: &str) -> String { format!("{}/{name}", around.home) }
+
+    #[test]
+    fn those_that_were_used_go_by_time_and_those_beside_them_follow() {
+        let it = made("order");
+        for name in ["work/one", "work/two", "work/three", "else/four"] { repository(&at(&it, name)); }
+        fs::create_dir_all(at(&it, "work/plain").as_str()).unwrap();
+        fs::create_dir_all(at(&it, "notes").as_str()).unwrap();
+        fs::create_dir_all(at(&it, "work/one/deep").as_str()).unwrap();
+        let traces = Traces {
+            sessions: vec![(at(&it, "work/one/deep"), 50), (at(&it, "work/one"), 20), (at(&it, "notes"), 90), (at(&it, "work/gone"), 99)], ..Traces::default()
+        };
+        assert_eq!(names(&used(&traces, &it), &it), "notes work/one");
+        let near = names(&near(&used(&traces, &it), &[], &it), &it);
+        assert!(near.contains("+work/two") && near.contains("+work/three") && !near.contains("plain") && !near.contains("four") && !near.contains("one"), "{near}");
+        assert_eq!(used(&traces, &it).iter().map(|it| it.at).listed(), vec![90, 50]);
+        let _ = fs::remove_dir_all(it.home.as_str());
+    }
+
+    #[test]
+    fn a_folder_without_a_time_keeps_its_place_among_the_recent_ones() {
+        let it = made("rank");
+        for name in ["a", "b", "c", "d", "e"] { fs::create_dir_all(at(&it, name).as_str()).unwrap(); }
+        let traces = Traces { recent: ["a", "b", "c", "d"].iter().map(|name| at(&it, name)).listed(), sessions: vec![(at(&it, "b"), 70), (at(&it, "e"), 60), (at(&it, "c"), 40)], ..Traces::default() };
+        assert_eq!(names(&used(&traces, &it), &it), "a b e c d");
+        let _ = fs::remove_dir_all(it.home.as_str());
+    }
+
+    #[test]
+    fn a_worktree_is_its_repository() {
+        let it = made("tree");
+        repository(&at(&it, "work/shop"));
+        repository(&at(&it, "far/api"));
+        worktree(&at(&it, "work/shop-coupons"), &at(&it, "work/shop"));
+        worktree(&at(&it, "work/api-dark"), &at(&it, "far/api"));
+        assert_eq!(it.without_worktree(&at(&it, "work/shop-coupons")), at(&it, "work/shop"));
+        let traces = Traces { recent: vec![at(&it, "work/shop-coupons")], sessions: vec![(at(&it, "work/shop-coupons"), 5)], ..Traces::default() };
+        assert_eq!(names(&gather(&traces, &it), &it), "work/shop +far/api");
+        // Those that battle has made worktrees of are known though all of these are gone.
+        let traces = Traces { repositories: vec![at(&it, "far/api")], ..Traces::default() };
+        assert_eq!(names(&gather(&traces, &it), &it), "+far/api");
+        let _ = fs::remove_dir_all(it.home.as_str());
+    }
+
+    #[test]
+    fn nothing_is_looked_for_where_macos_asks_or_a_disk_may_be_far() {
+        let it = made("guard");
+        for name in ["alone", "other", "Documents/one", "Documents/two", "work/one", "work/two", "back/three"] { repository(&at(&it, name)); }
+        std::os::unix::fs::symlink(at(&it, "back"), at(&it, "work/link")).unwrap();
+        std::os::unix::fs::symlink(at(&it, "back/three"), at(&it, "work/three")).unwrap();
+        // What is right in the home folder is taken if it was used, and brings nothing else.
+        let of = |names: &[&str]| Traces { sessions: names.iter().map(|name| (at(&it, name), 5)).listed(), ..Traces::default() };
+        assert_eq!(names(&gather(&of(&["alone"]), &it), &it), "alone");
+        assert_eq!(names(&gather(&of(&["Documents/one"]), &it), &it), "Documents/one");
+        assert_eq!(names(&gather(&of(&["work/one"]), &it), &it), "work/one +work/two");
+        assert_eq!(it.beside(&at(&it, "work/link/three")), None);
+        for folder in ["/Volumes/Stick/shop", "/Network/there/shop", &at(&it, "documents/one"), &at(&it, "Library/Mobile Documents/x")] { assert!(it.is_guarded(folder) && it.beside(folder).is_none(), "{folder}"); }
+        assert!(it.beside("/shop").is_none() && it.beside(&it.home).is_none());
+        // Of a disk only that it is there.
+        assert!(it.is_there("/Volumes/Stick/whatever") && !it.is_there("/Volumes/Gone/shop"));
+        let _ = fs::remove_dir_all(it.home.as_str());
+    }
+
+    /// `BATTLE_TIMES=/tmp/file tools/test.sh how_long` writes there how long it takes. It asks no daemon.
+    #[test]
+    #[ignore]
+    fn how_long_two_hundred_take() {
+        let Ok(file) = std::env::var("BATTLE_TIMES") else { return };
+        let it = made("time");
+        for n in 0..200 { repository(&at(&it, &format!("{}/project-{n}", if n < 100 { "one" } else { "two" }))); }
+        for n in 0..100 { worktree(&at(&it, &format!("one/project-{n}-tree")), &at(&it, &format!("one/project-{n}"))); }
+        let traces = Traces { sessions: (0..300u64).map(|n| (at(&it, &format!("{}/project-{}", if n % 2 == 0 { "one" } else { "two" }, n % 40 + n % 2 * 100)), n + 1)).listed(), ..Traces::default() };
+        let mut said = String::new();
+        for _ in 0..5 { let began = std::time::Instant::now(); let count = gather(&traces, &it).len(); said.push_str(&format!("{count} projects in {:?}\n", began.elapsed())); }
+        fs::write(file.as_str(), &said).unwrap();
+        let _ = fs::remove_dir_all(it.home.as_str());
+    }
+
+    #[test]
+    fn what_does_not_last_and_what_is_battles_own_is_no_project() {
+        let it = Around { home: "/Users/me".to_owned(), left_out: vec!["/private/tmp".to_owned(), "/Users/me/Library/Application Support/battle".to_owned()], disks: Vec::new() };
+        for folder in ["/private/tmp", "/private/tmp/x", "/Users/me/Library/Application Support/battle/lead", "desk:/work", "", "/a\nb"] { assert!(!it.may_be_offered(folder), "{folder}"); }
+        for folder in ["/private/tmpx", "/Users/me/code/shop", "/Users/me"] { assert!(it.may_be_offered(folder), "{folder}"); }
+    }
+}

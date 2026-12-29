@@ -1,6 +1,6 @@
 #!/bin/bash
 # tools/phone-web.sh [YEOUL]: writes src/phone/engine.rt, the terminal that the phone's page draws with, from a checkout of yeoul
-# (by default ../yeoul). It has two files of it, compressed:
+# (by default ../yeoul). It has two files of it, compressed by the Brotli that node has:
 #   yeoul.wasm   the engine, compiled by Rattle: INLINE=1500 web/tools/build-rattle.sh, which needs the compiler and minutes, so
 #                it is taken as built from web/out/yeoul-rattle.wasm, or from WASM=FILE
 #   view.js      what draws it on a canvas: web/view/src, bundled by esbuild (`npm ci` in web/ gets it)
@@ -17,16 +17,13 @@ node "$yeoul/web/tools/check-abi.mjs" "$wasm" >&2
 (cd "$yeoul/web" && node_modules/.bin/esbuild view/src/index.ts --bundle --format=esm --target=es2022 --minify --outfile="$work/view.js" --log-level=warning)
 cp "$wasm" "$work/yeoul.wasm"
 VIEW_COMMIT=$(git -C "$yeoul" log -1 --format=%H -- web/view/src) WASM_COMMIT=$wasm_commit python3 -I - "$work" src/phone/engine.rt <<'PY'
-import hashlib, os, sys, zlib
+import hashlib, os, subprocess, sys
 work, out = sys.argv[1:]
 
-def packed(data):
-    best = None
-    for memory in range(6, 10):
-        it = zlib.compressobj(9, zlib.DEFLATED, 31, memory)
-        some = it.compress(data) + it.flush()
-        if best is None or len(some) < len(best): best = some
-    return best
+def packed(path):
+    # As small as it goes, with a window that has all of it.
+    pack = "const z = require('zlib'), c = z.constants, d = require('fs').readFileSync(process.argv[1]); process.stdout.write(z.brotliCompressSync(d, { params: { [c.BROTLI_PARAM_QUALITY]: 11, [c.BROTLI_PARAM_LGWIN]: 24, [c.BROTLI_PARAM_SIZE_HINT]: d.length } }))"
+    return subprocess.run(["node", "-e", pack, path], check=True, stdout=subprocess.PIPE).stdout
 
 def literal(data):
     # A digit after `\0` or a quote would need care, so only what is plain is written as itself.
@@ -37,7 +34,7 @@ def literal(data):
     return "\\\n".join(lines + [line])
 
 env = os.environ
-text = f"""//! The terminal of the phone's page, compressed with gzip. Made by `tools/phone-web.sh` out of https://github.com/midagedev/yeoul:
+text = f"""//! The terminal of the phone's page, compressed with Brotli. Made by `tools/phone-web.sh` out of https://github.com/midagedev/yeoul:
 //! don't edit it here. It is source as `include_bytes!` isn't there in Rattle.
 //!
 //! yeoul.wasm: commit {env['WASM_COMMIT']}, compiled by Rattle (web/tools/build-rattle.sh with INLINE=1500)
@@ -45,8 +42,9 @@ text = f"""//! The terminal of the phone's page, compressed with gzip. Made by `
 """
 for name, file in [("WASM", "yeoul.wasm"), ("VIEW", "view.js")]:
     data = open(os.path.join(work, file), "rb").read()
-    small = packed(data)
+    small = packed(os.path.join(work, file))
     text += f"\n/// {file}, {len(data)} bytes with the SHA-256 {hashlib.sha256(data).hexdigest()}.\n"
+    text += f"pub const {name}_LONG: usize = {len(data)};\n"
     text += f'pub const {name}: &[u8; {len(small)}] = b"\\\n{literal(small)}";\n'
     print(f"{file}: {len(data)} bytes, {len(small)} compressed", file=sys.stderr)
 open(out, "w").write(text)

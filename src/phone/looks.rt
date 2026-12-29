@@ -1,0 +1,137 @@
+//! Which phones somebody looks at, by their `/api/events`: a page has it open for as long as it is on screen, and no longer.
+//!
+//! A phone that lost its network says nothing of that, and what stands between may hold the connection for minutes. So the page says that it
+//! is there, `POST /api/here`, when it hears something and hasn't asked for anything in ten seconds: the phone is awake for that line anyway.
+//! Whatever else it asks says so too. Who is silent for [`SILENCE`] is gone, and the stream ends.
+
+use crate::phone::push::now;
+use std::io::ErrorKind;
+use std::lang::rust::native::sync::Mutex;
+use tarae_vt::lists::{self, Grow};
+
+/// The Mac has something to say every 15 seconds at the latest, so a page that is there is heard every 25.
+const SILENCE: u64 = 35_000;
+/// Of one phone. A second one is there while the first hasn't noticed yet that it is over.
+const MOST_OF_ONE: usize = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind { Events, Screen }
+
+#[derive(Drop)]
+struct Stream { number: u64, device: String, kind: Kind, is_over: bool }
+
+/// Times are those of [`now`].
+#[derive(Drop)]
+struct Looks { streams: Vec<Stream>, next: u64, heard: Vec<(String, u64)> }
+
+impl Looks {
+    const fn new() -> Looks { Looks { streams: Vec::new(), next: 0, heard: Vec::new() } }
+
+    /// Another stream of this phone. Of [`Kind::Events`] the oldest gives way; `screen.rs` sees to its own.
+    fn open(&mut self, device: &str, kind: Kind, now: u64) -> u64 {
+        if kind == Kind::Events {
+            let count = self.streams.iter().filter(|it| it.device == device && it.kind == kind && !it.is_over).count();
+            let too_many = (count + 1).saturating_sub(MOST_OF_ONE);
+            for old in self.streams.iter_mut().filter(|it| it.device == device && it.kind == kind && !it.is_over).take(too_many) { old.is_over = true; }
+        }
+        self.next += 1;
+        self.streams.put(Stream { number: self.next, device: device.to_owned(), kind, is_over: false });
+        self.hear(device, now);
+        self.next
+    }
+
+    /// It has asked for something. That counts only of a page on screen: one that was put away may still end what it was at.
+    fn hear(&mut self, device: &str, now: u64) {
+        if !self.streams.iter().any(|it| it.device == device) { return; }
+        match self.heard.iter_mut().find(|it| it.0 == device) { Some(it) => it.1 = now, None => self.heard.put((device.to_owned(), now)) }
+    }
+
+    fn last(&self, device: &str) -> Option<u64> { self.heard.iter().find(|it| it.0 == device).map(|it| it.1) }
+
+    fn is_there(&self, device: &str, now: u64) -> bool { self.last(device).is_some_and(|at| now.saturating_sub(at) <= SILENCE) }
+
+    fn goes_on(&self, number: u64, now: u64) -> bool { self.streams.iter().any(|it| it.number == number && !it.is_over && self.is_there(&it.device, now)) }
+
+    /// `by_phone`: the phone has ended it, so it was there until now, with all that came before on its page.
+    fn close(&mut self, number: u64, by_phone: bool, now: u64) {
+        let Some(at) = self.streams.iter().position(|it| it.number == number) else { return };
+        let device = self.streams[at].device.clone();
+        if by_phone && self.is_there(&device, now) { self.hear(&device, now); }
+        lists::keep(&mut self.streams, |it| it.number != number);
+    }
+
+    fn is_looking(&self, device: &str, now: u64) -> bool { self.is_there(device, now) && self.streams.iter().any(|it| it.device == device) }
+}
+
+static ALL: Mutex<Looks> = Mutex::new(Looks::new());
+
+/// A stream of a phone, in the list for as long as this lives.
+pub struct Look { number: u64, is_left: bool }
+
+pub fn open(device: &str, kind: Kind) -> Look { Look { number: ALL.lock().open(device, kind, now()), is_left: false } }
+
+impl Look {
+    /// Not once the phone is silent, or has opened others since.
+    pub fn goes_on(&self) -> bool { ALL.lock().goes_on(self.number, now()) }
+
+    /// Nothing can be written to it any more. That is the phone's doing, unless it only took too long.
+    pub fn broke(&mut self, why: ErrorKind) { self.is_left = why != ErrorKind::TimedOut; }
+}
+
+impl Drop for Look {
+    fn drop(&mut self) { ALL.lock().close(self.number, self.is_left, now()); }
+}
+
+/// It has asked for something, whatever that is.
+pub fn hear(device: &str) { ALL.lock().hear(device, now()); }
+
+/// Whether the person has the page on that phone in front of them, as far as anybody can know.
+pub fn is_looking(device: &str, now: u64) -> bool { ALL.lock().is_looking(device, now) }
+
+/// When it was heard last with the page on screen.
+pub fn last(device: &str) -> Option<u64> { ALL.lock().last(device) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn who_says_nothing_is_gone() {
+        let mut all = Looks::new();
+        let one = all.open("a", Kind::Events, 1_000);
+        assert!(all.is_looking("a", 1_000 + SILENCE) && all.goes_on(one, 1_000 + SILENCE) && !all.is_looking("b", 1_000));
+        assert!(!all.is_looking("a", 1_001 + SILENCE) && !all.goes_on(one, 1_001 + SILENCE));
+        // It was only slow, and nobody has ended the stream yet.
+        all.hear("a", 40_000);
+        assert!(all.goes_on(one, 41_000));
+        all.close(one, false, 42_000);
+        assert!(!all.is_looking("a", 42_000) && all.last("a") == Some(40_000));
+        // A page that was put away may still end what it was at.
+        all.hear("a", 43_000);
+        assert_eq!(all.last("a"), Some(40_000));
+    }
+
+    #[test]
+    fn a_phone_that_ends_it_was_there_until_then() {
+        let mut all = Looks::new();
+        let one = all.open("a", Kind::Events, 0);
+        all.close(one, true, 9_000);
+        assert_eq!(all.last("a"), Some(9_000));
+        // What ends a stream that was silent for so long isn't the phone.
+        let two = all.open("a", Kind::Events, 10_000);
+        all.close(two, true, 10_001 + SILENCE);
+        assert_eq!(all.last("a"), Some(10_000));
+    }
+
+    #[test]
+    fn a_phone_has_two_and_the_oldest_gives_way() {
+        let mut all = Looks::new();
+        let [one, two, other, drawn] = [("a", Kind::Events), ("a", Kind::Events), ("b", Kind::Events), ("a", Kind::Screen)].map(|(device, kind)| all.open(device, kind, 0));
+        assert!([one, two, other, drawn].iter().all(|it| all.goes_on(*it, 0)));
+        let three = all.open("a", Kind::Events, 1);
+        assert!(!all.goes_on(one, 1) && [two, three, other, drawn].iter().all(|it| all.goes_on(*it, 1)));
+        all.close(one, true, 2);
+        let four = all.open("a", Kind::Events, 3);
+        assert!(!all.goes_on(two, 3) && [three, four, other, drawn].iter().all(|it| all.goes_on(*it, 3)));
+    }
+}

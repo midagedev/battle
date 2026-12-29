@@ -3,6 +3,7 @@
 #   MAIN=file.rt   another program on top of the same library, such as examples/window.rt
 #   TEST=1         the program that runs the library's #[test]s; use tools/test.sh
 #   OPT=1          optimized: specializes, inlines and allocates registers. It also compiles Rattle's library, once
+#   WORDS=FILE     where the languages go (default: words.bin beside OUT)
 #   SHRINK=0       leaves the optimized code as the compiler made it. Without this, tools/shrink.py takes out what is unused
 #                  and what is there twice
 #
@@ -107,7 +108,9 @@ compile tarae_ring "$tarae/crates/tarae-ring/src/lib.rs"
 compile tarae_vt "$tarae/crates/tarae-vt/src/lib.rs" --env "tarae_vt/CARGO_PKG_VERSION=$v"
 compile tarae "$tarae/crates/tarae/src/lib.rs" --feature tarae/rattle --env "tarae/CARGO_PKG_VERSION=$v"
 # The phone's page, compressed: as it is, it would be a quarter of a megabyte.
-/usr/bin/python3 -I "$here/tools/pack.py" src/phone/web.rt src/phone/web/{index.html,drawing.html,{app,chat,drawing,file,lead,link,picture,push,sw,term,thumbs,voice,words}.js,app.css}
+/usr/bin/python3 -I "$here/tools/pack.py" src/phone/web.rt src/phone/web/{index.html,drawing.html,{app,chat,drawing,file,folders,lead,link,picture,push,said,sw,term,thumbs,voice,words}.js,app.css}
+# The languages, in a file beside the executable, or where bundle.sh wants it. Only the former has the made-up language for tests.
+if [ -n "${WORDS:-}" ]; then /usr/bin/python3 -I "$here/tools/words.py" pack "$WORDS"; else /usr/bin/python3 -I "$here/tools/words.py" pack "$(dirname "$out")/words.bin" --made-up; fi
 compile battle "$here/src/lib.rt" --env "battle/BATTLE_VERSION=$(cat VERSION)" ${tests[@]+"${tests[@]}"}
 # As in what bundle.sh writes into Info.plist, for `battle --version`.
 commit=$(git rev-parse --short=12 HEAD 2> /dev/null || echo unknown)

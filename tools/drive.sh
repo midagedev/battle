@@ -2,12 +2,13 @@
 # drive.sh NAME [ARGUMENT]...: builds examples/NAME.rt and runs it with sessions and settings of its own, for a minute at
 # most (SECONDS_MAX). Whatever it started is ended afterwards. The user's sessions, clipboard and focus are not touched.
 # Without an ARGUMENT, which is where most of them put their pictures, those go to out/pictures/NAME.
+# What they try is in English, and the pictures are in en-XA. BATTLE_LANGUAGE=de has the pictures in German instead.
 # drive.sh --affected [--list] [BASE]: those that are near to what differs from main (or BASE), one after the other, a line for each. What
-# they said is in out/drives. --list only names them. ALL=1 takes all that check something, for after a merge: half an hour.
+# they said is in out/drives. --list only names them. ALL=1 takes all that check something here, for after a merge, and says which it leaves out.
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 affected() {
-  local list= name said status seconds bad=0 every=
+  local list= name said status seconds bad=0 untried=0 every=
   if [ "${1:-}" = --list ]; then list=1; shift; fi
   [ -z "${ALL:-}" ] || every=--every
   if [ -n "$list" ] && [ -z "$every" ]; then exec python3 -I "$here/tools/affected.py" "$@"; fi
@@ -29,13 +30,19 @@ affected() {
     # Without quotes, as `phone_page term` is a name and an argument.
     SECONDS_MAX=${seconds:-120} bash "$here/tools/drive.sh" $name > "$said" 2>&1 < /dev/null || status=$?
     printf '%-18s %3s ok' "$name" "$(grep -cE '^ *ok\b' "$said" || true)"
-    if [ $status = 0 ]; then echo; else
+    if [ $status = 0 ]; then echo; elif [ $status = 75 ]; then
+      # Neither passed nor failed: this Mac couldn't give what it takes. It says so, and the run as a whole isn't a clean one.
+      untried=$((untried + 1))
+      echo ", NOT TRIED"
+      grep -E '^NOT TRIED' "$said" | head -3 | sed 's/^NOT TRIED */    /' || true
+    else
       bad=$((bad + 1))
       echo ", FAILED (status $status), $said"
       grep -E '^ *(WRONG|FAILED|FAIL|wrong|failed)\b' "$said" | head -5 | sed 's/^ */    /' || true
     fi
   done <<< "$names"
-  [ $bad = 0 ]
+  [ $bad = 0 ] || return 1
+  [ $untried = 0 ] || { echo "drive.sh: $untried couldn't be tried here, and nothing failed" >&2; return 75; }
 }
 if [ "${1:-}" = --affected ]; then
   shift
@@ -57,15 +64,27 @@ TARAE_HOME=/tmp/ba-$(printf %s "$here/$name" | shasum | cut -c1-6)
 # Run from a session of battle, it would be taken for a command of that one.
 unset TARAE_SESSION
 export TARAE_HOME BATTLE_HOME=$TARAE_HOME/settings BATTLE_DRIVEN=1
+# Every drive begins in English, whatever the Mac has, and its pictures are in the made-up language, or in the one that is asked for: examples/tongue.rt.
+# The spaces are room for the longest code, as a drive that changes the language writes it over this one.
+export BATTLE_PICTURES=${BATTLE_LANGUAGE:-} BATTLE_LANGUAGE='en      '
 # Of a whole run only one goes on at a time, so there they share what was compiled, and the library is compiled once and not 70 times.
 # Who runs several one after the other in lanes beside each other gives each lane a word: BATTLE_TURN=1 BATTLE_LANE=2.
 together=${BATTLE_TURN:+drives${BATTLE_LANE:-}}
 MAIN=$here/examples/$source.rt WORK=$here/out/build-${together:-$name} bash "$here/tools/build.sh" "$here/out/$name"
+limited() { perl -e 'alarm shift; exec @ARGV or die' "$@"; }
 finish() {
+  # A daemon that answers nothing any more must not keep the run waiting: it is asked for a few seconds, and then ended by its number.
+  local it pid
   for it in "$TARAE_HOME"/sessions/*/; do
-    [ -d "$it" ] && "$here/out/$name" kill "$(basename "$it")" > /dev/null 2>&1
+    [ ! -d "$it" ] || limited 10 "$here/out/$name" kill "$(basename "$it")" > /dev/null 2>&1 || [ $? != 142 ] || break
   done
-  "$here/out/$name" daemon stop > /dev/null 2>&1
+  if ! limited 10 "$here/out/$name" daemon stop > /dev/null 2>&1; then
+    # It alone holds this file, and the keeper of each session its socket. A keeper would go on for good without a daemon.
+    for pid in $(limited 10 lsof -t "$TARAE_HOME/daemon.lock" "$TARAE_HOME"/sessions/*/k.sock 2> /dev/null); do
+      echo "drive.sh: $pid of the daemon and its sessions didn't stop when asked, so it was ended" >&2
+      kill -9 "$pid" 2> /dev/null
+    done
+  fi
   rm -rf "$TARAE_HOME"
 }
 trap 'finish || true' EXIT
@@ -73,4 +92,4 @@ if [ $# = 0 ]; then
   mkdir -p "$here/out/pictures/$name"
   cd "$here/out/pictures/$name"
 fi
-perl -e 'alarm shift; exec @ARGV or die' "${SECONDS_MAX:-60}" "$here/out/$name" "$@"
+limited "${SECONDS_MAX:-60}" "$here/out/$name" "$@"

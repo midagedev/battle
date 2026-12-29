@@ -12,7 +12,7 @@ const battleTerm = (() => {
   const box = $("term"), lane = $("lane"), past = $("past"), glass = $("glass"), thumbs = $("thumbs"), since = $("since");
   /// Kinds of frames: those of tarae, and two of the phone's server.
   const OUTPUT = 1, REPAINT = 2, ENDED = 3, PICTURE = 4, SIZE = 5, ABOUT = 0x40;
-  const FAMILY = 'ui-monospace, "SF Mono", Menlo, Consolas, "Roboto Mono", "Apple SD Gothic Neo", "Noto Sans KR", monospace';
+  const FAMILY = 'ui-monospace, "SF Mono", Menlo, Consolas, "Roboto Mono", ' + getComputedStyle(document.documentElement).getPropertyValue("--han") + ', monospace';
   /// Letters of 13 give 46 columns on a phone of 390.
   const USUAL = 13, SMALLEST = 7, LARGEST = 26, SIDE = 8;
   /// Lines above the screen: at first, and once somebody is at the top of those.
@@ -21,7 +21,7 @@ const battleTerm = (() => {
   /// PNG file, which say how large it is, and then the 32 letters of the name to ask the Mac for it by.
   const PICTURES = 8 << 20, STANDS = 56;
 
-  let on = { token: () => "", change() {}, forgotten() {}, copied() {}, link() {}, write() {}, tint() {}, reading() {}, picture() {}, newest() {}, live: () => true, asks: () => false, failed() {} };
+  let on = { token: () => "", ask: async () => ({ ok: false, status: 0 }), change() {}, copied() {}, link() {}, write() {}, tint() {}, reading() {}, picture() {}, newest() {}, live: () => true, asks: () => false, failed() {} };
 
   // ---- Its parts, which come only when a terminal is wanted for the first time.
 
@@ -150,22 +150,22 @@ const battleTerm = (() => {
   async function drawn(name) {
     const it = at;
     if (!it || !it.stream) throw new Error("no stream");
-    const answer = await fetch(`/api/drawn?stream=${it.stream}&name=${name}`, { headers: headers(), signal: AbortSignal.timeout(30000), cache: "no-store", credentials: "omit", redirect: "error" });
+    const answer = await on.ask(`/api/drawn?stream=${it.stream}&name=${name}`);
     if (!answer.ok) throw new Error("status " + answer.status);
     return answer.blob();
   }
 
   // ---- The stream.
 
-  const headers = () => ({ Authorization: "Bearer " + on.token() });
   function say(what) {
     const it = at;
     if (!it || !it.stream) return Promise.resolve();
     it.told = Date.now();
     it.acked = it.sent;
-    return fetch("/api/screen", { method: "POST", cache: "no-store", credentials: "omit", redirect: "error", keepalive: true,
-      headers: { ...headers(), "Content-Type": "application/json" }, body: JSON.stringify({ stream: it.stream, got: it.sent, ...what }) })
-      .then(answer => { if (answer.status === 404 && it === at && it.stop) it.stop.abort(); }).catch(() => {});
+    return on.ask("/api/screen", { stream: it.stream, got: it.sent, ...what }, { keepalive: true })
+      // Read to its end, or the browser counts it as still under way, and of such as may outlive the page it lets no more than 64 KB be. That is a
+      // thousand of these, and then the Mac hears no longer how far this is, and stops.
+      .then(answer => { if (answer.status === 404 && it === at && it.stop) it.stop.abort(); return answer.arrayBuffer(); }).catch(() => {});
   }
   /// Asks for the size that is wanted here.
   function ask() {
@@ -199,10 +199,8 @@ const battleTerm = (() => {
     try {
       // By itself it takes the size only if nobody has used the session on the Mac since it had it.
       const had = again && it.live ? `&had=${Date.now() - it.live}` : "";
-      const answer = await fetch(`/api/screen?session=${encodeURIComponent(it.id)}&history=${it.history}&cols=${wanted.cols}&rows=${wanted.rows}${had}`,
-        { headers: headers(), signal: stop.signal, cache: "no-store", credentials: "omit", redirect: "error" });
+      const answer = await on.ask(`/api/screen?session=${encodeURIComponent(it.id)}&history=${it.history}&cols=${wanted.cols}&rows=${wanted.rows}${had}`, null, { signal: stop.signal });
       status = answer.status;
-      if (status === 401) on.forgotten();
       if (answer.ok) await follow(it, answer.body.getReader());
     } catch { /* what comes next is the same for all of them */ }
     if (it !== at || it.stop !== stop) return;
@@ -452,7 +450,7 @@ const battleTerm = (() => {
     forget();
     it.mark = { name: found.name, row: numberOf(line), said: saidIn(line), from: -BEFORE, lost: 0, over: false };
     it.still = performance.now();
-    since.lastElementChild.textContent = /^ko(-|$)/i.test(navigator.language || "") ? "여기부터 새 줄" : "New lines from here";
+    since.lastElementChild.textContent = t("New lines from here");
     goTo(line - BEFORE);
     trace();
   }
@@ -732,8 +730,7 @@ const battleTerm = (() => {
       const some = Math.max(-32, Math.min(32, wheels)), { row, col } = view.cellAt(...point);
       wheels -= some;
       try {
-        const answer = await fetch("/api/wheel", { method: "POST", cache: "no-store", credentials: "omit", redirect: "error", signal: AbortSignal.timeout(5000),
-          headers: { ...headers(), "Content-Type": "application/json" }, body: JSON.stringify({ session: at.id, up: some > 0, rows: Math.abs(some), row, col }) });
+        const answer = await on.ask("/api/wheel", { session: at.id, up: some > 0, rows: Math.abs(some), row, col }, { signal: AbortSignal.timeout(5000) });
         if (!answer.ok) wheels = 0;
       } catch { wheels = 0; }
     }
@@ -769,7 +766,8 @@ const battleTerm = (() => {
   function around(it, down) {
     const all = [];
     all.sure = true;
-    for (let own = view.lineOn(it.row); all.length < MOST_ROWS;) {
+    // While a program pours it can be gone already.
+    for (let own = view.lineOn(it.row); own && all.length < MOST_ROWS;) {
       const other = view.lineOn(down ? own.row + own.rows : own.row - 1);
       if (!(down ? goesOn(own, other) : goesOn(other, own))) break;
       all.sure &&= !roomIn(down ? own : other);
@@ -804,7 +802,7 @@ const battleTerm = (() => {
   /// Should the browser not take that file, a press on a name still shows its picture.
   const small = (() => { try { return battleThumbs; } catch { return { begin() {}, show() {}, follow() {}, soon() {}, forget() {}, among: () => [] }; } })();
   small.begin({
-    view: () => view, headers, held: () => fingers > 0 || gliding,
+    view: () => view, ask: (...all) => on.ask(...all), held: () => fingers > 0 || gliding,
     open: it => on.picture({ ...it, all: small.among() }), newest: it => on.newest(it),
     /// Rows above and below those of the terminal that are drawn too.
     beyond: () => reading ? beyond : [0, 0],
@@ -843,8 +841,7 @@ const battleTerm = (() => {
     try {
       const seen = Array.from({ length: view.rows }, (_, n) => view.engine.copy([n, 0], [n, view.cols - 1], false).trimEnd());
       const request = [...crypto.getRandomValues(new Uint8Array(16))].map(n => n.toString(16).padStart(2, "0")).join("");
-      await fetch("/api/click", { method: "POST", cache: "no-store", credentials: "omit", redirect: "error", signal: AbortSignal.timeout(8000),
-        headers: { ...headers(), "Content-Type": "application/json" }, body: JSON.stringify({ request, session: at.id, row, col, cols: view.cols, seen }) });
+      await on.ask("/api/click", { request, session: at.id, row, col, cols: view.cols, seen }, { signal: AbortSignal.timeout(8000) });
     } catch { /* nobody knows whether it arrived, and the screen will show it */ }
     pressing = false;
   }

@@ -199,13 +199,13 @@ const battleWords = (() => {
   }
 
   function code(said, name, how) {
-    const box = element("div", "code"), copy = element("button", "", t("Copy", "복사")), pre = element("pre", "", said);
+    const box = element("div", "code"), copy = element("button", "", t("Copy")), pre = element("pre", "", said);
     copy.type = "button";
     copy.addEventListener("click", async () => {
       let good = true;
       try { await navigator.clipboard.writeText(said); } catch { good = false; }
-      copy.textContent = good ? t("Copied", "복사함") : t("Not allowed", "막혔습니다");
-      setTimeout(() => { copy.textContent = t("Copy", "복사"); }, 1500);
+      copy.textContent = good ? t("Copied") : t("Not allowed");
+      setTimeout(() => { copy.textContent = t("Copy"); }, 1500);
     });
     box.append(pre, copy);
     // A long line with colours in it is what Safari on an iPhone never comes back from.

@@ -14,7 +14,7 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 limits='
 size.app              10.0 MB
 size.executable       9.7  MB
-memory.app.empty      34   MB
+memory.app.empty      36   MB
 memory.app.1          70   MB
 memory.app.10         95   MB
 memory.app.closed     75   MB

@@ -24,10 +24,26 @@ const battleVoice = typeof AudioWorkletProcessor === "function" ? null : (() => 
   const rest = ms => new Promise(done => setTimeout(done, ms));
   const newName = () => [...crypto.getRandomValues(new Uint8Array(16))].map(n => n.toString(16).padStart(2, "0")).join("");
 
+  // ---- What is spoken: what was chosen here last, or else what the page is read in. One press goes on to the next that the person may speak: those
+  // of the phone, that of battle on the Mac, and English, in which there is much to say about code.
+
+  const NAMES = { en: "English", ko: "한국어", ja: "日本語", "zh-Hans": "简体中文", "zh-Hant": "繁體中文", de: "Deutsch", fr: "Français", es: "Español", "pt-BR": "Português" };
+  let onMac = "";
+  /// Our name for what a browser calls a language, as `known` of src/words.rt has it.
+  const known = tag => {
+    const [first, ...rest] = String(tag).toLowerCase().split("-");
+    if (first === "zh") return rest.includes("hant") || !rest.includes("hans") && rest.some(it => ["tw", "hk", "mo"].includes(it)) ? "zh-Hant" : "zh-Hans";
+    return Object.keys(NAMES).find(it => it.split("-")[0] === first);
+  };
+  const all = () => [...new Set([battleLanguage, ...navigator.languages || [], onMac, "en"].map(known).filter(Boolean))];
+  const spoken = () => known(on.language()) || all()[0];
+  const others = () => { const several = all(), at = several.indexOf(spoken()); return [...several.slice(at + 1), ...several.slice(0, Math.max(at, 0))]; };
+
   // ---- The text. It is the session's draft all the while, so nothing is lost whatever happens.
 
-  const joined = (...all) => all.map(one => one.trim()).filter(Boolean).join(" ");
-  const textOf = its => { const said = joined(...its.said); return its.base && said ? its.base.replace(/[^\S\n]+$/, "") + (/\n\s*$/.test(its.base) ? "" : " ") + said : its.base || said; };
+  const between = () => /^(ja|zh)/.test(spoken()) ? "" : " ";
+  const joined = (...all) => all.map(one => one.trim()).filter(Boolean).join(between());
+  const textOf = its => { const said = joined(...its.said); return its.base && said ? its.base.replace(/[^\S\n]+$/, "") + (/\n\s*$/.test(its.base) ? "" : between()) + said : its.base || said; };
   function keep(its) { on.keep(its.v, textOf(its)); }
 
   // ---- What one sees
@@ -52,13 +68,13 @@ const battleVoice = typeof AudioWorkletProcessor === "function" ? null : (() => 
   }
 
   function drawCues() {
-    const box = $("voice-cues"), all = [["send", t("send", "보내기")], ["again", t("take back", "지우기")], ["stop", t("stop", "멈추기")]];
+    const box = $("voice-cues"), all = [["send", t("send")], ["again", t("take back")], ["stop", t("stop")]];
     // Of the words for it, one in the language that is spoken.
-    const pick = words => words.find(word => /[가-힣]/.test(word) === (on.language() === "ko")) || words[0];
+    const pick = words => words.find(word => /[가-힣]/.test(word) === (spoken() === "ko")) || words[0];
     box.replaceChildren(...all.filter(([cue]) => cues[cue].length).map(([cue, does]) => {
       const one = document.createElement("span"), word = document.createElement("b");
       one.dataset.cue = cue;
-      word.textContent = t("“", "‘") + pick(cues[cue]) + t("”", "’");
+      word.textContent = t("“{text}”", { text: pick(cues[cue]) });
       one.append(word, " " + does);
       return one;
     }));
@@ -66,19 +82,19 @@ const battleVoice = typeof AudioWorkletProcessor === "function" ? null : (() => 
 
   function draw() {
     if (!it) return;
-    const base = it.base.trim(), said = joined(...it.said), waits = it.phase === "opens" ? t("Getting ready", "준비하는 중") : it.phase === "ends" ? t("One moment", "마무리하는 중") : t("Listening", "듣는 중");
+    const base = it.base.trim(), said = joined(...it.said), waits = it.phase === "opens" ? t("Getting ready") : it.phase === "ends" ? t("One moment") : t("Listening");
     $("voice-was").textContent = base ? base + " " : "";
     $("voice-said").textContent = said ? said + " " : "";
     $("voice-now").textContent = it.now;
     $("voice-text").classList.toggle("empty", !base && !said && !it.now);
-    $("voice-none").textContent = it.phase === "opens" ? "" : it.unheard ? t("Nothing is heard. Speak closer to the phone", "소리가 들리지 않습니다. 폰에 더 가까이 말해 보세요") : t("Speak now", "말씀하세요");
+    $("voice-none").textContent = it.phase === "opens" ? "" : it.unheard ? t("Nothing is heard. Speak closer to the phone") : t("Speak now");
     $("voice-how").textContent = waits;
     $("voice").dataset.phase = it.phase;
     $("voice-send").disabled = it.phase !== "hears" || !(base || said || it.now || on.hasMore(it.v));
     $("voice-again").disabled = it.phase !== "hears" || !it.said.length && !it.now;
     $("voice-stop").disabled = it.phase === "ends";
-    $("voice-lang").textContent = on.language() === "ko" ? "한국어" : "English";
-    $("voice-lang").disabled = it.phase !== "hears";
+    $("voice-lang").textContent = NAMES[spoken()];
+    $("voice-lang").disabled = it.phase !== "hears" || others().length === 0;
     const text = $("voice-text");
     text.scrollTop = text.scrollHeight;
   }
@@ -151,8 +167,8 @@ const battleVoice = typeof AudioWorkletProcessor === "function" ? null : (() => 
       if (!cue) its.said.push(text);
       else {
         light(cue);
-        if (cue === "again") { if (its.said.pop() === undefined) on.aloud(t("Nothing to take back.", "지울 말이 없습니다.")); else on.aloud(t("Taken back.", "지웠습니다.")); }
-        else if (cue === "send" && !textOf(its).trim() && !on.hasMore(its.v)) on.aloud(t("Nothing to send yet.", "아직 보낼 글이 없습니다."));
+        if (cue === "again") { if (its.said.pop() === undefined) on.aloud(t("Nothing to take back.")); else on.aloud(t("Taken back.")); }
+        else if (cue === "send" && !textOf(its).trim() && !on.hasMore(its.v)) on.aloud(t("Nothing to send yet."));
         else { ends = cue; break; }
       }
     }
@@ -165,9 +181,9 @@ const battleVoice = typeof AudioWorkletProcessor === "function" ? null : (() => 
   }
 
   const SAID = {
-    not_allowed: () => t("The Mac may not recognize speech. In its System Settings, Privacy & Security, Speech Recognition, turn on battle.", "Mac이 말을 받아쓸 수 없습니다. Mac의 시스템 설정 → 개인정보 보호 및 보안 → 음성 인식에서 battle을 켜 주세요."),
-    off: () => t("Dictation is off on the Mac. Turn it on in its System Settings, Keyboard.", "Mac의 받아쓰기가 꺼져 있습니다. Mac의 시스템 설정 → 키보드에서 받아쓰기를 켜 주세요."),
-    failed: () => t("The Mac could not make text of it. Try once more.", "Mac이 받아쓰지 못했습니다. 다시 해 보세요."),
+    not_allowed: () => t("The Mac may not recognize speech. In its System Settings, Privacy & Security, Speech Recognition, turn on battle."),
+    off: () => t("Dictation is off on the Mac. Turn it on in its System Settings, Keyboard."),
+    failed: () => t("The Mac could not make text of it. Try once more."),
   };
 
   async function pump(its) {
@@ -177,7 +193,7 @@ const battleVoice = typeof AudioWorkletProcessor === "function" ? null : (() => 
       try { its.flight = tell(its, false); answer = await its.flight; }
       catch (error) {
         if (its !== it || its.phase !== "hears") return;
-        return cut(error.status ? SAID.failed() : t("The connection is gone, so it stopped listening.", "연결이 끊겨 듣기를 멈췄습니다."), true);
+        return cut(error.status ? SAID.failed() : t("The connection is gone, so it stopped listening."), true);
       }
       if (its !== it || its.phase !== "hears") { its.missed = answer; return; }
       const order = take(its, answer);
@@ -186,9 +202,9 @@ const battleVoice = typeof AudioWorkletProcessor === "function" ? null : (() => 
       if (order === "stop") return stop(its);
       if (answer.trouble) return cut((SAID[answer.trouble] || SAID.failed)(), true);
       const now = Date.now();
-      if (now - touchedAt > LEFT) return cut(t("Nobody touched the phone for 10 minutes, so it stopped listening.", "10분 동안 화면을 건드리지 않아 듣기를 멈췄습니다."));
-      if (now - its.heardAt > DEAF || its.waits > MOST) return cut(t("The microphone went away. Press it to go on.", "마이크가 끊겼습니다. 다시 누르면 이어집니다."), true);
-      if (now - its.spokeAt > IDLE) return cut(t("Nobody spoke for a minute, so it stopped listening.", "1분 동안 말이 없어 듣기를 멈췄습니다."));
+      if (now - touchedAt > LEFT) return cut(t("Nobody touched the phone for 10 minutes, so it stopped listening."));
+      if (now - its.heardAt > DEAF || its.waits > MOST) return cut(t("The microphone went away. Press it to go on."), true);
+      if (now - its.spokeAt > IDLE) return cut(t("Nobody spoke for a minute, so it stopped listening."));
       if (now - its.loudAt > UNHEARD && !its.unheard && !textOf(its)) { its.unheard = true; draw(); }
       await rest(Math.max(0, STEP - (Date.now() - began)));
     }
@@ -246,26 +262,26 @@ const battleVoice = typeof AudioWorkletProcessor === "function" ? null : (() => 
 
   const NOT = {
     denied: () => SAID.not_allowed(),
-    restricted: () => t("This Mac is set up not to recognize speech.", "이 Mac에서는 음성 인식이 제한되어 있습니다."),
-    no_language: () => t("This Mac can't recognize that language by itself. Add it in its System Settings, Keyboard, Dictation. battle sends no sound to Apple.", "이 Mac은 이 언어를 스스로 받아쓰지 못합니다. Mac의 시스템 설정 → 키보드 → 받아쓰기에서 언어를 추가해 주세요. battle은 소리를 Apple로 보내지 않습니다."),
-    unsupported: () => t("This battle on the Mac can't recognize speech.", "Mac에 있는 이 battle로는 말을 받아쓸 수 없습니다."),
+    restricted: () => t("This Mac is set up not to recognize speech."),
+    no_language: () => t("This Mac can't recognize that language by itself. Add it in its System Settings, Keyboard, Dictation. battle sends no sound to Apple."),
+    unsupported: () => t("This battle on the Mac can't recognize speech."),
   };
-  const stateNow = async (method = "GET", language = on.language()) => { const { state, cues: all } = (await on.ask(method, "/api/voice?lang=" + language, method === "POST" ? {} : undefined)).body; cues = all; return state; };
+  const stateNow = async (method = "GET", language = spoken()) => { const { state, cues: all, own } = (await on.ask(method, "/api/voice?lang=" + language, method === "POST" ? {} : undefined)).body; cues = all; onMac = own; return state; };
 
   /// The question comes up on the Mac, and only the person there can answer it.
   async function askMac(v) {
-    on.note(v, { text: t("The Mac asks now whether battle may recognize speech. Say yes there.", "지금 Mac 화면에 battle이 말을 받아써도 되는지 묻는 창이 있습니다. 거기서 허용해 주세요.") });
+    on.note(v, { text: t("The Mac asks now whether battle may recognize speech. Say yes there.") });
     try {
       let state = await stateNow("POST");
       for (let n = 0; state === "ask" && n < 80; n++) { await rest(1500); if (document.hidden) continue; state = await stateNow(); }
-      on.note(v, state === "ready" ? { text: t("The Mac is ready. Press the microphone and speak.", "준비됐습니다. 마이크를 누르고 말씀하세요.") }
-        : { text: (NOT[state] || (() => t("The Mac has no answer yet. Press the microphone again once it has.", "Mac에서 아직 답하지 않았습니다. 답한 뒤에 마이크를 다시 눌러 주세요.")))(), bad: true });
-    } catch { on.note(v, { text: t("No answer from the Mac.", "Mac에서 답이 없습니다."), bad: true }); }
+      on.note(v, state === "ready" ? { text: t("The Mac is ready. Press the microphone and speak.") }
+        : { text: (NOT[state] || (() => t("The Mac has no answer yet. Press the microphone again once it has.")))(), bad: true });
+    } catch { on.note(v, { text: t("No answer from the Mac."), bad: true }); }
   }
 
   async function start(v, base) {
     if (it || !can) return;
-    const its = it = { v, base, said: [], now: "", phase: "opens", name: newName(), goesOn: false, lang: on.language(), n: 0, got: 0, waiting: [], waits: 0, heardAt: 0, loudAt: 0, spokeAt: 0, unheard: false, flight: null, missed: null, dropped: false, context: null };
+    const its = it = { v, base, said: [], now: "", phase: "opens", name: newName(), goesOn: false, lang: spoken(), n: 0, got: 0, waiting: [], waits: 0, heardAt: 0, loudAt: 0, spokeAt: 0, unheard: false, flight: null, missed: null, dropped: false, context: null };
     // Browsers let a page have sound only from a press on.
     its.context = new AudioContext();
     its.context.resume().catch(() => {});
@@ -275,20 +291,20 @@ const battleVoice = typeof AudioWorkletProcessor === "function" ? null : (() => 
     on.draw();
     const fail = said => { if (its !== it) return; close(its); on.note(v, said); };
     let state;
-    try { state = await stateNow(); } catch { return fail({ text: t("No answer from the Mac.", "Mac에서 답이 없습니다."), bad: true }); }
+    try { state = await stateNow(); } catch { return fail({ text: t("No answer from the Mac."), bad: true }); }
     if (its !== it) return;
-    if (state === "ask") return fail({ text: t("The Mac makes the text, by itself, and has to be allowed to once. The question comes up on its screen.", "말은 Mac이 스스로 받아씁니다. 처음 한 번 Mac에서 허락해야 하고, 묻는 창은 Mac 화면에 뜹니다."), act: t("Ask on the Mac", "Mac에 묻는 창 띄우기"), run: () => askMac(v) });
+    if (state === "ask") return fail({ text: t("The Mac makes the text, by itself, and has to be allowed to once. The question comes up on its screen."), act: t("Ask on the Mac"), run: () => askMac(v) });
     if (state !== "ready") return fail({ text: (NOT[state] || NOT.unsupported)(), bad: true });
     drawCues();
     try { await open(its); }
     catch (error) {
-      return fail({ bad: true, text: error.name === "NotAllowedError" ? t("The microphone is blocked here. Allow it for this page in the settings of the browser or the phone, and press again.", "마이크가 막혀 있습니다. 브라우저나 폰의 설정에서 이 페이지의 마이크를 허용하고 다시 눌러 주세요.")
-        : error.name === "NotFoundError" ? t("No microphone was found.", "마이크를 찾지 못했습니다.") : t("The microphone didn't start. Another app may have it.", "마이크를 켜지 못했습니다. 다른 앱이 쓰고 있을 수 있습니다.") });
+      return fail({ bad: true, text: error.name === "NotAllowedError" ? t("The microphone is blocked here. Allow it for this page in the settings of the browser or the phone, and press again.")
+        : error.name === "NotFoundError" ? t("No microphone was found.") : t("The microphone didn't start. Another app may have it.") });
     }
     if (its !== it) return;
     its.phase = "hears";
     its.heardAt = its.loudAt = its.spokeAt = touchedAt = Date.now();
-    on.aloud(t("Listening.", "듣고 있습니다."));
+    on.aloud(t("Listening."));
     draw();
     pump(its);
   }
@@ -309,11 +325,11 @@ const battleVoice = typeof AudioWorkletProcessor === "function" ? null : (() => 
       draw();
     });
     $("voice-lang").addEventListener("click", async () => {
-      const v = it && it.v, to = on.language() === "ko" ? "en" : "ko";
-      if (!it || it.phase !== "hears") return;
+      const v = it && it.v, to = others()[0];
+      if (!it || it.phase !== "hears" || !to) return;
       let state = "";
       try { state = await stateNow("GET", to); } catch { /* as if it was not pressed */ }
-      if (!it || it.v !== v || it.phase !== "hears" || !state || on.language() === to) return;
+      if (!it || it.v !== v || it.phase !== "hears" || !state || spoken() === to) return;
       // It goes on in the language that the Mac can.
       if (state !== "ready") return on.note(v, { text: (NOT[state] || NOT.unsupported)(), bad: true });
       sure(it);
@@ -324,13 +340,13 @@ const battleVoice = typeof AudioWorkletProcessor === "function" ? null : (() => 
       draw();
     });
     $("voice-text").addEventListener("click", () => { if (it && it.phase === "hears") { cut(); on.write(); } });
-    document.addEventListener("visibilitychange", () => { if (document.hidden) cut(t("It stopped listening when the screen went away.", "화면이 꺼지거나 가려져 듣기를 멈췄습니다.")); });
+    document.addEventListener("visibilitychange", () => { if (document.hidden) cut(t("It stopped listening when the screen went away.")); });
     addEventListener("pagehide", () => cut());
     addEventListener("pointerdown", () => { touchedAt = Date.now(); }, true);
   }
   /// The same time goes on for the person, and for the Mac it is another.
   function renew(its) {
-    it = { ...its, name: newName(), goesOn: true, lang: on.language(), n: 0, got: 0, now: "", waiting: [], waits: 0, flight: null, missed: null };
+    it = { ...its, name: newName(), goesOn: true, lang: spoken(), n: 0, got: 0, now: "", waiting: [], waits: 0, flight: null, missed: null };
     // The microphone goes with the new one.
     its.node = its.stream = its.context = its.lock = null;
     its.dropped = true;

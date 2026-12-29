@@ -4,6 +4,7 @@
 //! Each connection has a thread. A panic would end the whole program, so nothing here indexes or adds unchecked with what
 //! came from outside.
 
+use crate::phone::pack::{self, Packer};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::lang::rust::native::sync::{Arc, Mutex};
@@ -197,6 +198,9 @@ pub struct Reply<'a> {
     streams: bool,
     closes: bool,
     failed: bool,
+    /// Whether the other side takes a gzip, and the one that a stream goes through.
+    takes_gzip: bool,
+    packer: Option<Packer>,
     /// Bytes that were promised and haven't come yet.
     left: u64,
 }
@@ -204,7 +208,7 @@ pub struct Reply<'a> {
 impl<'a> Reply<'a> {
     /// What is written goes to `out` as HTTP. `flush` has to fail if nobody reads any more.
     pub fn new(out: &'a mut dyn Write) -> Reply<'a> {
-        Reply { out, status: 0, is_head: false, streams: false, closes: false, failed: false, left: 0 }
+        Reply { out, status: 0, is_head: false, streams: false, closes: false, failed: false, takes_gzip: false, packer: None, left: 0 }
     }
 }
 
@@ -218,6 +222,16 @@ impl Reply<'_> {
         all.extend_from_slice(b"\r\n");
         if has_body && !self.is_head { all.extend_from_slice(body); }
         self.write(&all)
+    }
+
+    /// The same, made smaller where the other side takes that and it is worth it. Not for what is that small already, such as a picture, nor
+    /// where one of our own secrets stands: 240 of `docs/WHY.md`.
+    pub fn send_packed(&mut self, status: u16, kind: &str, headers: &[(&str, &str)], body: &[u8]) -> io::Result<()> {
+        let packed = if self.takes_gzip && body.len() >= pack::LEAST { pack::whole(body) } else { None };
+        let mut all = vec![VARY];
+        if packed.is_some() { all.push(GZIP); }
+        all.extend_from_slice(headers);
+        self.send(status, kind, &all, packed.as_deref().unwrap_or(body))
     }
 
     /// Begins an answer of `length` bytes that come with `piece`, so that a large file is never in memory as a whole. If they don't all
@@ -235,10 +249,14 @@ impl Reply<'_> {
         self.write(bytes)
     }
 
-    /// Begins an answer whose length isn't known. The connection ends with it.
+    /// Begins an answer whose length isn't known. The connection ends with it. It goes as a gzip where the other side takes that.
     pub fn stream(&mut self, status: u16, kind: &str, headers: &[(&str, &str)]) -> io::Result<()> {
         if matches!(status, 204 | 304) { return Err(io::Error::other("an answer without a body")); }
-        let mut all = self.begin(status, kind, headers)?;
+        if self.takes_gzip && !self.is_head { self.packer = Packer::new(); }
+        let mut with = vec![VARY];
+        if self.packer.is_some() { with.push(GZIP); }
+        with.extend_from_slice(headers);
+        let mut all = self.begin(status, kind, &with)?;
         self.closes = true;
         self.streams = !self.is_head;
         all.extend_from_slice(b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
@@ -252,6 +270,15 @@ impl Reply<'_> {
         if let Err(e) = self.out.flush() { self.failed = true; return Err(e); }
         // An empty chunk would be the end.
         if bytes.is_empty() { return Ok(()); }
+        self.part(bytes, false)
+    }
+
+    /// One chunk, of which the other side can read all that was given.
+    fn part(&mut self, bytes: &[u8], last: bool) -> io::Result<()> {
+        let mut packed = Vec::new();
+        let good = match &mut self.packer { Some(it) => it.pack(bytes, last, &mut packed), None => true };
+        if !good { self.failed = true; return Err(io::Error::other("zlib failed")); }
+        let bytes = if self.packer.is_some() { packed.as_slice() } else { bytes };
         let mut all = format!("{:x}\r\n", bytes.len()).into_bytes();
         all.extend_from_slice(bytes);
         all.extend_from_slice(b"\r\n");
@@ -285,6 +312,8 @@ impl Reply<'_> {
 
     /// After the handler. Whether the connection can take another request.
     fn finish(&mut self) -> bool {
+        // The end of a gzip has a sum of all that was in it.
+        if self.packer.is_some() && self.streams && !self.failed { let _ = self.part(b"", true); }
         let _ = match (self.status, self.streams && !self.failed) {
             (0, _) => self.send(500, "text/plain", &[], b""),
             (_, true) => self.write(b"0\r\n\r\n"),
@@ -292,6 +321,17 @@ impl Reply<'_> {
         };
         !self.closes && !self.failed && self.left == 0
     }
+}
+
+const VARY: (&str, &str) = ("Vary", "Accept-Encoding");
+const GZIP: (&str, &str) = ("Content-Encoding", "gzip");
+
+/// Whether an answer may come packed this way. Who says nothing of it gets it as it is.
+pub fn takes(request: &Request, way: &str) -> bool {
+    request.headers.iter().filter(|(name, _)| name == "accept-encoding").flat_map(|(_, all)| all.split(',')).any(|it| {
+        let (name, rest) = it.split_once(';').unwrap_or((it, ""));
+        name.trim().eq_ignore_ascii_case(way) && rest.trim().strip_prefix("q=").is_none_or(|it| it.trim().parse::<f32>().is_ok_and(|it| it > 0.0))
+    })
 }
 
 fn is_value(value: &str) -> bool { !value.chars().any(|c| c.is_control() && c != '\t') }
@@ -469,6 +509,7 @@ impl Connection {
                     let mut reply = Reply::new(&mut wire);
                     reply.is_head = request.method == "HEAD";
                     reply.closes = closes;
+                    reply.takes_gzip = takes(&request, "gzip");
                     handle(&request, &mut reply);
                     let goes_on = reply.finish();
                     note(&request.method, reply.status, start);
@@ -697,6 +738,58 @@ mod tests {
         });
         assert!(text.ends_with("Transfer-Encoding: chunked\r\nConnection: close\r\n\r\na\r\n0123456789\r\n3\r\n한\r\n0\r\n\r\n"));
         assert!(!text.contains("Content-Length"));
+    }
+
+    #[test]
+    fn who_takes_what() {
+        let takes = |lines: &str, way: &str| takes(&whole(&with(lines)), way);
+        assert!(takes("Accept-Encoding: gzip, deflate, br\r\n", "gzip") && takes("Accept-Encoding: gzip, deflate, br\r\n", "br") && takes("Accept-Encoding: GZIP;q=0.5\r\n", "gzip"));
+        for no in ["", "Accept-Encoding: \r\n", "Accept-Encoding: identity\r\n", "Accept-Encoding: gzip;q=0, br\r\n", "Accept-Encoding: x-gzip\r\n", "Accept-Encoding: gzip;q=x\r\n"] { assert!(!takes(no, "gzip"), "{no}"); }
+    }
+
+    /// As [`said`], to a browser. The head, and the body as it is after the way it came.
+    fn told(does: impl FnOnce(&mut Reply<'_>)) -> (String, Vec<u8>) {
+        let mut out: Vec<u8> = Vec::new();
+        let mut reply = Reply::new(&mut out);
+        reply.takes_gzip = true;
+        does(&mut reply);
+        reply.finish();
+        let end = out.windows(4).position(|it| it == b"\r\n\r\n").unwrap() + 4;
+        (String::from_utf8_lossy(&out[..end]).into_owned(), out[end..].to_vec())
+    }
+
+    #[test]
+    fn what_is_long_goes_packed() {
+        let long = "a line of an answer\n".repeat(200);
+        let send = |status, body: &[u8]| told(|reply| reply.send_packed(status, "text/plain", &[("X-A", "1")], body).unwrap());
+        let (head, body) = send(200, long.as_bytes());
+        assert!(head.contains("\r\nVary: Accept-Encoding\r\nContent-Encoding: gzip\r\nX-A: 1\r\n") && head.contains(&format!("Content-Length: {}\r\n", body.len())) && body.len() < 200, "{head}");
+        assert!(body == pack::whole(long.as_bytes()).unwrap());
+        // Also what went wrong, such as one that has a whole screen in it.
+        assert!(send(409, long.as_bytes()).0.contains("Content-Encoding"));
+        let (head, body) = send(200, &long.as_bytes()[..pack::LEAST - 1]);
+        assert!(head.contains("Vary") && !head.contains("Content-Encoding") && body.len() == pack::LEAST - 1);
+        assert!(!said(|reply| reply.send_packed(200, "text/plain", &[], long.as_bytes()).unwrap()).contains("Content-Encoding"));
+        // A picture, and whatever else says nothing of it.
+        assert!(!told(|reply| reply.send(200, "image/png", &[], long.as_bytes()).unwrap()).0.contains("Content-Encoding"));
+    }
+
+    #[test]
+    fn a_packed_stream_has_all_of_each_piece() {
+        let pieces = ["{\"a\": 1}\n", "", "\n", "한\n"];
+        let (head, body) = told(|reply| { reply.stream(200, "text/plain", &[]).unwrap(); for it in pieces { reply.chunk(it.as_bytes()).unwrap(); } });
+        assert!(head.contains("Content-Encoding: gzip\r\n") && head.contains("Vary: Accept-Encoding\r\n"));
+        // The same through a packer of our own, piece by piece: a chunk each, one for the end of the gzip, and the end.
+        let (mut packer, mut wanted) = (Packer::new().unwrap(), Vec::new());
+        for (it, last) in [(pieces[0], false), (pieces[2], false), (pieces[3], false), ("", true)] {
+            let mut one = Vec::new();
+            assert!(packer.pack(it.as_bytes(), last, &mut one));
+            wanted.extend_from_slice(format!("{:x}\r\n", one.len()).as_bytes());
+            wanted.extend_from_slice(&one);
+            wanted.extend_from_slice(b"\r\n");
+        }
+        wanted.extend_from_slice(b"0\r\n\r\n");
+        assert!(body == wanted);
     }
 
     #[test]
