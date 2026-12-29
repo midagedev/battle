@@ -1,0 +1,393 @@
+//! One conversation, for whoever looks for something in it: ⌘F in the window and the same on the phone. All that was said, and all that went to
+//! and fro, the last first. `docs/WHY.md` 218.
+//!
+//! A record is mostly what commands gave back, so it is read once, and its words stay in memory for as long as somebody looks. What was handed
+//! over is found by the rules by which it stands on the page (`said.rt`), and asks the disk, so it comes after the words and never before them.
+//! Nothing here may run on the thread of the screen.
+
+use super::{GAVE, Kind, Part, Source, is_picture};
+use crate::cover;
+use crate::phone::names;
+use crate::said::{self, Seen};
+use crate::seek::{self, How, Wanted, small};
+use crate::thing::What;
+use std::lang::rust::native::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tarae_vt::lists::{self, Grow, ToList};
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub(crate) struct Text { pub is_me: bool, pub at: u64, pub line: u64, /** Which of the texts of that line. */ pub n: usize, pub text: String }
+
+/// Something that was handed over, and the text that it stands with on the page: its place among the texts, if there are words.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub(crate) struct Given { pub what: What, /** The line of the record that it stands with. */ pub line: u64, pub with: Option<usize> }
+
+/// Of one text so many places are marked at most.
+const MARKS: usize = 100;
+/// Letters of a text that stand in a list, and how many of them before what was found.
+const LONG: usize = 180;
+const BEFORE: usize = 24;
+
+// ---- Reading
+
+#[derive(Drop)]
+struct Read { source: Source, changed: u64, /** The last line that had something. */ last: u64, texts: Arc<Vec<Text>>, /** As they were said. */ parts: Arc<Vec<Part>>, /** The files that sent pictures were, by their line and number. */ paths: Arc<Vec<(u64, usize, String)>> }
+#[derive(Drop)]
+struct Found { source: Source, changed: u64, given: Arc<Vec<Given>> }
+/// Held while a record is read, so that whoever wants the same waits for it and doesn't read it too.
+static READ: Mutex<Option<Read>> = Mutex::new(None);
+static GIVEN: Mutex<Option<Found>> = Mutex::new(None);
+
+/// All that was said. None if it was given up.
+pub(crate) fn texts(source: &Source, goes_on: &dyn Fn() -> bool) -> Option<Arc<Vec<Text>>> { read(source, goes_on, |it| Arc::clone(&it.texts)) }
+
+fn read<R: Drop>(source: &Source, goes_on: &dyn Fn() -> bool, then: impl FnOnce(&Read) -> R + Drop) -> Option<R> {
+    let mut kept = READ.lock();
+    let changed = source.changed();
+    if kept.as_ref().is_none_or(|it| it.source != *source || it.changed != changed) {
+        // A record that only grows is read from where it ended, or every letter would read all of it while the agent works.
+        let known = kept.as_ref().filter(|it| it.source == *source && matches!(source.kind, Kind::Claude | Kind::Codex)).map(|it| it.last);
+        let (mut parts, mut paths, mut last, mut is_whole, mut is_met) = (Vec::new(), Vec::new(), 0, true, false);
+        source.walk(u64::MAX, goes_on, &mut |line, its| {
+            if known.is_some_and(|it| line <= it) && !is_met { is_met = known == Some(line); if is_met { return false; } }
+            last = last.max(line);
+            let mut gave = its.iter().filter(|it| matches!(it, Part::Gave { .. })).count();
+            for it in its.into_iter().rev() {
+                parts.put(match it {
+                    Part::Gave { path, size } => {
+                        gave -= 1;
+                        // On the page a picture that was sent is one by its place in the record.
+                        if source.kind == Kind::Claude && is_picture(&path) { paths.put((line, GAVE + gave, path)); Part::Saw { is_me: false, line, n: GAVE + gave, sides: None } } else { Part::Gave { path, size } }
+                    }
+                    it => it,
+                });
+            }
+            is_whole = goes_on();
+            is_whole
+        });
+        if !is_whole || !goes_on() { return None; }
+        let mut texts = texts_of(&parts);
+        parts.reverse();
+        if is_met && let Some(old) = kept.as_ref() {
+            texts.put_all(old.texts.iter().cloned());
+            paths.put_all(old.paths.iter().cloned());
+            let mut all: Vec<Part> = old.parts.iter().cloned().listed();
+            all.append(&mut parts);
+            (parts, last) = (all, last.max(old.last));
+        }
+        *kept = Some(Read { source: source.clone(), changed, last, texts: Arc::new(texts), parts: Arc::new(parts), paths: Arc::new(paths) });
+    }
+    kept.as_ref().map(then)
+}
+
+/// `parts` is from the last one back.
+fn texts_of(parts: &[Part]) -> Vec<Text> {
+    let mut all: Vec<Text> = Vec::new();
+    for it in parts {
+        let Part::Said { is_me, at, line, text } = it else { continue };
+        // Those of the same line come after the first one of it.
+        for it in all.iter_mut().rev().take_while(|it| it.line == *line) { it.n += 1; }
+        all.put(Text { is_me: *is_me, at: *at, line: *line, n: 0, text: text.clone() });
+    }
+    all
+}
+
+/// All that went to and fro and is still there. `folders`: those in which the agent works.
+pub(crate) fn given(source: &Source, folders: &dyn Fn() -> Vec<String>, goes_on: &dyn Fn() -> bool) -> Option<Arc<Vec<Given>>> {
+    let (changed, texts, parts, paths) = read(source, goes_on, |it| (it.changed, Arc::clone(&it.texts), Arc::clone(&it.parts), Arc::clone(&it.paths)))?;
+    let mut kept = GIVEN.lock();
+    if let Some(it) = kept.as_ref().filter(|it| it.source == *source && it.changed == changed) { return Some(Arc::clone(&it.given)); }
+    let mut turns = said::turns(&parts);
+    said::hand(&mut turns, &names::seen_in(&parts, &folders()));
+    if !goes_on() { return None; }
+    let given = Arc::new(given_in(&turns, &texts, &paths));
+    *kept = Some(Found { source: source.clone(), changed, given: Arc::clone(&given) });
+    Some(given)
+}
+
+fn given_in(turns: &[said::Turn], texts: &[Text], paths: &[(u64, usize, String)]) -> Vec<Given> {
+    let (mut all, mut had): (Vec<Given>, Vec<String>) = (Vec::new(), Vec::new());
+    // Both go from the last one back, so a text is never before the one that was found last.
+    let mut from = 0;
+    let shown: Vec<&str> = turns.iter().flat_map(|it| it.cards.iter().filter_map(|it| it.shown.as_ref().map(|it| it.url.as_str()))).listed();
+    let mut put = |what: What, line: u64, with: Option<usize>| {
+        let key = match &what { What::Web(url, _) => url.trim_end_matches('/').to_owned(), What::Shown(it) => it.url.clone(), What::File(path) => path.clone(), What::Picture(line, n, _) => format!("{line} {n}") };
+        if had.contains(&key) { return; }
+        had.put(key);
+        all.put(Given { what, line, with });
+    };
+    for turn in turns.iter().rev() {
+        let words: Vec<&said::Text> = turn.its.iter().rev().chain(turn.me.iter()).listed();
+        // As the cards do, what has no words of its own stands with the last ones.
+        let mut is_last = true;
+        for text in words {
+            let at = texts[from..].iter().position(|it| it.line == text.line && it.text == text.text).map(|it| it + from);
+            from = at.unwrap_or(from);
+            if std::mem::replace(&mut is_last, false) {
+                for it in &turn.cards { put(match &it.shown { Some(it) => What::Shown(it.clone()), None => What::File(it.path.clone()) }, text.line, at); }
+                for it in &turn.gave { put(What::File(it.clone()), text.line, at); }
+            }
+            for it in &text.gave { put(What::File(it.clone()), text.line, at); }
+            let own = |it: &Seen| What::Picture(it.0, it.1, paths.iter().find(|its| (its.0, its.1) == (it.0, it.1)).map(|it| it.2.clone()).unwrap_or_default());
+            for it in text.pictures.iter().rev().filter(|it| turn.me.as_ref().is_some_and(|me| me.line == text.line) || it.1 >= GAVE) { put(own(it), text.line, at); }
+            // The address of an artifact is said too, most of the time.
+            for (url, name) in said::links(&text.text).into_iter().rev() { if !shown.contains(&url.trim_end_matches('/')) { put(What::Web(url, name), text.line, at); } }
+        }
+    }
+    all
+}
+
+/// The memory for it goes. It may wait for who reads, so not on the thread of the screen.
+pub(crate) fn forget() { *READ.lock() = None; *GIVEN.lock() = None; }
+/// The same a while after the last time that somebody said so: a phone never tells that it is through.
+pub(super) fn forget_later() {
+    const AFTER: Duration = Duration::from_secs(60);
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    if LAST.lock().replace(Instant::now()).is_some() { return; }
+    crate::thread::aside(|| loop {
+        std::thread::sleep(AFTER / 4);
+        let is_over = { let mut last = LAST.lock(); let is_over = last.is_none_or(|it| it.elapsed() > AFTER); if is_over { *last = None; } is_over };
+        if is_over { return forget(); }
+    });
+}
+
+// ---- Finding
+
+/// The texts that have it, by their places, the last first: all of those in which it is as well as in any. What is only near counts if there is
+/// nothing else.
+pub(crate) fn found(texts: &[Text], wanted: &Wanted, goes_on: &dyn Fn() -> bool) -> Option<(How, Vec<usize>, Option<String>)> {
+    if wanted.is_empty() { return None; }
+    let mut best: Option<(How, Vec<usize>)> = None;
+    let mut read = None;
+    for is_near in [false, true] {
+        if is_near && !is_worth_nearly(wanted) { break; }
+        for (at, it) in texts.iter().enumerate() {
+            if !goes_on() { return None; }
+            let small = letters(&it.text);
+            let how = if is_near { wanted.near(&small).map(|it| { if read.is_none() { read = it.read; } How::Near }) } else { wanted.fit(&small, false).map(|it| it.0) };
+            let Some(how) = how else { continue };
+            match &mut best {
+                Some((had, all)) if *had == how => all.put(at),
+                Some((had, _)) if *had < how => {}
+                _ => best = Some((how, vec![at])),
+            }
+        }
+        if best.is_some() { break; }
+    }
+    best.map(|it| (it.0, it.1, read))
+}
+/// First letters of syllables alone are in every long text, so they lead nowhere here.
+fn is_worth_nearly(wanted: &Wanted) -> bool { wanted.can_be_near() && (!wanted.is_initials() || wanted.is_other_keys()) }
+/// As they are compared. Hangul that is stored as single letters, as the file system has it, is put together first.
+fn letters(text: &str) -> Vec<char> { if is_apart(text) { seek::Text::new(text).small } else { small(&text.chars().listed()) } }
+fn is_apart(text: &str) -> bool { !text.is_ascii() && text.chars().any(|c| is_added(c)) }
+/// It belongs to the letter before it.
+fn is_added(c: char) -> bool { matches!(c as usize, 0x300..=0x36f | 0x1160..=0x11ff | 0x3099 | 0x309a) }
+
+/// The places in what stands on a page, counted as AppKit does.
+pub(crate) fn places_on_page(text: &str, wanted: &Wanted) -> Vec<(usize, usize)> {
+    let (mut all, mut ends, mut at): (Vec<char>, Vec<(usize, usize)>, usize) = (Vec::new(), Vec::new(), 0);
+    if is_apart(text) {
+        let mut rest = text.chars().peekable();
+        while let Some(c) = rest.next() {
+            let mut one = c.to_string();
+            while let Some(c) = rest.next_if(|c| is_added(*c)) { one.push(c); }
+            let to = at + one.encode_utf16().count();
+            for c in letters(&one) { all.put(c); ends.put((at, to)); }
+            at = to;
+        }
+    } else {
+        for c in text.chars() { ends.put((at, at + c.len_utf16())); at += c.len_utf16(); }
+        all = letters(text);
+    }
+    places(&all, wanted).into_iter().filter_map(|it| Some((ends.get(it.0)?.0, ends.get(it.1 - 1)?.1))).listed()
+}
+
+/// What was handed over and goes with the words, by its name or by what was said with it: of a link only the name and the address, as a long
+/// answer has many. `is_near`: nothing has them as they were written, so that what is near may come.
+pub(crate) fn fitting(given: &[Given], texts: &[Text], wanted: &Wanted, is_near: bool) -> (How, Vec<usize>) {
+    if wanted.is_empty() { return (How::Phrase, (0..given.len()).listed()); }
+    let with = |it: &Given, may_be_near: bool| {
+        let (mut own, is_link) = match &it.what {
+            What::Web(url, name) => (format!("{name} {url}"), true),
+            What::Shown(it) => (format!("{} {}", it.title, it.url), false),
+            What::Picture(_, _, path) | What::File(path) => (cover::base(path).to_owned(), false),
+        };
+        if !is_link && let Some(text) = it.with.and_then(|it| texts.get(it)) { own.push(' '); own.push_str(&text.text); }
+        wanted.fit(&letters(&own), may_be_near).is_some()
+    };
+    let all = |may_be_near: bool| given.iter().enumerate().filter(|it| with(it.1, may_be_near)).map(|it| it.0).listed();
+    let mut exact = all(false);
+    // A name may be shortened, as in ⌘K. What was said may not.
+    if exact.is_empty() {
+        let is_short = |it: &Given| {
+            let name = match &it.what { What::Shown(it) => seek::Text::new(&it.title), What::File(path) | What::Picture(_, _, path) if !path.is_empty() => seek::Text::new(cover::base(path)), _ => return false };
+            !wanted.is_out(&name.small) && wanted.words.iter().all(|word| seek::place_in(&name.small, word).is_some() || seek::shortens(&name, word).is_some())
+        };
+        exact = given.iter().enumerate().filter(|it| is_short(it.1)).map(|it| it.0).listed();
+    }
+    if exact.is_empty() && is_near && is_worth_nearly(wanted) { (How::Near, all(true)) } else { (How::Words, exact) }
+}
+
+/// A word that was found, written so that a "-" before it or a space in it means nothing.
+fn as_it_is(word: &[char]) -> String {
+    let word: String = word.iter().collect();
+    if word.contains(|c| matches!(c, '"' | '“' | '”')) { word } else { format!("\"{word}\"") }
+}
+/// Every place in a text that says why it was found, from the first on.
+pub(crate) fn places(small: &[char], wanted: &Wanted) -> Vec<(usize, usize)> {
+    let Some((how, first)) = wanted.fit(small, false).or_else(|| wanted.fit(small, true)) else { return Vec::new() };
+    let mut all: Vec<(usize, usize)> = Vec::new();
+    let mut every = |wanted: &Wanted, is_near: bool| {
+        // What was found is taken out, and it is looked for again.
+        let mut rest = small.to_vec();
+        while all.len() < MARKS && let Some((_, places)) = wanted.fit(&rest, is_near).filter(|it| it.1.iter().any(|it| it.0 < it.1)) {
+            for (from, to) in places { for c in &mut rest[from..to] { *c = '\0'; } all.put((from, to)); }
+        }
+    };
+    // Words that stand apart are looked for one by one, or the second one of a word would need the others beside it once more.
+    if how == How::Words { for it in &first { every(&Wanted::new(&as_it_is(&small[it.0..it.1])), false); } } else { every(wanted, how == How::Near); }
+    all.put_all(first);
+    all.sort();
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for it in all { match out.last_mut() { Some(last) if it.0 < last.1 => last.1 = last.1.max(it.1), _ => out.put(it) } }
+    lists::keep(&mut out, |it| it.0 < it.1);
+    out
+}
+
+/// A text for a list, on one line from a little before the first place: what isn't marked and what is in turns, beginning with what isn't. And the
+/// marked words themselves, as they stand in the text, each once.
+pub(crate) fn around(text: &str, wanted: &Wanted) -> (Vec<String>, Vec<String>) {
+    let all: Vec<char> = if is_apart(text) { seek::Text::new(text).shown } else { text.chars().listed() };
+    let marks = places(&small(&all), wanted);
+    let mut words: Vec<String> = Vec::new();
+    for it in &marks { let word: String = all[it.0..it.1].iter().collect(); if !words.contains(&word) { words.put(word); } }
+    let from = marks.first().map_or(0, |it| it.0.saturating_sub(BEFORE));
+    let (mut out, mut count, mut is_space) = (vec![if from > 0 { "…".to_owned() } else { String::new() }], 0, true);
+    let mut is_marked = false;
+    for (at, c) in all.iter().enumerate().skip(from) {
+        if count >= LONG { break; }
+        let is = marks.iter().any(|it| (it.0..it.1).contains(&at));
+        if !is && matches!(c, '*' | '`' | '#') { continue; }
+        if c.is_whitespace() && is_space { continue; }
+        is_space = c.is_whitespace();
+        if is != is_marked { out.put(String::new()); is_marked = is; }
+        if let Some(last) = out.last_mut() { last.push(if is_space { ' ' } else { *c }); }
+        count += 1;
+    }
+    (out, words)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::Record;
+
+    /// RECORD=path OPT=1: what looking in a record takes. It is only read, and nothing of it is said.
+    #[test]
+    #[ignore]
+    fn how_long_looking_inside_takes() {
+        let source = Source::at(Record::Claude, std::env::var("RECORD").expect("which record")).unwrap();
+        let ms = |it: Instant| it.elapsed().as_secs_f64() * 1000.0;
+        for _ in 0..4 {
+            forget();
+            let began = Instant::now();
+            let all = texts(&source, &|| true).unwrap();
+            let read = ms(began);
+            let began = Instant::now();
+            let some = found(&all, &Wanted::new("the"), &|| true).map_or(0, |it| it.1.len());
+            let first = ms(began);
+            let began = Instant::now();
+            let none = found(&all, &Wanted::new("zebracrosing"), &|| true).map_or(0, |it| it.1.len());
+            let next = ms(began);
+            let began = Instant::now();
+            let given = given(&source, &|| vec![std::env::var("FOLDER").unwrap_or_default()], &|| true).unwrap();
+            println!("read in {read:.0} ms; {some} found in {first:.1} ms, {none} in {next:.1} ms; {} things in {:.0} ms; {} texts, {} KB", given.len(), ms(began), all.len(), all.iter().map(|it| it.text.len()).sum::<usize>() >> 10);
+        }
+    }
+
+    fn said(line: u64, text: &str) -> Text { Text { is_me: false, at: 0, line, n: 0, text: text.to_owned() } }
+    fn hits(all: &[Text], what: &str) -> Vec<u64> { found(all, &Wanted::new(what), &|| true).map(|it| it.1.into_iter().map(|at| all[at].line).listed()).unwrap_or_default() }
+    fn marked(text: &str, what: &str) -> String { let all = small(&text.chars().listed()); places(&all, &Wanted::new(what)).into_iter().map(|it| text.chars().skip(it.0).take(it.1 - it.0).collect::<String>()).collect::<Vec<String>>().join("|") }
+
+    #[test]
+    fn only_the_best_way_of_having_it_counts() {
+        let all = [said(9, "대답 57. 한 번 더"), said(5, "앞서 한 대답 7. 끝"), said(3, "한 대답 7."), said(1, "결제 화면의 버튼")];
+        assert_eq!(hits(&all, "한 대답 7."), [5, 3]);
+        // Nowhere together, so apart.
+        assert_eq!(hits(&all, "버튼 결제"), [1]);
+        assert_eq!(hits(&all, "대답"), [9, 5, 3]);
+        assert!(hits(&all, "zebra").is_empty() && hits(&all, " ").is_empty());
+        assert!(found(&all, &Wanted::new("대답"), &|| false).is_none());
+    }
+
+    #[test]
+    fn a_record_that_grew_is_read_from_there() {
+        let path = std::env::temp_dir().join(format!("battle-chat-inside-{}.jsonl", std::process::id()));
+        let line = |n: usize| format!("{{\"type\":\"user\",\"timestamp\":\"2026-12-24T12:00:00.000Z\",\"promptSource\":\"typed\",\"message\":{{\"content\":\"ask {n}\"}}}}\n");
+        let source = Source::at(Record::Claude, path.to_str().unwrap().to_owned()).unwrap();
+        let mut all = String::new();
+        for (from, to) in [(0, 3), (3, 5), (5, 6)] {
+            for n in from..to { all += &line(n); }
+            std::fs::write(&path, &all).unwrap();
+            // Its time says that it changed, and a disk may count that coarsely.
+            if let Some(it) = READ.lock().as_mut() { it.changed = 1; }
+            let texts = texts(&source, &|| true).unwrap();
+            assert_eq!(texts.iter().map(|it| it.text.as_str()).listed().join(","), (0..to).rev().map(|n| format!("ask {n}")).collect::<Vec<String>>().join(","));
+            assert_eq!(READ.lock().as_ref().map(|it| it.parts.len()), Some(to));
+        }
+        forget();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn what_is_nearly_there_counts_only_if_nothing_else_is() {
+        let all = [said(1, "되돌아보기의 띠를 고쳤습니다"), said(2, "안녕하세요, 시작합니다"), said(3, "The terminal was closed")];
+        assert_eq!(hits(&all, "되돌아 보기"), [1]);
+        assert_eq!(hits(&all, "dkssud"), [2]);
+        assert_eq!(hits(&all, "termnial"), [3]);
+        assert_eq!(found(&all, &Wanted::new("termnial"), &|| true).map(|it| it.0), Some(How::Near));
+        assert_eq!(hits(&all, "terminal"), [3]);
+        assert_eq!(found(&all, &Wanted::new("terminal"), &|| true).map(|it| it.0), Some(How::Phrase));
+        // Nothing for first letters alone, and nothing for words that are to be just so.
+        assert!(hits(&all, "ㄷㅂㄱ").is_empty() && hits(&all, "\"termnial\"").is_empty());
+        assert_eq!(hits(&all, "the -closed"), Vec::<u64>::new());
+        assert_eq!(marked("The terminal, a terminal", "termnial"), "terminal|terminal");
+        assert_eq!(marked("a -x and b, -x", "b \"-x\""), "-x|b|-x");
+    }
+
+    #[test]
+    fn every_place_of_it_is_marked() {
+        assert_eq!(marked("Pay, pay and paper", "PAY"), "Pay|pay");
+        assert_eq!(marked("버튼과 결제, 다시 버튼", "버튼 결제"), "버튼|결제|버튼");
+        assert_eq!(marked("하나 둘 하나 둘", "하나 둘"), "하나 둘|하나 둘");
+        assert_eq!(marked(&"a ".repeat(500), "a").split('|').count(), MARKS);
+        assert_eq!(marked("없음", "버튼"), "");
+        // Single letters of Hangul, and a letter that AppKit counts as two.
+        assert_eq!(places_on_page("\u{1f600} \u{1112}\u{1161}\u{11ab}글 한글", &Wanted::new("한글")), [(3, 7), (8, 10)]);
+        let (text, words) = around(&format!("{} **결제** 화면의\n\n`Pay` 버튼", "앞의 말 ".repeat(30)), &Wanted::new("pay 화면"));
+        assert!(text[0].starts_with('…') && text.len() % 2 == 1 && text[1..].join("^").ends_with("화면^의 ^Pay^ 버튼"), "{text:?}");
+        assert_eq!(words, ["화면", "Pay"]);
+        assert_eq!(around("그대로", &Wanted::new("없음")).0, ["그대로"]);
+    }
+
+    #[test]
+    fn what_was_handed_over_stands_with_its_words() {
+        let me = |at: u64, line: u64, text: &str| Part::Said { is_me: true, at, line, text: text.to_owned() };
+        let it = |at: u64, line: u64, text: &str| Part::Said { is_me: false, at, line, text: text.to_owned() };
+        let shown = |url: &str| Part::Shown { call: "t1".to_owned(), path: String::new(), url: url.to_owned(), title: "비용".to_owned() };
+        let mut parts = vec![Part::Saw { is_me: true, line: 1, n: 0, sides: None }, me(1, 1, "이 화면처럼, https://a.com/x 보고"), it(2, 2, "봤습니다. [안내](https://b.com/guide) https://a.com/x/"),
+            me(3, 3, "정리해 줘"), shown(""), shown("https://claude.ai/artifact/M"), Part::Gave { path: "/w/a.zip".to_owned(), size: 1 }, Part::Saw { is_me: false, line: 4, n: GAVE, sides: None }, Part::Saw { is_me: false, line: 4, n: 2, sides: None }, it(4, 5, "올렸습니다 https://claude.ai/artifact/M")];
+        let turns = said::turns(&parts);
+        let mut turns = turns;
+        said::hand(&mut turns, &[]);
+        parts.reverse();
+        let texts = texts_of(&parts);
+        let all = given_in(&turns, &texts, &[(4, GAVE, "/w/after.png".to_owned())]);
+        let names = |which: Vec<usize>| which.into_iter().map(|n| { let it = &all[n]; format!("{}@{}", match &it.what { What::Picture(line, n, path) => format!("{line}/{n}{path}"), What::Web(url, _) => url.clone(), What::File(path) => path.clone(), What::Shown(it) => it.title.clone() }, it.line) }).collect::<Vec<String>>().join(" ");
+        let fit = |what: &str| names(fitting(&all, &texts, &Wanted::new(what), true).1);
+        // The picture that the agent only looked at isn't one that anybody gave, and an address comes once.
+        assert_eq!(fit(""), "비용@5 /w/a.zip@5 4/2000/w/after.png@5 https://a.com/x/@2 https://b.com/guide@2 1/0@1");
+        assert_eq!((fit("화면").as_str(), fit("after").as_str(), fit("안내").as_str(), fit("봤습니다").as_str()), ("1/0@1", "4/2000/w/after.png@5", "https://b.com/guide@2", ""));
+    }
+}

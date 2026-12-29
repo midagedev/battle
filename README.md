@@ -102,7 +102,8 @@ It is read from the record that the agent keeps on this Mac, and works for Claud
 You remember what was said, but not where. Press <kbd>⌘K</kbd> and write a few words of it: battle looks through all sessions, also those that have
 ended, and Return goes to that very place. Below are the pictures, links and files that went to and fro.
 
-Or press <kbd>⌘Y</kbd> and turn the bar back with the trackpad. What you and your agents said in all sessions passes by, by its time, as far back as 30 days.
+Or press <kbd>⌘Y</kbd> and turn the bar back with the trackpad. What you and your agents said in all sessions passes by, by its time, as far back as 30 days. Write, and the time folds together:
+only the places that have it are left, side by side, with what was said around each.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/back-in-time-dark.png">

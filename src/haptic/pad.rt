@@ -1,0 +1,144 @@
+//! The trackpads themselves, by Apple's MultitouchSupport, which isn't public: it may be gone or different with any macOS, and then AppKit is
+//! asked as before. To play takes up to 4 ms and to open a trackpad of Bluetooth 0.3 s, so a thread of its own does both. It is there only while
+//! something is felt.
+
+use crate::mac::objc::Id;
+use crate::mac::text::CFRelease;
+use std::lang::rust::native::sync::Mutex;
+use std::sync::{mpsc, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Which of the trackpad's own there is: chosen by hand among 2, 3, 4, 5, 6 and AppKit's, which is 15 for all its patterns and not felt.
+const WAVE: i32 = 6;
+/// What couldn't be played for so long is no longer what the finger does.
+const LATE: Duration = Duration::from_millis(60);
+/// After so long without anything to play the trackpads are closed.
+const IDLE: Duration = Duration::from_secs(20);
+
+#[derive(Clone, Copy)]
+struct Library {
+    list: unsafe extern "C" fn() -> Id,
+    service: unsafe extern "C" fn(Id) -> u32,
+    number: unsafe extern "C" fn(Id, *mut u64) -> i32,
+    make: unsafe extern "C" fn(u64) -> Id,
+    open: unsafe extern "C" fn(Id) -> i32,
+    close: unsafe extern "C" fn(Id) -> i32,
+    play: unsafe extern "C" fn(Id, i32, u32, f32, f32) -> i32,
+    registered: unsafe extern "C" fn(u32, *mut u64) -> i32,
+}
+
+unsafe extern "C" {
+    fn CFArrayGetCount(list: Id) -> isize;
+    fn CFArrayGetValueAtIndex(list: Id, at: isize) -> Id;
+}
+
+fn library() -> Option<Library> {
+    unsafe extern "C" {
+        fn dlopen(path: *const u8, how: i32) -> *mut u8;
+        fn dlsym(library: *mut u8, name: *const u8) -> *mut u8;
+    }
+    static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
+    *LIBRARY.get_or_init(|| {
+        // SAFETY: names that end with 0; 1 is RTLD_LAZY. The types are those that were measured with macOS 27.
+        unsafe {
+            let touch = dlopen("/System/Library/PrivateFrameworks/MultitouchSupport.framework/MultitouchSupport\0".as_ptr(), 1);
+            let kit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit\0".as_ptr(), 1);
+            if touch.is_null() || kit.is_null() { return None; }
+            let find = |library: *mut u8, name: &str| { let at = dlsym(library, name.as_ptr()); if at.is_null() { None } else { Some(at) } };
+            Some(Library {
+                list: std::mem::transmute(find(touch, "MTDeviceCreateList\0")?), service: std::mem::transmute(find(touch, "MTDeviceGetService\0")?),
+                number: std::mem::transmute(find(touch, "MTDeviceGetDeviceID\0")?), make: std::mem::transmute(find(touch, "MTActuatorCreateFromDeviceID\0")?),
+                open: std::mem::transmute(find(touch, "MTActuatorOpen\0")?), close: std::mem::transmute(find(touch, "MTActuatorClose\0")?),
+                play: std::mem::transmute(find(touch, "MTActuatorActuate\0")?), registered: std::mem::transmute(find(kit, "IORegistryEntryGetRegistryEntryID\0")?),
+            })
+        }
+    })
+}
+
+/// A trackpad that is open: its number in the registry, and what plays on it.
+struct Pad { from: i64, actuator: Id, library: Library }
+impl Drop for Pad {
+    // SAFETY: made and opened by us, and used by this thread alone.
+    fn drop(&mut self) { unsafe { (self.library.close)(self.actuator); CFRelease(self.actuator); } }
+}
+
+fn all(library: Library) -> Vec<Pad> {
+    let mut pads = Vec::new();
+    // SAFETY: a list that is ours, and devices that live as long as it does. An actuator is made from a number and doesn't need them.
+    unsafe {
+        let list = (library.list)();
+        if list.is_null() { return pads; }
+        for at in 0..CFArrayGetCount(list) {
+            let device = CFArrayGetValueAtIndex(list, at);
+            let (mut number, mut from) = (0, 0);
+            if (library.number)(device, &mut number) != 0 || (library.registered)((library.service)(device), &mut from) != 0 { continue; }
+            // One without a motor, as an old mouse, has none.
+            let actuator = (library.make)(number);
+            if actuator.is_null() { continue; }
+            if (library.open)(actuator) != 0 { CFRelease(actuator); continue; }
+            pads.push(Pad { from: from as i64, actuator, library });
+        }
+        CFRelease(list);
+    }
+    pads
+}
+
+/// Which of the trackpads the finger is on: where the event came from; if it doesn't say, the only one, or the last that was known.
+fn touched(pads: &[i64], from: i64, last: Option<i64>) -> Option<usize> {
+    pads.iter().position(|it| *it == from).or_else(|| if pads.len() == 1 { Some(0) } else { pads.iter().position(|it| Some(*it) == last) })
+}
+
+/// To the thread, if it is there; and whether it couldn't be done, so that it is AppKit's from now on.
+struct Desk { to: Option<mpsc::Sender<(Option<i64>, Instant)>>, is_given_up: bool }
+static DESK: Mutex<Desk> = Mutex::new(Desk { to: None, is_given_up: false });
+
+/// Opens them, so that the first one is felt at its place.
+pub fn ready() { say(None); }
+/// Plays on the trackpad of this number in the registry; 0 if that isn't known. Doesn't wait. Gives whether it is done here.
+pub fn play(from: i64) -> bool { say(Some(from)) }
+fn say(from: Option<i64>) -> bool {
+    let mut desk = DESK.lock();
+    if desk.is_given_up { return false; }
+    let what = (from, Instant::now());
+    if desk.to.as_ref().is_some_and(|it| it.send(what).is_ok()) { return true; }
+    let (to, wanted) = mpsc::channel();
+    let _ = to.send(what);
+    let is_there = std::thread::Builder::new().name("haptic".to_owned()).spawn(move || serve(wanted)).is_ok();
+    desk.to = is_there.then_some(to);
+    is_there
+}
+
+fn serve(wanted: mpsc::Receiver<(Option<i64>, Instant)>) {
+    let Some(library) = library() else { DESK.lock().is_given_up = true; return };
+    let mut pads = all(library);
+    let (mut last, mut unknown) = (None, 0);
+    // When nothing comes any more it ends, and the next one finds nobody and begins anew.
+    while let Ok(first) = wanted.recv_timeout(IDLE) {
+        // Only the newest: what is behind is no longer felt at its place.
+        let (from, since) = wanted.try_iter().last().unwrap_or(first);
+        let Some(from) = from else { continue };
+        // One that came since. Of a number that nobody has it is looked for once.
+        if from != 0 && from != unknown && !pads.iter().any(|it| it.from == from) { pads = Vec::new(); pads = all(library); unknown = from; }
+        let numbers: Vec<i64> = pads.iter().map(|it| it.from).collect();
+        let Some(n) = touched(&numbers, from, last) else { continue };
+        last = Some(pads[n].from);
+        if since.elapsed() > LATE { continue; }
+        // SAFETY: an open one. One that went away says so, and is looked for again.
+        if unsafe { (library.play)(pads[n].actuator, WAVE, 0, 0.0, 0.0) } != 0 { pads.remove(n); unknown = 0; }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn haptic_plays_on_the_trackpad_that_is_touched() {
+        assert_eq!(touched(&[7, 9], 9, Some(7)), Some(1));
+        // An event that doesn't say where it is from.
+        assert_eq!(touched(&[7, 9], 0, Some(7)), Some(0));
+        assert_eq!(touched(&[7], 0, None), Some(0));
+        assert_eq!(touched(&[7, 9], 0, None), None);
+        assert_eq!(touched(&[], 9, None), None);
+    }
+}

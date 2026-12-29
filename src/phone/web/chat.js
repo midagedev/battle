@@ -47,7 +47,7 @@ const battleChat = (() => {
   // so that nothing moves, and it asks for its picture when it comes near.
 
   const SHOWN = 4, KEPT = 60, small = new Map(), wanted = new WeakMap();
-  const near = new IntersectionObserver(all => { for (const it of all) if (it.isIntersecting) { near.unobserve(it.target); wanted.get(it.target)?.(); } }, { root: box, rootMargin: "400px 0px" });
+  const nears = (root, rootMargin) => { const it = new IntersectionObserver(all => { for (const one of all) if (one.isIntersecting) { it.unobserve(one.target); wanted.get(one.target)?.(); } }, { root, rootMargin }); return it; }, near = nears(box, "400px 0px");
   /// Two in a row, of an odd number the first alone. They are equally high, so each is as wide as its shape says, and none is cut. How
   /// high that may be is the style's. A shape beyond these would leave too little of it.
   const shape = ([, , w, h]) => w && h ? Math.min(6, Math.max(.2, w / h)) : 4 / 3;
@@ -154,7 +154,7 @@ const battleChat = (() => {
     if (more > 0) box.append(button("more", it.opened ? t("Show less", "줄이기") : t(more + " more files", "파일 " + more + "개 더"), () => { it.opened = !it.opened; cards(v, it, all); }));
     for (const row of it.row.querySelectorAll(".gave a")) row.hidden = all.some(it => it.path === row.dataset.name);
   }
-  function card(v, { path, moved, url, title, calls }) {
+  function card(v, { path, moved, url, title, calls }, by = near) {
     const called = url ? title || t("Artifact", "아티팩트") : name(path), it = url ? hooks.link(url, "") : hooks.file(path, ""), sheet = element("span", "sheet"), img = element("img"), long = element("small"), dark = matchMedia("(prefers-color-scheme: dark)").matches;
     img.alt = "";
     sheet.append(img);
@@ -178,7 +178,7 @@ const battleChat = (() => {
         if (!url) long.textContent = pages ? t(pages + (pages === 1 ? " page" : " pages"), pages + "쪽") : seconds ? (seconds >= 3600 ? Math.floor(seconds / 3600) + ":" + String(Math.floor(seconds / 60) % 60).padStart(2, "0") : Math.floor(seconds / 60)) + ":" + String(seconds % 60).padStart(2, "0") : "";
       } catch { }
     });
-    near.observe(sheet);
+    by.observe(sheet);
     return it;
   }
 
@@ -591,6 +591,7 @@ const battleChat = (() => {
     found();
     // A phone brings its keyboard only in the press itself.
     field.focus();
+    offer("");
   });
   function stop() {
     if (!finds) return;
@@ -600,7 +601,9 @@ const battleChat = (() => {
     beside();
     hits.hidden = true;
     hits.replaceChildren();
-    if (window.CSS && CSS.highlights) CSS.highlights.delete("found");
+    ring(null);
+    unmark();
+    offered([]);
     field.blur();
     arrows();
   }
@@ -609,10 +612,10 @@ const battleChat = (() => {
     const f = finds, v = at, q = more ? f.asked : field.value.trim();
     if (!more && q === f.asked && f.is !== "failed") return;
     const turn = ++f.turn, isOn = () => finds === f && f.turn === turn;
-    let all = more ? f.hits : [], begin = more ? f.begin : null;
-    const want = all.length + 30, tell = is => { Object.assign(f, { asked: q, hits: all, begin, is }); found(); };
-    if (!more) f.n = -1;
-    if (!q) { begin = 0; return tell(""); }
+    let all = more ? f.hits : [], begin = more ? f.begin : null, count = more ? f.count : 0, isNear = more && f.isNear, read = more ? f.read : "";
+    const want = all.length + 30, tell = is => { Object.assign(f, { asked: q, hits: all, begin, is, count, isNear, read }); found(); };
+    if (!more) { f.n = -1; unmark(); }
+    if (!q) { begin = 0; tell(""); return offer(""); }
     // The last list stays until there is another one, so that it doesn't flicker under each letter.
     f.is = "looks";
     count1();
@@ -621,31 +624,32 @@ const battleChat = (() => {
         const page = await hooks.find(v.id, { ...own(v), q, ...begin === null ? {} : { before: begin } });
         if (!isOn()) return;
         all = [...all, ...page.hits];
+        [count, isNear, read] = [page.all, page.how === "near", page.read];
         begin = page.begin === begin ? 0 : page.begin;
         tell(begin !== 0 && all.length < want ? "looks" : "");
       }
+      // What was handed over never keeps the words waiting.
+      if (!more) offer(q);
     } catch { if (isOn()) tell("failed"); }
   }
   function count1() {
     const f = finds, n = f.hits.length;
-    $("chat-count").textContent = f.is === "looks" && !n ? "…" : !f.asked ? "" : (f.n < 0 ? "" : f.n + 1 + " / ") + n + (f.begin ? "+" : "");
+    $("chat-count").textContent = f.is === "looks" && !n ? "…" : !f.asked ? "" : (f.n < 0 ? "" : f.n + 1 + " / ") + (f.count || n);
     $("chat-older").disabled = !n || f.n + 1 >= n && !f.begin;
     $("chat-newer").disabled = f.n < 1;
   }
-  const small1 = text => text.toLowerCase();
   function found() {
-    const f = finds, q = small1(f.asked);
+    const f = finds;
     count1();
     if (!f.asked) { hits.hidden = true; hits.replaceChildren(); return; }
     // A list that only grew keeps what it has, and with that its place.
     if (hits.its !== f.hits[0] || !f.hits.length) { hits.replaceChildren(); hits.scrollTop = 0; }
     hits.its = f.hits[0];
-    hits.querySelector("p")?.remove();
+    for (const it of hits.querySelectorAll("p")) it.remove();
     for (let n = hits.childNodes.length; n < f.hits.length; n++) {
-      const it = f.hits[n], line = element("span"), text = bare(/[*`#]/.test(q) ? it.text : it.text.replace(/[*`#]/g, "")), low = small1(text), about = element("small", "", it.me ? t("You · ", "나 · ") : t("Agent · ", "에이전트 · "));
-      let from = 0;
-      for (let k = low.indexOf(q); k >= 0; k = low.indexOf(q, from)) { line.append(text.slice(from, k), element("b", "", text.slice(k, k + q.length))); from = k + q.length; }
-      line.append(text.slice(from));
+      // What isn't marked and what is, in turns.
+      const it = f.hits[n], line = element("span"), about = element("small", "", it.me ? t("You · ", "나 · ") : t("Agent · ", "에이전트 · "));
+      line.append(...it.text.map((text, n) => n % 2 ? element("b", "", text) : text));
       about.append(clock(it.at));
       const row = button("", "", () => go(n));
       row.append(about, line);
@@ -653,45 +657,167 @@ const battleChat = (() => {
     }
     const said = f.is === "failed" ? t("The Mac didn't answer. Search again.", "Mac이 답하지 않았습니다. 다시 찾아 주세요.") : f.is === "looks" ? t("Looking further back…", "더 앞을 찾는 중…") : f.hits.length ? "" : t("Nobody said that here.", "이 대화에 그런 말이 없습니다.");
     if (said) hits.append(element("p", "small", said));
+    // Next to the field, as it is about what stands in that.
+    if (f.isNear && f.hits.length) hits.prepend(element("p", "small", f.read ? t("Found as “" + f.read + "”", "“" + f.read + "”(으)로 찾음") : t("Only close matches", "비슷한 것만 있음")));
     if (f.n < 0) hits.hidden = false;
   }
   /// To one of them.
   async function go(n) {
-    const f = finds, v = at;
+    const f = finds;
     if (!f) return;
     if (n >= f.hits.length && f.begin) await seek(true);
     const it = f.hits[n];
     if (finds !== f || !it) return;
     f.n = n;
+    ring(null);
+    const its = await reach(it.line, it.n);
+    if (its) stand(mark(its, it) || its.row);
+  }
+  /// Has a text on the page, as it is as a whole. None if there is something else to do by then.
+  async function reach(line, n) {
+    const f = finds, v = at, turn = f.goes = (f.goes || 0) + 1, isOn = () => finds === f && f.goes === turn && v === at;
     field.blur();
     count1();
-    if (it.line >= v.end) await look();
-    while (finds === f && f.n === n && v === at && v.begin > it.line) {
+    if (line >= v.end) await look();
+    while (isOn() && v.begin > line) {
       const was = v.begin;
-      if (v.earlier) await new Promise(done => setTimeout(done, 50)); else { await earlier(it.line); if (v.begin === was) break; }
+      if (v.earlier) await new Promise(done => setTimeout(done, 50)); else { await earlier(line); if (v.begin === was) break; }
     }
-    if (finds !== f || f.n !== n || v !== at) return;
+    if (!isOn()) return null;
     hits.hidden = true;
-    const its = v.said.filter(one => one.line === it.line)[it.n];
-    if (!its) return;
+    const all = v.said.filter(one => one.line === line), its = all[n] || all[0];
+    if (!its) return null;
     if (its.key) its.key.open = true;
     turns();
     its.unfold();
-    const place = mark(its.row, small1(f.asked)) || its.row;
+    return its;
+  }
+  function stand(place) {
     stuck = false;
     box.scrollTop += place.getBoundingClientRect().top - box.getBoundingClientRect().top - box.clientHeight * .3;
     arrows();
   }
-  /// Marks the words in one text, and gives the place of the first.
-  function mark(row, q) {
-    const walk = document.createTreeWalker(row.querySelector(".said, .words") || row, NodeFilter.SHOW_TEXT), nodes = [];
+  const unmark = () => { if (window.CSS && CSS.highlights) for (const it of ["found", "others"]) CSS.highlights.delete(it); };
+  /// Marks what was found in one text, and more faintly in the others that are here. Gives the place of the first.
+  function mark(its, hit) {
+    const own = places(its.row, hit.words), others = [];
+    if (window.CSS && CSS.highlights && window.Highlight) {
+      for (const it of finds.hits) if (it !== hit) { const one = at.said.filter(one => one.line === it.line)[it.n]; if (one && !one.row.hidden) others.push(...places(one.row, it.words)); }
+      CSS.highlights.set("others", new Highlight(...others, ...own.slice(1)));
+      CSS.highlights.set("found", new Highlight(...own.slice(0, 1)));
+    }
+    return own[0];
+  }
+  /// Where these words are. The Mac has said how they are written there, so nothing is compared here but the same letters.
+  function places(row, words) {
+    const walk = document.createTreeWalker(row.querySelector(".said, .words") || row, NodeFilter.SHOW_TEXT), nodes = [], ranges = [];
     let all = "";
     while (walk.nextNode()) { nodes.push([all.length, walk.currentNode]); all += walk.currentNode.data; }
-    const low = small1(all), ranges = [], place = at => { const [from, node] = nodes.findLast(it => it[0] <= at); return [node, Math.min(at - from, node.length)]; };
-    for (let k = low.indexOf(q); k >= 0 && ranges.length < 200; k = low.indexOf(q, k + q.length)) { const it = new Range(); it.setStart(...place(k)); const [node, end] = place(k + q.length - 1); it.setEnd(node, Math.min(end + 1, node.length)); ranges.push(it); }
-    if (window.CSS && CSS.highlights && window.Highlight) CSS.highlights.set("found", new Highlight(...ranges));
-    return ranges[0];
+    const place = at => { const [from, node] = nodes.findLast(it => it[0] <= at); return [node, Math.min(at - from, node.length)]; };
+    for (const q of words) for (let k = all.indexOf(q); k >= 0 && ranges.length < 200; k = all.indexOf(q, k + q.length)) { const it = new Range(); it.setStart(...place(k)); const [node, end] = place(k + q.length - 1); it.setEnd(node, Math.min(end + 1, node.length)); ranges.push([k, it]); }
+    return ranges.sort((a, b) => a[0] - b[0]).map(it => it[1]);
   }
+
+  // ---- What went to and fro in the conversation, above the field, the last one first. A press goes to where it was given, and there it
+  // opens as always. Its place is as high as ever or not there at all, and only what is in sight asks for its picture. A picture is as wide as its own
+  // shape asks for, so the first ones are waited for a moment. `docs/WHY.md` 218 and 220.
+
+  const given = element("div");
+  given.id = "chat-given";
+  given.hidden = true;
+  given.setAttribute("role", "group");
+  bar.prepend(given);
+  const sight = nears(given, "0px 160px");
+  const shapes = new Map();
+  let ringed = null;
+  async function offer(q) {
+    const f = finds, v = at, turn = f.turn;
+    try {
+      const all = (await hooks.find(v.id, { ...own(v), things: 1, ...q ? { q } : {} })).given;
+      if (finds === f && f.turn === turn && v === at) await offered(all, () => finds === f && f.turn === turn && v === at);
+    } catch { }
+  }
+  async function offered(all, isOn) {
+    const now = JSON.stringify(all);
+    if (given.its === now) return;
+    // Those that were handed over with the same words have them once.
+    const groups = [];
+    for (const one of all) { const last = groups.at(-1)?.[0]; if (last && last.picture && one.picture && last.line === one.line && last.n === one.n) groups.at(-1).push(one); else groups.push([one]); }
+    const tiles = groups.map(all => {
+      const its = all.map(offer1);
+      if (its.length === 1) return its[0];
+      const box = element("div", "group");
+      box.append(...its);
+      its[0].classList.add("leads");
+      return box;
+    });
+    // Their shapes, or a moment.
+    const first = tiles.slice(0, 5).flatMap(it => [it, ...it.querySelectorAll("button")]).filter(it => it.shape).slice(0, 5);
+    if (first.length) await Promise.race([Promise.all(first.map(it => { const sheet = it.querySelector(".sheet"); sight.unobserve(sheet); return wanted.get(sheet)(); })), new Promise(done => setTimeout(done, 300))]);
+    if (isOn && !isOn()) return;
+    given.its = now;
+    given.setAttribute("aria-label", t("Pictures, files and links", "그림, 파일, 링크"));
+    for (const it of given.querySelectorAll(".sheet")) sight.unobserve(it);
+    given.replaceChildren(...tiles);
+    given.scrollLeft = 0;
+    given.hidden = !all.length;
+  }
+  function offer1(one) {
+    const v = at, { name, more, picture, path, seen, url, calls, said = "" } = one;
+    let it;
+    // Pages and documents are sheets, and a picture has its own shape.
+    const wide = is => it.style.setProperty("--shape", Math.min(1.8, Math.max(.6, is)));
+    if (path && seen || calls) {
+      it = card(v, { path, moved: (v.made.get(path) || [])[1] || 0, url, title: name, calls }, sight);
+      if (/\.(png|jpe?g|gif|webp|heic|bmp|tiff?)$/i.test(path || "")) { const img = it.querySelector("img"); if (shapes.has(path)) wide(shapes.get(path)); else it.shape = true; img.addEventListener("load", () => { shapes.set(path, img.naturalWidth / img.naturalHeight); wide(shapes.get(path)); }); }
+    } else {
+      const sheet = element("span", "sheet"), host = url && url.replace(/^\w+:\/\//, "").split("/")[0];
+      it = picture ? button("", "", () => large(v, [picture], 0)) : url ? hooks.link(url, "") : hooks.file(path, "");
+      if (picture) {
+        const img = element("img");
+        img.alt = "";
+        sheet.append(img);
+        const key = [v.id, v.agent, ...picture].join(), shape = is => { shapes.set(key, is); wide(is); };
+        if (shapes.has(key)) shape(shapes.get(key));
+        it.shape = !shapes.has(key);
+        wanted.set(sheet, async () => { try { img.src = await look1(v, picture); await img.decode(); shape(img.naturalWidth / img.naturalHeight); sheet.classList.add("there"); } catch { } });
+        sight.observe(sheet);
+      } else sheet.append(element("i", "", host || name.split(".").pop().toUpperCase()));
+      // Its host stands above that.
+      it.append(sheet, element("span", "", picture ? said || (one.at ? clock(one.at) : "") : url && !more ? name.slice(host.length + 1) || host : name));
+    }
+    it.setAttribute("aria-label", [name, more, one.at ? clock(one.at) : "", said].filter(Boolean).join(", "));
+    // Before what a press on it does elsewhere. With ⌘, where there is a keyboard, it does that.
+    it.addEventListener("click", event => { if (event.metaKey) return; event.preventDefault(); event.stopImmediatePropagation(); goGiven(one, it); }, true);
+    return it;
+  }
+  async function goGiven(one, tile) {
+    finds.n = -1;
+    unmark();
+    ring(null);
+    tile.classList.add("gone");
+    const its = await reach(one.line, one.n || 0);
+    if (!its) return;
+    const from = at.said.indexOf(its), next = at.said.findIndex((it, n) => n > from && begins(it)), turn = at.said.slice(from, next < 0 ? undefined : next);
+    const look = () => {
+      if (one.picture) { const n = (its.pictures || []).findIndex(it => it[0] === one.picture[0] && it[1] === one.picture[1]), all = its.row.querySelectorAll(".pictures button"); return n < 0 ? null : all[Math.max(0, n - (its.pictures.length - all.length))]; }
+      const bare = it => (it || "").replace(/\/$/, "");
+      for (const { row } of turn) for (const it of row.querySelectorAll("a")) if (it.checkVisibility() && (one.path ? it.dataset.name === one.path : bare(it.getAttribute("href")) === bare(one.url))) return it;
+      return null;
+    };
+    let place = look();
+    // It may be one of the cards that a turn has folded.
+    if (!place) { for (const it of turn) if (it.cards && !it.opened) { it.opened = true; hand(at); } place = look(); }
+    ring(place, tile);
+    stand(place || its.row);
+  }
+  function ring(place, tile) {
+    if (ringed) ringed.classList.remove("ringed");
+    for (const it of given.querySelectorAll(".gone")) if (it !== tile) it.classList.remove("gone");
+    ringed = place;
+    if (place) place.classList.add("ringed");
+  }
+
   field.addEventListener("input", () => { clearTimeout(types); if (finds) { finds.n = -1; types = setTimeout(() => seek(), 250); } });
   field.addEventListener("focus", () => { if (finds && finds.asked) hits.hidden = false; });
   seeks.addEventListener("submit", event => { event.preventDefault(); clearTimeout(types); field.blur(); seek(); });

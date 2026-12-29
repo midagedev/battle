@@ -1,5 +1,21 @@
 # Changes
 
+## 0.4.2 · 2026-12-29
+
+Finding, by the same rules everywhere, and links that open. This is about the Mac and the phone. Of it, the beta for Windows has only that links to the web stay links after battle is opened again.
+
+- **Find something while you look back.** Press <kbd>⌘Y</kbd> and write: the time folds together until only the places that have it stand beside each other, each with its day. <kbd>←</kbd> and <kbd>→</kbd> go from one to the next, <kbd>↑</kbd> and <kbd>↓</kbd> through what was said around it, and Return goes there. The same rules as in ⌘K, and what you wrote in ⌘K comes along.
+- **Looking back shows what was said before and after**, not only the words at your hand, whenever the hand is slow or rests, and also while nothing is looked for.
+- **Looking back shows the links, files and documents that were given**, documents as they look, and finds them by their name or their address.
+- **⌘K finds what you meant**: with a slip, with other spaces, or written while the keyboard was set to the other language, and by shortened names such as `btl`. What is there as you wrote it still comes first, and faster than before. `"In quotes"` is meant to the letter, and `-word` leaves out what has that word.
+- **A picture, link or file in ⌘K leads to the conversation in which it was given**, as every other row does. <kbd>⌘Return</kbd>, or a click with <kbd>⌘</kbd>, opens it. Until now it was the other way round.
+- **Find in a conversation with <kbd>⌘F</kbd>**, on the Mac and on your phone, by the same rules as ⌘K. Every place in sight is marked, and above the field are the pictures, documents and links of the conversation: one press leads to where it was given. In long conversations it is many times faster.
+- **Coming from ⌘K, the very picture or link has an edge**, and the conversation comes up if it was turned off.
+- **A name of a file is a link also when its folder was only said before it**, as in "in `~/Movies/one/` are `a.m4a` and `b.m4a`": in the terminal, in the conversation and on your phone. In the conversation, files outside of the session's folder can be pressed too, and folders.
+- **When Claude Code links to a file by a name, as "the plan" for `docs/plan.md`, that is a link in the terminal.** Claude Code only marked them for terminals that it knows by name; now battle tells it. In sessions that are opened from now on.
+- **Links that a program marked are still links after battle is opened again** or connects to a session anew. Until now only their words came back.
+- **Looking back can be felt on the trackpad.** What macOS plays for apps was too weak to notice; battle now uses a stronger one of the trackpad's own.
+
 ## 0.4.1 · 2026-12-29
 
 This is about the Mac and the phone. Of it, the beta for Windows has the turns, with <kbd>Ctrl+Shift+J</kbd>, the name in `TERM_PROGRAM`, and the repair of terminals that looked damaged.

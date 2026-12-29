@@ -60,6 +60,15 @@ const battleLink = (() => {
     return { is: "open", href: url.href, host: url.host, hides: !!(url.username || url.password) };
   }
 
+  /// The path of a link that a program marked by a path alone, as in `[words](docs/a.md)`, and "" for an address. A line comes as `:12`.
+  function place(uri) {
+    const before = uri.split(":")[0];
+    if (!uri || uri.startsWith("#") || /\p{Cc}/u.test(uri) || uri.includes(":") && !/[./ ]/.test(before)) return "";
+    let path = uri;
+    try { path = decodeURIComponent(uri); } catch { /* it is meant as it is */ }
+    return /["\p{Cc}]/u.test(path) ? "" : path.replace(/#L(\d+).*$/, ":$1");
+  }
+
   /// Has to be called while a press is being handled, or the browser takes it for a window that nobody asked for.
   function go(href) {
     if (judge(href).is !== "open") return;
@@ -99,5 +108,5 @@ const battleLink = (() => {
       .filter(it => /[\p{L}\p{N}]/u.test(text.slice(it.start, it.end).replace(/\.[^.]*$/, "")) && !addresses.some(one => one.start < it.end && it.start < one.end));
   }
 
-  return { find, judge, go, isPlain, isFile, isPicture, pictures, shown, files };
+  return { find, judge, place, go, isPlain, isFile, isPicture, pictures, shown, files };
 })();

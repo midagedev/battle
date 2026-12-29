@@ -867,6 +867,9 @@ const battleTerm = (() => {
     if (file) return on.link({ uri: file.name, text: file.name, marked: false, file: true, lines: file.lines });
     // The name of a file has a line below it too, and is no address.
     if (it && !it.marked && !battleLink.find(it.uri).length) it = null;
+    const path = it && it.marked && battleLink.place(it.uri);
+    if (path && battleLink.isPicture(path)) return on.picture({ lines: [{ before: '"', after: path + '"' }], name: it.text });
+    if (path) return on.link({ uri: path, text: it.text, marked: true, file: true });
     if (it && battleLink.isPicture(it.uri)) return on.picture({ url: it.uri, name: it.text });
     if (!it) {
       const { row, col } = view.cellAt(event.clientX, event.clientY), had = view.info.offset;

@@ -145,6 +145,18 @@ elif kind in ("shots", "gone", "pages"):
     names = sorted({it[0] for it in SENT.values()})
     for n, name in enumerate(["scale bar", "sleep timer", "error texts", "full text"]):
         events[name] = [(last + timedelta(hours=13, minutes=k * 3, seconds=n * 20), IT, f"{k + 1}. {page[k * 40:]}" if kind == "pages" else f"Number {k + 1}", None if kind == "pages" else names[(k + n) % len(names)]) for k in range(40)]
+elif kind == "given":
+    of_week(6)
+    # A page, a leaf and a document that are there, one that is gone, and links: more than a card has room for.
+    at = last + timedelta(hours=14)
+    events["page footer"] = [
+        (at, ME, "Write down what we decided about the footer", None),
+        (at + timedelta(minutes=6), IT, "It is on one page, with the three sizes.", "footer plan.pdf"),
+        (at + timedelta(minutes=11), ME, "And as a page that I can open?", None),
+        (at + timedelta(minutes=15), IT, "Here it is, and what I read for it: [How wide is a line](https://type.example.org/line), [Numbers in a table](https://tables.example.com/numbers), https://paper.example.net/margins and [Print colors](https://ink.example.org/).", None),
+        (at + timedelta(minutes=21), IT, "The page itself.", "footer.html"),
+        (at + timedelta(minutes=26), IT, "The older draft was put away.", "gone draft.pdf"),
+        (at + timedelta(minutes=31), ME, "Good. We take the second size", None)]
 elif kind == "month":
     of_week(7)
     week = {it: list(all) for it, all in events.items() if all}
@@ -153,6 +165,15 @@ elif kind == "month":
 elif kind == "first":
     for n, name in enumerate(["search box", "stock count"]): bout(name, [last + timedelta(hours=14, minutes=20 + n * 6 + k * 11) for k in range(4)])
 
+def document(name):
+    """A page with a heading and lines, as HTML or as a PDF written by hand."""
+    lines = ["Footer", "Three sizes, and one that stays.", "Small: the year alone.", "Middle: the year and two links.", "Large: all of it, in four columns."]
+    if name.endswith(".html"): return ("<!doctype html><meta charset=utf-8><body style='font:28px sans-serif;margin:60px'><h1>" + "</h1><p>".join(lines[:2]) + "".join(f"<p>{it}" for it in lines[2:])).encode()
+    drawn = "BT /F 40 Tf 60 700 Td (%s) Tj /F 20 Tf " % lines[0] + "".join("0 -50 Td (%s) Tj " % it for it in lines[1:]) + "ET"
+    parts = ["<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Kids[3 0 R]/Count 1>>", "<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]/Contents 4 0 R/Resources<</Font<</F 5 0 R>>>>>>", f"<</Length {len(drawn)}>>stream\n{drawn}\nendstream", "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"]
+    out, at = "%PDF-1.4\n", []
+    for n, it in enumerate(parts): at.append(len(out)); out += f"{n + 1} 0 obj\n{it}\nendobj\n"
+    return (out + f"xref\n0 {len(parts) + 1}\n0000000000 65535 f \n" + "".join(f"{it:010} 00000 n \n" for it in at) + f"trailer<</Size {len(parts) + 1}/Root 1 0 R>>\nstartxref\n{len(out)}\n%%EOF").encode()
 stamp = lambda it: datetime.fromtimestamp(it.timestamp(), timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 rows = []
 config = top + "/config"
@@ -170,7 +191,8 @@ for n, (name, all) in enumerate(events.items()):
             lines.append({"type": "user", "promptSource": "typed", "timestamp": stamp(t), "message": {"id": f"m{count}", "role": "user", "content": [{"type": "text", "text": text}]}})
             continue
         if sent:
-            path = f"{cwd}/{sent}.png"; pathlib.Path(path).write_bytes((letters / f"{sent}.png").read_bytes())
+            path = f"{cwd}/{sent}" if "." in sent else f"{cwd}/{sent}.png"
+            pathlib.Path(path).write_bytes(document(sent) if "." in sent else (letters / f"{sent}.png").read_bytes())
             lines.append({"type": "user", "timestamp": stamp(t - timedelta(seconds=4)), "toolUseResult": {"attachments": [{"path": path, "size": os.path.getsize(path)}]}, "message": {"content": [{"type": "tool_result", "content": "sent"}]}})
         lines.append({"type": "assistant", "timestamp": stamp(t), "message": {"id": f"n{count}", "role": "assistant", "content": [{"type": "text", "text": text}]}})
     path = f"{folder}/{talk}.jsonl"
@@ -182,6 +204,7 @@ for n, (name, all) in enumerate(events.items()):
     os.utime(path, (end, end))
     is_on = all[-1][0] > NOW - timedelta(hours=8)
     rows.append({"id": str(n + 1), "mark": f"mark-{n + 1}", "pid": n + 1, "started": 1, "program": "claude", "options": [], "cwd": cwd, "branch": branch, "label": name, "account": "work", "asks": False, "provider": None, "config": config, "conversation": talk, "place": cwd, "command": None, "spoke": False, "talks": True, "state": "running" if is_on else "closed", "ended": 0 if is_on else int(end * 1000), "asked": True, "told": True})
+if kind == "given": os.unlink(next(pathlib.Path(top).glob("*/gone draft.pdf")))
 if kind == "gone":
     for it in pathlib.Path(top).glob("*/*.png"):
         if it.parent != letters: it.unlink()

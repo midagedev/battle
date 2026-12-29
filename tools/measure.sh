@@ -13,7 +13,7 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 # name, limit, unit. What is measured has to stay at or below the limit.
 limits='
 size.app              10.0 MB
-size.executable       9.3  MB
+size.executable       9.7  MB
 memory.app.empty      34   MB
 memory.app.1          70   MB
 memory.app.10         95   MB

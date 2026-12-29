@@ -501,7 +501,8 @@ def compare(old, new):
 # Parts of a drive whose word there isn't the name of the file: `phone_page far` is battle on the other machine.
 WORDS = {"phone_far": "machines"}
 # What is no check: pictures for a person, or measuring.
-NO_CHECK = {"scene", "film", "calm", "flood", "measure", "trees_time", "settings_time", "load_live", "bundle", "window"}
+NO_CHECK = {"links_real", "scene", "film", "calm", "flood", "measure", "trees_time", "settings_time", "load_live", "bundle", "window",
+            "cover", "film4", "film4_start", "film41", "film41_back", "film41_turn", "film_chat", "win"}
 
 
 def drives_of(modules, files):

@@ -6,8 +6,11 @@
 //! are taken from there, by their place in it, and no file is opened for them. Only what battle itself keeps as a file, from a phone or the
 //! clipboard, is in the record as a path, and is read from that file. The page asks for each when it comes into view.
 
+pub(crate) mod inside;
+
 use crate::agent::Record;
 use crate::back;
+use crate::brief;
 use crate::clipboard;
 use crate::cover;
 use crate::pace;
@@ -21,7 +24,9 @@ use crate::phone::unasked::{Bounds, opened};
 use crate::post::{self, Post};
 use crate::said::Shown;
 use crate::record::{self, Backward, Json, field, items, opencode, pi, text};
+use crate::seek::{How, Wanted};
 use crate::talk::Mailbox;
+use crate::thing::What;
 use crate::thumbs::{self, Key};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -43,6 +48,8 @@ const LONG: usize = 60_000;
 const LINE: usize = 32 << 20;
 /// Texts that one look finds.
 const HITS: usize = 40;
+/// Things that were handed over, of which a phone gets the last ones.
+const MOST_GIVEN: usize = 120;
 /// Pictures that one line is asked for.
 const MOST_PICTURES: usize = 32;
 
@@ -106,17 +113,61 @@ pub fn read(request: &Request) -> Result<Answer, Answer> {
     Ok(api::good(value))
 }
 
-/// `GET /api/chat/find`: the texts that have `q` in them, the last one first, from before the place `before`. Where it stopped is `begin`, and
-/// the page asks again from there: a record can be hundreds of megabytes, and what was found is to be seen meanwhile.
+/// `GET /api/chat/find`: the texts that go with `q`, the last one first, from before the place `before`, and how well they do: `words` as it was
+/// written, or only `near` that. `all` is how many there are, and `begin` where this part of them ends, or 0. With `things=1` it is what was handed
+/// over, and `q` can be left out: `docs/WHY.md` 218. The page marks what it is told to and compares no words itself.
 pub fn find(request: &Request) -> Result<Answer, Answer> {
     let id = request.param("session").ok_or_else(|| api::bad("session is needed"))?;
-    let wanted = request.param("q").map(|it| it.trim().to_lowercase()).filter(|it| !it.is_empty() && it.len() <= 400).ok_or_else(|| api::bad("q is needed, and not a long one"))?;
+    let is_of_things = request.param("things") == Some("1");
+    let written = request.param("q").map(|it| it.trim()).unwrap_or("");
+    if written.len() > 400 || written.is_empty() && !is_of_things { return Err(api::bad("q is needed, and not a long one")); }
     let before = request.param("before").map_or(Some(u64::MAX), |it| it.parse::<u64>().ok()).ok_or_else(|| api::bad("a place has to be a number"))?;
     let none = || api::error(404, "no_chat", "this session has no record that can be read");
     let session = api::here(id)?;
     let (kind, path) = file(&session, request).ok_or_else(|| none())?;
-    let (hits, begin) = found(&path, kind, &wanted, before).ok_or_else(|| none())?;
-    Ok(api::good(Value::object([("file", format!("{:016x}", record::id(path.as_bytes())).into()), ("begin", begin.into()), ("hits", Value::Array(hits))])))
+    let source = Source { kind, path };
+    if std::fs::metadata(&source.path).is_err() && kind != Kind::Pi { return Err(none()); }
+    let texts = inside::texts(&source, &|| true).ok_or_else(|| none())?;
+    inside::forget_later();
+    let wanted = Wanted::new(written);
+    let (how, all, read) = match inside::found(&texts, &wanted, &|| true) { Some((how, all, read)) => (Some(how), all, read), None => (None, Vec::new(), None) };
+    if is_of_things {
+        let given = inside::given(&source, &|| back::folders(id), &|| true).ok_or_else(|| none())?;
+        let (how, fitting) = inside::fitting(&given, &texts, &wanted, how.is_none_or(|it| it == How::Near));
+        let things = fitting.into_iter().take(MOST_GIVEN).map(|it| given_value(&given[it], &texts)).listed();
+        return Ok(api::good(Value::object([("file", source.name().into()), ("how", said_how(how)), ("given", Value::Array(things))])));
+    }
+    let count = all.len() as u64;
+    let mut left = all.into_iter().filter(|it| texts[*it].line < before).listed();
+    // Those of one line stay together, as the next part begins with a line.
+    let mut most = left.len().min(HITS);
+    while most > 0 && most < left.len() && texts[left[most]].line == texts[left[most - 1]].line { most += 1; }
+    let begin = if most < left.len() { texts[left[most - 1]].line } else { 0 };
+    left.truncate(most);
+    let hits = left.into_iter().map(|it| {
+        let it = &texts[it];
+        let (text, words) = inside::around(&it.text, &wanted);
+        let list = |all: Vec<String>| Value::Array(all.into_iter().map(|it| Value::from(it)).collect());
+        Value::object([("line", it.line.into()), ("n", (it.n as u64).into()), ("me", it.is_me.into()), ("at", it.at.into()), ("text", list(text)), ("words", list(words))])
+    }).listed();
+    Ok(api::good(Value::object([("file", source.name().into()), ("begin", begin.into()), ("all", count.into()), ("how", said_how(how.unwrap_or(How::Words))), ("read", read.unwrap_or_default().into()), ("hits", Value::Array(hits))])))
+}
+
+fn said_how(how: How) -> Value { if how == How::Near { "near" } else { "words" }.into() }
+
+/// One thing that was handed over: what it is, what it is called, where that was, and the text that it stands with, by its line and number.
+fn given_value(it: &inside::Given, texts: &[inside::Text]) -> Value {
+    let (name, more) = it.what.words();
+    let mut all = vec![("name", Value::from(name)), ("more", more.into())];
+    all.put(("line", it.line.into()));
+    if let Some(it) = it.with.and_then(|it| texts.get(it)) { all.put_all([("at", it.at.into()), ("n", (it.n as u64).into()), ("said", Value::from(back::plain::opening(&it.text, 90)))]); }
+    match &it.what {
+        What::Picture(line, n, _) => all.put(("picture", Value::Array(vec![(*line).into(), (*n as u64).into()]))),
+        What::Web(url, _) => all.put(("url", url.as_str().into())),
+        What::File(path) => all.put_all([("path", path.as_str().into()), ("seen", cover::kind(path).is_some().into())]),
+        What::Shown(it) => all.put_all([("url", it.url.as_str().into()), ("calls", Value::Array(it.calls.iter().map(|it| Value::Array(vec![it.0.as_str().into(), it.1.as_str().into()])).collect()))]),
+    }
+    Value::Object(all.into_iter().map(|(name, it)| (name.to_owned(), it)).collect())
 }
 
 /// Whether the record of this session has these words from the person since `at`, a time of this Mac. A path of a picture before them isn't
@@ -153,40 +204,6 @@ impl<'a> Lines<'a> {
     fn place(&self) -> u64 { match self { Lines::File(it) => it.place(), Lines::Rows(it) => it.place() } }
     /// Where the page asks from for what is before: 0 if there is nothing. A row's place isn't 0 where the conversation begins.
     fn begin(&self, now: u64) -> u64 { match self { Lines::Rows(it) if it.is_at_start() => 0, _ => now } }
-}
-
-fn found(path: &str, kind: Kind, wanted: &str, before: u64) -> Option<(Vec<Value>, u64)> {
-    let mut lines = Lines::before(path, kind, before)?;
-    let mut branch = (kind == Kind::Pi).then(|| pi::Branch::before(path, before));
-    if before == u64::MAX { lines.next()?; }
-    let (mut hits, mut begin, mut parts) = (Vec::new(), lines.place(), Vec::new());
-    while hits.len() < HITS && let Some(line) = lines.next() {
-        if branch.as_mut().is_some_and(|it| !it.has(line)) { continue; }
-        let line = line.to_vec();
-        begin = lines.place();
-        parts.clear();
-        take(&line, kind, begin, &mut parts);
-        let mut here = Vec::new();
-        for (n, it) in parts.iter().filter(|it| matches!(it, Part::Said { .. })).enumerate() {
-            let Part::Said { is_me, at, text, .. } = it else { continue };
-            if let Some(near) = near(text, wanted) { here.put(Value::object([("line", begin.into()), ("n", (n as u64).into()), ("me", (*is_me).into()), ("at", (*at).into()), ("text", near.into())])); }
-        }
-        here.reverse();
-        hits.append(&mut here);
-    }
-    if lines.place() == 0 { begin = 0; }
-    Some((hits, lines.begin(begin)))
-}
-
-/// What stands around `wanted`, which is in small letters, if the text has it.
-fn near(text: &str, wanted: &str) -> Option<String> {
-    let small = text.to_lowercase();
-    let at = small.find(wanted)?;
-    // In small letters a text can be a little longer or shorter, so the place is counted in letters, and is only about right then.
-    let letter = small[..at].chars().count();
-    let from = letter.saturating_sub(24);
-    let words = text.chars().skip(from).take(180).collect::<String>();
-    Some(if from > 0 { format!("…{words}") } else { words })
 }
 
 /// What `Source::every` gives. A picture is found again by its line and its number there; one that the agent sent has the path that it had.
@@ -229,35 +246,40 @@ impl Source {
     pub fn every(&self, each: &mut dyn FnMut(Heard) -> bool) { self.every_before(u64::MAX, &|| true, each); }
     /// The same for what stands before a line, by the place that one of these had. `goes_on` is asked at every line, also where nothing was said.
     pub fn every_before(&self, before: u64, goes_on: &dyn Fn() -> bool, each: &mut dyn FnMut(Heard) -> bool) {
-        let (mut before, mut parts) = (before, Vec::new());
         // Of an artifact, first comes where it is, and then what was asked for.
         let mut links: Vec<(String, String, String)> = Vec::new();
+        self.walk(before, goes_on, &mut |place, parts| {
+            for (n, it) in parts.into_iter().enumerate().rev() {
+                let heard = match it {
+                    Part::Said { is_me, at, line, text } => Heard::Said { is_me, at, line, text },
+                    Part::Saw { is_me, line, n, .. } if is_me || n >= GAVE => Heard::Picture { line, n, path: String::new() },
+                    // By its name alone: whether the file is still there is seen when somebody wants it.
+                    Part::Gave { path, .. } => if is_picture(&path) && self.kind == Kind::Claude { Heard::Picture { line: place, n: GAVE + n, path } } else { Heard::File { line: place, path } },
+                    Part::Shown { call, url, title, .. } if !url.is_empty() => { links.put((call, url, title)); continue; }
+                    Part::Shown { call, path, title: own, .. } => {
+                        let Some(at) = links.iter().position(|it| it.0 == call) else { continue };
+                        let (_, url, title) = links.remove(at);
+                        Heard::Shown { line: place, shown: Shown { url, title: if title.is_empty() { own } else { title }, calls: vec![(call, path)] } }
+                    }
+                    _ => continue,
+                };
+                if !each(heard) { return false; }
+            }
+            true
+        });
+    }
+    /// The lines before a place, the last first, each with what was said and sent in it, until `each` says no.
+    fn walk(&self, before: u64, goes_on: &dyn Fn() -> bool, each: &mut dyn FnMut(u64, Vec<Part>) -> bool) {
+        let (mut before, mut parts) = (before, Vec::new());
         // One look goes only so far back.
         while let Some(mut lines) = Lines::before(&self.path, self.kind, before) {
             let mut branch = (self.kind == Kind::Pi).then(|| pi::Branch::before(&self.path, before));
             while let Some(line) = lines.next() {
                 if !goes_on() { return; }
                 if branch.as_mut().is_some_and(|it| !it.has(line)) { continue; }
-                parts.clear();
                 let line = line.to_vec();
                 words_of(&line, self.kind, lines.place(), &mut parts);
-                let place = lines.place();
-                for (n, it) in std::mem::take(&mut parts).into_iter().enumerate().rev() {
-                    let heard = match it {
-                        Part::Said { is_me, at, line, text } => Heard::Said { is_me, at, line, text },
-                        Part::Saw { is_me, line, n, .. } if is_me || n >= GAVE => Heard::Picture { line, n, path: String::new() },
-                        // By its name alone: whether the file is still there is seen when somebody wants it.
-                        Part::Gave { path, .. } => if is_picture(&path) && self.kind == Kind::Claude { Heard::Picture { line: place, n: GAVE + n, path } } else { Heard::File { line: place, path } },
-                        Part::Shown { call, url, title, .. } if !url.is_empty() => { links.put((call, url, title)); continue; }
-                        Part::Shown { call, path, title: own, .. } => {
-                            let Some(at) = links.iter().position(|it| it.0 == call) else { continue };
-                            let (_, url, title) = links.remove(at);
-                            Heard::Shown { line: place, shown: Shown { url, title: if title.is_empty() { own } else { title }, calls: vec![(call, path)] } }
-                        }
-                        _ => continue,
-                    };
-                    if !each(heard) { return; }
-                }
+                if !parts.is_empty() && !each(lines.place(), std::mem::take(&mut parts)) { return; }
             }
             let begin = lines.begin(lines.place());
             if begin == 0 || begin >= before { return; }
@@ -276,19 +298,6 @@ impl Source {
     /// The end of it.
     pub fn last(&self) -> Option<Page> { older(&self.path, self.kind, u64::MAX, u64::MAX).map(|it| with_letters(it)) }
     pub fn before(&self, place: u64, to: u64) -> Option<Page> { older(&self.path, self.kind, place, to).map(|it| with_letters(it)) }
-    /// The lines with a text that has `wanted`, the last one first: all of them, or a great many. It is given up when `goes_on` says no.
-    pub fn found(&self, wanted: &str, goes_on: &dyn Fn() -> bool) -> Vec<u64> {
-        let wanted = wanted.trim().to_lowercase();
-        let (mut all, mut before) = (Vec::new(), u64::MAX);
-        if wanted.is_empty() { return all; }
-        while all.len() < 1000 && goes_on() && let Some((hits, begin)) = found(&self.path, self.kind, &wanted, before) {
-            all.put_all(hits.iter().filter_map(|it| it.get("line").and_then(|it| it.as_u64())));
-            if begin == 0 || begin >= before { break; }
-            before = begin;
-        }
-        all.dedup();
-        all
-    }
     /// None where it isn't the file that it was, or there is too much of it.
     pub fn after(&self, place: u64) -> Option<Page> { newer(&self.path, self.kind, place).map(|it| with_letters(it)) }
     pub fn picture(&self, line: u64, n: usize) -> Option<Vec<u8>> { picture_at(&self.path, self.kind, line, n) }
@@ -1153,8 +1162,7 @@ mod tests {
         assert_eq!(short(newer(&path, Kind::Opencode, 3 << 10).unwrap()), "Done+0+0 | 0+0");
         assert!(picture_at(&path, Kind::Opencode, 1 << 10, 0).is_some_and(|it| it.starts_with(b"\x89PNG")));
         assert!(picture_at(&path, Kind::Opencode, 1 << 10, 1).as_deref() == Some(b"kept") && picture_at(&path, Kind::Opencode, 1 << 10, 2).is_none());
-        let (hits, begin) = found(&path, Kind::Opencode, "done", u64::MAX).unwrap();
-        assert!(hits.len() == 1 && hits[0]["line"].as_u64() == Some((4 << 10) + 1) && begin == 0);
+        assert_eq!(lines_with(&path, Kind::Opencode, "done"), [(4 << 10) + 1]);
     }
 
     #[test]
@@ -1371,7 +1379,7 @@ mod tests {
         assert_eq!((is.0.as_str(), is.1.as_str()), (format!("{first}, me look|0|[]|[[{},0]]", begin(9)).as_str(), "[[2,60000]]"));
         // Page by page, and what was found, along the same way.
         assert_eq!(show(older(path, Kind::Pi, begin(9), u64::MAX)).0, first);
-        assert!(found(path, Kind::Pi, "not taken", u64::MAX).is_some_and(|it| it.0.is_empty() && it.1 == 0) && found(path, Kind::Pi, "fixed", u64::MAX).is_some_and(|it| it.0.len() == 1));
+        assert!(lines_with(path, Kind::Pi, "not taken").is_empty() && lines_with(path, Kind::Pi, "fixed").len() == 1);
         assert_eq!((picture_at(path, Kind::Pi, begin(9), 0).as_deref(), picture_at(path, Kind::Pi, begin(5), 0).as_deref()), (Some(b"one".as_slice()), Some(b"seen".as_slice())));
         // What comes after goes on with the page, and after a return to an earlier place the page is made anew.
         assert!(newer(path, Kind::Pi, begin(7)).is_none() && newer(path, Kind::Pi, begin(9)).is_none());
@@ -1420,26 +1428,24 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    fn lines_with(path: &str, kind: Kind, what: &str) -> Vec<u64> {
+        let texts = inside::texts(&Source { kind, path: path.to_owned() }, &|| true).unwrap();
+        inside::found(&texts, &Wanted::new(what), &|| true).map(|it| it.1.into_iter().map(|at| texts[at].line).listed()).unwrap_or_default()
+    }
+
     #[test]
-    fn a_text_is_found_and_the_page_goes_back_to_it() {
+    fn the_page_goes_back_to_a_text() {
         let path = std::env::temp_dir().join(format!("battle-chat-find-{}.jsonl", std::process::id()));
         let path = path.to_str().unwrap();
         let all = (0..300).map(|n| if n % 3 == 0 { me(&format!("ask {n}")) } else { agent(&[words(&format!("Kapsel {n}")), words(&format!("이것은 {n}"))].join(",")) } + "\n").collect::<Vec<String>>();
         std::fs::write(path, all.join("")).unwrap();
-        let hits = |wanted: &str, before: u64| { let (hits, begin) = found(path, Kind::Claude, wanted, before).unwrap(); (hits.iter().map(|it| format!("{}/{}", it["text"].as_str().unwrap(), it["n"])).collect::<Vec<String>>(), begin, hits) };
         let line = |n: usize| all.iter().take(n).map(|it| it.len() as u64).sum::<u64>();
-        assert_eq!(hits("kapsel 29", u64::MAX).0, ["Kapsel 299/0", "Kapsel 298/0", "Kapsel 296/0", "Kapsel 295/0", "Kapsel 293/0", "Kapsel 292/0", "Kapsel 290/0", "Kapsel 29/0"]);
-        let (_, begin, one) = hits("이것은 7", u64::MAX);
-        assert!(begin == 0 && one.last().unwrap()["line"].as_u64() == Some(line(7)) && one.last().unwrap()["n"].as_u64() == Some(1));
-        // Many come in parts, each once.
-        let (mut at, mut sum) = (u64::MAX, 0);
-        while at > 0 { let (some, begin, _) = hits("kapsel", at); sum += some.len(); at = begin; }
-        assert_eq!(sum, 200);
-        assert!(hits("no such", u64::MAX).0.is_empty());
+        let texts = inside::texts(&Source { kind: Kind::Claude, path: path.to_owned() }, &|| true).unwrap();
+        // The last first, and those of a line by their number there.
+        assert!(texts.len() == 500 && (texts[0].text.as_str(), texts[0].n, texts[0].line) == ("이것은 299", 1, line(299)) && (texts[1].text.as_str(), texts[1].n) == ("Kapsel 299", 0));
         let page = older(path, Kind::Claude, line(200), line(7)).unwrap();
         assert!(page.begin <= line(7) && page.end == line(200));
         assert!(older(path, Kind::Claude, line(200), u64::MAX).unwrap().begin > line(100));
-        assert_eq!([near("The PROXY says no", "proxy").unwrap(), near(&("가".repeat(40) + "나다"), "나다").unwrap()], ["The PROXY says no".to_owned(), format!("…{}나다", "가".repeat(24))]);
         let _ = std::fs::remove_file(path);
     }
 }
