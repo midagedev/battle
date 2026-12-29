@@ -4,7 +4,7 @@
 # ALL=1 runs all, for merging and releases, and so do main and CI.
 # OPT=1 runs them in the optimized build, as tools/build.sh makes it for the app.
 # EACH=1 says each one that passes, at once.
-# JOBS (8) of them run at a time, each lot with a folder of its own.
+# JOBS (8) of them run at a time, each with a folder of its own: what one leaves there, the next would take for its own.
 set -euo pipefail
 # After what the person does on this Mac, however many of these run.
 renice -n 10 -p $$ > /dev/null 2>&1 || true
@@ -48,15 +48,16 @@ wanted() { # wanted NAME
   return 1
 }
 lot() {
-  # Not the person's own, which a session of battle has in its environment.
-  export TARAE_HOME=$top/$1 BATTLE_HOME=$top/$1/settings
-  mkdir "$TARAE_HOME"
-  local passed=0 failed=0 id name expected status said began
+  local passed=0 failed=0 at=0 id name expected status said began
   while read -r id name expected _; do
     # Whoever is free takes the next one: the file can be made only once.
     { set -C; : > "$top/took.$id"; } 2> /dev/null || { set +C; continue; }
     set +C
     status=0 began=$SECONDS
+    # Not the person's own, which a session of battle has in its environment. Short, as a socket's path has to be.
+    at=$((at + 1))
+    export TARAE_HOME=$top/$1.$at BATTLE_HOME=$top/$1.$at/settings
+    mkdir -p "$TARAE_HOME"
     { said=$("$here/out/tests" "$id" 2>&1 < /dev/null); } 2> /dev/null || status=$?
     # The program exits with 50 after a test that returned.
     case $expected:$status in
