@@ -1,5 +1,12 @@
 # Changes
 
+## 0.5.1 · 2026-12-30
+
+- **The Mac's new session finds the projects beside yours, too.** Write a part of the name, and a repository in which you never started anything is there, as on the phone. Without a word the list is what it was: the folders you used last.
+- **Fixed: now and then a new session never came.** macOS sometimes didn't tell the process that keeps a session that all of its instructions had arrived, and it waited for the rest forever. It doesn't wait for that any more.
+- **Fixed: when you stopped looking back, the card at your hand could go away and come back**, or others went by over it. What you stop at is there at once and stays, and at any speed there is a card in the middle and each session has its name once.
+- **Fixed: on your phone the names of the keys behind ⋯ ran over the edge of their buttons** in German, French, Spanish, Portuguese and Japanese. They go on in a second line now, and with the phone on its side they are in one row, which leaves more of the terminal.
+
 ## 0.5.0 · 2026-12-30
 
 battle in nine languages, and a phone that finds every project. This is about the Mac and the phone. Of it, the beta for Windows has the languages.

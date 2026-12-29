@@ -195,9 +195,12 @@ class Test(unittest.TestCase):
         files = affected.on_disk([])
         it = affected.pick(files, files)
         self.assertGreater(len(it.checks), 80)
-        self.assertIn("hosts hand", it.checks)
-        for name in [*it.checks, *affected.NO_CHECK]:
+        for name in "hosts hand", "phone_page knock", "phone_page file big", "talk names", "look_back find":
+            self.assertIn(name, it.checks)
+        for name in it.checks:
             self.assertRegex(files[f"examples/{name.split()[0]}.rt"], r"(?m)^(pub )?fn main\(", name)
+        there = affected.drives_of(affected.Graph(files, []), files)
+        self.assertEqual([name for name in affected.NO_CHECK if name not in there], [], "left out, but no drive has it any more")
         folder = os.path.join(affected.HERE, "tools", "win")
         said = ""
         for name in os.listdir(folder):
@@ -210,6 +213,59 @@ class Test(unittest.TestCase):
             self.assertIn(os.path.basename(path), said)
         for part in affected.re.findall(r'Some\("(\w+)"\) => (?:check_\w+::(?!inside)|\w+\()', files["examples/win/window_check.rt"]):
             self.assertRegex(said, rf"\b{part}\b")
+
+    def test_a_part_of_a_drive_is_one_of_its_own(self):
+        base = {**BASE, "examples/desk.rt": """use battle::desk;
+fn main() { drive::main(body); }
+fn body(words: &[String]) -> bool {
+    if words.first().is_some_and(|it| it == "daemon") { return tarae::cli::main(words); }
+    match words.first().map(|it| it.as_str()) {
+        Some("high") => high(),
+        Some("low" | "flat") => { high(); }
+        _ => { desk::work(); }
+    }
+    true
+}
+fn high() { desk::high(); }
+"""}
+        self.assertEqual(sorted(affected.parts_of(base["examples/desk.rt"])), ["flat", "high", "low"])
+        self.assertEqual(affected.pick(base, base).checks, ["desk", "desk flat", "desk high", "desk low", "draw", "press"])
+        self.assertEqual([row[0] for row in affected.pick(change("examples/desk.rt", "{ desk::high(); }", "{ desk::high() + 1; }", base), base).near], ["desk flat", "desk high", "desk low"])
+        self.assertEqual([row[0] for row in affected.pick(change("examples/desk.rt", "{ desk::work(); }", "{ desk::work() + 1; }", base), base).near], ["desk"])
+        table = """        _ if has("file") && has("big") => big(&phone),
+        _ if has("file") && is_look => look(&phone),
+        _ if has("file") => file(&phone),
+"""
+        self.assertEqual(list(affected.parts_of(table)), ["file big", "file look", "file"])
+
+    def test_no_drive_looks_at_its_words_in_a_way_that_is_not_read(self):
+        """Such a part would never be run with all, and nobody would be told."""
+        files = affected.on_disk([])
+        for path, source in files.items():
+            name = path[9:-3]
+            if not path.startswith("examples/") or "/" in name or name in affected.NO_CHECK or not affected.re.search(r"^(pub )?fn main\(", source, affected.re.M):
+                continue
+            parts = {word for part in affected.parts_of(source) for word in part.split()}
+            for line in source.split("\n"):
+                if affected.re.match(r" *(\} else |let \w+ = )?if [^{]*\b(words|given)\b", line) and not affected.re.search(r"\bmain\(|tender\(", line):
+                    for word in affected.re.findall(r'== "([\w-]+)"', line.split("{")[0]):
+                        self.assertIn(word, parts, f"{path}: {line.strip()}")
+
+    def test_the_page_is_near_to_who_speaks_of_what_changed(self):
+        base = {**BASE, "src/lib.rt": BASE["src/lib.rt"] + "pub mod phone;\n", "src/phone.rt": "mod web;\npub fn page() -> u8 { web::APP_JS }\n",
+                "examples/phone_page.rt": """fn main() {
+    battle::phone::page();
+    match () {
+        _ if has("keys") => keys(&phone),
+        _ if has("chat") => chat(&phone),
+        _ => {}
+    }
+}
+fn keys(phone: &Browser) { battle::phone::page(); phone.run("drawFoot()"); }
+fn chat(phone: &Browser) { battle::phone::page(); phone.run("drawTalk()"); }
+"""}
+        it = affected.pick(base, base, ["src/phone/web/app.js"], page="@@ -1 +1 @@ function drawFoot() {\n-  a();\n+  b();\n")
+        self.assertEqual({row[0] for row in it.near[:2]}, {"phone_page", "phone_page keys"})
 
 
 if __name__ == "__main__":

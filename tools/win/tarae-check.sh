@@ -201,14 +201,17 @@ try:
     check("who may not write to the socket's file can't connect", tarae("ls")[0] == 64)
     windows(SYSTEM + "icacls.exe", HOME + "\\daemon.sock", "/remove:d", me)
     check("and this one may again", tarae("ls")[0] == 0)
-    code, out, err = windows("./b/lower.exe", EXE.replace("/", "\\"), "ls")
-    check("a daemon of an administrator refuses the same user's usual programs", code == 64, (code, out, err))
-
+    # What lower.exe starts has no console, so only its exit says something. A daemon that was started over ssh has the rights of a usual one.
+    usual = lambda *argv: windows("./b/lower.exe", EXE.replace("/", "\\"), *argv)[0]
+    check("a usual program may ask the daemon that ssh started", usual("ls") == 0)
+    # In the foreground it keeps those of an administrator, whom ssh logs in as.
     tarae("daemon", "stop")
-    code, out, err = windows("./b/lower.exe", EXE.replace("/", "\\"), "ls")
-    windows("./b/lower.exe", EXE.replace("/", "\\"), "daemon", "stop")
-    check("a usual daemon can't open an administrator's sessions, and leaves them there",
-          code == 0 and not out.strip() and until(lambda: screen(power) == before[1]), (code, out, err, tarae("ls")))
+    high = subprocess.Popen([EXE, "daemon"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    check("one of an administrator runs in its place", until(lambda: high.poll() is None and tarae("ls")[0] == 0) and high.poll() is None, high.poll())
+    check("it refuses the same user's usual programs", usual("ls") == 64 and usual("daemon", "stop") != 0 and high.poll() is None)
+    tarae("daemon", "stop")
+    check("and ends when an administrator says so", until(lambda: high.poll() is not None))
+    check("the sessions are there as before", until(lambda: screen(power) == before[1]) and get(cmd)["exit"] is None)
     children()
     check("stop", clean_up()[0] == 0)
     check("no process of ours remains", until(lambda: not alive(seen), 8) and not children(), (alive(seen), children()))

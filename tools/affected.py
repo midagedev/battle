@@ -500,16 +500,27 @@ def compare(old, new):
 
 # ---- Drives
 
-# Parts of a drive whose word there isn't the name of the file: `phone_page far` is battle on the other machine.
-WORDS = {"phone_far": "machines"}
-# Those that are in the file of the drive itself, and that it does only when it is asked for them.
-PARTS = {"hosts": ["hand"]}
-# What a run of all leaves out, and why.
-FILM, SPEED, EYES = "makes a film", "measures how fast something is, for tools/measure.sh or by hand", "draws for a person, and checks nothing"
+# What a run of all leaves out, and why: whole drives, and parts of one. A part is done only when its word is given to the drive, and which there are is
+# read from the drive itself (`parts_of`), so a new one is run with all until it is named here.
+FILM, SPEED, EYES, CLAUDE, STEP, AGAIN = ("makes a film", "measures how fast something is, for tools/measure.sh or by hand", "draws for a person, and checks nothing",
+    "needs the real Claude Code", "is a step that the drive begins itself", "is in another one too")
 NO_CHECK = {"scene": FILM, "film": FILM, "film4": FILM, "film4_start": FILM, "film41": FILM, "film41_back": FILM, "film41_turn": FILM, "film_chat": FILM, "site_clip": FILM,
             "calm": SPEED, "flood": SPEED, "measure": SPEED, "trees_time": SPEED, "settings_time": SPEED, "find_speed": SPEED,
             "load_live": EYES, "bundle": EYES, "window": EYES, "cover": EYES, "drive": EYES, "felt": "plays something for a hand on the trackpad",
-            "links_real": "needs the real Claude Code", "hosts_real": "needs a real other machine"}
+            "links_real": CLAUDE, "hosts_real": "needs a real other machine",
+            **{f"phone_page {it}": EYES for it in ("look", "new look", "lead look", "close look", "chat look", "file look", "voice look", "photo look", "resume look", "home look",
+                                                   "tall look", "thumbs look", "term look", "drawn look", "keys look", "readme")},
+            "phone_page film": FILM, "phone_page reel": FILM, "phone_page cost": SPEED, "phone_page voice real": "needs a person who lets it hear speech",
+            "phone_page stay": "waits for a person's browser until it is ended",
+            "chat many": EYES, "chat speed": SPEED, "settings_view tabs": EYES, "settings_view worn": EYES, "settings_view many": EYES,
+            "first again": STEP, "first placed": STEP, "first pictures": EYES, "home pictures": EYES, "menu pictures": EYES, "hints list": EYES,
+            "sidebar pictures": EYES, "sidebar moves": SPEED, "opening film": FILM, "opening time": SPEED, "flow idle": SPEED, "flow cost": SPEED, "load speed": SPEED,
+            "look_back film": FILM, "look_back sheet": FILM, "look_back findfilm": FILM, "look_back time": SPEED, "look_back cost": SPEED, "look_back findtime": SPEED,
+            "look_back hands": AGAIN, "look_back lanes": AGAIN, "look_back words": EYES, "look_back at": EYES, "look_back folds": EYES,
+            **{f"change_account {it}": STEP for it in ("quit-early", "quit-late", "after", "between", "elsewhere")}, "lead elsewhere": STEP, "start inside": STEP, "phone_tab crash": STEP, "room look": EYES,
+            "order app": STEP, "order again": STEP, "shell finder": STEP, "shell write": STEP, "shell bundled": STEP, "font_start one": STEP,
+            "font_start early": "shows what AppKit doesn't bear", "account real": CLAUDE, "agent watch": "prints what a person's daemon says",
+            "back mine": "reads the records of a person", "pace mine": "reads the records of a person"}
 WINDOWS = "examples/win/ runs on Windows: tools/win/window-check.sh, break-check.sh and tarae-check.sh"
 
 
@@ -523,20 +534,56 @@ def shared(files):
     return {path: users for path, users in out.items() if len(users) > 1}
 
 
-def drives_of(modules, files):
-    """How `tools/drive.sh` takes it -> its modules. `phone_page term` has what is in phone_term.rt."""
-    drives, common = {}, shared(files)
-    for path, module in modules.items():
+# How a drive looks at the words it was given: `if words.first().is_some_and(|it| it == "new") {`, the arms of `match given.first()... {`, and
+# `_ if has("file") && has("big") =>`. What follows is what it does then. `::main(` there is another program that the drive stands for.
+IF = re.compile(r"""^ *(?:\} else |let \w+ = )?if (?:(?:words|given)\.(?:first|get|iter)\(\w*\)\.(?:is_some_and|any)\(\|\w+\| \*?\w+ == "([\w-]+)"\)|word\(1\) == "([\w-]+)"|(?:words|given)\[0\] == "([\w-]+)"|let \[[^\]\n]*\] = (?:words|given) && \w+ == "([\w-]+)")(.*)""", re.M)
+MATCH = re.compile(r"^( *)(?:let \w+ = )?match (?:(?:words|given)\.(?:first|get)\(|what\b)[^\n]*\{\n(.*?)^\1\}", re.M | re.S)
+ARM = re.compile(r"""^ *((?:Some\()?"[\w-]+"\)?(?: \| (?:Some\()?"[\w-]+"\)?)*) =>(.*)""", re.M)
+HAS = re.compile(r"""^ *_ if ((?:has\("[\w-]+"\)|is_look)(?: && (?:has\("[\w-]+"\)|is_look))*) =>(.*)""", re.M)
+
+
+def parts_of(source):
+    """The words by which a drive is asked for a part of it alone -> what it does then."""
+    source = re.sub(r"^ *//.*", "", source, flags=re.M)
+    found = []
+    for _, body in MATCH.findall(source):
+        found += [(word, then) for words, then in ARM.findall(body) for word in re.findall(r'"([\w-]+)"', words)]
+    found += [(" ".join(re.findall(r"[\w-]+", re.sub(r'has\("|"\)', "", words.replace("is_look", "look")))), then) for words, then in HAS.findall(source)]
+    # Last, as such a line may only make something ready for a part that is done further down.
+    found += [(next(filter(None, words)), then) for *words, then in IF.findall(source)]
+    out = {}
+    for words, then in found:
+        if not re.search(r"\bmain\(", then):
+            out.setdefault(words, then)
+    return out
+
+
+def drives_of(graph, files):
+    """As `tools/drive.sh` takes them -> the items that each is made of: `phone_page term` is what is called for that word, and what that calls."""
+    drives, common, items = {}, shared(files), graph.items
+    for path, module in graph.modules.items():
         # Those for Windows, and what several of them share.
-        if path.startswith("examples/win/") or path in common:
+        if path.startswith("examples/win/") or path in common or not re.match(r"@[^@:]+$", module) or not re.search(r"^(?:pub )?fn main\(", files[path], re.M):
             continue
-        if module.startswith("@") and not module.startswith("@@"):
-            whole, _, part = module[1:].partition("::")
-            if part:
-                drives[f"{whole} {WORDS.get(part, part.split('_')[-1])}"] = module
-            elif re.search(r"^(?:pub )?fn main\(", files[path], re.M):
-                drives[whole] = module
-                drives.update({f"{whole} {part}": module for part in PARTS.get(whole, ())})
+        name, begins = module[1:], {}
+        for words, then in ({} if name in NO_CHECK else parts_of(files[path])).items():
+            begins[f"{name} {words}"] = next((at for call in re.findall(r"([a-z_]\w*(?:::[a-z_]\w*)*)\(", then)
+                                              for at in [graph.resolve(module, call.split("::"))] if isinstance(at, list) and items[at[0]].module.startswith("@")), [])
+        inside = {n for n, it in enumerate(items) if it.module == module or it.module.startswith(module + "::")}
+        def reach(those, without=()):
+            seen, queue = set(those), deque(those)
+            while queue:
+                for m in graph.uses[queue.popleft()]:
+                    if m in inside and m not in seen and m not in without:
+                        seen.add(m)
+                        queue.append(m)
+            return seen
+        parts = {it: reach(at) for it, at in begins.items() if at}
+        # What the drive does without a word is all but that. What a part does that isn't run by itself is seen there.
+        apart = {n for it, at in begins.items() if it not in NO_CHECK for n in at}
+        whole = inside - set().union(*(those for it, those in parts.items() if it not in NO_CHECK))
+        drives[name] = whole | reach(graph.by_id.get(f"{module}::main", ()), apart)
+        drives.update({it: parts.get(it, drives[name]) for it in begins})
     return drives
 
 
@@ -547,13 +594,9 @@ def attention(graph, drives):
     """Drive -> item -> how much of what it does goes there, if each thing used all that it names equally. So what everything uses, and
     what uses everything, such as `app::open`, says little."""
     out = {}
-    of = defaultdict(list)
-    for n, it in enumerate(graph.items):
-        if it.module.startswith("@"):
-            of[it.module].append(n)
-    for name, module in drives.items():
+    for name, those in drives.items():
         mass, total = defaultdict(float), defaultdict(float)
-        for n in of[module]:
+        for n in those:
             for m in graph.uses[n] | graph.says[n]:
                 if not graph.items[m].module.startswith("@"):
                     mass[m] += 1.0
@@ -573,9 +616,9 @@ def attention(graph, drives):
     return out
 
 
-def way(graph, module, wanted, back_to=None):
+def way(graph, those, wanted):
     """The shortest way from a drive to one of the wanted: the items on it."""
-    before = {n: None for n, it in enumerate(graph.items) if it.module == module}
+    before = dict.fromkeys(sorted(those))
     queue = deque(before)
     while queue:
         n = queue.popleft()
@@ -611,8 +654,8 @@ class Answer:
         self.checks = []
 
 
-def pick(new, old, others=(), notes=()):
-    """`new` and `old`: path -> source of all .rt files. `others`: other paths that changed."""
+def pick(new, old, others=(), notes=(), page=""):
+    """`new` and `old`: path -> source of all .rt files. `others`: other paths that changed. `page`: what differs in the phone's page, as git says it."""
     it = Answer()
     it.notes += notes
     # The phone's page is a source that the build makes: app.js is `web::APP_JS`.
@@ -623,7 +666,7 @@ def pick(new, old, others=(), notes=()):
         new = {**new, "src/phone/web.rt": "".join(f"pub const {name}: u8 = 1;\n" for name in sorted(pages))}
     graph = Graph(new, it.notes)
     items, modules = graph.items, graph.modules
-    drives = drives_of(modules, new)
+    drives = drives_of(graph, new)
     it.checks = sorted(set(drives) - set(NO_CHECK))
     was = modules_of(old)
     changed, gone, touched, words = set(), set(), set(), set()
@@ -697,7 +740,7 @@ def pick(new, old, others=(), notes=()):
 
     # The drives.
     if start or it.all:
-        rank(it, graph, drives, real, start, words)
+        rank(it, graph, drives, real, start, words, spoken(graph, drives, page, pages))
     return it
 
 
@@ -722,22 +765,23 @@ def measure(graph, drives, real, words):
     for c in sorted(real):
         here = {d: seen[d][c] for d in drives if c in seen[d]}
         if here:
-            all = sum(here.values())
+            # A drive with many parts counts once.
+            most = defaultdict(float)
+            for d, it in here.items():
+                most[d.split()[0]] = max(most[d.split()[0]], it)
+            all = sum(most.values())
             parts.append((items[c].module, {d: it / all for d, it in here.items()}))
     # `drive` is the tool that all of them are made with, and the name of the first of them.
     named = set()
     for c in real:
         module = items[c].module
         named |= {module.replace("::", "_"), module.split("::")[0]}
-    of, has = defaultdict(set), defaultdict(set)
-    for it in items:
-        if it.module.startswith("@"):
-            of[it.module] |= {text for text in map(plain, it.texts) if text}
+    has = defaultdict(set)
     words = {text for text in map(plain, words) if text}
     if words:
         joined = "\n".join(words)
-        for d, module in drives.items():
-            has[d] = {text for text in of[module] if text in words or len(text) >= 10 and text in joined}
+        for d, those in drives.items():
+            has[d] = {text for n in those for text in map(plain, items[n].texts) if text and (text in words or len(text) >= 10 and text in joined)}
         often = defaultdict(int)
         for texts in has.values():
             for text in texts:
@@ -747,25 +791,64 @@ def measure(graph, drives, real, words):
     return parts, {d for d in drives if d.replace(" ", "_") in named}, {d: it for d, it in has.items() if it}
 
 
-def weigh(parts, names, has, drives):
+def spoken(graph, drives, page, pages):
+    """Drive -> the names in the changed lines of the phone's page, and of the functions around them, that few parts say in what they have
+    the page do. The page is one constant for all else here, so without this any change of it would be near to the same few."""
+    if not pages:
+        return {}
+    lines = [line[1:] if line[0] in "+-" else line.split("@@")[-1] for line in page.split("\n") if re.match(r"[+-](?!\+\+|--)|@@", line)]
+    names = set(re.findall(r"[A-Za-z_][\w-]{3,}", "\n".join(re.sub(r"^\s*(//|/?\*).*", "", line) for line in lines)))
+    those = {d: them for d, them in drives.items() if d not in NO_CHECK and d.startswith("phone_")}
+    said = {d: names & set(re.findall(r"[A-Za-z_][\w-]{3,}", "\n".join(text for n in them for text in graph.items[n].texts))) for d, them in those.items()}
+    often = defaultdict(int)
+    for them in said.values():
+        for name in them:
+            often[name] += 1
+    out = {d: {name for name in them if often[name] <= 4} for d, them in said.items()}
+    # `chat.js` is what `phone_page chat` is about, and the drive without a word goes through all of the page.
+    for d in those:
+        out[d] |= {it for it in pages if it.lower() == d.split()[-1] + "_js"} | ({"the page"} if d == "phone_page" else set())
+    return {d: them for d, them in out.items() if them}
+
+
+def weigh(parts, names, has, drives, said=()):
     """Drive -> how much more it is about what changed than drives are on average."""
-    out = {}
+    out, count = {}, len({d.split()[0] for d in drives})
     for d in drives:
         mine = [part.get(d, 0.0) for _, part in parts] or [0.0]
-        out[d] = sum(mine) / len(mine) * len(drives) + 2 * max(mine) + 4 * (d in names) + min(len(has.get(d, ())), 5)
+        out[d] = sum(mine) / len(mine) * count + 2 * max(mine) + 4 * (d in names) + min(len(has.get(d, ())), 5)
+    if said:
+        # All parts have the whole page in them, which says nothing about one of them.
+        for d in out:
+            if d.startswith("phone_page"):
+                out[d] = min(out[d], 1.0) + 6 * min(len(said.get(d, ())), 5)
     return out
 
 
-def rank(it, graph, drives, real, start, words):
+def changed_itself(graph, drives, start):
+    """The drives that changed themselves. Of what more than MOST parts of one drive use, such as how a browser is pressed, a few are enough:
+    the drive without a word, and those that do the least beside it."""
+    out = set()
+    for n in start:
+        module, using = graph.items[n].module, defaultdict(list)
+        for d, those in drives.items():
+            if n in those or f"@{d}" in graph.common.get(module, ()):
+                using[d.split()[0]].append(d)
+        for name, them in using.items() if module.startswith("@") else ():
+            them = sorted(set(them) - set(NO_CHECK), key=lambda d: (d != name, len(drives[d]), d)) or them
+            out |= set(them if len(them) <= MOST + 1 else them[:MOST + 1])
+    return out
+
+
+def rank(it, graph, drives, real, start, words, said=()):
     items = graph.items
-    own = {items[n].module for n in start if items[n].module.startswith("@")}
-    own |= {user for module in own for user in graph.common.get(module, ())}
+    own = changed_itself(graph, drives, start)
     parts, names, has = measure(graph, drives, real, words)
-    much = weigh(parts, names, has, drives)
+    much = weigh(parts, names, has, drives, said)
     sole = {d for _, part in parts for d, it in part.items() if it >= OWN}
     count = 0
-    for d in sorted(drives, key=lambda d: (drives[d] not in own, -much[d], d)):
-        mine = drives[d] in own
+    for d in sorted(drives, key=lambda d: (d not in own, -much[d], d)):
+        mine = d in own
         if not (mine or much[d] > 0):
             continue
         path = way(graph, drives[d], real) if not mine else []
@@ -776,6 +859,8 @@ def rank(it, graph, drives, real, start, words):
             whys.append(f'looks for "{min(has[d], key=lambda text: (len(text), text))}"')
         if d in names and not mine:
             whys.append("has its name")
+        if d in said:
+            whys.append(f"says {', '.join(sorted(said[d])[:3])}")
         row = (d, "; ".join(whys), much[d])
         if d in NO_CHECK:
             it.eyes.append(row)
@@ -839,9 +924,11 @@ def main(words):
         rev, base = words[0], words[1] if len(words) > 1 else words[0] + "^"
         new, old = at_commit(rev), at_commit(base)
         paths = git("diff", "--name-only", base, rev).split("\n")
+        page = git("diff", "-U0", base, rev, "--", WEB)
     else:
         base = git("merge-base", words[0] if words else "main", "HEAD").strip()
         paths = git("diff", "--name-only", "--no-renames", base).split("\n") + git("ls-files", "--others", "--exclude-standard").split("\n")
+        page = git("diff", "-U0", base, "--", WEB)
         new = on_disk(notes)
         old = {path: source for path, source in new.items() if path not in paths}
         there = set(git("ls-tree", "-r", "--name-only", base, "src", "examples").split("\n"))
@@ -849,7 +936,7 @@ def main(words):
             if path.endswith(".rt") and path in there:
                 old[path] = git("show", f"{base}:{path}")
     others = [path for path in paths if path and not (path.endswith(".rt") and path.startswith(("src/", "examples/")))]
-    it = pick(new, old, others, notes)
+    it = pick(new, old, others, notes, page)
     it.all += everything
     if any("can't be read" in note or "isn't read well" in note for note in it.notes):
         it.all.append("not all could be read")

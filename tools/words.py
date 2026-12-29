@@ -43,6 +43,9 @@ import sys
 import unicodedata
 import zlib
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import pack  # noqa: E402
+
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORDS = os.path.join(HERE, "words")
 CONTEXT, FORMS = "\2", "\1"
@@ -439,10 +442,7 @@ def scripted(code, forms, said):
     if own not in source: raise Wrong(f"src/phone/web/said.js has no {own}")
     texts = json.dumps({base36(key): text for key, text in sorted(said) if text}, ensure_ascii=False, separators=(",", ":"))
     source = source.replace(own, f'battleLanguage = {json.dumps(code)}, SAID = {texts}, FORMS = {json.dumps(forms)}')
-    # As tools/pack.py does with the others.
-    source = re.sub(r"(?m)^[ \t]*//.*\n", "", source)
-    it = zlib.compressobj(9, zlib.DEFLATED, 31, 9)
-    return it.compress(source.encode()) + it.flush()
+    return pack.packed(pack.smaller("said.js", source).encode())
 
 
 # ---- What to do

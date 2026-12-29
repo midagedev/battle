@@ -162,10 +162,10 @@ const battleTerm = (() => {
     if (!it || !it.stream) return Promise.resolve();
     it.told = Date.now();
     it.acked = it.sent;
-    return on.ask("/api/screen", { stream: it.stream, got: it.sent, ...what }, { keepalive: true })
-      // Read to its end, or the browser counts it as still under way, and of such as may outlive the page it lets no more than 64 KB be. That is a
-      // thousand of these, and then the Mac hears no longer how far this is, and stops.
-      .then(answer => { if (answer.status === 404 && it === at && it.stop) it.stop.abort(); return answer.arrayBuffer(); }).catch(() => {});
+    // Only the last one has to outlive the page. Chrome refuses more than 64 KB of such in all, and counts each until its answer was read or its time
+    // is over. With all of them so, a thousand in half a minute were too much, and the Mac heard no longer how far this is, and stopped.
+    return on.ask("/api/screen", { stream: it.stream, got: it.sent, ...what }, { keepalive: what.cols === 0 })
+      .then(answer => { if (answer.status === 404 && it === at && it.stop) it.stop.abort(); }).catch(() => {});
   }
   /// Asks for the size that is wanted here.
   function ask() {

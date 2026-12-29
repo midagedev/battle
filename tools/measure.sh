@@ -103,6 +103,7 @@ export TARAE_HOME BATTLE_HOME=$TARAE_HOME/settings BATTLE_DRIVEN=1
 mkdir -p "$BATTLE_HOME"
 got=$TARAE_HOME/got
 finish() {
+  [ -z "${awake:-}" ] || kill "${awake[@]}" 2> /dev/null || true
   [ -z "${phone:-}" ] || { kill "$phone"; wait "$phone"; } 2> /dev/null
   for it in "$TARAE_HOME"/sessions/*/; do
     [ -d "$it" ] && "$battle" kill "$(basename "$it")" > /dev/null 2>&1
@@ -117,7 +118,11 @@ say() { printf '%s %s\n' "$1" "$2" >> "$got"; }
 say size.app "$(du -sk "$app" | awk '{ printf "%.2f", $1 / 1024 }')"
 say size.executable "$(stat -f %z "$battle" | awk '{ printf "%.2f", $1 / 1048576 }')"
 good=1
+# On a Mac with nothing else to do the processor runs slowly, and then all of it takes three times as long. Two that count keep it awake.
+awake=()
+for _ in 1 2; do perl -e 'alarm 200; 1 while 1' & awake+=($!); done
 perl -e 'alarm 180; exec @ARGV or die' "$here/out/measure" >> "$got" || good=
+kill "${awake[@]}"; wait "${awake[@]}" 2> /dev/null || true
 "$here/out/measure" daemon stop > /dev/null 2>&1 || true
 
 # With one session and a daemon that is there, as when the app is opened again.

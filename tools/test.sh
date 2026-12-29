@@ -28,7 +28,7 @@ if [ ${#words[@]} = 0 ] && [ -z "$picked" ] && [ -z "${BATTLE_TURN:-}" ] && [ -x
 fi
 # The texts and their translations: a second, and it says more than a test would.
 /usr/bin/python3 -I "$here/tools/words.py" check
-# The styles of the phone's page without what nobody reads there.
+# The files of the phone's page without what nobody reads there.
 /usr/bin/python3 -I "$here/tools/test_pack.py"
 opt=${OPT:-}
 [ "$opt" != 0 ] || opt=
