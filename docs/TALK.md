@@ -1,10 +1,10 @@
 # 세션끼리 대화
 
-`src/talk.rt`(편지), `src/hook.rt`(Claude Code의 훅), `src/charge.rt`(맡긴 일), `src/brief.rt`(`battle brief`). 명령은 `battle talk-help`,
+`src/talk.rt`(편지와 나르는 스레드), `src/talk/commands.rt`(명령), `src/hook.rt`(Claude Code의 훅), `src/charge.rt`(맡긴 일), `src/brief.rt`(`battle brief`). 명령은 `battle talk-help`,
 에이전트에게 줄 안내문은 `skill.rt`(`docs/SKILL.md`, 리드 세션에는 `talk::brief()`), 시험은 `tools/drive.sh talk`, `talk given`, `talk hooks`.
 
 ```
-battle who                      세션마다 번호·상태·이름·계정·프로그램·폴더. *가 나다
+battle who                      세션마다 번호·상태·이름·계정·프로그램·폴더. *가 나다. 끝에 `the lead`나 `the lead of desk`
 battle brief [3]                다른 세션 모두, 기다리는 것부터. 상태·묻는 것·폴더·브랜치·바뀐 파일 수·마지막 부탁과 말
 battle tell 3 [--watch] '글'    편지를 보내고 번호를 받는다
 battle watch 3                  그 세션이 다음에 차례를 끝내거나 막히거나 사라지면 한 번 알림을 받는다

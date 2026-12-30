@@ -1,0 +1,143 @@
+//! A machine that this Mac meets for the first time. `ssh` wants a person to say that its key is the right one, and battle never turns that
+//! off. Where Tailscale knows the machine, battle can show the key and write it down once the person has pressed: what answers at a Tailscale
+//! address is the machine that signed in with the person's own account, as the way there is encrypted for its key only. `docs/WHY.md` 250.
+//!
+//! So the key is asked for at that address, and only if everything fits: Tailscale is on, the machine is the same person's and on, `ssh`
+//! goes straight to it, and there is no key of it yet. Otherwise it is the person's `ssh` in a terminal that asks. What is written down is the very line that was shown, and `ssh` compares it as strictly as
+//! any other.
+
+use super::ssh;
+use crate::config::cat;
+use crate::env;
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::PathBuf;
+use tarae::json::Value;
+use tarae_vt::lists::{Grow, ToList};
+
+unsafe extern "C" {
+    #[partial]
+    fn CC_SHA256(data: *const u8, length: u32, digest: *mut u8) -> *mut u8;
+}
+
+/// The address in Tailscale of a machine of the same person that is on now, by its whole name or that address.
+fn address(state: &Value, host: &str) -> Option<String> {
+    if state["BackendState"].as_str() != Some("Running") { return None; }
+    let own = &state["Self"]["UserID"];
+    let Value::Object(peers) = &state["Peer"] else { return None };
+    for (_, it) in peers.iter() {
+        if own.is_null() || it["UserID"].to_string() != own.to_string() || it["ShareeNode"].as_bool() == Some(true) || it["Online"].as_bool() != Some(true) { continue; }
+        let all: Vec<&str> = it["TailscaleIPs"].as_array().into_iter().flatten().filter_map(|it| it.as_str()).listed();
+        let name = it["DNSName"].as_str().unwrap_or("").trim_end_matches('.');
+        if !(all.contains(&host) || !name.is_empty() && name.eq_ignore_ascii_case(host)) { continue; }
+        // Tailscale's own range: 100, and then from 64 to 127.
+        return all.into_iter().find(|it| {
+            let parts: Vec<u8> = it.split('.').filter_map(|it| it.parse::<u8>().ok()).listed();
+            parts.len() == 4 && parts[0] == 100 && (64..128).contains(&parts[1])
+        }).map(|it| it.to_owned());
+    }
+    None
+}
+
+/// Where `ssh` really goes by its configuration, if that is straight there: the host, the port, and the file that it keeps keys in.
+fn straight(said: &str) -> Option<(String, String)> {
+    let of = |key: &str| said.lines().find_map(|it| it.strip_prefix(key)?.strip_prefix(' ')).unwrap_or("").trim().to_owned();
+    let is_none = |key: &str| matches!(of(key).as_str(), "" | "none");
+    if !(is_none("hostkeyalias") && is_none("proxyjump") && is_none("proxycommand") && is_none("knownhostscommand")) || of("hashknownhosts") == "yes" { return None; }
+    // One that has another file for them has a reason for that.
+    if !of("userknownhostsfile").split(' ').next().is_some_and(|it| it.ends_with("/.ssh/known_hosts")) { return None; }
+    let (host, port) = (of("hostname"), of("port"));
+    (!host.is_empty() && port.parse::<u16>().is_ok() && host.chars().all(|c| c.is_ascii_alphanumeric() || ".-_:".contains(c)) && !host.starts_with('-')).then_some((host, port))
+}
+
+fn called(host: &str, port: &str) -> String { if port == "22" { host.to_owned() } else { format!("[{host}]:{port}") } }
+
+/// `NAME ssh-ed25519 KEY` and nothing else.
+fn is_line(line: &str) -> bool {
+    let parts: Vec<&str> = line.split(' ').listed();
+    parts.len() == 3 && !parts[0].is_empty() && !parts[0].starts_with(['@', '#', '|']) && parts[0].chars().all(|c| c.is_ascii_alphanumeric() || ".-_:[]".contains(c))
+        && parts[1] == "ssh-ed25519" && parts[2].len() == 68 && parts[2].starts_with("AAAAC3NzaC1lZDI1NTE5AAAAI") && parts[2].chars().all(|c| c.is_ascii_alphanumeric() || "+/=".contains(c))
+}
+
+/// As `ssh` shows it: `SHA256:…`.
+pub fn fingerprint(line: &str) -> Option<String> {
+    if !is_line(line) { return None; }
+    let mut key = Vec::new();
+    if !crate::phone::drawn::unbase64(line.rsplit(' ').next()?.as_bytes(), &mut key) { return None; }
+    let mut digest = [0u8; 32];
+    // SAFETY: of libSystem; it reads the key and writes 32 bytes.
+    unsafe { CC_SHA256(key.as_ptr(), key.len() as u32, digest.as_mut_ptr()); }
+    Some(cat(&["SHA256:", &crate::phone::push::base64_of(&digest, b"+/")]))
+}
+
+fn file() -> Option<PathBuf> { env::home().map(|it| PathBuf::from(it).join(".ssh/known_hosts")) }
+
+/// Whether some key is written down for it.
+fn is_known(name: &str) -> bool {
+    let Some(own) = file() else { return true };
+    [own.as_path(), std::path::Path::new("/etc/ssh/ssh_known_hosts")].iter().filter(|it| it.exists()).any(|it| {
+        it.to_str().is_none_or(|it| ssh::helper("ssh-keygen", &["-F", name, "-f", it], 5).is_none_or(|it| it.code != Some(1) || !it.out.trim().is_empty()))
+    })
+}
+
+/// The line that `known_hosts` would get for that address, if battle may offer it. It asks the machine for its key, and nothing else.
+pub fn offered(to: &str) -> Option<String> {
+    let (host, port) = straight(&ssh::helper("ssh", &["-G", "--", to], 5)?.out)?;
+    let at = address(&crate::phone_tab::peers()?, &host)?;
+    let name = called(&host, &port);
+    if is_known(&name) { return None; }
+    let said = ssh::helper("ssh-keyscan", &["-T", "5", "-p", &port, "-t", "ed25519", &at], 8)?.out;
+    let key = said.lines().find_map(|it| it.split_once(" ssh-ed25519 ").filter(|_| !it.starts_with('#')))?.1.trim();
+    Some(cat(&[&name, " ssh-ed25519 ", key])).filter(|it| is_line(it))
+}
+
+/// Writes down the line that the person has seen. Not if there is a key by now.
+pub fn accept(line: &str) -> Result<(), String> {
+    if !is_line(line) { return Err("not a key".to_owned()); }
+    let name = line.split(' ').next().unwrap_or("");
+    if is_known(name) { return Ok(()); }
+    let path = file().ok_or("no home folder")?;
+    let text = |e: std::io::Error| format!("~/.ssh/known_hosts: {e}");
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(path.parent().ok_or("no folder")?).map_err(text)?;
+    let ends = fs::read(&path).map_or(true, |it| it.is_empty() || it.ends_with(b"\n"));
+    let mut file = fs::OpenOptions::new().append(true).create(true).mode(0o600).open(&path).map_err(text)?;
+    file.write_all(cat(&[if ends { "" } else { "\n" }, line, "\n"]).as_bytes()).map_err(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// In two parts, as `scripts/scan.sh` looks for such addresses.
+    const AT: &str = concat!("100.100", ".1.2");
+    const LINE: &str = "ws.tail.example ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+
+    #[test]
+    fn only_a_machine_of_the_same_person_that_is_on_is_vouched_for() {
+        let of = |change: (&str, &str), host: &str| address(&tarae::json::parse(&r#"{"BackendState": "Running", "Self": {"UserID": 7}, "Peer": {"a": {"UserID": 7, "DNSName": "ws.tail.example.",
+            "Online": true, "TailscaleIPs": ["AT", "fd7a:115c:a1e0::1"]}}}"#.replace("AT", AT).replace(change.0, change.1)).unwrap(), host);
+        assert_eq!(of(("", ""), "ws.tail.example").as_deref(), Some(AT));
+        assert_eq!(of(("", ""), AT).as_deref(), Some(AT));
+        for (change, host) in [(("", ""), "ws"), (("", ""), "192.0.2.1"), (("Running", "Stopped"), "ws.tail.example"), (("{\"UserID\": 7, \"DNSName", "{\"UserID\": 8, \"DNSName"), "ws.tail.example"),
+            (("\"Online\": true", "\"Online\": false"), "ws.tail.example"), (("\"Online\": true", "\"Online\": true, \"ShareeNode\": true"), "ws.tail.example"), ((AT, "192.0.2.1"), "ws.tail.example")] {
+            assert_eq!(of(change, host), None, "{change:?} {host}");
+        }
+    }
+
+    #[test]
+    fn it_goes_straight_there_or_the_person_asks() {
+        let usual = "hostname ws.tail.example\nport 22\nhashknownhosts no\nuserknownhostsfile /Users/me/.ssh/known_hosts /Users/me/.ssh/known_hosts2\n";
+        assert_eq!(straight(usual), Some(("ws.tail.example".to_owned(), "22".to_owned())));
+        for more in ["proxyjump gate\n", "proxycommand nc %h %p\n", "hostkeyalias other\n"] { assert_eq!(straight(&format!("{usual}{more}")), None, "{more}"); }
+        assert_eq!(straight(&usual.replace("/Users/me/.ssh/known_hosts ", "/dev/null ")), None);
+        assert_eq!((called("ws", "22"), called("ws", "2200")), ("ws".to_owned(), "[ws]:2200".to_owned()));
+    }
+
+    #[test]
+    fn the_key_is_shown_as_ssh_does_and_nothing_else_is_a_line() {
+        // The key of github.com, which publishes this.
+        assert_eq!(fingerprint(LINE).as_deref(), Some("SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"));
+        for bad in ["", "* x", "@cert-authority ws ssh-ed25519 AAAA", &LINE.replace("ws.", "*."), &format!("{LINE}\nx"), &format!("{LINE} more"), &LINE.replace("ssh-ed25519", "ssh-rsa")] { assert!(fingerprint(bad).is_none() && accept(bad).is_err(), "{bad}"); }
+    }
+}

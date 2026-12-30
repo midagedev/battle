@@ -46,6 +46,11 @@
 `{"request": "…", "device": "id", "yes": true}` → 200 `{}`. 기다리는 기기를 허락하거나 거절한다. 토큰이 있는 기기에서만, 같은 Tailscale 사람의 것만 된다. 아니면 404 `no_such_device`.
 기다리는 것은 `/api/events`의 `{"type": "wants", "wants": [{"id": "…", "name": "…"}]}`로 온다. 사라지면 빈 목록이 온다. 연결하자마자도 한 번 온다: 폰이 잠든 사이 끝난 것을 치우라는 말이다.
 
+## `POST /api/machines`
+
+`{"request": "…", "number": 3, "yes": ["ws"], "lead": false}` → 200 `{}`. 세션이 더해 달라고 부탁한 기계들에 답한다. `yes`는 켜 둔 기계의 `to`이고, 비어 있으면 거절이다. `lead`는 에이전트가 거기에 일을 맡겨도 되는지다. 더하는 일은 Mac의 앱이 한다. 이미 답한 물음이면 404 `no_such_question`.
+기다리는 것은 `/api/events`의 `{"type": "machines", "asked": {"number": 3, "by": "2", "by_name": "…", "by_lead": false, "machines": [{"name", "to", "shown", "system", "user", "path", "print", "step", "trouble", "more"}]}}`로 오고, 없으면 `asked`가 `null`이다. `trouble`이 비지 않은 기계는 더할 수 없다. 글은 페이지가 그 이름들로 만든다(`src/hosts/trouble.rt`의 `code`).
+
 ## `POST /api/handover` · `POST /api/home`
 
 아이폰은 홈 화면의 앱에 브라우저와 다른 저장 공간을 준다. 그래서 브라우저가 받은 비밀을 앱이 토큰으로 바꾼다. 코드는 한 번만 넣는다.
@@ -71,7 +76,7 @@
 - `machine`: 다른 기계의 세션이면 그 이름, 아니면 `null`. 그런 세션의 `id`는 `desk/3`이다. `/`가 있으므로 주소에 넣을 때 `encodeURIComponent`를 거친다. `cwd`와 `root`는 그 기계의 경로다.
 - `offline`: 그 기계와 이어진 줄이 없다. 세션은 거기서 돌고 있고, 줄은 앱이 다시 잇는다. 그동안 그 세션에 묻는 모든 길은 503 `offline`이고 까닭이 `message`에 있다.
 - `refused`: 저절로 이어지지 않고 사람이 Mac에서 고쳐야 할 때 그 까닭, 아니면 `null`.
-- `account`: 다른 기계의 세션이면 기본 계정이어도 있다.
+- `account`: 그 프로그램의 계정이 하나뿐이면 `null`이다. 다른 기계의 세션이면 기본 계정이어도 있다.
 - `/api/chat`, `/api/picture`, `/api/file`, `/api/files`, `/api/thumbs`는 다른 기계의 세션에 409 `not_there`다. 저쪽의 이름으로 이 Mac의 파일을 여는 일이 없게.
 - `mark`: 어느 세션인가. 번호는 앞의 세션이 사라지면 다시 쓰이지만 이것은 다르다. 폰에 두는 것(쓰다 만 글, 사진, 답을 못 받은 글)에 함께 적고, 다르면 버린다. 뜻은 없고 견주기만 한다.
 - `lead`: 리드 세션의 줄에만 글이 있고(`"맡긴 일 3 · 끝남 1"`, battle이 Mac의 언어로 센 것) 나머지는 `null`이다. 리드는 늘 맨 앞에 온다. 없으면 리드가 없는 것이다.
@@ -80,6 +85,7 @@
 - `on_mac`: Mac의 창에서 마지막으로 쓴(치거나 고른) 세션 하나만 참이다. 12시간이 지났으면 없다. 좁은 목록은 이것을 "Mac에서 쓰던 것"으로 따로 둔다.
 - 리드의 줄에는 `given`(맡긴 세션들의 `id`)이 더 있다. 페이지는 이것으로 제 언어로 센다.
 - `need`: `answer`(답해야 간다) · `look`(차례가 끝났거나 실패했는데 아직 안 봤다) · `working` · `resting` · `exited`.
+  `opens`: 그 프로그램이 아직 아무것도 쓰지 않았다(타래의 `output_bytes`가 0). 화면은 "여는 중"이라 한다. `state`는 타래의 것 그대로다.
   `look`은 폰에서 `/api/read`로 읽으면 풀린다. Mac에서 본 것은 모른다.
 - `state`: `working` `blocked` `done` `idle` `error` `quiet` `exited` `lost`. `source`: 누가 말했나(`reported` `osc7501` `osc133` `children`
   `output` `keeper`). `quiet`는 "출력이 멈춤"일 뿐이다. "끝남"이라고 쓰지 않는다.
@@ -239,6 +245,7 @@ sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' 'unsafe-ev
 - **온 바이트는 두지 않고 언제나 다시 그린다.** 그래서 찍은 곳 같은 사진 속 기록과 뒤에 붙은 것이 남지 않고, 바로 서 있고, 움직이던 것은 멈춘다. 긴 변은 3,072까지다. JPEG와 HEIC는 JPEG로, 나머지는 PNG로 둔다(비치지 않는 PNG가 4MB를 넘으면 JPEG).
 - 본문이 1MB를 넘으면 머리만 보고 먼저 들일지 정한다. 들일 수 없으면 본문을 받기 전에 413이다. 1MB까지는 다른 요청처럼 401·403이다. 받는 데 180초까지 기다린다.
 - 폴더는 Mac에서 붙여넣은 그림과 같다(`~/Library/Caches/battle/paste`, 0700, 파일은 0600). 이름은 서버가 짓고, 폴더 자리에 링크가 있으면 쓰지 않고 500 `trouble`이다.
+- **다른 기계의 세션에 붙일 것이면 `?session=desk/3`을 단다.** 다시 그린 것을 Mac이 그 기계로 보내고 `path`는 그 기계의 경로다. Mac에는 남기지 않는다. 안 되면 502 `not_given`이고 `message`가 까닭이다(끊김, 저쪽이 옛 판, 저쪽 디스크). Mac은 다시 보내지 않는다(`docs/WHY.md` 309).
 - `request`가 없다. 답을 못 받아 다시 보내면 파일이 하나 더 생길 뿐이다.
 
 ## `POST /api/thumbs`
@@ -362,7 +369,7 @@ sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' 'unsafe-ev
 - `folder` 대신 `"session": "3"`이면 그 세션의 폴더에서 연다. `"project": true`를 더하면 그 세션이 속한 저장소의 폴더다(worktree가 아니라 처음 것). 경로는 서버가 타래에서 읽고, 폰은 경로를 보낼 수 없다.
   `folder`와 `session` 가운데 꼭 하나다. 둘 다이거나 둘 다 없으면 400, 없는 세션이면 404 `no_such_session`, 폴더가 없어졌으면 502 `not_started`.
 - `shell`에 비지 않은 `text`를 주면 400이다. 명령으로 돌아 버리기 때문이다. `account`는 보지 않는다.
-- 200 `{"id": "12", "mark": "16777232.8412"}`. `mark`는 `/api/sessions`의 것과 같고, 다른 기계면 `null`이다. 프로그램이 뜨는 대로 답한다. 첫 글은 그 뒤에 간다.
+- 200 `{"id": "12", "mark": "16777232.8412", "ran": [{"host": null, "words": "claude --model opus …", "runs": true, "ms": 40, "said": []}]}`. `ran`은 여느라 돌린 명령과 그것이 한 말(끝의 네 줄까지)과 걸린 시간이고, 502 `not_started`에도 있다. 키도 환경 변수도 없다. `mark`는 `/api/sessions`의 것과 같고, 다른 기계면 `null`이다. 프로그램이 뜨는 대로 답한다. 첫 글은 그 뒤에 간다.
 - 409 `choices_changed`: 그 사이 Mac의 목록이 바뀌었다. `{"error", "message", "choices": {…}}`로 다시 고르게 한다.
 - 409 `too_many`: Mac에서 정한 세션 최대 수(`session.most`)만큼 열려 있다. `{"error", "message", "sessions": {"open": 8, "most": 8}}`. 사람이 그래도 열겠다고 하면 `"over": true`를 더해 다시 보낸다. 처음부터 붙여 보내지 않는다.
 - 502 `not_started`: 시작하지 못했다. 까닭이 `message`에 있다.
@@ -409,7 +416,7 @@ sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' 'unsafe-ev
 
 ## `POST /api/again`
 
-`{"request": "…", "session": "12"}` → 200 `{"id": "15", "mark": "…"}`. 끝난 세션의 대화를 새 세션에서 잇는다. Mac의 "다시 열기"와 같고, 옛 세션은 목록에서 사라진다. 목록의 `comes_back`이 참인 세션에서만 된다. `by_mac`은 macOS가 끝냈다는 뜻이다. 안 되면 502 `not_started`이고 까닭이 `message`에 있다.
+`{"request": "…", "session": "12"}` → 200 `{"id": "15", "mark": "…", "ran": [...]}`(`ran`은 `/api/run`의 것). 끝난 세션의 대화를 새 세션에서 잇는다. Mac의 "다시 열기"와 같고, 옛 세션은 목록에서 사라진다. 목록의 `comes_back`이 참인 세션에서만 된다. `by_mac`은 macOS가 끝냈다는 뜻이다. 안 되면 502 `not_started`이고 까닭이 `message`에 있다.
 
 `{"host": "desk"}`를 `session` 대신 보내면 그 기계로 가는 줄을 지금 다시 이어 보라고 앱에 말한다. 답은 말했다는 것뿐이고(`{"host": "desk"}`), 이어졌는지는 `/api/sessions`의 `offline`이 없어지는 것으로 안다. 등록하지 않았거나 꺼 둔 기계면 404 `no_such_machine`.
 

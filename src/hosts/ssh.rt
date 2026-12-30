@@ -7,8 +7,10 @@ use crate::{env, far, worktree};
 use std::fs;
 use std::io::Write;
 use std::lang::rust::native::sync::Mutex;
-use std::os::darwin::process::{Command, Stdio};
+use crate::system::command::{Command, Stdio};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tarae::json::Value;
 use tarae_vt::lists::{Grow, ToList};
@@ -16,7 +18,7 @@ use tarae_vt::lists::{Grow, ToList};
 pub const PROGRAM: &str = "battle";
 
 /// Where the program is if the shell there doesn't find it, as one that `ssh` starts has a short `PATH` on a Mac.
-const PLACES: [&str; 5] = [PROGRAM, "/Applications/battle.app/Contents/MacOS/battle", "~/Applications/battle.app/Contents/MacOS/battle",
+pub(super) const PLACES: [&str; 5] = [PROGRAM, "/Applications/battle.app/Contents/MacOS/battle", "~/Applications/battle.app/Contents/MacOS/battle",
     "/opt/homebrew/bin/battle", "~/.local/bin/battle"];
 
 /// Where [`trial`] found it, by the address.
@@ -24,7 +26,7 @@ static FOUND: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
 pub fn found(to: &str) -> Option<String> { FOUND.lock().iter().find(|it| it.0 == to).map(|it| it.1.clone()).filter(|it| it != PROGRAM) }
 
-fn note(to: &str, program: &str) {
+pub(super) fn note(to: &str, program: &str) {
     let mut all = FOUND.lock();
     tarae_vt::lists::keep(&mut *all, |it| it.0 != to);
     all.put((to.to_owned(), program.to_owned()));
@@ -32,8 +34,18 @@ fn note(to: &str, program: &str) {
 
 /// `BATTLE_SSH` is for `examples/hosts.rt`, which has no other machine, and this for the tests, as the environment is read only once.
 static INSTEAD: Mutex<Option<String>> = Mutex::new(None);
+#[cfg(test)]
+pub(super) fn instead(program: &str) { *INSTEAD.lock() = Some(program.to_owned()); }
 fn program() -> String {
     INSTEAD.lock().clone().or_else(|| std::env::var("BATTLE_SSH").ok()).filter(|it| it.starts_with('/')).unwrap_or_else(|| "/usr/bin/ssh".to_owned())
+}
+
+/// One for each time that a person has something put somewhere, made when they press. Theirs alone ends with it.
+#[derive(Clone, Default, Drop)]
+pub struct Stop(Arc<AtomicBool>);
+impl Stop {
+    pub fn stop(&self) { self.0.store(true, Ordering::Release); }
+    pub fn is_stopped(&self) -> bool { self.0.load(Ordering::Acquire) }
 }
 
 /// What a person's shell has for `ssh`, and an app that the Finder started doesn't: which agent has the keys, and where to find a proxy.
@@ -62,12 +74,17 @@ const ALWAYS: [&str; 10] = ["BatchMode=yes", "ConnectTimeout=10", "LogLevel=ERRO
 
 /// The whole command. Of what a person wrote only the program's path is in it, as each shell reads that differently.
 fn command(host: &Host, sharing: &str, path: Option<&str>, words: &str) -> Vec<String> {
+    remote(host, sharing, path, &cat(&[&quoted(host.program.as_deref().unwrap_or(PROGRAM)), " ", words]))
+}
+
+/// The same with another command there, which is all of it.
+fn remote(host: &Host, sharing: &str, path: Option<&str>, whole: &str) -> Vec<String> {
     let mut all = vec![program(), "-T".to_owned()];
     for it in ALWAYS { all.put("-o".to_owned()); all.put(it.to_owned()); }
     if let Some(path) = path {
         for it in [cat(&["ControlMaster=", sharing]), cat(&["ControlPath=", path]), "ControlPersist=no".to_owned()] { all.put("-o".to_owned()); all.put(it); }
     }
-    for it in ["--", &host.to, &cat(&[&quoted(host.program.as_deref().unwrap_or(PROGRAM)), " ", words])] { all.put(it.to_owned()); }
+    for it in ["--", &host.to, whole] { all.put(it.to_owned()); }
     all
 }
 
@@ -93,57 +110,124 @@ pub fn ask(host: &Host, word: &str, what: &Value, shares: bool, seconds: u64) ->
 pub fn tell(host: &Host, word: &str, what: &Value, shares: bool, seconds: u64) -> Result<Value, (String, bool)> {
     // Only fixed words are on a command line.
     if !word.chars().all(|c| c.is_ascii_lowercase()) { return Err(("no such word".to_owned(), true)); }
-    call(host, word, what, shares, seconds).map_err(|it| (if it.is_cut && word == "start" { super::unsure().to_owned() } else { it.why }, it.is_sure))
+    call(host, word, what, shares, seconds).map_err(|it| (if it.is_cut && starts(word) { super::unsure().to_owned() } else { it.why }, it.is_sure))
+}
+
+fn too_old(host: &Host) -> Not { Not { trouble: Trouble::Old, is_missing: false, is_sure: true, is_cut: false, why: super::too_old(&host.name) } }
+
+/// Whether there may be one more session there, with whatever answer.
+pub fn starts(word: &str) -> bool { matches!(word, "start" | "again") }
+
+/// Whether a battle over there says, in whatever language, that it doesn't know this word: with the word in quotes. No other error has that.
+fn is_unknown(why: &str, word: &str) -> bool {
+    let is_quote = |c: Option<char>| c.is_some_and(|c| "\"“”„‘’‚«»‹›「」『』".contains(c));
+    let is_room = |c: &char| matches!(c, ' ' | '\u{a0}' | '\u{202f}');
+    why.match_indices(word).any(|(at, _)| is_quote(why[..at].chars().rev().find(|c| !is_room(c))) && is_quote(why[at + word.len()..].chars().find(|c| !is_room(c))))
 }
 
 fn call(host: &Host, word: &str, what: &Value, shares: bool, seconds: u64) -> Result<Value, Not> {
     let not = |why: String| Not { trouble: Trouble::Other(why.clone()), why, is_missing: false, is_sure: true, is_cut: false };
     let path = if shares { shared(host).filter(|it| Path::new(it).exists()) } else { None };
     let words = command(host, "no", path.as_deref(), &cat(&["far ", word]));
-    let mut command = Command::new(&words[0]);
-    command.args(&words[1..].iter().map(|it| it.as_str()).listed()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    surround(&mut command);
-    let mut child = command.spawn().map_err(|e| not(e.to_string()))?;
-    if let Some(mut to) = child.stdin.take() {
-        // Beside: one that hangs doesn't read, and a pipe holds only so much.
-        let text = format!("{what}\n");
-        crate::thread::aside(move || { let _ = to.write_all(text.as_bytes()); });
-    }
-    let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) else { worktree::stop(&mut child); return Err(not("no pipe".to_owned())) };
-    let (out, err) = (worktree::listen(out, 4 << 20), worktree::listen(err, 1 << 16));
-    let started = Instant::now();
-    let code = loop {
-        if let Ok(Some(status)) = child.try_wait() { break status.code(); }
-        if started.elapsed().as_secs() >= seconds {
-            worktree::stop(&mut child);
-            return Err(Not { why: why("timed out", &host.to, &host.name).0, is_missing: false, is_sure: false, is_cut: true, trouble: Trouble::NoAnswer });
-        }
-        // One that waits there for letters takes a minute.
-        std::thread::sleep(Duration::from_millis(match started.elapsed().as_secs() { 0..=1 => 5, 2..=9 => 50, _ => 250 }));
+    let done = run(&words, format!("{what}\n").into_bytes(), seconds, &Stop::default()).map_err(not)?;
+    let Some(code) = done.code else {
+        return Err(Not { why: super::trouble::why("timed out", &host.to, &host.name).0, is_missing: false, is_sure: false, is_cut: true, trouble: Trouble::NoAnswer });
     };
-    for _ in 0..100 { if out.lock().is_done && err.lock().is_done { break; } std::thread::sleep(Duration::from_millis(5)); }
-    let said = String::from_utf8_lossy(&out.lock().bytes).into_owned();
+    let (code, said) = (Some(code), done.out);
     if let Some(answer) = far::answer_in(&said) {
-        return match answer.get("error").and_then(Value::as_str) { Some(why) => Err(not(crate::brief::one_line(why, 300))), None => Ok(answer) };
+        return match answer.get("error").and_then(Value::as_str) {
+            // Every battle knows how to start one, and that word can be the name of something in an error.
+            Some(why) if word != "start" && is_unknown(why, word) => Err(too_old(host)),
+            Some(why) => Err(not(crate::brief::one_line(why, 300))),
+            None => Ok(answer),
+        };
     }
-    let said = String::from_utf8_lossy(&err.lock().bytes).into_owned();
-    let last = said.lines().rev().map(|it| it.trim()).find(|it| !it.is_empty()).unwrap_or("").to_owned();
+    let said = done.err;
+    let last = last_of(&said);
     // A battle from before there was this has tarae say that it knows no such command.
     if last.contains("unknown command") || last.contains("no such command") || code == Some(64) || code == Some(2) && last.contains("tarae") {
-        return Err(Not { trouble: Trouble::Old, is_missing: false, is_sure: true, is_cut: false, why: say!("The battle on {name} is too old for this. Update it there", name = host.name) });
+        return Err(too_old(host));
     }
     // cmd says it in the language and the letters of that machine, over two lines, and always begins with the name between these.
     let last = if code == Some(1) && said.lines().any(|it| it.starts_with('\'')) { "not found".to_owned() } else { last };
     let last = if last.is_empty() { format!("exited with {}", code.unwrap_or(-1)) } else { last };
-    let (why, is_missing) = why(&last, &host.to, &host.name);
+    let (why, is_missing) = super::trouble::why(&last, &host.to, &host.name);
     let is_missing = is_missing || code == Some(127);
     let trouble = if is_missing { Trouble::NoBattle } else { trouble(&last) };
     Err(Not { why, is_missing, is_sure: never_got_there(&trouble, &last), is_cut: is_cut(&last), trouble })
 }
 
+/// What a command said and with which number it ended, or none if it was stopped after its time.
+#[derive(Debug, Drop)]
+pub(super) struct Done { pub code: Option<i32>, pub out: String, pub err: String }
+
+/// Runs one with that on its stdin, until it ends, takes too long, or is stopped. One that was stopped before isn't begun.
+fn run(words: &[String], input: Vec<u8>, seconds: u64, stop: &Stop) -> Result<Done, String> {
+    if stop.is_stopped() { return Ok(Done { code: None, out: String::new(), err: String::new() }); }
+    let mut command = Command::new(&words[0]);
+    command.args(&words[1..].iter().map(|it| it.as_str()).listed()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    surround(&mut command);
+    let mut child = command.spawn().map_err(|e| e.to_string())?;
+    if let Some(mut to) = child.stdin.take() {
+        // Beside: one that hangs doesn't read, and a pipe holds only so much.
+        crate::thread::aside(move || { let _ = to.write_all(&input); });
+    }
+    let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) else { worktree::stop(&mut child); return Err("no pipe".to_owned()) };
+    let (out, err) = (worktree::listen(out, 4 << 20), worktree::listen(err, 1 << 16));
+    let started = Instant::now();
+    let code = loop {
+        if let Ok(Some(status)) = child.try_wait() { break Some(status.code().unwrap_or(-1)); }
+        if started.elapsed().as_secs() >= seconds || stop.is_stopped() { worktree::stop(&mut child); break None; }
+        // One that waits there for letters takes a minute.
+        std::thread::sleep(Duration::from_millis(match started.elapsed().as_secs() { 0..=1 => 5, 2..=9 => 50, _ => 250 }));
+    };
+    for _ in 0..100 { if out.lock().is_done && err.lock().is_done { break; } std::thread::sleep(Duration::from_millis(5)); }
+    let (out, err) = (String::from_utf8_lossy(&out.lock().bytes).into_owned(), String::from_utf8_lossy(&err.lock().bytes).into_owned());
+    Ok(Done { code, out, err })
+}
+
+/// Has `sh` there do what `script` says, on a connection of its own. The script goes over the pipe, so nothing of it is on a command line.
+pub(super) fn shell(host: &Host, script: &str, seconds: u64, stop: &Stop) -> Result<Done, Trouble> {
+    run(&remote(host, "no", None, "sh -s"), script.as_bytes().to_vec(), seconds, stop).map_err(|it| Trouble::Other(it))
+}
+
+/// The same for a fixed command that reads something else on its stdin.
+pub(super) fn feed(host: &Host, whole: &str, input: Vec<u8>, seconds: u64, stop: &Stop) -> Result<Done, Trouble> {
+    run(&remote(host, "no", None, whole), input, seconds, stop).map_err(|it| Trouble::Other(it))
+}
+
+/// One of the programs that come with `ssh`, or the one that a test has beside its own.
+pub(super) fn helper(name: &str, words: &[&str], seconds: u64) -> Option<Done> {
+    let program = program();
+    let beside = match program.rsplit_once('/') { Some((folder, own)) if own != name => format!("{folder}/{name}"), _ => program };
+    let all = std::iter::once(beside).chain(words.iter().map(|it| (*it).to_owned())).listed();
+    run(&all, Vec::new(), seconds, &Stop::default()).ok()
+}
+
+/// Where `ssh` really goes for that address, by the person's configuration, and as whom: `me@studio.lan`. `None` if it doesn't say.
+pub fn goes_to(to: &str) -> Option<String> {
+    let said = helper("ssh", &["-G", "--", to], 5)?.out;
+    let of = |key: &str| said.lines().find_map(|it| it.strip_prefix(key)?.strip_prefix(' ')).unwrap_or("").trim().to_owned();
+    let (user, host, port) = (of("user"), of("hostname"), of("port"));
+    let is_plain = |it: &str| it.len() <= 100 && it.chars().all(|c| c.is_ascii_alphanumeric() || "._-:%+@".contains(c));
+    if host.is_empty() || ![&user, &host, &port].iter().all(|it| is_plain(it)) { return None; }
+    Some(cat(&[&user, if user.is_empty() { "" } else { "@" }, &host, if matches!(port.as_str(), "" | "22") { "" } else { ":" }, if port == "22" { "" } else { &port }]))
+}
+
+/// What `ssh` said last. Of a key that has changed it says so first, and in the end the same as of a new machine.
+pub(super) fn last_of(said: &str) -> String {
+    if said.to_uppercase().contains("IDENTIFICATION HAS CHANGED") { return "remote host identification has changed".to_owned(); }
+    said.lines().rev().map(|it| it.trim()).find(|it| !it.is_empty()).unwrap_or("").to_owned()
+}
+
 /// By what `ssh` or a shell said last: whether battle was never run there.
 fn never_got_there(trouble: &Trouble, said: &str) -> bool {
     !matches!(trouble, Trouble::NoAnswer | Trouble::Other(_)) || said.contains("connect to host")
+}
+
+fn number_after(said: &str, words: &str) -> Option<u64> {
+    let rest = said.split_once(words)?.1;
+    rest[..rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len())].parse::<u64>().ok()
 }
 
 /// What is in the way, by the words of `ssh`, of a shell or of tarae.
@@ -157,38 +241,15 @@ pub fn trouble(said: &str) -> Trouble {
     if has(&["connection refused"]) { return Trouble::NoSsh; }
     if has(&["timed out", "no route", "host is down", "unreachable", "no answer"]) { return Trouble::NoAnswer; }
     if has(&["not found", "no such file", "not recognized", "operable program or batch file", "exited with 127", "exited with 9009", "cannot find the path"]) { return Trouble::NoBattle; }
+    if let (Some(theirs), Some(own)) = (number_after(&low, "speaks protocol "), number_after(&low, "and this one ")) && theirs > own { return Trouble::Newer; }
     if has(&["speaks protocol", "unknown command", "no such command"]) { return Trouble::Old; }
     Trouble::Other(crate::notify::plain(said))
 }
 
 /// Whether the line was there, and then no more.
-fn is_cut(said: &str) -> bool {
+pub(super) fn is_cut(said: &str) -> bool {
     let low = said.to_lowercase();
     ["line was closed", "closed by", "broken pipe", "connection reset", "exited with 255", "link was ended"].iter().any(|it| low.contains(it))
-}
-
-/// The same in a sentence for the person; and whether it is that battle isn't found.
-pub fn why(said: &str, to: &str, name: &str) -> (String, bool) {
-    let what = trouble(said);
-    let words = match &what {
-        Trouble::Key => say!("{name} doesn't let battle in without a password. Set up a key for it; `ssh {to}` in a terminal has to work without asking", name, to),
-        Trouble::NewHost => say!("This Mac hasn't met {name} yet. Run `ssh {to}` once in a terminal and see whether it is the right machine", name, to),
-        Trouble::ChangedHost => say!("{name} has another key than before. Run `ssh {to}` in a terminal, and find out why before you accept it", name, to),
-        Trouble::NoName => say!("No machine is found by the name “{to}”", to),
-        Trouble::NoSsh => say!("{name} is there, but doesn't take ssh. Turn on Remote Login there", name),
-        Trouble::NoAnswer => say!("{name} doesn't answer. It may be asleep or off the network", name),
-        Trouble::NoBattle => say!("battle isn't found on {name}. Install it there, or write down where it is", name),
-        Trouble::Old => say!("The battle on {name} is of another version. Update both", name),
-        Trouble::Already(own) => say!("This machine is in the list already, as {own}", own),
-        Trouble::Other(said) => {
-            let low = said.to_lowercase();
-            let has = |all: &[&str]| all.iter().any(|it| low.contains(it));
-            if is_cut(said) { say!("The line to {name} was cut", name) }
-            else if has(&["isn't a tarae bridge", "line ends are changed"]) { say!("Something other than battle answered on {name}", name) }
-            else { cat(&[name, ": ", said]) }
-        }
-    };
-    (words, what == Trouble::NoBattle)
 }
 
 /// Asks for `about` at each place where the program can be, until there is an answer or another reason.
@@ -214,14 +275,16 @@ pub fn search(host: &Host) -> Option<String> { look(host, true).ok().map(|it| it
 /// On a connection of its own: the name isn't settled yet, and one that is up by that name may be to another machine.
 pub fn trial(host: &Host) -> Result<There, Trouble> {
     let (_, about) = look(host, false)?;
-    let text = |key: &str| about.get(key).and_then(Value::as_str).map(|it| crate::notify::plain(it)).unwrap_or_default();
-    Ok(There { battle: text("battle"), system: text("system"), name: text("name"), id: text("id") })
+    Ok(There::of(&about))
 }
 
 // ---- The person's own list of machines.
 
 pub fn known() -> Vec<Found> {
-    let Some(folder) = env::home().map(|it| PathBuf::from(it).join(".ssh")) else { return Vec::new() };
+    // A drive has only what is in its own folder: its pictures are looked at by others, too.
+    let own = std::env::var("TARAE_HOME").ok().filter(|it| std::env::var_os("BATTLE_DRIVEN").is_some() && !it.is_empty());
+    let home = env::home().filter(|it| own.as_ref().is_none_or(|own| it.starts_with(own.as_str()))).or(own);
+    let Some(folder) = home.map(|it| PathBuf::from(it).join(".ssh")) else { return Vec::new() };
     let mut out = Vec::new();
     names_in(&folder, &folder.join("config"), 0, &mut out);
     out
@@ -283,6 +346,22 @@ mod tests {
     }
 
     #[test]
+    fn a_battle_from_before_is_known_in_every_language() {
+        for why in ["battle on that machine doesn't know “past”. A newer one may", "battle auf dem anderen Rechner kennt „past“ nicht. Eine neuere Version vielleicht schon",
+            "La version de battle sur cette machine ne connaît pas «\u{a0}past\u{a0}». Une version plus récente le connaît peut-être", "そのマシンのbattleは“past”に対応していません。", "그 기계의 battle은 ‘past’을(를) 모릅니다. 새 판은 알 수 있습니다", "那部電腦上的battle不認得「past」。"] {
+            assert!(is_unknown(why, "past") && !is_unknown(why, "again"), "{why}");
+        }
+        for why in ["The folder is gone: ~/past", "It has been opened again already, or battle knows nothing about it any more.", "no past session"] { assert!(!is_unknown(why, "past") && !is_unknown(why, "again"), "{why}"); }
+        assert!(starts("start") && starts("again") && !starts("past"));
+    }
+
+    #[test]
+    fn a_key_that_changed_is_not_taken_for_a_new_machine() {
+        let said = "@@@@\n@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n@@@@\nHost key for pc has changed and you have requested strict checking.\nHost key verification failed.\n";
+        assert!(trouble(&last_of(said)) == Trouble::ChangedHost && trouble(&last_of("No ED25519 host key is known for pc.\nHost key verification failed.\n")) == Trouble::NewHost);
+    }
+
+    #[test]
     fn only_fixed_words_and_the_program_are_on_the_command_line() {
         let host = Host { name: "pc".to_owned(), to: "me@pc".to_owned(), program: Some("C:\\Program Files\\battle.exe".to_owned()), is_on: true, lead: false };
         let all = command(&host, "auto", Some("/tmp/t/hosts/pc/m"), "bridge");
@@ -296,7 +375,7 @@ mod tests {
     #[test]
     fn what_ssh_says_is_told_so_that_a_person_can_act() {
         crate::words::speak("en");
-        let said = |it: &str| why(it, "me@pc", "pc");
+        let said = |it: &str| super::super::trouble::why(it, "me@pc", "pc");
         assert!(said("me@pc: Permission denied (publickey).").0.contains("`ssh me@pc`"));
         assert!(said("Host key verification failed.").0.contains("`ssh me@pc`"));
         for it in ["zsh:1: command not found: battle", "bash: battle: command not found", "sh: 1: battle: not found", "the command exited with 127 before tarae answered there"] { assert!(said(it).1, "{it}"); }

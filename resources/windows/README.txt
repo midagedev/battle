@@ -15,6 +15,7 @@ KEYS
   Ctrl+Shift+J   the one that waits for you Ctrl+Shift+W   close a session
   Ctrl+Shift+R   rename it                  Ctrl+Shift+C/V copy and paste
   Ctrl+Shift+O   go on with one that ended  Ctrl+,         settings and help
+  Ctrl+Shift+K   find a session, or what was said in one
 
 GOOD TO KNOW
   Close the window, and the agents go on. Open battle.exe again, and they are there. Close a session to end it.
@@ -50,6 +51,7 @@ battle은 코딩 에이전트 여럿을 저마다 진짜 터미널에서 나란�
   Ctrl+Shift+J   나를 기다리는 세션     Ctrl+Shift+W   세션 닫기
   Ctrl+Shift+R   이름 바꾸기            Ctrl+Shift+C/V 복사, 붙여넣기
   Ctrl+Shift+O   끝난 대화 이어 가기    Ctrl+,         설정과 도움말
+  Ctrl+Shift+K   세션이나 나눈 말 찾기
 
 알아 두면 좋은 것
   창을 닫아도 에이전트는 계속 일합니다. battle.exe를 다시 열면 그대로 있습니다. 끝내려면 세션을 닫으세요.

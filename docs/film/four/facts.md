@@ -52,7 +52,7 @@ The models in the sheet (gpt-oss:20b, openai/gpt-oss-120b, qwen/qwen3-coder) are
 
 ## What is the app's, and what is the film's
 
-- Every window, row and card is a picture that the app drew of itself, four dots a point: on a Mac with examples/film4.rt and film4_start.rt (`takes.sh`), on Windows 11 with
+- Every window, row and card is a picture that the app drew of itself, four dots a point: on a Mac with examples/film4.rt and, until 0.5.1, film4_start.rt (`takes.sh`), on Windows 11 with
   win/film4_win.rt (`windows.sh`). Nothing is painted over but the two lines at the foot of the Mac's list (login, load of the machine), which are covered with the list's ground.
 - The film's own: the room and its light, the words, what flies, the colour that goes while the line is down, the strip with "maps · studio offline" that comes forward (the
   app's own strip, larger), the names that come out of the sheet's fields, and the back of the yellow row with "Yes".

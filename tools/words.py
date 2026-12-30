@@ -8,7 +8,7 @@
   tools/words.py find WORD...        the texts with all of these words in them, in every language
   tools/words.py new LANGUAGE NAME   begins a language, such as `new it Italiano`
   tools/words.py pack OUT [--made-up] [--windows]  the one file that battle reads, for the languages there are. With --made-up also one that is
-                                     longer than English and has other letters (en-XA), which shows what isn't translated and what doesn't fit.
+                                     at least as wide as each of them and has other letters (en-XA), which shows what isn't translated and what doesn't fit.
                                      --windows: for that system
   tools/words.py strings FOLDER      what macOS asks for battle, as a folder of each language for the bundle: the English is in Info.plist
 
@@ -36,6 +36,7 @@ may be left out. `was` is a translation of an older English that was nearly the 
 import difflib
 import html
 import json
+import math
 import os
 import re
 import struct
@@ -66,7 +67,7 @@ KOREAN = {
     "themes.rt": "the Korean names of the themes, which one may write as well",
     "look.rt": "letters that show how a font writes Korean",
     "settings_view.rt": "letters that show how a font writes Korean",
-    "pace.rt": "what is sent to the agent of a person who speaks Korean, and is recognised later",
+    "pace/plain.rt": "what is sent to the agent of a person who speaks Korean, and is recognised later",
     "phone/api.rt": "a page for a phone whose language isn't known yet",
 }
 
@@ -395,30 +396,65 @@ def korean_alone():
 
 # ---- What battle reads
 
-def made_up(text):
-    """Longer by a third, as German is, and with letters that show it."""
+# How wide the letters of macOS's font are at its strong weight, in thousandths of its size and rounded up. One with a sign on it is as wide as without,
+# and what stands in a square of its own, as Chinese does, is as wide as the size.
+WIDTHS = {300: " Iijl|", 350: "!',./:;\\‘’·", 400: "ft", 450: "()[]r{}", 500: "*-`", 550: "\"?s“”„", 600: "FJL_acekvxyz", 700: "BKPRSVYZ«»ß",
+          750: "&ACDGUX", 800: "HNOQ", 850: "w", 900: "M…—", 1000: "%@Wm"}
+WIDTH = {letter: wide for wide, letters in WIDTHS.items() for letter in letters}
+USUAL, SQUARE, FILL = 650, 1000, 624
+# How much narrower the same letters are at the plain weight, without the rounding.
+PLAIN = 0.88
+
+
+def width(text):
+    """How wide it is, rather more than less, without its values, which are as wide in every language."""
+    out = 0
+    for it in unicodedata.normalize("NFC", VALUE.sub("", text)):
+        out += SQUARE if unicodedata.east_asian_width(it) in "WF" else WIDTH.get(unicodedata.normalize("NFD", it)[0], USUAL)
+    return out
+
+
+def made_up(text, said=()):
+    """With letters that show it, longer than the English by a third, and in each line at least as wide as any of `said`, the same in the languages that
+    there are. What fills it up is in pieces no longer than their longest word, so that it goes on in the next line where they do."""
     letters = str.maketrans("aceinosuyACEINOSUY", "áçéîñöšüýÁÇÉÎÑÖŠÜÝ")
-    parts = re.split(r"(\{\w+\}|\n)", text)
-    out = "".join(it if n % 2 else it.translate(letters) for n, it in enumerate(parts))
-    more = round(len(VALUE.sub("", text)) * 0.35)
-    return "[" + out + ("~" * more if more else "") + "]"
+    lines, theirs = text.split("\n"), [it.split("\n") for it in said]
+    longest = max([10] + [len(word) for it in (text, *said) for word in VALUE.sub("", it).split() if not any(unicodedata.east_asian_width(c) in "WF" for c in word)])
+    out = []
+    for n, line in enumerate(lines):
+        own = "".join(it if at % 2 else it.translate(letters) for at, it in enumerate(re.split(r"(\{\w+\})", line)))
+        short = max([width(it[n]) for it in theirs if n < len(it)] + [0]) - PLAIN * width(("[" if n == 0 else "") + line + ("]" if n + 1 == len(lines) else ""))
+        more = max(round(len(VALUE.sub("", line)) * 0.35), math.ceil(short / FILL))
+        if more <= 0: fill = ""
+        elif len(line.split(" ")[-1]) + more <= longest: fill = "~" * more
+        else: fill = "".join(" " + "~" * min(longest, more - at) for at in range(0, more, longest))
+        out.append(own + fill)
+    return "[" + "\n".join(out) + "]"
 
 
-def packed(all, made, windows=False):
+def made(books, text):
+    """The text in the made-up language, form by form. All of them are as wide as the widest form of any language."""
+    said = [it for book in books for it in (*book.of(text).values(), book.of_windows(text)) if it]
+    # English may have the number in words where another language has a digit or two.
+    counted = lambda own: [VALUE.sub(lambda it: it.group(0) if it.group(0) in own else "00", there) for there in said]
+    return FORMS.join(made_up(it, counted(it)) for it in text.forms)
+
+
+def packed(all, with_made, windows=False):
     """What src/words.rt reads. The phone's page has its own part, ready to be sent: said.js with the language in it."""
     of_phone = lambda it: any("/web/" in place for place in it.places)
     order = [it for it in all.values() if any("/web/" not in place for place in it.places)]
     page = [it for it in all.values() if of_phone(it)]
     head = b"battle words 2\n\0" + bytes(4) + struct.pack("<I", len(order)) + b"".join(struct.pack("<I", it.key) for it in order)
-    several = []
-    for book in books():
+    several, there = [], books()
+    for book in there:
         def said(text, windows=False, book=book):
             had = book.of(text)
             if had and windows and book.of_windows(text): return book.of_windows(text)
             # One form is for any number. Where the one for millions isn't there, the last is.
             return had.get("other", "") if set(had) <= {"other"} else FORMS.join(had.get(it) or had.get("other", "") for it in LANGUAGES[book.code])
         several.append((book.code, LANGUAGES[book.code], said))
-    if made: several.append((MADE_UP, TWO, lambda text, windows=False: FORMS.join(made_up(it) for it in text.forms)))
+    if with_made: several.append((MADE_UP, TWO, lambda text, windows=False: made(there, text)))
     head += struct.pack("<I", len(several))
     at, table, body, seen = len(head) + 36 * len(several), b"", b"", {}
     for code, forms, said in several:

@@ -190,6 +190,17 @@ def fingerprint(item):
     return "".join(item.code.split()) + "\0".join(item.texts)
 
 
+SAYS = re.compile(r"\b(?:tr|say|word)!")
+
+
+def is_said_alone(old, new):
+    """Whether an item only says something else than before: all but its texts is the same, and what differs of those is for a person."""
+    if len(old) != 1 or len(new) != 1 or not SAYS.search(new[0].code) or len(old[0].texts) != len(new[0].texts):
+        return False
+    # Texts of another length leave as many spaces in the code as they have letters.
+    return "".join(old[0].code.split()) == "".join(new[0].code.split()) and all(a == b or plain(a) and plain(b) for a, b in zip(old[0].texts, new[0].texts))
+
+
 # ---- Who uses what
 
 def spread(text, before=""):
@@ -504,20 +515,22 @@ def compare(old, new):
 # read from the drive itself (`parts_of`), so a new one is run with all until it is named here.
 FILM, SPEED, EYES, CLAUDE, STEP, AGAIN = ("makes a film", "measures how fast something is, for tools/measure.sh or by hand", "draws for a person, and checks nothing",
     "needs the real Claude Code", "is a step that the drive begins itself", "is in another one too")
-NO_CHECK = {"scene": FILM, "film": FILM, "film4": FILM, "film4_start": FILM, "film41": FILM, "film41_back": FILM, "film41_turn": FILM, "film_chat": FILM, "site_clip": FILM,
+LINUX = "needs a Linux machine for tests, and says so without one: docs/LINUX.md"
+NO_CHECK = {"scene": FILM, "film": FILM, "film4": FILM, "film41": FILM, "film41_back": FILM, "film41_turn": FILM, "film_chat": FILM, "site_clip": FILM,
             "calm": SPEED, "flood": SPEED, "measure": SPEED, "trees_time": SPEED, "settings_time": SPEED, "find_speed": SPEED,
             "load_live": EYES, "bundle": EYES, "window": EYES, "cover": EYES, "drive": EYES, "felt": "plays something for a hand on the trackpad",
-            "links_real": CLAUDE, "hosts_real": "needs a real other machine",
+            "links_real": CLAUDE, "hosts_real": "needs a real other machine", "hosts_slow": "needs a real other machine",
+            "host_add": LINUX, "host_linux": LINUX, "host_put": LINUX,
             **{f"phone_page {it}": EYES for it in ("look", "new look", "lead look", "close look", "chat look", "file look", "voice look", "photo look", "resume look", "home look",
                                                    "tall look", "thumbs look", "term look", "drawn look", "keys look", "readme")},
-            "phone_page film": FILM, "phone_page reel": FILM, "phone_page cost": SPEED, "phone_page voice real": "needs a person who lets it hear speech",
+            "phone_page film": FILM, "phone_page doors film": FILM, "phone_page doors look": EYES, "phone_page reel": FILM, "phone_page cost": SPEED, "phone_page voice real": "needs a person who lets it hear speech",
             "phone_page stay": "waits for a person's browser until it is ended",
             "chat many": EYES, "chat speed": SPEED, "settings_view tabs": EYES, "settings_view worn": EYES, "settings_view many": EYES,
             "first again": STEP, "first placed": STEP, "first pictures": EYES, "home pictures": EYES, "menu pictures": EYES, "hints list": EYES,
-            "sidebar pictures": EYES, "sidebar moves": SPEED, "opening film": FILM, "opening time": SPEED, "flow idle": SPEED, "flow cost": SPEED, "load speed": SPEED,
+            "sidebar pictures": EYES, "sidebar moves": SPEED, "opening film": FILM, "opening look": EYES, "opening time": SPEED, "flow idle": SPEED, "flow cost": SPEED, "load speed": SPEED,
             "look_back film": FILM, "look_back sheet": FILM, "look_back findfilm": FILM, "look_back time": SPEED, "look_back cost": SPEED, "look_back findtime": SPEED,
-            "look_back hands": AGAIN, "look_back lanes": AGAIN, "look_back words": EYES, "look_back at": EYES, "look_back folds": EYES,
-            **{f"change_account {it}": STEP for it in ("quit-early", "quit-late", "after", "between", "elsewhere")}, "lead elsewhere": STEP, "start inside": STEP, "phone_tab crash": STEP, "room look": EYES,
+            "look_back hands": AGAIN, "look_back lanes": AGAIN, "look_back words": EYES, "look_back at": EYES, "look_back folds": EYES, "look_back touched": EYES,
+            **{f"change_account {it}": STEP for it in ("quit-early", "quit-late", "after", "between", "elsewhere")}, "lead elsewhere": STEP, "phone_page folders projects look": EYES, "phone_tab crash": STEP, "room look": EYES,
             "order app": STEP, "order again": STEP, "shell finder": STEP, "shell write": STEP, "shell bundled": STEP, "font_start one": STEP,
             "font_start early": "shows what AppKit doesn't bear", "account real": CLAUDE, "agent watch": "prints what a person's daemon says",
             "back mine": "reads the records of a person", "pace mine": "reads the records of a person"}
@@ -553,6 +566,9 @@ def parts_of(source):
     found += [(next(filter(None, words)), then) for *words, then in IF.findall(source)]
     out = {}
     for words, then in found:
+        # What a drive calls itself with, once it has made a home folder. By itself that checks nothing.
+        if words in ("inside", "bare"):
+            continue
         if not re.search(r"\bmain\(", then):
             out.setdefault(words, then)
     return out
@@ -650,6 +666,8 @@ class Answer:
         self.all, self.all_units, self.all_drives, self.notes = [], [], [], []
         self.changed, self.units, self.count = [], [], 0
         self.near, self.maybe, self.eyes = [], [], []
+        # Nothing differs but what is said: no picture is needed.
+        self.is_words = False
         # All drives that check something, whatever changed.
         self.checks = []
 
@@ -659,7 +677,7 @@ def pick(new, old, others=(), notes=(), page=""):
     it = Answer()
     it.notes += notes
     # The phone's page is a source that the build makes: app.js is `web::APP_JS`.
-    # A translation is looked at by `tools/words.py check` and by nobody else, unless the code changed with it.
+    # A translation is looked at by `tools/words.py check`, and by the tests that measure whether it has room. No drive is for that.
     is_only_words = new == old and all(path.startswith(("words/", "docs/")) for path in others)
     pages = {re.sub(r"\W", "_", os.path.basename(path)).upper() for path in others if path.startswith(WEB)}
     if pages:
@@ -669,7 +687,7 @@ def pick(new, old, others=(), notes=(), page=""):
     drives = drives_of(graph, new)
     it.checks = sorted(set(drives) - set(NO_CHECK))
     was = modules_of(old)
-    changed, gone, touched, words = set(), set(), set(), set()
+    changed, gone, touched, words, said, others_too = set(), set(), set(), set(), set(), False
     for path in sorted(set(new) | set(old)):
         if new.get(path) == old.get(path):
             continue
@@ -687,7 +705,11 @@ def pick(new, old, others=(), notes=(), page=""):
         if path.startswith("src/"):
             for one, other in (before, after), (after, before):
                 words |= {text for i in one if i.id in ids or i.id in lost for text in i.texts} - {text for i in other for text in i.texts}
+            for id in ids:
+                if is_said_alone([i for i in before if i.id == id], [i for i in after if i.id == id]):
+                    said.add(id)
         changed |= ids
+        others_too |= not ids <= said
         gone |= {id for id in lost if not id.endswith(("::use", "::mod"))}
     for path in others:
         if path in ALL_OF:
@@ -726,7 +748,9 @@ def pick(new, old, others=(), notes=(), page=""):
     it.modules = sorted(touched)
 
     # The unit tests: whatever reaches a change.
-    back, reached, queue = graph.users(), set(start), deque(start)
+    # Those that measure all languages are reached by a translation as well.
+    measuring = {n for id in MEASURES for n in graph.by_id.get(id, ())} if any(path.startswith("words/") for path in others) else set()
+    back, reached, queue = graph.users(), start | measuring, deque(start | measuring)
     while queue:
         for m in back[queue.popleft()]:
             if m not in reached:
@@ -735,12 +759,14 @@ def pick(new, old, others=(), notes=(), page=""):
     tests = [n for n, i in enumerate(items) if i.test and not i.module.startswith("@")]
     it.count = len(tests)
     near = lambda n: items[n].module.split("::tests")[0] in touched
-    if start or touched or it.all:
-        it.units = sorted(f"battle::{items[n].id}" for n in tests if it.all or n in reached or near(n) or items[n].module == "words::tests")
+    if start or touched or it.all or measuring:
+        it.units = sorted(f"battle::{items[n].id}" for n in tests if it.all or n in reached or near(n) or items[n].module == "words::tests" and not is_only_words)
 
     # The drives.
     if start or it.all:
-        rank(it, graph, drives, real, start, words, spoken(graph, drives, page, pages))
+        # Other words don't change what the app does, and whether they have room is measured: only a drive that looks for them is near.
+        rank(it, graph, drives, {n for n in real if items[n].id not in said}, start, words, spoken(graph, drives, page, pages))
+    it.is_words = is_only_words and bool(measuring) or bool(said) and not others_too and not gone and not it.all
     return it
 
 
@@ -748,6 +774,8 @@ def pick(new, old, others=(), notes=(), page=""):
 # this part of all attention to one of the changes: nobody else would see it. The numbers are those that found most of the drives which
 # 90 commits changed together with src/, docs/WHY.md 130.
 MOST, NEAR, OWN = 6, 1.0, 0.4
+# What a unit test calls to lay a page out in every language and to measure it: src/fit.rt.
+MEASURES = ("fit::everywhere",)
 
 
 def plain(text):
@@ -958,7 +986,7 @@ def main(words):
         if rows:
             print("\n".join(rows))
         return
-    if not (it.changed or it.all or it.all_units or it.all_drives or it.modules):
+    if not (it.changed or it.all or it.all_units or it.all_drives or it.modules or it.units):
         print("nothing that a test could notice differs from", base[:12])
     names = ", ".join(it.changed[:12]) + (f" and {len(it.changed) - 12} more" if len(it.changed) > 12 else "")
     if names:
@@ -969,6 +997,8 @@ def main(words):
     for note in it.notes:
         print(f"note: {note}")
     print(f"unit tests: {it.count if it.all or it.all_units else len(it.units)} of {it.count}   tools/test.sh")
+    if it.is_words:
+        print("only words differ: the unit tests measure whether they have room, and no picture is needed (docs/WHY.md 272)")
     if it.near:
         print("run these drives:   tools/drive.sh --affected")
         for d, why, lift in it.near:

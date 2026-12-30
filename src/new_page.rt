@@ -1,0 +1,554 @@
+//! A new session, in the place of the terminal: `docs/DESIGN.md`, "새 세션의 쪽", and `docs/WHY.md` 301. From top to bottom it asks where, what for,
+//! and who does it, and below that stands what went on there before, to go on with instead. Everything but where has an answer already, so that
+//! nothing has to be written.
+//!
+//! What is chosen here is a [`Draft`], which outlives the page: whoever leaves for a session finds their words again. It is gone once the
+//! session is there.
+//!
+//! For the app, on the main thread: [`open`], [`ask_again`], [`close`], [`follow`], [`sent`]. What is found out about a project comes from other
+//! threads, and moves nothing that is there already.
+//!
+//! AppKit calls back into this file while a call to it is under way, so `STATE` is never locked across one.
+
+mod hints;
+mod make;
+mod other;
+mod past;
+mod words;
+pub(crate) use make::{flow, hide, set_frame};
+
+use crate::draft::{self, By, Draft, Facts, Ground, Not, Runs, Set, Way};
+use crate::knob::{self, Ears};
+use crate::mac::objc::*;
+use crate::options::{LANGUAGE, RECENT_FOLDERS, Setting};
+use crate::projects::{About, Project, Talk};
+use crate::provider::{self, Offer};
+use crate::start::{self, Spot, plus};
+use crate::theme::{self, APART, BUTTON, EDGE, Face, HAIR, NEAR, ROUND, Role, TALL, TIGHT};
+use crate::{account, agent, first, frame, glow, hosts, projects, provider_tab, view};
+use std::lang::rust::native::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tarae_vt::lists::{self, Grow, ToList};
+
+/// What the app does for it.
+#[derive(Clone, Copy)]
+pub struct Hooks {
+    /// Starts it. The place and the name of a project that is to be made first.
+    pub start: fn(Draft, Option<(String, String)>),
+    pub go_on: fn(&Talk),
+    /// It is there or gone, or words were left in it, or none any more.
+    pub changed: fn(),
+}
+
+/// What is chosen from a menu.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+enum Pick {
+    Agent(&'static str), Shell,
+    /// The command that is written below.
+    Command,
+    /// One that isn't there: how it gets here.
+    Get(&'static str),
+    Login(String), Tree(bool), Full(bool), Provider(Option<provider::Choice>), Model(provider::Choice),
+    /// A line between the others.
+    Apart,
+}
+const PROGRAM: usize = 0;
+const LOGIN: usize = 1;
+const TREE: usize = 2;
+const FULL: usize = 3;
+const PROVIDER: usize = 4;
+const MODEL: usize = 5;
+const MENUS: usize = 6;
+
+const NAME: usize = 0;
+const BRANCH: usize = 1;
+const COMMAND: usize = 2;
+/// Where a project is looked for.
+const FIND: usize = 3;
+const FIELDS: usize = 4;
+
+#[derive(Clone, Copy)]
+struct Parts {
+    behind: usize, page: usize, title: usize, close: usize, scroll: usize, body: usize,
+    other: usize, place: usize,
+    /// Behind the menu for the worktree: where that begins, and what of the folder isn't in it.
+    from: usize,
+    /// A folder that is chosen with the Mac's own panel: any, or where a new project will be.
+    folder: usize,
+    ground: usize, clip: usize, words: usize, hint: usize, clear: usize,
+    menus: [usize; MENUS], more: usize, start: usize, note: usize, get: usize,
+    fields: [usize; FIELDS], grounds: [usize; FIELDS],
+    /// Name, branch, provider, command.
+    labels: [usize; 4],
+    past: usize, about: usize,
+}
+
+/// What a row or a button of the page leads to.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+enum To { Project(String), Make(String), Machine(Option<String>), Talk(Talk) }
+
+/// What stands in a row that the page draws itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+struct Row { name: String, beside: String, right: String, below: String, is_strong: bool, is_gone: bool }
+
+#[derive(Drop)]
+struct State {
+    parts: Option<Parts>,
+    hooks: Option<Hooks>,
+    draft: Draft,
+    /// Another one that was begun, while this one is about something else. It is there again once this one is gone.
+    other: Option<Draft>,
+    /// A project that doesn't exist yet: the folder that it will be in, and its name.
+    making: Option<(String, String)>,
+    projects: Vec<Project>,
+    /// The projects beside each other, which stay in their order for as long as the page is open.
+    near: Vec<String>,
+    /// What is known about each, and with its conversations for those that were chosen.
+    abouts: Vec<(String, About)>,
+    wholes: Vec<(String, About)>,
+    buttons: Vec<(usize, String)>,
+    rows: Vec<(usize, To, Row)>,
+    machines: Vec<(usize, Option<String>)>,
+    menus: [Vec<(String, Pick)>; MENUS],
+    offers: Vec<(Option<String>, &'static str, Vec<Offer>)>,
+    /// The agents that are on this Mac or on the machine.
+    here: Vec<&'static str>,
+    /// What is wrong with the command as it is written now.
+    wrong: Option<&'static str>,
+    /// The person has chosen whose models it uses, so that menu doesn't go away under the pointer once it is as usual.
+    has_provider: bool,
+    /// The seldom ones are to be seen, and the list of all projects.
+    is_more: bool,
+    /// A command is to be written, and there may be none yet.
+    is_command: bool,
+    is_choosing: bool,
+    /// The machine whose projects that list has, and which row Return takes.
+    host: Option<String>,
+    at: usize,
+    /// Why it wasn't started, or what is written that can't be.
+    note: Option<String>,
+    /// How this one gets here.
+    get: Option<&'static str>,
+    /// Return was pressed before everything was known.
+    waits: bool,
+    /// It is what battle shows when it is opened for the first time, with what `first.rt` has for that.
+    is_first: bool,
+}
+
+impl State {
+    const fn new() -> State {
+        State {
+            parts: None, hooks: None, draft: Draft::empty(), other: None, making: None, projects: Vec::new(), near: Vec::new(), abouts: Vec::new(), wholes: Vec::new(), buttons: Vec::new(), rows: Vec::new(),
+            machines: Vec::new(), menus: [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()], offers: Vec::new(), here: Vec::new(), wrong: None, has_provider: false, is_more: false, is_command: false, is_choosing: false, host: None, at: 0,
+            note: None, get: None, waits: false, is_first: false,
+        }
+    }
+}
+static STATE: Mutex<State> = Mutex::new(State::new());
+static HELPER: AtomicUsize = AtomicUsize::new(0);
+/// What came from other threads.
+static HEARD: Mutex<Vec<Facts>> = Mutex::new(Vec::new());
+
+/// `f` must not call AppKit.
+fn with<R>(f: impl FnOnce(&mut State) -> R + Drop) -> R { f(&mut STATE.lock()) }
+fn parts() -> Option<Parts> { with(|it| it.parts) }
+fn folder() -> Option<String> { with(|it| it.draft.folder().map(|it| it.to_owned())) }
+
+pub fn is_open() -> bool { parts().is_some() }
+/// Whether there are words in it that somebody left.
+pub fn has_left() -> bool { with(|it| it.parts.is_none() && is_begun(&it.draft)) }
+fn is_begun(it: &Draft) -> bool { !it.words.trim().is_empty() || !it.name.trim().is_empty() }
+/// Puts this one off. There are never two of them: the words of one that waits already are its last.
+fn put_off(s: &mut State, mut it: Draft) {
+    if !is_begun(&it) { return; }
+    if let Some(own) = s.other.take() { it.take_words(&own); }
+    s.other = Some(it);
+}
+/// The one that was put off comes back where nothing else is begun.
+fn take_up(s: &mut State) { if !is_begun(&s.draft) && let Some(it) = s.other.take() { (s.draft, s.making) = (it, None); } }
+
+// ---- Opening and closing
+
+/// Opens it over the terminal `behind`. `folder` is the project that the person said, `here` the one that they are in: that doesn't change what
+/// they had begun. `said` are words to begin with.
+pub fn open(behind: Id, hooks: Hooks, folder: Option<String>, here: Option<String>, said: Option<&str>) {
+    if let Some(said) = said.filter(|it| !it.trim().is_empty()) {
+        make::hear_words();
+        with(|it| {
+            let same = if it.parts.is_some() { it.draft.folder().map(|it| it.to_owned()) } else { None };
+            let old = std::mem::take(&mut it.draft);
+            put_off(it, old);
+            it.making = None;
+            if let Some(to) = same { it.draft.go(&to); }
+            it.draft.words = said.to_owned();
+        });
+    }
+    let is_new = with(|it| {
+        it.hooks = Some(hooks);
+        if !is_begun(&it.draft) && it.parts.is_none() { (it.draft, it.making) = (Draft::default(), None); }
+        it.draft.folder().is_none()
+    });
+    let recent = || RECENT_FOLDERS.list().into_iter().find(|it| std::path::Path::new(it.as_str()).is_dir());
+    if let Some(to) = folder.or_else(|| if is_new { here.or_else(recent) } else { None }) { if is_open() { go(&to); } else { take(&to); } }
+    show(behind);
+}
+
+/// The same, as what battle shows when it is opened for the first time. Says whether it is there.
+pub fn open_first(behind: Id, hooks: Hooks, here: Option<String>) -> bool {
+    if is_open() { return false; }
+    with(|it| it.is_first = true);
+    open(behind, hooks, None, here, None);
+    with(|it| { it.is_first = it.parts.is_some(); it.is_first })
+}
+
+/// The same with everything as this draft has it: to change it, or because it couldn't be started, and why.
+pub fn ask_again(behind: Id, hooks: Hooks, it: &Draft, why: Option<(Spot, String)>) {
+    make::hear_words();
+    with(|s| {
+        s.hooks = Some(hooks);
+        let old = std::mem::replace(&mut s.draft, it.clone());
+        s.making = None;
+        put_off(s, old);
+    });
+    show(behind);
+    with(|s| { s.is_more = why.as_ref().is_some_and(|it| matches!(it.0, Spot::Branch | Spot::Provider)); s.note = why.map(|it| it.1.clone()); });
+    make::refresh();
+}
+/// It wasn't started, and the person is elsewhere by now. It is there when they are done with what they have begun since.
+pub fn put_back(it: &Draft) {
+    make::hear_words();
+    with(|s| { put_off(s, it.clone()); if s.parts.is_none() { take_up(s); } });
+    keep();
+}
+
+/// Where writing goes at once.
+fn begins(it: &mut State) -> usize { it.parts.map_or(0, |p| if it.is_choosing { p.fields[FIND] } else { p.words }) }
+fn show(behind: Id) {
+    // It can be about something else now, of which nothing is known.
+    if is_open() { ask(); past::look(); make::take_words(); make::refresh(); return give(with(begins)); }
+    start::there::afresh();
+    // SAFETY: our views; a message to nil gives nil.
+    unsafe {
+        let window = send(behind, sel("window\0"));
+        let app = send(class("NSApplication\0"), sel("sharedApplication\0"));
+        if !send(window, sel("attachedSheet\0")).is_null() || !send(app, sel("modalWindow\0")).is_null() { return; }
+        view::finish_composing(behind);
+        with(|it| { (it.is_more, it.is_command, it.is_choosing, it.note, it.get, it.waits, it.host, it.at, it.wrong, it.has_provider) = (false, false, it.draft.folder().is_none() && !it.is_first, None, None, false, it.draft.host(), 0, None, false); it.near.clear(); put_near(it); });
+        make::build(behind);
+        // First, or the program behind hears that the focus goes.
+        view::cover(behind);
+        frame::cover(true);
+    }
+    ask();
+    past::look();
+    hints::watch();
+    make::refresh();
+    give(with(begins));
+    changed();
+}
+
+/// Closes it, and the terminal has the keyboard again. What was written stays.
+pub fn close() {
+    let Some(p) = parts() else { return };
+    make::end_syllable(p);
+    make::hear_words();
+    shut();
+    with(take_up);
+    keep();
+    changed();
+}
+fn shut() {
+    let Some(p) = parts() else { return };
+    // SAFETY: our views, on the main thread.
+    unsafe {
+        let has_keys = make::has_keys(p);
+        if has_keys { send_id(send(p.page as Id, sel("window\0")), sel("makeFirstResponder:\0"), NIL); }
+        with(|it| it.parts = None);
+        take_away(p);
+        with(|it| it.is_first = false);
+        view::uncover(p.behind as Id, has_keys);
+        frame::cover(false);
+    }
+}
+/// Its views go. One of its buttons may have been pressed for this.
+fn take_away(p: Parts) {
+    glow::clear();
+    first::gone();
+    with(|it| { it.buttons.clear(); it.rows.clear(); it.machines.clear(); it.waits = false; for own in &mut it.menus { own.clear(); } });
+    // SAFETY: a view of ours, which is the pool's from here on.
+    unsafe {
+        send_ids3(make::center(), sel("removeObserver:name:object:\0"), make::helper(), NIL, NIL);
+        send(send(p.page as Id, sel("retain\0")), sel("autorelease\0"));
+        send(p.page as Id, sel("removeFromSuperview\0"));
+    }
+}
+
+fn changed() { if let Some(it) = with(|it| it.hooks) { (it.changed)(); } }
+
+/// The settings are others now, whoever changed them.
+pub fn follow(changed: &[&'static Setting]) {
+    let Some(p) = parts() else { return };
+    if !LANGUAGE.is_in(changed) { ask(); return make::refresh(); }
+    make::hear_words();
+    // All is made anew, in the other language.
+    take_away(p);
+    make::build(p.behind as Id);
+    make::refresh();
+    give(parts().map_or(0, |it| it.words));
+}
+
+// ---- What is kept
+
+/// What was left in it when battle ended last.
+pub fn begin(hooks: Hooks) {
+    with(|it| it.hooks = Some(hooks));
+    crate::thread::aside(move || {
+        let Some(it) = draft::kept::kept(&start::shell()).filter(|it| is_begun(it)) else { return };
+        // Words of a start that came to nothing may be there already.
+        with(|s| { put_off(s, it); if s.parts.is_none() { take_up(s); } });
+        (hooks.changed)();
+    });
+}
+
+/// Writes it down as it is by then.
+fn keep() {
+    crate::thread::aside(|| {
+        let it = with(|it| {
+            let mut own = it.draft.clone();
+            // Of two there is one place to keep them.
+            if let Some(other) = &it.other { if is_begun(&own) { own.take_words(other); } else { own = other.clone(); } }
+            own
+        });
+        // Without words there is nothing that couldn't be chosen again as quickly.
+        if !is_begun(&it) { return draft::kept::forget(); }
+        if let Err(why) = draft::kept::keep(&it) { eprintln!("battle: {why}"); }
+    });
+}
+
+/// The session is there, so its words are where they belong. What was begun meanwhile stays.
+pub fn sent() { keep(); }
+
+// ---- What the person does
+
+/// Goes to another project. The words stay, and so does whatever they picked.
+fn take(to: &str) {
+    let known = plus::seen(to);
+    with(|it| {
+        it.making = None;
+        it.draft.go(to);
+        it.draft.hear(known);
+        (it.note, it.get, it.waits, it.has_provider) = (None, None, false, false);
+        put_near(it);
+    });
+}
+fn go(to: &str) {
+    take(to);
+    with(|it| it.is_choosing = false);
+    ask();
+    past::look();
+    make::refresh();
+}
+
+/// So many are beside each other at most. As many of them are seen as there is room for.
+const NEAR_MOST: usize = 6;
+/// Fills the row of projects, and has the chosen one in it.
+fn put_near(it: &mut State) {
+    if it.near.is_empty() {
+        it.near = it.projects.iter().filter(|it| !it.is_near).map(|it| it.path.clone()).take(NEAR_MOST).listed();
+    }
+    let Some(own) = it.draft.folder().filter(|own| !it.near.iter().any(|it| it == own)) else { return };
+    it.near.insert(0, own.to_owned());
+    it.near.truncate(NEAR_MOST);
+}
+
+fn picked(what: Pick) {
+    with(|it| { (it.note, it.get, it.waits, it.wrong) = (None, None, false, None); });
+    let mut asks = false;
+    match what {
+        Pick::Agent(own) => { with(|it| { it.is_command = false; it.draft.run(Runs::Agent(own)); }); asks = true; }
+        Pick::Shell => { let own = shell(); with(|it| { it.is_command = false; it.draft.run(Runs::Shell(own)); }); }
+        Pick::Command => { with(|it| it.is_command = true); make::refresh(); return give(parts().map_or(0, |it| it.fields[COMMAND])); }
+        Pick::Get(own) => with(|it| it.get = Some(own)),
+        Pick::Login(id) => with(|it| it.draft.pick_login(&id)),
+        Pick::Tree(is) => with(|it| it.draft.pick_tree(is)),
+        Pick::Full(is) => with(|it| it.draft.pick_full(is)),
+        Pick::Provider(own) => {
+            // One without a model said is its first.
+            let own = with(|it| own.map(|mut own| { own.model = offers(it).iter().find(|it| it.id == own.provider).and_then(|it| it.models.first().cloned()); own }));
+            with(|it| { it.has_provider = true; it.draft.pick_models(own); });
+        }
+        Pick::Model(own) => with(|it| it.draft.pick_models(Some(own))),
+        Pick::Apart => {}
+    }
+    if asks { ask(); }
+    make::refresh();
+}
+/// What `first.rt` has buttons for.
+pub(crate) fn pick_full(is: bool) { picked(Pick::Full(is)); }
+pub(crate) fn get(program: &'static str) { picked(Pick::Get(program)); }
+pub(crate) fn complain(why: String) { with(|it| it.note = Some(why)); make::refresh(); }
+/// These are on this Mac. Of a project that is asked anew, so here is only what can be chosen before there is one.
+pub(crate) fn agents_are(all: Vec<&'static str>) { with(|it| if it.draft.folder().is_none() { it.here = all; }); make::refresh(); }
+
+/// That of another machine only that one knows.
+fn shell() -> Vec<String> { if with(|it| it.draft.host()).is_some() { Vec::new() } else { start::shell() } }
+fn offers(it: &State) -> Vec<Offer> {
+    let (host, agent) = (it.draft.host(), it.draft.agent());
+    it.offers.iter().find(|own| own.0 == host && Some(own.1) == agent).map(|own| own.2.clone()).unwrap_or_default()
+}
+
+/// Something was written in a field that belongs to the draft.
+fn wrote(field: usize, text: &str) {
+    let home = start::home();
+    let why = with(|it| {
+        (it.note, it.waits) = (None, false);
+        match field {
+            NAME => it.draft.name = text.to_owned(),
+            BRANCH => it.draft.pick_branch(text),
+            // Without one, whatever was chosen in the menu is what starts.
+            COMMAND if text.trim().is_empty() && !matches!(it.draft.runs().map(|it| it.it.clone()), Some(Runs::Command(_))) => it.wrong = None,
+            COMMAND => match start::split(text, &home) { Ok(own) => { it.wrong = None; it.draft.run(Runs::Command(own)); } Err(why) => { it.wrong = Some(why); return Some(why); } },
+            _ => {}
+        }
+        None
+    });
+    if let Some(why) = why { with(|it| it.note = Some(why.to_owned())); }
+    make::refresh();
+}
+
+/// Starts it, or says what is in the way.
+fn submit() {
+    let Some(p) = parts() else { return };
+    make::end_syllable(p);
+    make::hear_words();
+    if with(|it| it.is_choosing) { return; }
+    // What is known of a folder there is of no use without a line to it.
+    if let (true, Some(why)) = with(|it| it.draft.host()).map_or((false, None), |it| start::there::state(&it)) { with(|it| it.note = Some(why)); hints::look_again(); return make::refresh(); }
+    // The draft still has the last one that could be read.
+    if with(|it| { if let Some(why) = it.wrong { it.note = Some(why.to_owned()); } it.wrong.is_some() }) { return make::refresh(); }
+    let is = with(|it| it.draft.ready().map(drop));
+    match is {
+        Ok(()) => {}
+        // It starts as soon as that is known.
+        Err(Not::Asking) => { with(|it| it.waits = true); return make::refresh(); }
+        Err(Not::NoProject) => return choose(true),
+        Err(Not::Gone(_) | Not::Missing(_) | Not::NoAgent | Not::NoAccount(_) | Not::Provider(_)) => { with(|it| it.note = None); hints::look_again(); return make::refresh(); }
+        Err(why) => { let is_seldom = matches!(why.spot(), Spot::Branch | Spot::Provider); with(|it| { it.note = Some(why.words()); it.is_more |= is_seldom; }); return make::refresh(); }
+    }
+    let Some(hooks) = with(|it| it.hooks) else { return };
+    // On disk it stays until the session is there: [`sent`].
+    draft::kept::keep(&with(|it| it.draft.clone())).unwrap_or_else(|why| eprintln!("battle: {why}"));
+    shut();
+    let (it, making) = with(|it| { let own = (std::mem::take(&mut it.draft), it.making.take()); take_up(it); own });
+    (hooks.start)(it, making);
+}
+
+/// Opens the list of all projects, or closes it.
+fn choose(is: bool) {
+    let Some(p) = parts() else { return };
+    with(|it| { it.is_choosing = is; it.at = 0; it.host = it.draft.host(); });
+    make::write_in(p.fields[FIND], "");
+    if is { other::look(); }
+    make::refresh();
+    give(if is { p.fields[FIND] } else { p.words });
+    make::to_top(p);
+}
+
+/// One step back: out of what was opened on the page, and then out of it.
+fn escape() {
+    if with(|it| it.is_choosing && (it.is_first || it.draft.folder().is_some())) { return choose(false); }
+    if with(|it| { let was = it.waits || it.get.is_some(); (it.waits, it.get) = (false, None); was }) { return make::refresh(); }
+    close();
+}
+
+fn follow_to(to: &To) {
+    match to {
+        To::Project(path) => { go(path); if let Some(p) = parts() { give(p.words); } }
+        To::Make(name) => other::make(name),
+        To::Machine(host) => { with(|it| { it.host = host.clone(); it.at = 0; }); other::look(); make::refresh(); }
+        To::Talk(it) => { let hooks = with(|it| it.hooks); if let Some(hooks) = hooks { (hooks.go_on)(it); } }
+    }
+}
+
+// ---- What is found out
+
+/// Everything that a session there needs, for the program that is picked.
+fn ask() {
+    let Some((folder, program, making, has_provider)) = with(|it| Some((it.draft.folder()?.to_owned(), it.draft.agent(), it.making.clone(), it.draft.models().is_some_and(|it| it.it.is_some())))) else { return };
+    let to = make::helper() as usize;
+    crate::thread::aside(move || {
+        let tell = |it: Facts| { HEARD.lock().put(it); later(to as Id, "battleHeard:\0"); };
+        if let Some((place, _)) = making { return tell(other::facts(&folder, &place, program)); }
+        let mut it = plus::facts_for(&folder, program);
+        let (ground, ways) = (it.ground.clone(), it.ways.clone().unwrap_or_default());
+        let program = program.or(it.runs.as_ref().and_then(|it| if let Runs::Agent(own) = &it.it { Some(*own) } else { None })).or(ways.first().map(|it| it.program));
+        // Any of their providers can be chosen here, and not only the one of the last time.
+        let look = || {
+            let program = program.filter(|it| (provider_tab::ways().takes)(it))?;
+            let host = hosts::folder_apart(&folder).map(|it| it.0.to_owned());
+            let offers = match &host { Some(host) => hosts::whose::offers(host, program), None => (provider_tab::ways().offers)(program) };
+            let lacks = offers.iter().filter_map(|it| Some((it.id.clone(), it.lacks.clone()?))).listed();
+            with(|it| { lists::keep(&mut it.offers, |own| own.0 != host || own.1 != program); it.offers.put((host.clone(), program, offers)); });
+            Some(ways.iter().map(|it| if it.program == program { Way { lacks: lacks.clone(), ..it.clone() } } else { it.clone() }).listed())
+        };
+        // What one of them lacks takes a while, and matters at once only if one is chosen.
+        if has_provider && let Some(all) = look() { it.ways = Some(all); }
+        tell(it);
+        // git may take seconds for that.
+        let loose = plus::left_behind(&folder);
+        if let Some(ground) = ground.filter(|_| loose > 0) { tell(Facts { folder: folder.clone(), ground: Some(Ground { loose, ..ground }), ..Facts::default() }); }
+        if !has_provider && let Some(all) = look() { tell(Facts { folder: folder.clone(), ways: Some(all), ..Facts::default() }); }
+    });
+}
+
+fn heard() {
+    let all = std::mem::take(&mut *HEARD.lock());
+    for mut it in all {
+        // Where none was ever started the first that is there is offered: here it is seen before anything starts.
+        if it.runs.is_none() && let Some(own) = it.ways.as_ref().and_then(|it| it.first()).map(|it| it.program) { it.runs = Some(Set::new(Runs::Agent(own), By::Program)); }
+        // Whoever begins without any agent has a shell.
+        if it.runs.is_none() && it.ways.as_ref().is_some_and(|it| it.is_empty()) && with(|it| it.is_first && it.draft.host().is_none()) { it.runs = Some(Set::new(Runs::Shell(start::shell()), By::Program)); }
+        let here = it.ways.as_ref().map(|it| it.iter().map(|it| it.program).listed());
+        with(|s| { if let Some(here) = here && s.draft.folder() == Some(it.folder.as_str()) { s.here = here; } s.draft.hear(it); });
+    }
+    if !is_open() { return; }
+    let now = with(|it| if it.waits { Some(it.draft.ready().map(drop)) } else { None });
+    match now {
+        Some(Ok(())) => return submit(),
+        Some(Err(Not::Asking)) | None => {}
+        Some(Err(why)) => with(|it| { it.waits = false; it.note = Some(why.words()); }),
+    }
+    make::refresh();
+}
+
+fn give(to: usize) {
+    let Some(p) = parts() else { return };
+    // SAFETY: a view of ours in our window.
+    unsafe { if to != 0 { send_id(send(p.page as Id, sel("window\0")), sel("makeFirstResponder:\0"), to as Id); } }
+}
+
+// ---- For tests and pictures
+
+pub fn page() -> Option<Id> { parts().map(|it| it.page as Id) }
+/// The words, the buttons and the menus, by what they are.
+pub fn part(name: &str) -> Option<Id> {
+    let p = parts()?;
+    if with(|it| it.is_first) && let Some(it) = first::part(name) { return Some(it); }
+    let at = match name {
+        "words" => p.words, "start" => p.start, "close" => p.close, "more" => p.more, "other" => p.other, "folder" => p.folder, "clear" => p.clear, "find" => p.fields[FIND], "name" => p.fields[NAME], "branch" => p.fields[BRANCH],
+        "command" => p.fields[COMMAND], "program" => p.menus[PROGRAM], "login" => p.menus[LOGIN], "tree" => p.menus[TREE], "full" => p.menus[FULL], "provider" => p.menus[PROVIDER], "model" => p.menus[MODEL], "get" => p.get, "from" => p.from, "about" => p.about,
+        "here" => with(|it| it.machines.iter().find(|it| it.1.is_none()).map(|it| it.0))?,
+        _ => with(|it| it.machines.iter().filter_map(|it| Some((it.0, it.1.clone()?))).chain(it.buttons.iter().map(|it| (it.0, start::name_in(&it.1).to_owned()))).chain(it.rows.iter().map(|it| (it.0, it.2.name.clone()))).find(|it| it.1 == name).map(|it| it.0))?,
+    };
+    Some(at as Id)
+}
+/// What is to be known before it starts.
+pub fn hints() -> String { hints::words(&draft_now()) }
+/// What the page says of itself: the line below the projects with what is behind its menu, the button, what is wrong, and the rows.
+pub fn says() -> (String, String, Option<String>, Vec<String>) {
+    let Some(p) = parts() else { return (String::new(), String::new(), None, Vec::new()) };
+    // SAFETY: a label and a button of ours.
+    let (place, start) = unsafe { ([p.place, p.from].map(|it| text_of(send(it as Id, sel("stringValue\0")))).into_iter().filter(|it| !it.is_empty()).collect::<Vec<_>>().join(", "), text_of(send(p.start as Id, sel("title\0")))) };
+    with(|it| (place, start, it.note.clone(), it.rows.iter().map(|it| it.2.name.clone()).listed()))
+}
+pub fn draft_now() -> Draft { with(|it| it.draft.clone()) }

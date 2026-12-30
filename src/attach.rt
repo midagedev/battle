@@ -80,6 +80,10 @@ struct Out {
     /// A paste was cut short. The program would take all that follows for more of it, so its end goes out first.
     unclosed: bool,
     over: bool,
+    /// The thread that writes is at a piece.
+    is_writing: bool,
+    /// When a person typed last.
+    last: Option<Instant>,
 }
 
 #[derive(Drop)]
@@ -262,7 +266,9 @@ impl Shared {
             out.dropped += std::mem::take(&mut out.unsure);
         }
         drop(out);
-        // For the other thread to notice.
+        // For the other thread to notice, and for a daemon that makes way and reads until here: on macOS `Both` does nothing once the other
+        // side has ended its half.
+        let _ = stream.shutdown(Shutdown::Write);
         let _ = stream.shutdown(Shutdown::Both);
     }
 
@@ -277,7 +283,62 @@ impl Shared {
         drop(out);
         self.more.notify_all();
         if self.is_far { hosts::stir(); }
+        lists::keep(&mut OWN.lock(), |it| !std::ptr::eq(&**it, self));
     }
+}
+
+// ---- While battle puts another daemon in the place of this Mac's (`takeover.rt`).
+
+/// Those of this Mac that are joined, or try to be.
+static OWN: Mutex<Vec<Arc<Shared>>> = Mutex::new(Vec::new());
+/// It isn't said that the line is cut, also for a moment afterwards.
+static HIDES: AtomicBool = AtomicBool::new(false);
+/// How long joining again may take before it is said.
+const UNSAID: Duration = Duration::from_secs(1);
+
+/// Nobody joins now. What is typed waits, as it does whenever a daemon is gone.
+pub fn hold() {
+    HIDES.store(true, Ordering::SeqCst);
+    daemon::hold(true);
+}
+
+pub fn go_on() {
+    daemon::hold(false);
+    crate::thread::aside(|| {
+        std::thread::sleep(UNSAID);
+        if daemon::is_held() { return; }
+        HIDES.store(false, Ordering::SeqCst);
+        for it in OWN.lock().clone() { if *it.link.lock() == Link::Rejoining { it.set_link(Link::Rejoining); } }
+    });
+}
+
+/// Whether anybody typed in this window so lately, or something typed hasn't gone out yet.
+pub fn is_typed_at(within: Duration) -> bool {
+    OWN.lock().iter().any(|it| { let out = it.out.lock(); out.waiting > 0 || out.is_writing || out.last.is_some_and(|it| it.elapsed() < within) })
+}
+
+pub fn joined() -> usize { OWN.lock().iter().filter(|it| it.out.lock().stream.is_some()).count() }
+
+/// Ends the connections to a daemon that would stop without reading what is on its way: each after a whole piece, and by saying that
+/// nothing more comes. The daemon closes its side once it has read all. False if a piece doesn't get through in `patience`.
+pub fn part(patience: Duration) -> bool {
+    let until = Instant::now() + patience;
+    for it in OWN.lock().clone() {
+        let Some(stream) = it.out.lock().stream.take() else { continue };
+        while it.out.lock().is_writing {
+            if Instant::now() >= until {
+                let mut out = it.out.lock();
+                if !out.over { out.stream = Some(stream); }
+                drop(out);
+                it.more.notify_all();
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        it.out.lock().cut = Some(Instant::now());
+        let _ = stream.shutdown(Shutdown::Write);
+    }
+    true
 }
 
 impl Out {
@@ -347,7 +408,7 @@ pub fn open(session: &str, cols: u16, rows: u16, cell: (u16, u16), wake: fn()) -
         link: Mutex::new(Link::Joining),
         out: Mutex::new(Out {
             typed: VecDeque::new(), waiting: 0, size: None, here: false, anew: false, stream: None, cut: None, dropped: 0, unsure: 0,
-            unclosed: false, over: false,
+            unclosed: false, over: false, is_writing: false, last: None,
         }),
         more: Condvar::new(),
         is_far: hosts::is_far(session),
@@ -356,6 +417,7 @@ pub fn open(session: &str, cols: u16, rows: u16, cell: (u16, u16), wake: fn()) -
         says_sizes: AtomicBool::new(false),
         wake,
     });
+    if !shared.is_far { OWN.lock().put(Arc::clone(&shared)); }
     let (a, b, id) = (Arc::clone(&shared), Arc::clone(&shared), session.to_owned());
     crate::thread::aside(move || { crate::thread::hurry(); read(&a, &id) });
     crate::thread::aside(move || { crate::thread::hurry(); write(&b) });
@@ -372,6 +434,10 @@ fn read(shared: &Shared, session: &str) {
         // Not where it was asked for: the main thread would stand still as long as the daemon has other things to do.
         let since = *trouble.get_or_insert_with(Instant::now);
         let (mut stream, writer) = loop {
+            while !shared.is_far && daemon::is_held() {
+                if shared.is_over() { return; }
+                std::thread::sleep(Duration::from_millis(2));
+            }
             let (cols, rows) = {
                 let term = shared.term();
                 let mut sizes = shared.size.lock();
@@ -525,7 +591,10 @@ fn write(shared: &Shared) {
                     let anew = std::mem::take(&mut out.anew) || size.is_some() && !shared.says_sizes.load(Ordering::Acquire);
                     let close = std::mem::take(&mut out.unclosed);
                     let typed = if close { None } else { out.typed.pop_front() };
-                    if size.is_some() || here || anew || close || typed.is_some() { break (stream, size, here, anew, close, typed.unwrap_or_default()); }
+                    if size.is_some() || here || anew || close || typed.is_some() {
+                        out.is_writing = true;
+                        break (stream, size, here, anew, close, typed.unwrap_or_default());
+                    }
                 }
                 out = shared.more.wait(out);
             }
@@ -550,6 +619,7 @@ fn write(shared: &Shared) {
             if good { sent += part.len(); }
         }
         let mut out = shared.out.lock();
+        out.is_writing = false;
         if shared.is_far { out.unsure += sent; }
         out.waiting = out.waiting.saturating_sub(typed.len());
         if good { continue; }
@@ -588,7 +658,11 @@ impl Attached {
     /// Whether anybody looks at it. While nobody does, output is taken in without a `wake`. It begins as shown.
     pub fn set_shown(&self, shown: bool) { self.shared.set_shown(shown); }
 
-    pub fn link(&self) -> Link { self.shared.link.lock().clone() }
+    pub fn link(&self) -> Link {
+        let link = self.shared.link.lock().clone();
+        // The screen stands still for a moment, as with a program that is slow to answer.
+        if link == Link::Rejoining && !self.shared.is_far && HIDES.load(Ordering::SeqCst) { Link::Live } else { link }
+    }
 
     /// The program is gone. A daemon that went away is something else: see [`Attached::link`].
     pub fn is_ended(&self) -> bool { matches!(*self.shared.link.lock(), Link::Ended) }
@@ -603,6 +677,7 @@ impl Attached {
             out.dropped += bytes.len();
             return false;
         }
+        out.last = Some(Instant::now());
         out.waiting += bytes.len();
         out.typed.push_back(bytes.to_vec());
         drop(out);
@@ -687,7 +762,7 @@ mod tests {
             link: Mutex::new(Link::Joining),
             out: Mutex::new(Out {
                 typed: VecDeque::new(), waiting: 0, size: None, here: false, anew: false, stream: Some(writer), cut: None, dropped: 0, unsure: 0,
-                unclosed: false, over: false,
+                unclosed: false, over: false, is_writing: false, last: None,
             }),
             more: Condvar::new(),
             is_far: false,

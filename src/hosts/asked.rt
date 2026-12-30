@@ -1,0 +1,387 @@
+//! What sessions have asked the person: whether these machines may be added. Nothing is written on a machine, and none is in the list, before
+//! the person has pressed. `battle machine add` only writes here, the app and the phone show it as one card, and the app does the rest and has the
+//! outcome told to who asked. `docs/WHY.md` 250.
+//!
+//! It is `machines-asked.json` beside the settings, so that it is still there when the app is opened later. A no is remembered for a day, so
+//! that the same is not asked over and over. No command says yes: whoever could write this file could as well write `hosts.txt`.
+
+use super::trouble::Step;
+use super::{Host, Link, Trouble, look, name_for, plain, put, trust};
+use crate::config::cat;
+use crate::list::DAY;
+use crate::settings;
+use crate::talk::{Party, now, string};
+use std::fs;
+use std::lang::rust::native::sync::Mutex;
+use crate::system::command::{Command, Stdio};
+use std::os::unix::fs::MetadataExt;
+use std::time::{Duration, Instant};
+use tarae::json::{self, Value};
+use tarae_vt::lists::{self, Grow, ToList};
+
+const FILE: &str = "machines-asked.json";
+/// Machines in one card, cards that wait, and answered ones that are kept.
+pub const MOST: usize = 6;
+const MOST_WAITING: usize = 3;
+const KEPT: usize = 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State { Waiting, /** The person has said yes, and it goes on. */ Working, Done, /** The person has said no. */ No }
+const STATES: [(State, &str); 4] = [(State::Waiting, "waiting"), (State::Working, "working"), (State::Done, "done"), (State::No, "no")];
+
+/// One machine, with what the person has to know before, and what became of it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+pub struct Wish {
+    pub name: String,
+    pub to: String,
+    /// Where `ssh` goes for that, if it says so: `me@studio.lan` for a name of `~/.ssh/config`.
+    pub at: String,
+    /// `Linux x64`, and who one is there. Empty if it isn't known before.
+    pub system: String,
+    pub user: String,
+    /// The version that is there, or where one would be put.
+    pub battle: String,
+    pub path: String,
+    /// That machine downloads it from GitHub.
+    pub is_loaded: bool,
+    /// It goes there from this Mac, and battle has nothing to check it by.
+    pub is_unchecked: bool,
+    /// The line for `known_hosts` that the person says yes to with this, too.
+    pub key: String,
+    /// What is in the way, as [`Trouble::code`] has it, or the name of a [`Step`] that is left. In the first case it can't be added.
+    pub trouble: Option<Trouble>,
+    pub step: String,
+    /// The person has left it in.
+    pub is_on: bool,
+    pub is_added: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Asked { pub number: u64, pub by: Party, pub at: u64, pub state: State, /** Agents may give work there. */ pub lead: bool, pub all: Vec<Wish> }
+
+impl Wish {
+    pub fn can(&self) -> bool { self.trouble.is_none() }
+
+    /// The real address, for the person. The name above it is only what is short.
+    pub fn place(&self) -> &str { if self.at.is_empty() { plain(&self.to) } else { &self.at } }
+
+    /// Whether this is what the person has read. That it needn't be put there after all is less than that, and good.
+    fn has_said(&self, plan: put::Plan) -> bool { (self.path.as_str(), self.is_loaded, self.is_unchecked) == (plan.place, plan.is_loaded, plan.is_unchecked) }
+
+    /// For somebody who decides: where it is, what it is, and what would be done there. Each on a line, and what the machine says of itself never
+    /// on that of the address.
+    pub fn lines(&self) -> Vec<String> {
+        let mut out = vec![self.place().to_owned()];
+        if let Some(why) = &self.trouble { out.put(super::trouble_words(&self.host(), why).0); return out; }
+        let who = if self.user.is_empty() || self.place().contains('@') { String::new() } else { say!("as {user}", user = self.user) };
+        let first = [self.system.clone(), who].into_iter().filter(|it| !it.is_empty()).listed().join(" · ");
+        if !first.is_empty() { out.put(first); }
+        if let Some(print) = trust::fingerprint(&self.key) {
+            out.put(tr!("New to this Mac. Tailscale says it is yours. Its key:").to_owned());
+            out.put(print);
+        }
+        if !self.path.is_empty() {
+            // Before the key is there nobody can look.
+            out.put(if self.key.is_empty() { say!("battle goes to {path}", path = self.path) } else { say!("If battle isn't there, it goes to {path}", path = self.path) });
+        }
+        if self.is_loaded { out.put(tr!("It is downloaded there from GitHub").to_owned()); }
+        if self.is_unchecked { out.put(super::trouble::unchecked().to_owned()); }
+        if self.step == "root" { out.put(tr!("You are root there, and Claude Code refuses full access then").to_owned()); }
+        if self.step == "logout" { out.put(tr!("Sessions there end when the line is cut, until you allow them to go on").to_owned()); }
+        if self.step == "no_agent" { out.put(tr!("No agent there yet").to_owned()); }
+        if self.step == "no_login" { out.put(tr!("You still have to sign in to an agent there").to_owned()); }
+        out
+    }
+
+    /// What the card says of a machine that was looked at.
+    pub fn of_look(host: &Host, look: &look::Look) -> Wish {
+        let mut out = Wish { name: host.name.clone(), to: host.to.clone(), at: super::goes_to(&host.to).unwrap_or_default(), system: look.system_words(), user: look.user.clone(), battle: look.battle.clone(), trouble: look.trouble.clone(), ..Wish::default() };
+        let mut plan = |out: &mut Wish, it: put::Plan| (out.path, out.is_loaded, out.is_unchecked, out.trouble) = (it.place.to_owned(), it.is_loaded, it.is_unchecked, None);
+        match look.trouble {
+            Some(Trouble::NewHost) => if let Some(key) = trust::offered(&host.to) { (out.key, out.trouble) = (key, None); if let Some(it) = (put::ways().usual)() { plan(&mut out, it); } },
+            Some(Trouble::NoBattle | Trouble::Old) => match (put::ways().plan)(host, look) { Ok(it) => plan(&mut out, it), Err(why) => out.trouble = Some(why) },
+            _ => {}
+        }
+        if out.trouble.is_none() { out.step = look.step().map_or("", |it| it.code()).to_owned(); }
+        out
+    }
+
+    pub fn host(&self) -> Host { Host { name: self.name.clone(), to: self.to.clone(), program: None, is_on: true, lead: false } }
+
+    fn to_value(&self) -> Value {
+        let (code, more) = self.trouble.as_ref().map_or(("", ""), |it| (it.code(), it.more()));
+        Value::object([("name", self.name.as_str().into()), ("to", self.to.as_str().into()), ("at", self.at.as_str().into()), ("system", self.system.as_str().into()), ("user", self.user.as_str().into()),
+            ("battle", self.battle.as_str().into()), ("path", self.path.as_str().into()), ("loaded", self.is_loaded.into()), ("unchecked", self.is_unchecked.into()), ("key", self.key.as_str().into()), ("trouble", code.into()), ("more", more.into()),
+            ("step", self.step.as_str().into()), ("on", self.is_on.into()), ("added", self.is_added.into())])
+    }
+
+    fn of(it: &Value) -> Wish {
+        let (code, is) = (string(it, "trouble"), |key: &str| it.get(key).and_then(Value::as_bool) == Some(true));
+        Wish { name: string(it, "name"), to: string(it, "to"), at: string(it, "at"), system: string(it, "system"), user: string(it, "user"), battle: string(it, "battle"), path: string(it, "path"), is_loaded: is("loaded"), is_unchecked: is("unchecked"), key: string(it, "key"),
+            trouble: (!code.is_empty()).then(|| Trouble::of(&code, &string(it, "more"))), step: string(it, "step"), is_on: is("on"), is_added: is("added") }
+    }
+}
+
+impl Asked {
+    /// How many there are to say yes to.
+    pub fn count(&self) -> usize { self.all.iter().filter(|it| it.can() && it.is_on).count() }
+
+    /// Who asks, for the person.
+    pub fn who(&self) -> String {
+        if self.by.id.is_empty() { return tr!("Asked for in a terminal").to_owned(); }
+        if crate::meta::id().as_ref() == Some(&self.by.id) { return tr!("The lead asks for this").to_owned(); }
+        if self.by.name.is_empty() { say!("Session {id} asks for this", id = self.by.id) } else { say!("“{name}” asks for this", name = self.by.name) }
+    }
+
+    fn to_value(&self) -> Value {
+        Value::object([("number", self.number.into()), ("by", self.by.to_value()), ("at", self.at.into()), ("state", crate::talk::word(&STATES, self.state).into()), ("lead", self.lead.into()),
+            ("all", Value::Array(self.all.iter().map(|it| it.to_value()).listed()))])
+    }
+
+    fn of(it: &Value) -> Option<Asked> {
+        let number = |key: &str| it.get(key).and_then(Value::as_u64);
+        Some(Asked { number: number("number")?, by: Party::from_value(it.get("by")?), at: number("at")?, state: crate::talk::meant(&STATES, &string(it, "state"))?, lead: it.get("lead").and_then(Value::as_bool) == Some(true),
+            all: it.get("all")?.as_array()?.iter().map(|it| Wish::of(it)).listed() })
+    }
+}
+
+/// The heading of the card.
+pub fn title(count: usize) -> String { many!("Add {n} machine?", "Add {n} machines?", n = count) }
+pub fn yes_words(count: usize) -> String { say!("Add {n}", n = count) }
+
+// ---- The file.
+
+fn load() -> Vec<Asked> {
+    let text = settings::folder().and_then(|it| fs::read_to_string(it.join(FILE)).ok()).unwrap_or_default();
+    json::parse(&text).ok().and_then(|it| Some(it.as_array()?.iter().filter_map(|it| Asked::of(it)).listed())).unwrap_or_default()
+}
+
+/// Nobody else changes it meanwhile. It is written if `f` is content.
+fn change<R: Drop>(f: impl FnOnce(&mut Vec<Asked>) -> Result<R, String> + Drop) -> Result<R, String> {
+    let held = settings::hold()?;
+    let mut all = load();
+    let done = f(&mut all)?;
+    while all.len() > KEPT {
+        let Some(at) = all.iter().position(|it| matches!(it.state, State::Done | State::No)) else { break };
+        all.remove(at);
+    }
+    settings::replace(&held.beside(FILE), Value::Array(all.iter().map(|it| it.to_value()).listed()).to_string().as_bytes()).map_err(|e| cat(&[FILE, ": ", &e.to_string()]))?;
+    drop(held);
+    look_again();
+    Ok(done)
+}
+
+/// Whether it is still a question: who asked is there, and it wasn't yesterday.
+fn is_open(it: &Asked) -> bool { it.state == State::Waiting && now().saturating_sub(it.at) < DAY && (it.by.id.is_empty() || it.by.is_still()) }
+
+/// What the person is asked now: one after the other, the oldest first.
+pub fn waiting() -> Option<Asked> { load().into_iter().find(|it| is_open(it)) }
+pub fn find(number: u64) -> Option<Asked> { load().into_iter().find(|it| it.number == number) }
+
+fn next(all: &[Asked]) -> u64 { all.iter().map(|it| it.number).max().unwrap_or(0).saturating_add(1) }
+
+/// What came of asking.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub enum Came { Asks(u64), /** All of it is in a card already. */ Waits(u64), /** The person has said no to all of it. */ Refused }
+
+/// Whether the person has said no to that address today, and nothing to the session `by` since. Who has changed their mind says so there.
+pub fn is_refused(to: &str, by: &Party) -> bool { refused_in(&load(), to, spoke(by)) }
+
+/// When the person last spoke to that session, as its hook has it, which tells their words from letters. 0 if that isn't known: of one that
+/// another session has started, which may type into it, and of an agent without the hook.
+fn spoke(by: &Party) -> u64 {
+    if by.id.is_empty() || by.is_elsewhere() || crate::charge::load().is_started(by) { return 0; }
+    crate::hook::facts(&by.id).map_or(0, |it| it.asked)
+}
+
+fn refused_in(all: &[Asked], to: &str, spoke: u64) -> bool {
+    // What was said last counts.
+    all.iter().rev().filter(|it| matches!(it.state, State::No | State::Done)).find_map(|it| it.all.iter().find(|own| super::is_one_place(&own.to, to) && own.can()).map(|own| !own.is_on && spoke <= it.at && now().saturating_sub(it.at) < DAY)) == Some(true)
+}
+
+/// Asks the person. What can't be added is in the card, too, if anything else is there to add.
+pub fn ask(by: &Party, mut wishes: Vec<Wish>) -> Result<Came, String> {
+    let spoke = spoke(by);
+    change(|all| {
+        lists::keep(&mut wishes, |it| !(it.can() && refused_in(all, &it.to, spoke)));
+        if !wishes.iter().any(|it| it.can()) { return Ok(Came::Refused); }
+        let open = all.iter().filter(|it| is_open(it)).listed();
+        if let Some(it) = open.iter().find(|it| wishes.iter().filter(|own| own.can()).all(|own| it.all.iter().any(|it| super::is_one_place(&it.to, &own.to) && it.can()))) { return Ok(Came::Waits(it.number)); }
+        if open.len() >= MOST_WAITING { return Err(format!("{MOST_WAITING} such questions wait for the person already")); }
+        let number = next(all);
+        for it in wishes.iter_mut() { it.is_on = it.can(); }
+        all.put(Asked { number, by: by.clone(), at: now(), state: State::Waiting, lead: false, all: wishes });
+        Ok(Came::Asks(number))
+    })
+}
+
+/// What the person has pressed: the addresses that they left in, or none for a no. The first answer counts, from wherever it comes.
+pub fn answer(number: u64, yes: &[String], lead: bool) -> Result<(), String> {
+    change(|all| {
+        let it = all.iter_mut().find(|it| it.number == number && it.state == State::Waiting).ok_or_else(|| tr!("This was answered already").to_owned())?;
+        for own in it.all.iter_mut() { own.is_on = own.can() && yes.contains(&own.to); }
+        let any = it.all.iter().any(|it| it.is_on);
+        (it.state, it.lead, it.at) = (if any { State::Working } else { State::No }, lead && any, now());
+        Ok(())
+    })
+}
+
+// ---- What follows, in the app.
+
+static CHANGED: Mutex<Option<fn()>> = Mutex::new(None);
+static SEEN: Mutex<Option<(u64, i64)>> = Mutex::new(None);
+/// Those that this process is at, or has told.
+static MINE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// From now on what the person agrees to is done here, and `changed` is called, on any thread, when there may be another question. What was
+/// under way when the app ended goes on: each part of it can be done twice.
+pub fn begin(changed: fn()) {
+    *CHANGED.lock() = Some(changed);
+    look_again();
+}
+
+/// The file may have changed. It costs one look at the disk.
+pub fn look_again() {
+    let Some(changed) = *CHANGED.lock() else { return };
+    let now = settings::folder().and_then(|it| fs::metadata(it.join(FILE)).ok()).map(|it| (it.ino(), it.mtime_nsec()));
+    if now.is_none() || std::mem::replace(&mut *SEEN.lock(), now) == now { return; }
+    for it in load() {
+        let is_new = matches!(it.state, State::Working) || it.state == State::No && !it.by.id.is_empty() && crate::talk::now().saturating_sub(it.at) < 10_000;
+        if !is_new { continue; }
+        { let mut mine = MINE.lock(); if mine.contains(&it.number) { continue; } mine.put(it.number); }
+        crate::thread::aside(move || work(it));
+    }
+    changed();
+}
+
+fn work(it: Asked) {
+    if it.state == State::Working {
+        let mut others: Vec<Wish> = Vec::new();
+        for at in 0..it.all.len() {
+            if !it.all[at].is_on { continue; }
+            let mut own = it.all[at].clone();
+            match one(&own, it.lead) {
+                Ok((name, step)) => { own.name = name; own.is_added = true; own.trouble = None; own.step = step.map_or(String::new(), |it| it.code().to_owned()); }
+                Err(Not::Other(it)) => { own.trouble = Some(Trouble::Changed); others.put(it); }
+                Err(Not::Trouble(why)) => own.trouble = Some(why),
+            }
+            let number = it.number;
+            let _ = change(|all| { if let Some(it) = all.iter_mut().find(|it| it.number == number) { it.all[at] = own; } Ok(()) });
+        }
+        let (number, by) = (it.number, it.by.clone());
+        let _ = change(|all| {
+            if let Some(it) = all.iter_mut().find(|it| it.number == number) { it.state = State::Done; }
+            // The person began this, so it is no matter how many others wait.
+            if !others.is_empty() { let number = next(all); all.put(Asked { number, by, at: now(), state: State::Waiting, lead: false, all: others }); }
+            Ok(())
+        });
+    }
+    if !it.by.id.is_empty() { tell(it.number); }
+}
+
+/// Why one wasn't added.
+#[derive(Drop)]
+enum Not { Trouble(Trouble), /** What would be done isn't what the person has read, so nothing was. This is what they are to be asked now. */ Other(Wish) }
+impl From<Trouble> for Not { fn from(it: Trouble) -> Not { Not::Trouble(it) } }
+
+/// All of it for one machine: its key, battle, the list, and whether the line is there.
+fn one(it: &Wish, lead: bool) -> Result<(String, Option<Step>), Not> {
+    if !it.key.is_empty() { trust::accept(&it.key).map_err(|it| Trouble::Other(it))?; }
+    let host = it.host();
+    let mut look = look::look(&host);
+    let there = match look.trouble.clone() {
+        None => super::There { name: look.name.clone(), ..super::There::default() },
+        Some(why @ (Trouble::NoBattle | Trouble::Old)) => {
+            let ways = put::ways();
+            let better = |it: Trouble| if it == Trouble::NoBattle { why.clone() } else { it };
+            let plan = (ways.plan)(&host, &look).map_err(better)?;
+            if !it.has_said(plan) { return Err(Not::Other(Wish { is_on: true, ..Wish::of_look(&host, &look) })); }
+            let there = (ways.put)(&host, &look, plan).map_err(better)?;
+            look.trouble = None;
+            there
+        }
+        // Of the last time, when the app ended in the middle of it.
+        Some(Trouble::Already(name)) => return Ok((name, look.step())),
+        Some(why) => return Err(why.into()),
+    };
+    let all = super::all();
+    if let Some(own) = all.iter().find(|it| super::is_one_place(&it.to, &host.to)) { return Ok((own.name.clone(), look.step())); }
+    let name = name_for(&host.to, &there, &all);
+    super::add(Host { name: name.clone(), lead, ..host }).map_err(|it| Trouble::Other(it))?;
+    let begun = Instant::now();
+    // It comes by itself after that, and the list says so.
+    while begun.elapsed() < Duration::from_secs(20) {
+        match super::link(&name) { Link::Up => break, Link::Refused(_) => return Err(super::trouble(&name).into()), _ => std::thread::sleep(Duration::from_millis(200)) }
+    }
+    Ok((name, look.step()))
+}
+
+/// Another process of battle writes the letter, as that is English whatever the app speaks.
+fn tell(number: u64) {
+    let Ok(own) = std::env::current_exe() else { return };
+    let done = Command::new(&own.to_string_lossy()).args(&["machine", "told", &number.to_string()]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    if let Err(why) = done { eprintln!("battle: who asked for machines wasn't told: {why}"); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wish(to: &str) -> Wish { Wish { name: to.to_owned(), to: to.to_owned(), ..Wish::default() } }
+
+    #[test]
+    fn one_question_is_asked_once_and_a_no_holds_for_a_day() {
+        settings::afresh();
+        let by = Party::default();
+        let blocked = Wish { trouble: Some(Trouble::Key), ..wish("nas") };
+        assert_eq!(ask(&by, vec![blocked.clone()]), Ok(Came::Refused));
+        assert_eq!(ask(&by, vec![wish("ws"), wish("pc"), blocked.clone()]), Ok(Came::Asks(1)));
+        assert_eq!(ask(&by, vec![wish("pc")]), Ok(Came::Waits(1)));
+        assert_eq!(ask(&by, vec![wish("pc"), wish("box")]), Ok(Came::Asks(2)));
+        let it = waiting().unwrap();
+        assert!(it.number == 1 && it.count() == 2 && it.all[2].trouble == Some(Trouble::Key) && !it.all[2].is_on);
+        // What can't be added isn't, whatever the answer says.
+        answer(1, &["pc".to_owned(), "nas".to_owned()], true).unwrap();
+        let it = find(1).unwrap();
+        assert!(it.state == State::Working && it.lead && it.count() == 1 && !it.all[2].is_on && answer(1, &[], false).is_err());
+        answer(2, &[], true).unwrap();
+        assert!(find(2).unwrap().state == State::No && !find(2).unwrap().lead && waiting().is_none());
+        let refused = |to: &str| is_refused(to, &by);
+        assert!(refused("box") && refused("pc") && !refused("nas") && !refused("new"));
+        // What they said before the no changes nothing, and what they said after it does.
+        let (all, at) = (load(), find(2).unwrap().at);
+        assert!(refused_in(&all, "box", at) && !refused_in(&all, "box", at + 1));
+        assert_eq!(ask(&by, vec![wish("box")]), Ok(Came::Refused));
+        change(|all| { for it in all.iter_mut() { it.at -= DAY; } Ok(()) }).unwrap();
+        assert_eq!(ask(&by, vec![wish("box")]), Ok(Came::Asks(3)));
+        assert!(super::super::all().is_empty());
+    }
+
+    #[test]
+    fn a_question_of_a_session_that_is_gone_is_none() {
+        settings::afresh();
+        ask(&Party { id: "77".to_owned(), mark: "1.2".to_owned(), name: "x".to_owned() }, vec![wish("ws")]).unwrap();
+        assert!(waiting().is_none());
+    }
+
+    #[test]
+    fn what_the_person_did_not_read_is_asked_anew() {
+        settings::afresh();
+        let plan = put::Plan { place: put::PLACE, is_loaded: false, is_unchecked: false };
+        let said = Wish { path: put::PLACE.to_owned(), ..wish("ws") };
+        assert!(said.has_said(plan) && !wish("ws").has_said(plan));
+        assert!(!said.has_said(put::Plan { is_loaded: true, ..plan }) && !said.has_said(put::Plan { is_unchecked: true, ..plan }));
+    }
+
+    #[test]
+    fn the_person_reads_what_would_be_done() {
+        crate::words::speak("en");
+        let it = Wish { to: "me@ws.tail.example".to_owned(), system: "Linux x64".to_owned(), path: "~/.local/bin/battle".to_owned(), step: "no_login".to_owned(), ..wish("ws") };
+        assert_eq!(it.lines().join("|"), "me@ws.tail.example|Linux x64|battle goes to ~/.local/bin/battle|You still have to sign in to an agent there");
+        // Where a name of ~/.ssh/config leads is what counts, and what the machine says of itself comes after it.
+        let named = Wish { at: "me@192.0.2.4".to_owned(), system: "x me_bank".to_owned(), user: "root".to_owned(), is_unchecked: true, ..wish("ws") };
+        assert_eq!(named.lines().join("|"), "me@192.0.2.4|x me_bank|It is the file on this Mac, which this battle can't check");
+        assert_eq!(Wish { trouble: Some(Trouble::Key), ..wish("pc") }.lines().join("|"), "pc|“pc” doesn't know this Mac's key");
+        assert_eq!((title(1), title(2)), ("Add 1 machine?".to_owned(), "Add 2 machines?".to_owned()));
+    }
+}

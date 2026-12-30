@@ -26,7 +26,7 @@ if [ -f "$extra" ]; then
   while IFS= read -r line; do [ -n "$line" ] && patterns+=("$line"); done < "$extra"
 fi
 
-# resources/THIRD_PARTY.txt and the one for Windows are left out: they have other projects' notices word for word, with their authors' addresses.
+# resources/THIRD_PARTY.txt and those for Windows and Linux are left out: they have other projects' notices word for word, with their authors' addresses.
 
 # Addresses a commit is allowed to carry: the bot address of the co-author trailer never reaches a file, and
 # the licence's holder is a handle, not a mailbox. The long number is that of the site's visit counter, which every page shows. A version of Windows looks like an address.
@@ -49,7 +49,7 @@ if [ "${1:-}" = "--history" ]; then
   # Every line any commit ever added, on every ref: a file removed later is still published by a push.
   log="$(mktemp)"
   trap 'rm -f "$log"' EXIT
-  git log -p --all --no-color --format='commit %H%n%an <%ae>%n%B' -- . ':(exclude)scripts/scan.sh' ':(exclude)Cargo.lock' ':(exclude)resources/THIRD_PARTY.txt' ':(exclude)resources/windows/THIRD_PARTY.txt' > "$log"
+  git log -p --all --no-color --format='commit %H%n%an <%ae>%n%B' -- . ':(exclude)scripts/scan.sh' ':(exclude)Cargo.lock' ':(exclude)resources/THIRD_PARTY.txt' ':(exclude)resources/windows/THIRD_PARTY.txt' ':(exclude)resources/linux/THIRD_PARTY.txt' ':(exclude)resources/linux/THIRD_PARTY-arm64.txt' > "$log"
   for pattern in "${patterns[@]}"; do
     hits="$(matches "$pattern" "$log")"
     if [ -n "$hits" ]; then
@@ -63,7 +63,7 @@ fi
 
 files=()
 while IFS= read -r f; do
-  case "$f" in Cargo.lock | scripts/scan.sh | resources/THIRD_PARTY.txt | resources/windows/THIRD_PARTY.txt) ;; *) [ -f "$f" ] && files+=("$f") ;; esac
+  case "$f" in Cargo.lock | scripts/scan.sh | resources/THIRD_PARTY.txt | resources/windows/THIRD_PARTY.txt | resources/linux/THIRD_PARTY.txt | resources/linux/THIRD_PARTY-arm64.txt) ;; *) [ -f "$f" ] && files+=("$f") ;; esac
 done < <(git ls-files --cached --others --exclude-standard)
 for pattern in "${patterns[@]}"; do
   hits="$(matches "$pattern" "${files[@]}")"

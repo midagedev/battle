@@ -1,42 +1,71 @@
-//! The three of the icon, while a session is on its way: `docs/DESIGN.md`, "세션을 여는 동안", and `docs/WHY.md` 227.
+//! What is known of a session that is on its way, in its empty terminal: `docs/DESIGN.md`, "세션을 여는 동안", and `docs/WHY.md` 227. And of
+//! one that is closed ([`rest`]), in the same place.
 //!
-//! They stand on the terminal's own ground, below whatever else is over it, and take neither keys nor the mouse. Nothing waits for them:
-//! the session is started, joined and drawn as if they weren't there. Who is there at once sees none, as they come only after [`AFTER`].
-//! They go when the program has drawn anything, or the person goes elsewhere.
-//!
-//! All that moves is given to the window server once, as a whole, and has an end. Here are only three calls at a time: to come, to say that
-//! it takes long, and to be gone. All on the main thread.
+//! It stands on the terminal's own ground, below whatever else is over it, and takes neither keys nor the mouse. Nothing waits for it: the
+//! session is started, joined and drawn as if it weren't there. Who is there at once sees none of it, as it comes only after [`AFTER`]. With
+//! the first thing that the program draws it is gone, or when the person goes elsewhere. What it says are the commands that really run for it
+//! ([`Record`]). Meanwhile three look out from below ([`moves`]), and slip back there over what was drawn. All on the main thread.
 
+mod bars;
+mod moves;
+
+use crate::launch::record::{Ran, Record};
 use crate::mac::objc::*;
-use crate::motion::{OPENING_AFTER as AFTER, OPENING_BOWS as BOWS, OPENING_GOES as GOES, OPENING_LATE as LATE};
-use crate::theme::{self, EDGE, Face, HAIR, OPENING, Role, TIGHT};
-use crate::{aloud, chat_view, sidebar};
-use moves::{SEEN, TILT, UP, quietly};
+use crate::motion::{Motion, OPENING_AFTER as AFTER, OPENING_LATE as LATE, OPENING_LATER as LATER, OPENING_TICK as TICK};
+use crate::theme::{self, APART, BUTTON, EDGE, Face, HAIR, NEAR, OPENING, Role, TIGHT};
+use crate::{aloud, chat_view, hosts, sidebar, view};
+use bars::{Bars, quietly};
 use std::lang::rust::native::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 use tarae_vt::lists::{Grow, ToList};
 
-mod moves;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Step { /** Too early to be seen. */ Unseen, Here, /** It takes long, and nothing moves any more. */ Late, Goes, /** It came to nothing. */ Bows, /** They sit for one that is closed ([`rest`]). */ Rests }
+pub enum Step { /** Too early to be seen. */ Unseen, Here, /** It takes long. */ Late, /** It says what is left of one that is closed ([`rest`]). */ Rests }
 
+/// What is known of it. What is empty isn't.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+pub struct Facts {
+    /// What is being done now, or the name of one that is closed.
+    pub title: String,
+    pub place: String,
+    /// What the person has asked for there.
+    pub asked: String,
+    pub note: String,
+    /// The machine that it is on, if that is another one.
+    pub host: Option<String>,
+}
+
+/// What the texts are in, and the three below.
 #[derive(Clone, Copy)]
-struct Layers { root: usize, bars: [usize; 3], eyes: usize, eye: [usize; 2], name: usize, about: usize, late: usize }
+struct Layers { root: usize, bars: Bars }
+
+/// How a text looks. One of another kind needs another layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Kind { face: Face, role: Role, side: Side, wraps: bool }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side { Left, Middle, Right }
+
+/// A text in its place, from the top left of all of it.
+#[derive(Clone, Debug, PartialEq, Drop)]
+struct Row { words: String, kind: Kind, at: Rect }
 
 #[derive(Drop)]
 struct Opening {
     view: usize,
-    name: String,
-    about: String,
+    facts: Facts,
     /// None until it is started.
     session: Option<String>,
     step: Step,
+    began: Instant,
+    record: Record,
     layers: Option<Layers>,
+    /// The layers of its texts, in their order.
+    texts: Vec<(usize, Kind)>,
+    /// What who can't see it heard last.
+    told: String,
     /// What the person has typed at it, as a terminal shows it before the program reads any.
     typed: String,
-    nodded: Option<Instant>,
 }
 
 static NOW: Mutex<Option<Opening>> = Mutex::new(None);
@@ -50,6 +79,9 @@ unsafe extern "C" {
     /// `insertSublayer:atIndex:`.
     #[link_name = "objc_msgSend"]
     fn insert(to: Id, sel: Sel, layer: Id, at: u32);
+    /// `cancelPreviousPerformRequestsWithTarget:selector:object:`.
+    #[link_name = "objc_msgSend"]
+    fn cancel(to: Id, sel: Sel, target: Id, what: Sel, with: Id);
 }
 
 /// `f` must not call AppKit.
@@ -65,7 +97,7 @@ fn called() -> Id {
     // SAFETY: a class of ours, and an object of it that stays.
     let it = unsafe {
         let it = subclass("NSObject\0", "BattleOpening\0");
-        let ok = add_action(it, "battleComes:\0", comes) & add_action(it, "battleLate:\0", is_late) & add_action(it, "battleGone:\0", gone);
+        let ok = add_action(it, "battleComes:\0", comes) & add_action(it, "battleTicks:\0", ticks) & add_action(it, "battleGone:\0", |_, _| gone());
         assert!(ok, "a method was not added");
         objc_registerClassPair(it);
         send(send(it, sel("alloc\0")), sel("init\0"))
@@ -74,55 +106,72 @@ fn called() -> Id {
     it
 }
 
-/// In place of any other call that was to come.
 fn call(what: &str, seconds: f64) {
-    call_none();
-    // SAFETY: a method of the object above. Also while a menu is open or the window's edge is dragged.
+    // SAFETY: a method of the object above, once. Also while a menu is open or the window's edge is dragged.
     unsafe {
+        cancel(class("NSObject\0"), sel("cancelPreviousPerformRequestsWithTarget:selector:object:\0"), called(), sel(what), NIL);
         let modes = send_id(class("NSArray\0"), sel("arrayWithObject:\0"), string("kCFRunLoopCommonModes"));
         perform_in(called(), sel("performSelector:withObject:afterDelay:inModes:\0"), sel(what), NIL, seconds, modes);
     }
 }
-// SAFETY: as above.
-fn call_none() { unsafe { send_id(class("NSObject\0"), sel("cancelPreviousPerformRequestsWithTarget:\0"), called()); } }
+fn call_none() {
+    // SAFETY: as above.
+    unsafe { for what in ["battleComes:\0", "battleTicks:\0"] { cancel(class("NSObject\0"), sel("cancelPreviousPerformRequestsWithTarget:selector:object:\0"), called(), sel(what), NIL); } }
+}
+
+/// Those that are on their way down, with nobody to wait for any more.
+static GOING: Mutex<Option<Bars>> = Mutex::new(None);
+fn gone() { let bars = GOING.lock().take(); if let Some(it) = bars { it.remove(); } }
 
 // ---- What the app says
 
-/// The person has asked for one, which `view` will show. `about` says which.
-pub fn begin(view: Id, name: &str, about: String) {
-    // Those that sit there for one that is closed are the same three.
-    let sits = with(|it| it.layers.filter(|_| it.step == Step::Rests && it.view == view as usize)).flatten();
-    if sits.is_none() { end(); }
-    *NOW.lock() = Some(Opening { view: view as usize, name: name.to_owned(), about: about.clone(), session: None, step: if sits.is_some() { Step::Here } else { Step::Unseen }, layers: sits, typed: String::new(), nodded: None });
+/// The person has asked for one, which `view` will show. What runs for it is in `record` as it does.
+pub fn begin(view: Id, facts: Facts, record: Record) {
+    // What is said there of a closed one stays until there is something else to read.
+    let (rests, texts) = rested(view);
+    gone();
+    call_none();
+    *NOW.lock() = Some(Opening { view: view as usize, facts, session: None, step: Step::Unseen, began: Instant::now(), record, layers: rests, texts, told: String::new(), typed: String::new() });
     IS_ON.store(true, Ordering::Release);
-    let Some(layers) = sits else { return call("battleComes:\0", AFTER) };
-    quietly(|| { write(&layers, name, &about); moves::rise(&layers, sidebar::has_motion()); });
-    is_told(view);
+    call("battleComes:\0", AFTER);
 }
 
-/// They sit with closed eyes, and nothing moves: this one is closed.
-pub fn rest(view: Id, name: &str, about: &str) {
-    if with(|it| it.step == Step::Rests && it.view == view as usize && it.name == name && it.about == about) == Some(true) { return lay(view); }
-    let sits = with(|it| it.layers.filter(|_| it.step == Step::Rests && it.view == view as usize)).flatten();
-    if sits.is_none() { end(); }
-    quietly(|| {
-        let layers = sits.unwrap_or_else(|| build(view, name, about));
-        *NOW.lock() = Some(Opening { view: view as usize, name: name.to_owned(), about: about.to_owned(), session: None, step: Step::Rests, layers: Some(layers), typed: String::new(), nodded: None });
-        IS_ON.store(true, Ordering::Release);
-        write(&layers, name, about);
-        lay(view);
-        recolor(view);
-        moves::sit(&layers);
-    });
+/// The layers of a closed one that is said something of there. Any other is over.
+fn rested(view: Id) -> (Option<Layers>, Vec<(usize, Kind)>) {
+    let before = with(|it| if it.step == Step::Rests && it.view == view as usize { (it.layers, it.texts.clone()) } else { (None, Vec::new()) });
+    match before { Some((Some(layers), texts)) => (Some(layers), texts), _ => { end(); (None, Vec::new()) } }
 }
-/// Whether they do, and until when: nobody needs them there any more.
+
+/// Something has happened on its way, and this is so now.
+pub fn turns(facts: Facts) { if with(|it| { let is = it.step != Step::Rests; if is { it.facts = facts; } is }) == Some(true) { look(); } }
+/// The line to its machine may be there by now.
+pub fn look() {
+    let Some((view, true)) = with(|it| (it.view as Id, matches!(it.step, Step::Here | Step::Late))) else { return };
+    show(view);
+    tell_title(view);
+}
+/// Who can't see it hears what is being done, once for each.
+fn tell_title(view: Id) {
+    let Some((facts, step, is_started, told)) = with(|it| (it.facts.clone(), it.step, it.session.is_some(), it.told.clone())) else { return };
+    let [title, _, _, _] = says(&facts, step, is_started);
+    if title == told { return; }
+    tell(view, &title);
+    with(|it| it.told = title);
+}
+
+/// This is known of the one that is closed, and nothing is on its way.
+pub fn rest(view: Id, facts: Facts) {
+    if with(|it| it.step == Step::Rests && it.view == view as usize && it.facts == facts) == Some(true) { return lay(view); }
+    let (rests, texts) = rested(view);
+    let layers = rests.unwrap_or_else(|| build(view));
+    *NOW.lock() = Some(Opening { view: view as usize, facts, session: None, step: Step::Rests, began: Instant::now(), record: Record::new(), layers: Some(layers), texts, told: String::new(), typed: String::new() });
+    IS_ON.store(true, Ordering::Release);
+    show(view);
+    if rests.is_none() { layers.bars.rest(sidebar::has_motion()); }
+}
+/// Whether it does, and until when: nobody needs it there any more.
 pub fn rests() -> bool { with(|it| it.step == Step::Rests) == Some(true) }
 pub fn rises() { if rests() { end(); } }
-
-fn write(layers: &Layers, name: &str, about: &str) {
-    // SAFETY: layers with words.
-    unsafe { for (it, words) in [(layers.name, name), (layers.about, about), (layers.late, "")] { send_id(it as Id, sel("setString:\0"), string(words)); } }
-}
 
 /// It runs, but may not have drawn anything.
 pub fn started(session: &str) { with(|it| it.session = Some(session.to_owned())); }
@@ -130,51 +179,35 @@ pub fn started(session: &str) { with(|it| it.session = Some(session.to_owned()))
 /// This session comes on screen. If it is another one, the person doesn't wait here any more.
 pub fn shows(session: &str) { if with(|it| it.session.as_deref() != Some(session)) == Some(true) { end(); } }
 
-/// At once.
-pub fn end() {
-    if !IS_ON.swap(false, Ordering::AcqRel) { return; }
+/// At once: it came to nothing, or the person went elsewhere.
+pub fn end() { gone(); if let Some(bars) = over() { bars.remove(); } }
+/// The program has drawn something. All of that is to be seen and used now, and the three slip away over it.
+pub fn drew() {
+    let Some(bars) = over() else { return };
+    gone();
+    bars.slip(sidebar::has_motion());
+    *GOING.lock() = Some(bars);
+    call("battleGone:\0", moves::GONE);
+}
+/// Nothing is said any more. What is left are the three.
+fn over() -> Option<Bars> {
+    if !IS_ON.swap(false, Ordering::AcqRel) { return None; }
     let before = NOW.lock().take();
     call_none();
-    if let Some(layers) = before.and_then(|it| it.layers) { quietly(|| unsafe { send(layers.root as Id, sel("removeFromSuperlayer\0")); }); }
+    let layers = before.and_then(|it| it.layers)?;
+    quietly(|| unsafe { send(layers.root as Id, sel("removeFromSuperlayer\0")); });
+    Some(layers.bars)
 }
 
-/// It couldn't be started. Says how long that is to be seen before anything takes its place.
-pub fn fails() -> f64 { if bow() { BOWS } else { 0.0 } }
-
-/// This session is over. If it had nothing to say, it goes as one that failed.
-pub fn is_over(session: &str) {
-    if with(|it| it.session.as_deref() == Some(session) && !matches!(it.step, Step::Goes | Step::Bows)) != Some(true) { return; }
-    if bow() { call("battleGone:\0", BOWS); } else { end(); }
-}
+/// This session is over, and may have had nothing to say.
+pub fn is_over(session: &str) { if with(|it| it.session.as_deref() == Some(session)) == Some(true) { end(); } }
 
 /// Whether this view waits for the first words of a program.
-pub fn waits(view: Id) -> bool { with(|it| it.view == view as usize && it.session.is_some() && !matches!(it.step, Step::Goes | Step::Bows | Step::Rests)) == Some(true) }
+pub fn waits(view: Id) -> bool { with(|it| it.view == view as usize && it.session.is_some() && it.step != Step::Rests) == Some(true) }
 /// What was typed there meanwhile: a terminal shows that by itself, and it is no word of the program's.
 pub fn typed() -> String { with(|it| it.typed.clone()).unwrap_or_default() }
-
-/// The program has drawn something. It is on screen already.
-pub fn go() {
-    let Some((step, layers)) = with(|it| (it.step, it.layers)) else { return };
-    let Some(layers) = layers.filter(|_| matches!(step, Step::Here | Step::Late) && sidebar::has_motion()) else { return end() };
-    with(|it| it.step = Step::Goes);
-    moves::scatter(&layers);
-    call("battleGone:\0", GOES);
-}
-
-/// The person has typed something that goes to the new session: the one in the middle nods.
-pub fn nod(view: Id, bytes: &[u8]) {
-    if !waits(view) { return; }
-    let layers = with(|it| {
-        if it.typed.len() < 4096 { echo(&mut it.typed, bytes); }
-        // One nod can be seen as one only if it isn't cut off at its beginning.
-        let is_soon = it.nodded.is_some_and(|at| at.elapsed().as_secs_f64() < moves::WHOLE);
-        if is_soon || !matches!(it.step, Step::Here | Step::Late) { return None; }
-        it.nodded = Some(Instant::now());
-        it.layers
-    }).flatten();
-    let Some(layers) = layers.filter(|_| sidebar::has_motion()) else { return };
-    moves::nod(layers.bars[1]);
-}
+/// The person has typed something that goes to the new session.
+pub fn types(view: Id, bytes: &[u8]) { if waits(view) { with(|it| if it.typed.len() < 4096 { echo(&mut it.typed, bytes); }); } }
 
 /// How a terminal shows what is typed while no program reads it.
 fn echo(to: &mut String, bytes: &[u8]) {
@@ -185,164 +218,232 @@ fn echo(to: &mut String, bytes: &[u8]) {
     }
 }
 
+// ---- Where it stands
+
+/// What is said of a closed one, from the top left of all of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Place { size: Size, words: [Rect; 4], /** Where the last that isn't empty ends. */ ends: f64 }
+
+impl Place {
+    /// `lines`: how many each text takes.
+    fn new(wide: f64, lines: [usize; 4]) -> Place {
+        let mut top = 0.0;
+        let mut ends = 0.0;
+        let mut words = [Rect::default(); 4];
+        for (n, face) in FACES.into_iter().enumerate() {
+            let before = if lines[n] == 0 || top == 0.0 { 0.0 } else { [0.0, TIGHT, APART, APART][n] };
+            let high = high(face, lines[n]);
+            words[n] = rect(0.0, top + before, wide, high);
+            top += before + high;
+            if lines[n] > 0 { ends = top; }
+        }
+        Place { size: Size { w: wide, h: top }, words, ends }
+    }
+}
+/// The most lines that each may have.
+const MOST: [usize; 4] = [1, 1, OPENING.asked, 2];
+const FACES: [Face; 4] = [Face::Strong, Face::Small, Face::Name, Face::Small];
+const ROLES: [Role; 4] = [Role::Name, Role::Quiet, Role::Name, Role::Quiet];
+
+/// A layer cuts its words off at its edge, so there is a little room below them.
+fn high(face: Face, lines: usize) -> f64 { if lines == 0 { 0.0 } else { face.line() * lines as f64 + HAIR } }
+fn lines(words: &str, face: Face, wide: f64, most: usize) -> usize {
+    if words.is_empty() { 0 } else if most == 1 { 1 } else { theme::lines(words, face, wide).clamp(1, most) }
+}
+
+/// What the terminal has free: what the conversation takes of it is no place to be seen.
+fn room(view: Id) -> Rect {
+    // SAFETY: a view of ours.
+    let all = unsafe { get_rect(view, sel("bounds\0")) }.size;
+    let above = chat_view::covers(view);
+    rect(0.0, above, all.w - chat_view::covers_beside(view), all.h - above)
+}
+/// Where all of what is said of a closed one stands in there, and whether it can.
+fn stands(view: Id, words: &[String; 4]) -> (Rect, Rect, Place, bool) {
+    let room = room(view);
+    let wide = (room.size.w - EDGE * 2.0).min(theme::wrap_wide()).floor();
+    let place = Place::new(wide, [0, 1, 2, 3].map(|n| lines(&words[n], FACES[n], wide, MOST[n])));
+    let most = Place::new(wide, MOST).size.h;
+    // A little above the middle, on whole points, as there are words in it.
+    let at = Point { x: ((room.size.w - wide) / 2.0).floor(), y: (room.origin.y + (room.size.h - most) * OPENING.above).floor() };
+    (room, Rect { origin: at, size: place.size }, place, wide >= OPENING.least && room.size.h >= most + EDGE * 2.0)
+}
+
+/// Rows from the top, and where the next one is.
+#[derive(Drop)]
+struct Rows { all: Vec<Row>, y: f64 }
+impl Rows {
+    /// So far below the last one, if there is one. What is empty has no row.
+    fn put(&mut self, words: &str, kind: Kind, x: f64, wide: f64, above: f64, most: usize) {
+        let high = high(kind.face, lines(words, kind.face, wide, most));
+        if high == 0.0 { return; }
+        if self.y > 0.0 { self.y += above; }
+        self.all.put(Row { words: words.to_owned(), kind, at: rect(x, self.y, wide, high) });
+        self.y += high;
+    }
+}
+
+/// What is said of one on its way, from the top: what was asked for, where, and each command with what it says and how long it takes. What it
+/// is doing is said in words only as long as that is no command.
+fn rows(words: &[String; 4], says_title: bool, ran: &[Ran], wide: f64) -> Vec<Row> {
+    let [title, place, asked, note] = words;
+    let mut on = Rows { all: Vec::new(), y: 0.0 };
+    let left = |face: Face, role: Role| Kind { face, role, side: Side::Left, wraps: true };
+    on.put(asked, left(Face::Name, Role::Name), 0.0, wide, 0.0, OPENING.asked);
+    on.put(place, left(Face::Small, Role::Quiet), 0.0, wide, TIGHT, 2);
+    if says_title { on.put(title, left(Face::Small, Role::Name), 0.0, wide, EDGE, 2); }
+    for (n, it) in ran.iter().enumerate() {
+        let sign = match &it.host { Some(host) => format!("{host} $"), None => "$".to_owned() };
+        let (indent, took) = (theme::width(&format!("{sign} "), Face::Command).ceil(), it.shown());
+        let end = theme::width(&took, Face::Command).ceil().max(OPENING.took);
+        let above = if n == 0 && !says_title { EDGE } else { TIGHT };
+        on.put(&it.words, left(Face::Command, Role::Name), indent, wide - indent - end - NEAR, above, OPENING.asked);
+        let Some(at) = on.all.last().map(|it| it.at) else { continue };
+        let line = Face::Command.line() + HAIR;
+        on.all.put(Row { words: sign, kind: Kind { wraps: false, ..left(Face::Command, Role::Name) }, at: rect(0.0, at.origin.y, indent, line) });
+        on.all.put(Row { words: took, kind: Kind { face: Face::Command, role: Role::Quiet, side: Side::Right, wraps: false }, at: rect(wide - end, at.origin.y, end, line) });
+        for it in &it.said { on.put(it, left(Face::Command, Role::Quiet), indent, wide - indent - end - NEAR, 0.0, 2); }
+    }
+    on.put(note, left(Face::Small, Role::Quiet), 0.0, wide, APART, 2);
+    on.all
+}
+/// What is free below what is said of a closed one, if that has room.
+pub fn below(view: Id, facts: &Facts) -> Option<Rect> {
+    let (room, at, place, has_room) = stands(view, &says(facts, Step::Rests, false));
+    let top = at.origin.y + place.ends;
+    has_room.then(|| rect(room.origin.x, top, room.size.w, room.origin.y + room.size.h - top))
+}
+
+/// The machine that there is no line to yet.
+fn joins(facts: &Facts, step: Step, is_started: bool) -> Option<&String> { facts.host.as_ref().filter(|it| step != Step::Rests && !is_started && !matches!(hosts::link(it), hosts::Link::Up)) }
+
+/// All that is to be read now.
+fn says(facts: &Facts, step: Step, is_started: bool) -> [String; 4] {
+    // Until there is a line to it, that is what is being done.
+    let title = joins(facts, step, is_started).map_or_else(|| facts.title.clone(), |host| say!("Connecting to {host}…", host));
+    // Once it runs, that is all that is known: many programs have nothing to say for minutes.
+    let late = if is_started { tr!("It is open, and has not shown anything yet") } else { tr!("This is taking longer than usual") };
+    [title, facts.place.clone(), facts.asked.clone(), if step == Step::Late { late.to_owned() } else { facts.note.clone() }]
+}
+
 /// The terminal has another size, or something else beside it.
-pub fn lay(view: Id) {
-    let Some(Some(layers)) = with(|it| it.layers.filter(|_| it.view == view as usize)) else { return };
-    let (_, at, has_room) = stands(view);
+pub fn lay(view: Id) { if with(|it| it.view == view as usize && it.layers.is_some() && it.step != Step::Unseen) == Some(true) { show(view); } }
+
+/// Writes what is to be read and puts it in its place.
+fn show(view: Id) {
+    let Some((Some(layers), facts, step, is_started, ran, before)) = with(|it| (it.layers, it.facts.clone(), it.step, it.session.is_some(), it.record.all(), it.texts.clone())) else { return };
+    let words = says(&facts, step, is_started);
+    let room = room(view);
+    // Until where something is to be read, and whether the three have their place below that.
+    let (at, rows, has_room, ends) = if step == Step::Rests {
+        let (_, at, place, has_room) = stands(view, &words);
+        let rows = words.into_iter().enumerate().map(|(n, words)| Row { words, kind: Kind { face: FACES[n], role: ROLES[n], side: Side::Middle, wraps: MOST[n] > 1 }, at: place.words[n] }).listed();
+        // The buttons are there, and a line below them.
+        (at, rows, has_room, at.origin.y + place.ends + EDGE + BUTTON + NEAR + Face::Small.line() * 2.0)
+    } else {
+        // Below the terminal's first line, where what is typed meanwhile can be seen.
+        let first = view::cell_high(view);
+        let wide = (room.size.w - EDGE * 2.0).min(OPENING.most).floor();
+        let mut rows = rows(&words, ran.is_empty() || joins(&facts, step, is_started).is_some(), &ran, wide);
+        let at = rect(EDGE, (room.origin.y + first + APART).floor(), wide, (room.size.h - first - APART).max(0.0));
+        // What has no room isn't cut through.
+        tarae_vt::lists::keep(&mut rows, |it| it.at.origin.y + it.at.size.h <= at.size.h);
+        let ends = at.origin.y + rows.iter().map(|it| it.at.origin.y + it.at.size.h).fold(0.0, f64::max);
+        (at, rows, wide >= OPENING.least, ends)
+    };
+    let is_same = before.len() == rows.len() && before.iter().zip(&rows).all(|(old, new)| old.1 == new.kind);
+    let texts = if is_same { before } else { written(view, layers.root, &before, &rows) };
+    // SAFETY: layers of ours.
     quietly(|| unsafe {
         send_flag(layers.root as Id, sel("setHidden:\0"), !has_room);
         send_rect(layers.root as Id, sel("setFrame:\0"), at);
+        for ((it, _), row) in texts.iter().zip(&rows) {
+            send_rect(*it as Id, sel("setFrame:\0"), row.at);
+            send_id(*it as Id, sel("setString:\0"), string(&row.words));
+        }
     });
-}
-/// What the terminal has free for them, where all of it stands in there, and whether it can.
-fn stands(view: Id) -> (Rect, Rect, bool) {
-    // SAFETY: a view of ours. What the conversation takes of it is no place to be seen.
-    let all = unsafe { get_rect(view, sel("bounds\0")) }.size;
-    let (above, beside) = (chat_view::covers(view), chat_view::covers_beside(view));
-    let room = rect(0.0, above, all.w - beside, all.h - above);
-    let size = Place::new().size;
-    // A little above the middle, on whole points, as there are words in it.
-    let at = Point { x: ((room.size.w - size.w) / 2.0).floor(), y: (above + (room.size.h - size.h) * OPENING.above).floor() };
-    (room, Rect { origin: at, size }, room.size.w >= size.w && room.size.h >= size.h + EDGE * 2.0)
-}
-/// What is free below their words, if they have room.
-pub fn below(view: Id) -> Option<Rect> {
-    let (room, at, has_room) = stands(view);
-    let about = Place::new().about;
-    let top = at.origin.y + about.origin.y + about.size.h;
-    has_room.then(|| rect(room.origin.x, top, room.size.w, room.origin.y + room.size.h - top))
+    layers.bars.lay(room, has_room && room.origin.y + room.size.h - ends >= bars::ROOM + NEAR);
+    with(|it| it.texts = texts);
 }
 
 /// The terminal has other colours.
 pub fn recolor(view: Id) {
-    let Some(Some(layers)) = with(|it| it.layers.filter(|_| it.view == view as usize)) else { return };
+    let Some((Some(layers), texts)) = with(|it| (it.layers.filter(|_| it.view == view as usize), it.texts.clone())) else { return };
+    layers.bars.recolor(theme::in_dark(view));
+    color(view, &texts);
+}
+fn color(view: Id, texts: &[(usize, Kind)]) {
     let dark = theme::in_dark(view);
     // SAFETY: layers of ours.
+    quietly(|| unsafe { for (it, kind) in texts { send_id(*it as Id, sel("setForegroundColor:\0"), theme::layer_color(kind.role, dark)); } });
+}
+
+/// The layers in the view's, below those of the views in it.
+fn build(view: Id) -> Layers {
+    // SAFETY: a layer of ours, which the view's keeps.
+    let (own, root) = unsafe {
+        let own = send(view, sel("layer\0"));
+        let root = send(class("CALayer\0"), sel("layer\0"));
+        quietly(|| {
+            insert(own, sel("insertSublayer:atIndex:\0"), root, 0);
+            // The views in there have 0, in an order of AppKit's own.
+            send_real(root, sel("setZPosition:\0"), -1.0);
+        });
+        (own, root)
+    };
+    let bars = Bars::new(own);
+    bars.recolor(theme::in_dark(view));
+    Layers { root: root as usize, bars }
+}
+/// Layers for these rows, in place of those before.
+fn written(view: Id, root: usize, before: &[(usize, Kind)], rows: &[Row]) -> Vec<(usize, Kind)> {
+    let mut made = Vec::new();
+    // SAFETY: layers of ours, which the first one keeps.
     quietly(|| unsafe {
-        let paint = |it: usize, how: &str, role: Role| { send_id(it as Id, sel(how), theme::layer_color(role, dark)); };
-        for (bar, role) in layers.bars.into_iter().zip(ROLES) { paint(bar, "setBackgroundColor:\0", role); }
-        // As if one saw the ground through them.
-        for it in layers.eye { paint(it, "setBackgroundColor:\0", Role::Page); }
-        for (it, role) in [(layers.name, Role::Name), (layers.about, Role::Quiet), (layers.late, Role::Quiet)] { paint(it, "setForegroundColor:\0", role); }
+        for (it, _) in before { send(*it as Id, sel("removeFromSuperlayer\0")); }
+        let scale = 1.0 / theme::pixel(send(view, sel("window\0")));
+        for Row { kind, .. } in rows {
+            let it = send(class("CATextLayer\0"), sel("layer\0"));
+            send_id(it, sel("setFont:\0"), theme::font(kind.face));
+            send_real(it, sel("setFontSize:\0"), kind.face.size());
+            send_id(it, sel("setAlignmentMode:\0"), string(match kind.side { Side::Left => "left", Side::Middle => "center", Side::Right => "right" }));
+            send_id(it, sel("setTruncationMode:\0"), string("end"));
+            send_flag(it, sel("setWrapped:\0"), kind.wraps);
+            send_real(it, sel("setContentsScale:\0"), scale);
+            send_id(root as Id, sel("addSublayer:\0"), it);
+            made.put((it as usize, *kind));
+        }
     });
+    color(view, &made);
+    made
 }
 
 // ---- What the run loop calls
 
 fn comes(_: Id, _: Id) {
-    let Some((view, name, about)) = with(|it| (it.view as Id, it.name.clone(), it.about.clone())) else { return };
-    // As one, or they would stand there for a picture before they come.
-    quietly(|| {
-        let layers = build(view, &name, &about);
-        with(|it| { it.layers = Some(layers); it.step = Step::Here; });
-        lay(view);
-        recolor(view);
-        if sidebar::has_motion() { moves::gather(&layers); }
-    });
-    is_told(view);
+    let Some((view, before)) = with(|it| (it.view as Id, it.layers)) else { return };
+    let layers = before.unwrap_or_else(|| build(view));
+    with(|it| { it.layers = Some(layers); it.step = Step::Here; });
+    show(view);
+    let has_motion = sidebar::has_motion();
+    if has_motion { theme::move_layer(layers.root as Id, SEEN, 0.0, 1.0, Motion::Card); }
+    if before.is_some() { layers.bars.wake(has_motion); } else { layers.bars.rise(has_motion); }
+    tell_title(view);
+    call("battleTicks:\0", TICK);
 }
-/// Who can't see them hears it, and once it takes long.
-fn is_told(view: Id) {
-    // SAFETY: our view.
-    aloud::announce(unsafe { send(view, sel("window\0")) }, tr!("Opening the session…"));
-    call("battleLate:\0", LATE - AFTER);
-}
+const SEEN: &str = "opacity";
+/// Who can't see it hears it.
+// SAFETY: our view.
+fn tell(view: Id, words: &str) { aloud::announce(unsafe { send(view, sel("window\0")) }, words); }
 
-fn is_late(_: Id, _: Id) {
-    let Some((view, Some(layers), is_started)) = with(|it| { it.step = Step::Late; (it.view as Id, it.layers, it.session.is_some()) }) else { return };
-    // Once it runs, that is all that is known: many programs have nothing to say for minutes.
-    let words = if is_started { tr!("It is open, and has not shown anything yet") } else { tr!("This is taking longer than usual") };
-    quietly(|| {
-        // SAFETY: a layer with words.
-        unsafe { send_id(layers.late as Id, sel("setString:\0"), string(words)); }
-        if sidebar::has_motion() { moves::appear(layers.late); }
-    });
-    // SAFETY: our view.
-    aloud::announce(unsafe { send(view, sel("window\0")) }, words);
-}
-
-fn gone(_: Id, _: Id) { end(); }
-
-/// All three sit down with closed eyes. Not if nobody has seen them.
-fn bow() -> bool {
-    let Some(Some(layers)) = with(|it| { let is = matches!(it.step, Step::Here | Step::Late) && it.layers.is_some(); if is { it.step = Step::Bows; } it.layers.filter(|_| is) }) else { return false };
-    call_none();
-    if !sidebar::has_motion() { return false; }
-    moves::bow(&layers);
-    true
-}
-
-// ---- Where they stand
-
-const ROLES: [Role; 3] = [Role::Quiet, Role::Name, Role::Quiet];
-
-/// From the top left of all of it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Place { size: Size, bars: [Rect; 3], /** In the bar in the middle. */ eyes: [Rect; 2], name: Rect, about: Rect, late: Rect }
-
-impl Place {
-    fn new() -> Place {
-        let it = OPENING;
-        let left = (it.room - it.wide) / 2.0 - it.wide - it.gap;
-        let bars = [0.0, 1.0, 2.0].map(|n| rect(left + n * (it.wide + it.gap), 0.0, it.wide, it.high));
-        let eye = |n: f64| rect((it.wide - it.eye_gap) / 2.0 - it.eye_wide + n * (it.eye_wide + it.eye_gap), it.eye_top, it.eye_wide, it.eye_high);
-        // A layer cuts its words off at its edge, so there is a little room below them.
-        let line = |top: f64, face: Face| rect(0.0, top, it.room, face.line() + HAIR);
-        let name = line(it.high + it.below, Face::Strong);
-        let about = line(name.origin.y + name.size.h, Face::Small);
-        let late = line(about.origin.y + about.size.h + TIGHT, Face::Small);
-        Place { size: Size { w: it.room, h: late.origin.y + late.size.h }, bars, eyes: [eye(0.0), eye(1.0)], name, about, late }
-    }
-}
-
-/// The layers in the view's, below those of the views in it.
-fn build(view: Id, name: &str, about: &str) -> Layers {
-    let place = Place::new();
-    let mut made = Layers { root: 0, bars: [0; 3], eyes: 0, eye: [0; 2], name: 0, about: 0, late: 0 };
-    // SAFETY: layers of ours, each of which the one that it is in keeps, and the first the view's.
-    quietly(|| unsafe {
-        let scale = 1.0 / theme::pixel(send(view, sel("window\0")));
-        let layer = |kind: &str, on: Id, at: Rect| {
-            let it = send(class(kind), sel("layer\0"));
-            send_rect(it, sel("setFrame:\0"), at);
-            send_id(on, sel("addSublayer:\0"), it);
-            it
-        };
-        let root = send(class("CALayer\0"), sel("layer\0"));
-        insert(send(view, sel("layer\0")), sel("insertSublayer:atIndex:\0"), root, 0);
-        // The views in there have 0, in an order of AppKit's own.
-        send_real(root, sel("setZPosition:\0"), -1.0);
-        made.root = root as usize;
-        for (n, at) in place.bars.into_iter().enumerate() {
-            let it = layer("CALayer\0", root, at);
-            send_real(it, sel("setCornerRadius:\0"), OPENING.round);
-            // They stand on their lower edge.
-            send_point(it, sel("setAnchorPoint:\0"), Point { x: 0.5, y: 1.0 });
-            send_rect(it, sel("setFrame:\0"), at);
-            made.bars[n] = it as usize;
-        }
-        let eyes = layer("CALayer\0", made.bars[1] as Id, rect(0.0, 0.0, OPENING.wide, OPENING.high));
-        made.eyes = eyes as usize;
-        for (n, at) in place.eyes.into_iter().enumerate() {
-            let it = layer("CALayer\0", eyes, at);
-            send_real(it, sel("setCornerRadius:\0"), at.size.w / 2.0);
-            made.eye[n] = it as usize;
-        }
-        let words = |text: &str, face: Face, at: Rect| {
-            let it = layer("CATextLayer\0", root, at);
-            send_id(it, sel("setFont:\0"), theme::font(face));
-            send_real(it, sel("setFontSize:\0"), face.size());
-            send_id(it, sel("setAlignmentMode:\0"), string("center"));
-            send_id(it, sel("setTruncationMode:\0"), string("end"));
-            send_real(it, sel("setContentsScale:\0"), scale);
-            send_id(it, sel("setString:\0"), string(text));
-            it as usize
-        };
-        made.name = words(name, Face::Strong, place.name);
-        made.about = words(about, Face::Small, place.about);
-        made.late = words("", Face::Small, place.late);
-    });
-    made
+fn ticks(_: Id, _: Id) {
+    let Some((view, step, took)) = with(|it| (it.view as Id, it.step, it.began.elapsed().as_secs_f64())) else { return };
+    if !matches!(step, Step::Here | Step::Late) { return; }
+    let is_late = step == Step::Here && took >= LATE;
+    if is_late { with(|it| it.step = Step::Late); }
+    show(view);
+    if is_late && let Some((facts, is_started)) = with(|it| (it.facts.clone(), it.session.is_some())) { tell(view, &says(&facts, Step::Late, is_started)[3]); }
+    call("battleTicks:\0", if took > LATE + 2.0 { LATER } else { TICK });
 }
 
 // ---- For tests
@@ -350,50 +451,76 @@ fn build(view: Id, name: &str, about: &str) -> Layers {
 /// Now, and not after a moment.
 pub fn come() { comes(NIL, NIL); }
 
-/// How far it is, what it is about, and what it says below that.
-pub fn now() -> Option<(Step, String, String)> {
-    let (step, about, late) = with(|it| (it.step, it.about.clone(), it.layers.map_or(0, |it| it.late)))?;
-    // SAFETY: a layer with words, or nil.
-    Some((step, about, text_of(unsafe { send(late as Id, sel("string\0")) })))
+/// How far it is, and what it says: what is being done, where, what was asked for, what else there is to say, and each command with its words.
+pub fn now() -> Option<(Step, Vec<String>)> {
+    let (step, layers, facts, is_started, ran) = with(|it| (it.step, it.layers, it.facts.clone(), it.session.is_some(), it.record.all()))?;
+    let mut all = Vec::new();
+    if layers.is_some() && step != Step::Unseen {
+        all.put_all(says(&facts, step, is_started));
+        for it in ran { all.put(format!("$ {}", it.words)); all.put_all(it.said.clone()); }
+    }
+    Some((step, all))
 }
-/// Where each of the three is on screen now, within all of it, and how much of it is to be seen; and the same of the words.
-pub fn seen() -> Option<([(Rect, f64); 3], [(Rect, f64); 3])> {
-    let it = with(|it| it.layers).flatten()?;
-    // SAFETY: layers of ours.
-    let at = |it: usize| unsafe { let shown = send(it as Id, sel("presentationLayer\0")); get_rect(if shown.is_null() { it as Id } else { shown }, sel("frame\0")) };
-    let both = |it: usize| (at(it), theme::seen(it as Id, SEEN));
-    Some((it.bars.map(both), [it.name, it.about, it.late].map(both)))
+/// All that is written there, from the top.
+pub fn written_there() -> Vec<String> {
+    // SAFETY: layers with words.
+    with(|it| it.texts.clone()).unwrap_or_default().iter().map(|it| text_of(unsafe { send(it.0 as Id, sel("string\0")) })).listed()
 }
-/// How far the one in the middle leans, and all of it in the terminal.
-pub fn leans() -> f64 { with(|it| it.layers).flatten().map_or(0.0, |it| theme::seen(it.bars[1] as Id, TILT)) }
+/// How much of each of the three is above the terminal's edge, and how far the eyes are open: also of those that slip away.
+pub fn bars() -> Option<([f64; 3], f64)> {
+    let own = with(|it| it.layers).flatten().map(|it| it.bars);
+    let going = *GOING.lock();
+    own.or(going).map(|it| (it.above(), it.open()))
+}
 pub fn frame() -> Option<Rect> { with(|it| it.layers).flatten().map(|it| unsafe { get_rect(it.root as Id, sel("frame\0")) }) }
-/// Whether anything of it moves.
-pub fn moves() -> bool {
-    let Some(it) = with(|it| it.layers).flatten() else { return false };
-    let before = it.bars.map(|bar| theme::seen(bar as Id, UP));
-    std::thread::sleep(std::time::Duration::from_millis(40));
-    before != it.bars.map(|bar| theme::seen(bar as Id, UP))
-}
+/// How much of it is to be seen on screen.
+pub fn seen() -> f64 { with(|it| it.layers).flatten().map_or(0.0, |it| theme::seen(it.root as Id, SEEN)) }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn is_over(a: Rect, b: Rect) -> bool { a.origin.x < b.origin.x + b.size.w && b.origin.x < a.origin.x + a.size.w && a.origin.y < b.origin.y + b.size.h && b.origin.y < a.origin.y + a.size.h }
+    #[test]
+    fn nothing_lies_over_another_and_the_first_line_stays() {
+        for lines in [MOST, [1, 1, 0, 0], [1, 1, 0, 2], [1, 0, 1, 0], [1, 0, 0, 0]] {
+            let it = Place::new(400.0, lines);
+            let mut end = 0.0;
+            for (n, at) in it.words.iter().enumerate().filter(|(n, _)| lines[*n] > 0) {
+                assert!(at.origin.y >= end && at.size.h >= FACES[n].line(), "{lines:?} {n} {at:?}");
+                end = at.origin.y + at.size.h;
+            }
+            assert!(it.ends == end && it.words[0].origin.y == 0.0 && end <= Place::new(400.0, MOST).size.h);
+        }
+    }
 
     #[test]
-    fn nothing_lies_over_another_and_all_has_room() {
-        let it = Place::new();
-        let all = [it.bars[0], it.bars[1], it.bars[2], it.name, it.about, it.late];
-        for (n, a) in all.iter().enumerate() {
-            assert!(a.origin.x >= 0.0 && a.origin.x + a.size.w <= it.size.w && a.origin.y >= 0.0 && a.origin.y + a.size.h <= it.size.h, "{a:?}");
-            for b in &all[n + 1..] { assert!(!is_over(*a, *b), "{a:?} {b:?}"); }
+    fn each_command_has_its_own_lines() {
+        let record = Record::new();
+        crate::launch::record::hear(&record, || {
+            crate::launch::record::runs(|| "git worktree add ~/shop-coupons coupons".to_owned()).ends("Preparing worktree\nHEAD is now at 20ff001");
+            crate::launch::record::runs_on(Some("ws"), || "claude --model opus …".to_owned());
+        });
+        let words = ["Starting Claude…", "coupons · shop", "move the coupons", ""].map(|it| it.to_owned());
+        let all = rows(&words, false, &record.all(), 600.0);
+        let read: Vec<&str> = all.iter().map(|it| it.words.as_str()).listed();
+        assert!(!read.contains(&"Starting Claude…") && read.contains(&"ws $") && read[..2] == ["move the coupons", "coupons · shop"], "{read:?}");
+        // Nothing lies over another, but what stands beside it.
+        for (n, one) in all.iter().enumerate() {
+            for other in &all[n + 1..] {
+                let (a, b) = (one.at, other.at);
+                assert!(a.origin.y + a.size.h <= b.origin.y || b.origin.y + b.size.h <= a.origin.y || a.origin.x + a.size.w <= b.origin.x || b.origin.x + b.size.w <= a.origin.x, "{one:?} {other:?}");
+            }
+            assert!(one.at.origin.x + one.at.size.w <= 600.0);
         }
-        assert!(!is_over(it.eyes[0], it.eyes[1]));
-        // Also at the far end of a look.
-        for eye in it.eyes { assert!(eye.origin.x - OPENING.looks > 1.0 && eye.origin.x + eye.size.w + OPENING.looks < OPENING.wide - 1.0, "{eye:?}"); }
-        let middle = |of: &[Rect]| (of[0].origin.x + of[of.len() - 1].origin.x + of[0].size.w) / 2.0;
-        assert_eq!((middle(&it.bars), middle(&it.eyes)), (it.size.w / 2.0, OPENING.wide / 2.0));
+        assert!(rows(&words, true, &[], 600.0).iter().any(|it| it.words == "Starting Claude…"));
+    }
+
+    #[test]
+    fn it_says_only_what_is_so() {
+        let facts = Facts { title: "Starting Claude…".to_owned(), host: Some("nowhere".to_owned()), ..Facts::default() };
+        let of = |step: Step, is_started: bool| says(&facts, step, is_started);
+        assert!(of(Step::Here, false)[0].contains("nowhere") && of(Step::Here, true)[0] == "Starting Claude…" && of(Step::Here, true)[3].is_empty());
+        assert!(of(Step::Late, false)[3] != of(Step::Late, true)[3] && !of(Step::Late, false)[3].is_empty());
     }
 
     #[test]

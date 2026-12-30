@@ -1,0 +1,249 @@
+//! What macOS says of the processes and of the whole Mac, for `load.rt`. Linux has a file of its own in the place of this one.
+
+use super::plain::{BUSY, is_short_of_disk};
+use super::{Key, Mac, Proc, SWAPPING, Ticks, Used, busy, sort};
+use crate::agent;
+use std::ffi::{c_char, c_int, c_void};
+use std::lang::rust::native::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+use tarae::sys::c;
+use tarae_vt::lists::Grow;
+
+#[repr(C)]
+#[derive(Drop)]
+struct Rusage {
+    uuid: [u64; 2], user: u64, system: u64, wakeups: [u64; 2], pageins: u64, wired: u64, resident: u64, footprint: u64,
+    started: u64, exited: u64, child_user: u64, child_system: u64, child_more: [u64; 4],
+    io: [u64; 2], qos: [u64; 9], written: u64, peak: u64, more: [u64; 6],
+}
+#[repr(C)]
+#[derive(Drop)]
+struct Unique { uuid: [u64; 2], own: u64, parent: u64, more: [u64; 3] }
+/// Up to where `HOST_VM_INFO64` went in its first revision.
+#[repr(C)]
+#[derive(Drop)]
+struct Pages {
+    free: u32, active: u32, inactive: u32, wired: u32, events: [u64; 9], purgeable: u32, speculative: u32,
+    decompressions: u64, compressions: u64, swapins: u64, swapouts: u64, compressor: u32, throttled: u32, external: u32,
+    internal: u32, in_compressor: u64,
+}
+#[repr(C)]
+#[derive(Drop)]
+struct Swap { total: u64, free: u64, used: u64, page: u32, encrypted: u32 }
+
+unsafe extern "C" {
+    fn proc_pid_rusage(pid: c_int, flavor: c_int, out: *mut Rusage) -> c_int;
+    fn proc_pidpath(pid: c_int, out: *mut u8, size: u32) -> c_int;
+    fn getsid(pid: c_int) -> c_int;
+    fn setpriority(which: c_int, who: u32, value: c_int) -> c_int;
+    fn sysctlbyname(name: *const c_char, out: *mut c_void, size: *mut usize, new: *const c_void, new_size: usize) -> c_int;
+    fn statfs(path: *const c_char, out: *mut c_void) -> c_int;
+    fn mach_host_self() -> u32;
+    fn host_statistics(host: u32, flavor: c_int, out: *mut u32, count: *mut u32) -> c_int;
+    fn host_statistics64(host: u32, flavor: c_int, out: *mut Pages, count: *mut u32) -> c_int;
+}
+
+const UNIQUE: c_int = 17;
+const TASK: c_int = 4;
+const DARWIN_PROCESS: c_int = 4;
+const BACKGROUND: c_int = 0x1000;
+/// In `pbi_flags`: somebody else, such as this, has put it in the background. Its children have it, too.
+pub const SLOWED: u32 = 0x10000;
+pub const STOPPED: u32 = 4;
+pub const SIGSTOP: c_int = 17;
+pub const SIGCONT: c_int = 19;
+/// Only of this person's processes: the system says nothing about others, and they can't be touched either.
+pub fn read(pid: i32) -> Option<Proc> {
+    // SAFETY: zeroed is a valid value, and the kernel writes at most its size.
+    let info = unsafe {
+        let mut info: c::proc_bsdinfo = std::mem::zeroed();
+        let size = size_of::<c::proc_bsdinfo>() as c_int;
+        if c::proc_pidinfo(pid, c::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) != size { return None; }
+        info
+    };
+    // SAFETY: no conditions.
+    if info.ids[0] != unsafe { c::getuid() } { return None; }
+    let mut name = [0u8; 32];
+    for (to, from) in name.iter_mut().zip(info.pbi_name.iter()) { *to = *from as u8; }
+    if name[0] == 0 { for (to, from) in name.iter_mut().zip(info.pbi_comm.iter()) { *to = *from as u8; } }
+    let mut it = Proc {
+        key: (pid, info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec), parent: info.pbi_ppid as i32,
+        group: info.pbi_pgid as i32, flags: info.pbi_flags, status: info.pbi_status, terminal: info.e_tdev,
+        front: info.e_tpgid as i32, agent: false, name,
+    };
+    // Claude Code's program is called after its version.
+    it.agent = agent::all().iter().any(|own| it.is(own.program)) || (it.name[0].is_ascii_digit() && path(pid).contains("/claude/"));
+    Some(it)
+}
+
+pub fn path(pid: i32) -> String {
+    let mut out = vec![0u8; 4096];
+    // SAFETY: the size is the buffer's.
+    let got = unsafe { proc_pidpath(pid, out.as_mut_ptr(), out.len() as u32) };
+    String::from_utf8_lossy(out.get(..got.max(0) as usize).unwrap_or(&[])).into_owned()
+}
+
+/// By their numbers.
+pub fn table() -> Vec<Proc> {
+    // SAFETY: a null buffer asks for the count, and the second call gets the size of its buffer.
+    unsafe {
+        let count = c::proc_listallpids(std::ptr::null_mut(), 0).max(0) as usize;
+        let mut pids = vec![0i32; count + 64];
+        let filled = c::proc_listallpids(pids.as_mut_ptr().cast(), (pids.len() * 4) as c_int).max(0) as usize;
+        pids.truncate(filled);
+        // The system begins with the newest, so this is nearly in order.
+        pids.reverse();
+        sort(&mut pids, |a, b| a < b);
+        let mut out = Vec::with_capacity(filled);
+        for pid in pids { if pid > 1 && let Some(it) = read(pid) { out.put(it); } }
+        out
+    }
+}
+
+/// The number that is never used again, its own and that of the process that started it. The second stays when that one ends.
+pub fn unique(pid: i32) -> Option<(u64, u64)> {
+    // SAFETY: as in `read`.
+    unsafe {
+        let mut it: Unique = std::mem::zeroed();
+        let size = size_of::<Unique>() as c_int;
+        (c::proc_pidinfo(pid, UNIQUE, 0, (&raw mut it).cast(), size) == size).then_some((it.own, it.parent))
+    }
+}
+
+pub fn used(pid: i32) -> Option<Used> {
+    // SAFETY: as in `read`; flavor 4 is as long as the struct.
+    unsafe {
+        let mut it: Rusage = std::mem::zeroed();
+        if proc_pid_rusage(pid, 4, &mut it) == 0 {
+            let own = seconds(it.user + it.system);
+            return Some(Used { own, total: own + seconds(it.child_user + it.child_system), memory: it.footprint, peak: it.peak, exact: true });
+        }
+        let mut task = [0u64; 12];
+        if c::proc_pidinfo(pid, TASK, 0, task.as_mut_ptr().cast(), 96) != 96 { return None; }
+        let own = seconds(task[2] + task[3]);
+        Some(Used { own, total: own, memory: task[1], peak: task[1], exact: false })
+    }
+}
+
+/// The clock of every Mac with Apple silicon has 24 million ticks a second, and battle is only for those.
+pub fn seconds(ticks: u64) -> f64 { ticks as f64 / 24e6 }
+
+/// `name` ends with a NUL.
+pub fn sysctl<T>(name: &str, out: &mut T) -> bool {
+    let mut size = size_of::<T>();
+    // SAFETY: every caller has a plain struct or number, and the size is its own.
+    unsafe { sysctlbyname(name.as_ptr().cast(), (out as *mut T).cast(), &mut size, std::ptr::null(), 0) == 0 }
+}
+
+/// All of the home folder's volume, and what is free of it. Read once a minute, as it changes slowly.
+///
+/// The Finder also counts what the system could clear away: 62 GB where 57 can be written. The smaller one is said.
+pub fn disk() -> (u64, u64) {
+    static LAST: Mutex<Option<(Instant, (u64, u64))>> = Mutex::new(None);
+    let mut last = LAST.lock();
+    if let Some((_, it)) = last.filter(|(then, _)| then.elapsed() < Duration::from_secs(60)) { return it; }
+    let mut home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+    home.put('\0');
+    // A `struct statfs`, 2168 bytes: the size of a block in the first four, then at 8, 16 and 24 all, free, and free to us.
+    let mut out = [0u64; 271];
+    // SAFETY: the path ends with a zero, and `out` is as large as what is filled.
+    let is_read = unsafe { statfs(home.as_ptr().cast(), out.as_mut_ptr().cast()) } == 0;
+    let block = out[0] & 0xffff_ffff;
+    let it = if is_read { (out[1].saturating_mul(block), out[3].saturating_mul(block)) } else { (0, 0) };
+    *last = Some((Instant::now(), it));
+    it
+}
+
+pub fn mac(before: Option<(Ticks, f64)>) -> (Mac, Ticks) {
+    static HOST: AtomicU32 = AtomicU32::new(0);
+    let mut now = Ticks::default();
+    let mut it = Mac::default();
+    let mut page = 0u64;
+    // SAFETY: each call gets the size of what it fills, in numbers of four bytes.
+    unsafe {
+        let mut host = HOST.load(Ordering::Relaxed);
+        // Each call gives a right that would have to be given back.
+        if host == 0 { host = mach_host_self(); HOST.store(host, Ordering::Relaxed); }
+        let mut count = 4;
+        host_statistics(host, 3, now.cpu.as_mut_ptr(), &mut count);
+        let mut pages: Pages = std::mem::zeroed();
+        let mut count = (size_of::<Pages>() / 4) as u32;
+        host_statistics64(host, 4, &mut pages, &mut count);
+        sysctl("hw.pagesize\0", &mut page);
+        now.swapouts = pages.swapouts;
+        let own = u64::from(pages.internal).saturating_sub(u64::from(pages.purgeable));
+        it.memory_used = (own + u64::from(pages.wired) + u64::from(pages.compressor)) * page;
+    }
+    let mut swap = Swap { total: 0, free: 0, used: 0, page: 0, encrypted: 0 };
+    sysctl("vm.swapusage\0", &mut swap);
+    (it.swap, it.swap_used) = (swap.total, swap.used);
+    sysctl("hw.logicalcpu\0", &mut it.cores);
+    sysctl("hw.memsize\0", &mut it.memory);
+    sysctl("kern.memorystatus_vm_pressure_level\0", &mut it.pressure);
+    if let Some((then, passed)) = before {
+        it.cpu = busy(&then, &now) * f64::from(it.cores);
+        it.swapping = (now.swapouts.saturating_sub(then.swapouts) * page) as f64 / passed.max(0.001);
+    }
+    it.short_cpu = it.cpu >= f64::from(it.cores) * BUSY;
+    it.short_memory = it.pressure >= 2 || it.swapping >= SWAPPING;
+    (it.disk, it.disk_free) = disk();
+    it.short_disk = is_short_of_disk(it.disk, it.disk_free);
+    (it, now)
+}
+
+pub fn session_of(pid: i32) -> i32 {
+    // SAFETY: no conditions.
+    unsafe { getsid(pid) }
+}
+
+/// Number, percent of a core, and program of every process. Never the arguments.
+pub fn processes() -> String {
+    let mut command = crate::system::command::Command::new("/bin/ps");
+    command.args(&["-Axo", "pid=,pcpu=,comm="]).env_clear().env("LC_ALL", "C");
+    command.output().map(|it| String::from_utf8_lossy(&it.stdout).into_owned()).unwrap_or_default()
+}
+
+/// Puts a process behind all others, or back. Its children have it, too.
+pub fn background(pid: i32, on: bool) -> bool {
+    // SAFETY: no conditions.
+    unsafe { setpriority(DARWIN_PROCESS, pid as u32, if on { BACKGROUND } else { 0 }) == 0 }
+}
+
+/// Whether [`background`] works.
+pub const CAN_SLOW: bool = true;
+/// The clock of [`Key`], in microseconds.
+pub fn clock() -> u64 { crate::talk::now() * 1000 }
+
+// ---- Sleeping until somebody rings.
+
+unsafe extern "C" {
+    fn dispatch_semaphore_create(value: isize) -> *mut c_void;
+    fn dispatch_semaphore_signal(it: *mut c_void) -> isize;
+    fn dispatch_semaphore_wait(it: *mut c_void, until: u64) -> isize;
+    fn dispatch_time(from: u64, nanoseconds: i64) -> u64;
+}
+
+/// Ends the sleep of `watch`. A `Condvar` can't wait for a time only.
+static BELL: AtomicUsize = AtomicUsize::new(0);
+
+pub fn wake() {
+    let bell = BELL.load(Ordering::Acquire);
+    // SAFETY: made in `watch`, and never released.
+    if bell != 0 { unsafe { dispatch_semaphore_signal(bell as *mut c_void); } }
+}
+
+/// Until somebody wakes it, or for so long.
+pub fn doze(time: Duration) {
+    let bell = BELL.load(Ordering::Acquire) as *mut c_void;
+    // SAFETY: as above. Zero is now.
+    unsafe {
+        if dispatch_semaphore_wait(bell, dispatch_time(0, time.as_nanos() as i64)) != 0 { return; }
+        while dispatch_semaphore_wait(bell, 0) == 0 {}
+    }
+}
+/// Before the first of them sleeps.
+pub fn hang_bell() {
+    // SAFETY: no conditions.
+    BELL.store(unsafe { dispatch_semaphore_create(0) } as usize, Ordering::Release);
+}

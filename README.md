@@ -151,15 +151,18 @@ Speak instead of typing: one press on the microphone, and *send it* after a paus
 
 ## Your other machines
 
-Do you have a second Mac, at a desk or in a closet? Its sessions stand in the same list. You read them, type into them, answer them and start new ones as if
+Do you have a second Mac, at a desk or in a closet? Its sessions stand in the same list. You read them, type into them, answer them, start new ones and open past ones again as if
 they were here, on the phone too.
 
 - **One press adds a machine.** *Settings, Machines* lists those that this Mac knows, from your ssh configuration and from Tailscale. If something is in the
   way, it says what, and what to do.
 - **The work isn't tied to the line.** The sessions live on that machine. When the line is cut they go on, and come back by themselves with what they did meanwhile.
+- **Whose turn it is comes from there, too**, with the last words, the conversation and its pictures. Over a slow line, 80 ms away, it was here after 0.6 seconds.
+- **Give it a picture or a file.** Paste or drop it, and it goes to that machine first.
 - **You see what you type at once**, also when that machine is far away. A password never shows.
 - **It stays clear whose subscription is used.** Each session, account and provider says on which machine it is.
 - **One lead for all.** Allow it for a machine, and "do this on desk" starts a session there, with that machine's folders and logins. `battle fetch` brings back its branch.
+- **A Linux server, too (beta)**, x86-64 or ARM64 with glibc 2.34: one press puts battle there over your `ssh`, without root. That machine downloads the file from the release, and it is kept only if its hash is the one in your app. It has no window of its own ([more](docs/LINUX.md)).
 
 It goes through your own `ssh`, and needs battle on both. Each machine keeps its own logins and keys: battle copies none of them.
 
@@ -219,13 +222,11 @@ Worktrees need `git` (`xcode-select --install`).
 
 ## The first five minutes
 
-The first time, a short introduction lets you try it with practice sessions. Esc skips it, and *Introduction…* in the battle menu
-brings it back. Then:
+The first time, battle opens on a new session and lets you choose whether agents ask first. *Introduction…* in the battle menu brings that back. Then:
 
-1. Open battle and press <kbd>⌘N</kbd>. Type a name for the task and press Return. The two lines below say in which folder, with which
-   program and with what permissions it starts; **Change…** or <kbd>↓</kbd> opens all of it.
-2. Do it again for another task. In a git repository each session gets a branch and a worktree of its own, unless you turn that off under
-   *Change…*.
+1. Press <kbd>⌘N</kbd>, write what you want done, and press Return. Above it stands where that happens, and below it who does it and with what
+   permissions. A press on either changes it.
+2. Do it again for another task. In a git repository it can have a branch and a worktree of its own. The + beside a project opens a session there at once.
 3. Look at something else. When an agent asks, its row turns yellow, and the Dock shows how many wait.
 4. <kbd>⌘J</kbd> goes to the next one that waits. Answer it in its terminal. When none waits, it takes you back to where you were.
 5. <kbd>⌘T</kbd> pulls down a shell in the same folder. The same key puts it away. <kbd>⌃&#96;</kbd> does the same.
@@ -234,7 +235,7 @@ brings it back. Then:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/new-dark.png">
-  <img alt="The question before a new session: a field with the name “coupon codes”, below it the folder ~/code/shop and “Claude, asks before it acts”, and the buttons Change…, Cancel and Start." src="docs/pictures/new-light.png" width="520">
+  <img alt="The page for a new session, beside the list: the projects, a field with what is to be done, where it happens, and which agent does it with what permissions." src="docs/pictures/new-light.png" width="860">
 </picture>
 
 Sessions and projects stay in their order until you drag them into another one.
@@ -293,7 +294,7 @@ For new versions, watch this repository's releases on GitHub (*Watch → Custom 
 
 - It is young. One person has built it and used it, on one Mac with macOS 27.
 - No diff view, no file editor and no browser. [Others do that well](#goes-well-with).
-- Another machine needs battle too, so a Linux server can't be in the list yet.
+- Linux servers are a beta: tried in containers with stand-ins for the agents, not yet by many people on real servers.
 - An agent that isn't named above runs too, but battle knows less of what it is doing.
 - The app speaks nine languages, and no native speaker has read all of seven of them yet:
   [tell us what sounds wrong](https://github.com/midagedev/battle/issues/new?template=words.yml). Most of the documents are in Korean only.

@@ -3,6 +3,8 @@
 #   MAIN=file.rt   another program on top of the same library, such as examples/window.rt
 #   TEST=1         the program that runs the library's #[test]s; use tools/test.sh
 #   OPT=1          optimized: specializes, inlines and allocates registers. It also compiles Rattle's library, once
+#   LINUX_SUMS=FILE  the SHA256SUMS of the files for Linux that go out with this version. The app then has a Linux machine load its file from the
+#                  release (docs/WHY.md L4). Without this the person is asked for the file
 #   WORDS=FILE     where the languages go (default: words.bin beside OUT)
 #   SHRINK=0       leaves the optimized code as the compiler made it. Without this, tools/shrink.py takes out what is unused
 #                  and what is there twice
@@ -21,6 +23,10 @@ tarae=${TARAE:-$here/../tarae}
 yeoul=${YEOUL:-$here/../yeoul}
 opt=${OPT:-}
 [ "$opt" != 0 ] || opt=
+# An optimized one takes every core for minutes. Several from several checkouts, one after the other, are all through sooner, and the Mac can be used.
+if [ -n "$opt" ] && [ -z "${BATTLE_OPT_TURN:-}" ] && [ -x /usr/bin/lockf ]; then
+  BATTLE_OPT_TURN=1 exec /usr/bin/lockf -k "/tmp/battle-opt.$(id -u)" bash "$0" "$@"
+fi
 work=${WORK:-$here/out/build${TEST:+-test}${opt:+-opt}}
 mkdir -p "$work"
 library=core,os,access,global,alloc,heap,std
@@ -31,7 +37,7 @@ if [ -n "${TEST:-}" ]; then main=$home/port/rattle/bazel/harness/plain.rt tests=
 
 # A check that fails says in which file, so the executable has the name of each one. From here they are short, and don't
 # have the name of whoever built it.
-for it in home tarae yeoul work out main; do case ${!it} in (/*) ;; (*) printf -v "$it" %s "$PWD/${!it}" ;; esac; done
+for it in home tarae yeoul work out main ${LINUX_SUMS:+LINUX_SUMS}; do case ${!it} in (/*) ;; (*) printf -v "$it" %s "$PWD/${!it}" ;; esac; done
 cd "$here"
 
 rattle() { "$home/bin/rattle" "$@"; }
@@ -106,12 +112,16 @@ v=$(version "$tarae/crates/tarae/Cargo.toml")+$(git -C "$tarae" rev-parse --shor
 compile yeoul "$yeoul/src/lib.rs"
 compile tarae_ring "$tarae/crates/tarae-ring/src/lib.rs"
 compile tarae_vt "$tarae/crates/tarae-vt/src/lib.rs" --env "tarae_vt/CARGO_PKG_VERSION=$v"
-compile tarae "$tarae/crates/tarae/src/lib.rs" --feature tarae/rattle --env "tarae/CARGO_PKG_VERSION=$v"
+# And with battle's own: what the daemon does for battle changes without a commit there (`src/daemon.rt`, `fit`).
+compile tarae "$tarae/crates/tarae/src/lib.rs" --feature tarae/rattle --env "tarae/CARGO_PKG_VERSION=$v.$(cat VERSION)"
 # The phone's page, compressed: as it is, it would be a quarter of a megabyte.
 /usr/bin/python3 -I "$here/tools/pack.py" src/phone/web.rt src/phone/web/{index.html,drawing.html,{app,chat,drawing,file,folders,lead,link,picture,push,said,sw,term,thumbs,voice,words}.js,app.css}
 # The languages, in a file beside the executable, or where bundle.sh wants it. Only the former has the made-up language for tests.
 if [ -n "${WORDS:-}" ]; then /usr/bin/python3 -I "$here/tools/words.py" pack "$WORDS"; else /usr/bin/python3 -I "$here/tools/words.py" pack "$(dirname "$out")/words.bin" --made-up; fi
-compile battle "$here/src/lib.rt" --env "battle/BATTLE_VERSION=$(cat VERSION)" ${tests[@]+"${tests[@]}"}
+linux=
+[ -z "${LINUX_SUMS:-}" ] || linux=$(awk '$2 ~ /^[*]?battle-linux-(x64|arm64)$/ { sub("[*]", "", $2); printf "%s%s=%s", (n++ ? "," : ""), $2, $1 }' "$LINUX_SUMS")
+[ -z "${LINUX_SUMS:-}" ] || [ -n "$linux" ] || { echo "build.sh: $LINUX_SUMS names no file of battle for Linux" >&2; exit 1; }
+compile battle "$here/src/lib.rt" --env "battle/BATTLE_VERSION=$(cat VERSION)" --env "battle/BATTLE_LINUX=$linux" ${tests[@]+"${tests[@]}"}
 # As in what bundle.sh writes into Info.plist, for `battle --version`.
 commit=$(git rev-parse --short=12 HEAD 2> /dev/null || echo unknown)
 [ -z "$(git status --porcelain 2> /dev/null)" ] || commit=$commit+

@@ -1,0 +1,314 @@
+//! `battle machine`: how an agent adds the person's other machines when they ask for it. It looks, asks the person, and hands them the command for what
+//! only they can do; battle does the rest once they have pressed (`hosts/asked.rt`). Nothing in here says yes for them. `docs/WHY.md` 250.
+
+use crate::hosts::asked::{self, Asked, Came, State, Wish};
+use crate::hosts::look::{self, Look};
+use crate::hosts::{self, Found, Host, Trouble, name_for, plain, put, read, trouble_words};
+use crate::start::Request;
+use crate::{daemon, env, launch, list, most, talk};
+use std::process::ExitCode;
+use tarae::json::Value;
+use tarae_vt::lists::{Grow, ToList};
+
+const USAGE: &str = "\
+The person's other machines, whose sessions battle can have in its list:
+
+  battle machine                 those that are in the list, and those that this Mac knows from Tailscale and ~/.ssh/config
+  battle machine check NAME...   look at them and change nothing: whether they answer, the system, who one is there, battle, the
+                                 agents and whether they are signed in, and the one thing to do next
+  battle machine add NAME...     look, then ask the person with one card for all of them. This returns at once; end your
+                                 turn, and what came of it is written to you. Once they agree, battle puts itself there
+                                 if it can and connects
+  battle machine fix NAME        for what only the person can do, such as a login or a password: opens a terminal session with
+                                 the command typed. The person reads it and presses Return, and you don't
+
+NAME is one of the list, or an address as after ssh: me@pc. Each takes --json.
+Only the person can say yes. battle asks for no password, turns off no check of ssh and takes no login to another machine.
+";
+
+const FAILED: u8 = 1;
+const NOTHING: u8 = 3;
+const PERSON: u8 = 4;
+const MISUSED: u8 = 64;
+
+/// Why it ended, and what is said on stderr.
+#[derive(Drop)]
+pub struct Not(u8, pub String);
+impl From<String> for Not { fn from(it: String) -> Not { Not(FAILED, it) } }
+
+/// `battle machine …`, without the first word.
+pub fn main(words: &[String]) -> ExitCode {
+    env::settle();
+    match run(words) {
+        Ok(said) => { print!("{said}"); ExitCode::SUCCESS }
+        Err(Not(code, why)) => { eprintln!("battle machine: {}", why.trim_end()); ExitCode::from(code) }
+    }
+}
+
+fn run(words: &[String]) -> Result<String, Not> {
+    let is_json = words.iter().any(|it| it == "--json");
+    let words: Vec<&str> = words.iter().map(|it| it.as_str()).filter(|it| *it != "--json").listed();
+    let (first, rest) = words.split_first().map_or(("list", [].as_slice()), |it| (*it.0, it.1));
+    if matches!(first, "--help" | "-h" | "help") { return Ok(USAGE.to_owned()); }
+    let misused = |why: &str| Not(MISUSED, format!("{why}\n\n{USAGE}"));
+    if let Some(it) = rest.iter().find(|it| it.starts_with('-')) { return Err(misused(&format!("{it}: no such option"))); }
+    match first {
+        "list" if rest.is_empty() => Ok(listed(is_json)),
+        "check" | "add" if rest.is_empty() => Err(misused("which machine?")),
+        "check" | "add" if rest.len() > asked::MOST => Err(misused(&format!("at most {} at once", asked::MOST))),
+        "check" => check(rest, is_json),
+        "add" => add(rest, is_json),
+        "fix" if rest.len() == 1 => fix(rest[0], is_json),
+        "fix" => Err(misused("fix takes one machine")),
+        // The app calls this once it is through.
+        "told" if rest.len() == 1 => { told(rest[0].parse::<u64>().map_err(|_| misused("no number"))?)?; Ok(String::new()) }
+        _ => Err(misused("not a command")),
+    }
+}
+
+// ---- Which machines there are.
+
+fn candidates() -> Vec<Found> { hosts::merged(hosts::known(), &hosts::of_tailscale(), &hosts::all()) }
+
+fn state(host: &Host) -> String {
+    if !host.is_on { return "turned off in the settings".to_owned(); }
+    match tarae::hosts::state(&host.name) {
+        Some(it) if it.state == "up" => "connected".to_owned(),
+        Some(it) if it.state == "refused" => format!("not connected: {}", trouble_words(host, &hosts::trouble(&host.name)).0),
+        Some(it) => it.state.clone(),
+        None => "no line; the app has it while it is open".to_owned(),
+    }
+}
+
+fn listed(is_json: bool) -> String {
+    let (all, others, me) = (hosts::all(), candidates(), talk::me().unwrap_or_default());
+    if is_json {
+        let words = |it: &str| Value::from(it);
+        return format!("{}\n", Value::object([
+            ("machines", Value::Array(all.iter().map(|it| Value::object([("name", words(&it.name)), ("address", words(&it.to)), ("on", it.is_on.into()), ("agents_may_work", it.lead.into()), ("state", words(&state(it)))])).listed())),
+            ("candidates", Value::Array(others.iter().map(|it| Value::object([("name", words(&it.name)), ("address", words(&it.to)), ("system", words(&it.system)), ("from", words(from(it))),
+                ("online", it.is_on.map_or(Value::Null, Value::from)), ("refused_today", asked::is_refused(&it.to, &me).into())])).listed())),
+        ]));
+    }
+    let mut out = String::new();
+    if !all.is_empty() { out.push_str("In the list:\n"); }
+    for it in &all { out.push_str(&format!("  {}  {}, {}{}\n", it.name, plain(&it.to), state(it), if it.lead { ", agents may give work there" } else { "" })); }
+    if !others.is_empty() { out.push_str("This Mac knows, too:\n"); }
+    for it in &others {
+        let more = [hosts::system_words(&it.system), from(it), match it.is_on { Some(false) => "off now", Some(true) => "on", None => "" }, if asked::is_refused(&it.to, &me) { "the person said no today" } else { "" }]
+            .into_iter().filter(|it| !it.is_empty()).listed().join(", ");
+        out.push_str(&format!("  {}  {more}\n", it.name));
+    }
+    if out.is_empty() { out.push_str("No other machine is in the list, and this Mac knows none from Tailscale or ~/.ssh/config. An address works, too: battle machine check me@pc\n"); }
+    else if !others.is_empty() { out.push_str("battle machine check NAME... looks at them; battle machine add NAME... asks the person\n"); }
+    out
+}
+fn from(it: &Found) -> &'static str { if it.is_tailscale { "Tailscale" } else { "~/.ssh/config" } }
+
+/// The machine that a word means, and its name if it is in the list.
+fn meant(word: &str, known: &[Found], all: &[Host]) -> Result<(Host, bool), Not> {
+    if let Some(it) = all.iter().find(|it| it.name == word) { return Ok((it.clone(), true)); }
+    let host = |to: String| { let name = name_for(&to, &hosts::There::default(), &[]); Host { name, to, program: None, is_on: true, lead: false } };
+    if let Some(it) = known.iter().find(|it| it.name == word) {
+        if !hosts::is_plain_name(&it.to) { return Err(Not(MISUSED, { let (title, words, _) = trouble_words(&host(it.to.clone()), &Trouble::OddName); format!("{title}. {words}") })); }
+        return Ok((host(it.to.clone()), false));
+    }
+    let to = read(word).map_err(|_| Not(MISUSED, format!("{word} is no machine that this Mac knows, and no address. `battle machine` lists them")))?;
+    if let Some(it) = all.iter().find(|it| hosts::is_one_place(&it.to, &to)) { return Ok((it.clone(), true)); }
+    Ok((host(to), false))
+}
+
+// ---- Looking.
+
+/// The one thing to do next: its name, what to say, and whether `fix` can type it.
+fn next(host: &Host, look: &Look, is_in: bool) -> Option<(&'static str, String, Option<String>)> {
+    if let Some(why) = look.trouble.as_ref().filter(|it| !(is_in && matches!(it, Trouble::Already(_)))) {
+        if can_put(host, look).is_some() { return None; }
+        let (title, words, command) = trouble_words(host, why);
+        return Some((why.code(), format!("{title}. {}", words.replace("\n\n", " ")), command));
+    }
+    let step = look.step()?;
+    let (title, words, command) = step.words(&host.name, &host.to);
+    Some((step.code(), format!("{title}. {words}"), command))
+}
+
+/// Where battle would be put, if that is all that is missing.
+fn can_put(host: &Host, look: &Look) -> Option<put::Plan> {
+    if !matches!(look.trouble, Some(Trouble::NoBattle | Trouble::Old)) { return None; }
+    (put::ways().plan)(host, look).ok()
+}
+
+/// All at once, as each takes some seconds.
+fn looks(all: &[Host]) -> Vec<Look> {
+    let threads = all.iter().map(|it| { let it = it.clone(); std::thread::spawn(move || look::look(&it)) }).listed();
+    threads.into_iter().map(|it| it.join().unwrap()).listed()
+}
+
+fn check(names: &[&str], is_json: bool) -> Result<String, Not> {
+    let (known, all) = (candidates(), hosts::all());
+    let mut meant_ones = Vec::new();
+    for it in names { meant_ones.put(meant(it, &known, &all)?); }
+    let looks = looks(&meant_ones.iter().map(|it| it.0.clone()).listed());
+    let (mut out, mut values) = (String::new(), Vec::new());
+    for ((host, is_in), look) in meant_ones.iter().zip(&looks) {
+        let (next, put) = (next(host, look, *is_in), can_put(host, look));
+        if is_json {
+            let mut it = look.to_value();
+            it["machine"] = host.name.as_str().into();
+            it["address"] = host.to.as_str().into();
+            it["in_list"] = (*is_in).into();
+            it["battle_would_go_to"] = put.map_or(Value::Null, |it| Value::from(it.place));
+            it["that_machine_downloads_it_from_github"] = put.is_some_and(|it| it.is_loaded).into();
+            it["next"] = next.map_or(Value::Null, |(code, words, command)| Value::object([("code", code.into()), ("what", words.as_str().into()), ("command", command.as_deref().map_or(Value::Null, Value::from))]));
+            values.put(it);
+            continue;
+        }
+        out.push_str(&told_of(host, look, *is_in, put));
+        match next {
+            Some((code, words, command)) => {
+                out.push_str(&format!("  next ({code}): {words}\n"));
+                if let Some(it) = command { out.push_str(&format!("  for the person: {it}\n  `battle machine fix {}` types that into a terminal for them\n", host.name)); }
+            }
+            None if *is_in => out.push_str("  nothing is left to do\n"),
+            None => out.push_str(&format!("  next: battle machine add {}\n", if hosts::name_for(&host.to, &hosts::There::default(), &[]) == host.name && known.iter().any(|it| it.name == host.name) { &host.name } else { plain(&host.to) })),
+        }
+    }
+    Ok(if is_json { format!("{}\n", Value::Array(values)) } else { out })
+}
+
+fn told_of(host: &Host, look: &Look, is_in: bool, put: Option<put::Plan>) -> String {
+    let mut out = format!("{} ({}){}\n", host.name, plain(&host.to), if is_in { ", in the list" } else { "" });
+    let mut line = |words: String| if !words.is_empty() { out.push_str(&format!("  {words}\n")); };
+    line([look.system_words(), if look.user.is_empty() { String::new() } else { format!("as {}", look.user) }, look.room.map_or(String::new(), |it| format!("{} GB free", it / 1024))].into_iter().filter(|it| !it.is_empty()).listed().join(", "));
+    if !look.battle.is_empty() { line(format!("battle {}", look.battle)); }
+    if let Some(it) = put { line(format!("battle isn't there, or is too old. It would be put at {} once the person agrees{}", it.place, if it.is_loaded { ", and that machine would download it from GitHub" } else if it.is_unchecked { ". It is the file on this Mac, which this battle can't check" } else { "" })); }
+    line(look.agents.iter().map(|it| format!("{} {}", it.program, match it.is_signed_in { Some(true) => "signed in", Some(false) => "not signed in", None => "is there" })).listed().join(", "));
+    out
+}
+
+// ---- Asking the person.
+
+fn add(names: &[&str], is_json: bool) -> Result<String, Not> {
+    let by = talk::me()?;
+    let (known, all) = (candidates(), hosts::all());
+    let (mut new, mut out): (Vec<Host>, String) = (Vec::new(), String::new());
+    for it in names {
+        let (host, is_in) = meant(it, &known, &all)?;
+        if is_in { out.push_str(&format!("{} is in the list already\n", host.name)); }
+        else if asked::is_refused(&host.to, &by) { out.push_str(&format!("{}: the person said no to it today. Don't ask again unless they tell you to themselves; they can also add it in battle's settings, under Machines\n", host.name)); }
+        else if !new.iter().any(|own| hosts::is_one_place(&own.to, &host.to)) { new.put(host); }
+    }
+    let wishes = looks(&new).iter().zip(&new).map(|(look, host)| Wish::of_look(host, look)).listed();
+    for (it, host) in wishes.iter().zip(&new) {
+        let Some(why) = &it.trouble else { continue };
+        let (title, words, command) = trouble_words(host, why);
+        out.push_str(&format!("{} can't be added yet ({}): {title}. {}\n", it.name, why.code(), words.replace("\n\n", " ")));
+        if command.is_some() { out.push_str(&format!("  `battle machine fix {}` types the command for that into a terminal, and the person presses Return\n", if known.iter().any(|own| own.name == it.name) { &it.name } else { plain(&it.to) })); }
+    }
+    let can = wishes.iter().filter(|it| it.can()).map(|it| it.name.clone()).listed().join(", ");
+    let came = if can.is_empty() { None } else { Some(asked::ask(&by, wishes.clone())?) };
+    let number = match &came { Some(Came::Asks(it) | Came::Waits(it)) => Some(*it), _ => None };
+    let ends = if by.id.is_empty() { "" } else { " Say so in a line and end your turn: what comes of it is written to you." };
+    match &came {
+        Some(Came::Asks(_)) => out.push_str(&format!("The person is asked now, in battle's window and on their phone, whether to add {can}. Nothing was changed yet.{ends}\n")),
+        Some(Came::Waits(_)) => out.push_str(&format!("The person is being asked about {can} already.{ends}\n")),
+        _ => {}
+    }
+    if is_json {
+        out = format!("{}\n", Value::object([("request", number.map_or(Value::Null, Value::from)), ("said", out.as_str().into()), ("machines", Value::Array(wishes.iter().map(|it| Value::object([
+            ("name", it.name.as_str().into()), ("address", it.to.as_str().into()), ("asked", (it.can() && number.is_some()).into()), ("trouble", it.trouble.as_ref().map_or(Value::Null, |it| it.code().into()))])).listed()))]));
+    }
+    if number.is_some() { Ok(out) } else { Err(Not(NOTHING, out)) }
+}
+
+// ---- What only the person can do.
+
+fn fix(name: &str, is_json: bool) -> Result<String, Not> {
+    let (known, all) = (candidates(), hosts::all());
+    let (host, is_in) = meant(name, &known, &all)?;
+    let look = look::look(&host);
+    let Some((code, words, command)) = next(&host, &look, is_in) else {
+        return Err(Not(NOTHING, if is_in { format!("nothing is left to do on {}", host.name) } else { format!("nothing is in the way. Ask the person with: battle machine add {name}") }));
+    };
+    let Some(command) = command else { return Err(Not(NOTHING, format!("({code}) {words}"))) };
+    let (id, is_new) = open(&host.name, code, &command)?;
+    if is_json { return Ok(format!("{}\n", Value::object([("session", id.as_str().into()), ("new", is_new.into()), ("code", code.into()), ("command", command.as_str().into())]))); }
+    Ok(format!("{words}\nSession {id} {} with the command typed, and not run: {command}\nTell the person to look there and press Return. Don't press it for them. Afterwards: battle machine {} {name}\n",
+        if is_new { "is open" } else { "was open already" }, if is_in { "check" } else { "add" }))
+}
+
+/// What the session is called in the list, so that a second one isn't opened.
+fn label(name: &str, code: &str) -> String {
+    let what = match code { "key" => "ssh key", "new_host" | "changed_host" => "First ssh", "no_login" => "Sign in", "no_agent" => "Install Claude", "root" => "Account", "logout" => "Let sessions go on", _ => "Set up" };
+    format!("{what}: {name}")
+}
+
+/// Opens a terminal on this Mac with the command in it, for the person to press Return. It is always one of `hosts/trouble.rt`.
+pub fn open(name: &str, code: &str, command: &str) -> Result<(String, bool), Not> {
+    let label = label(name, code);
+    if let Some(it) = daemon::list()?.iter().find(|it| it.label.as_deref() == Some(&label) && !list::over(it)) { return Ok((it.id.clone(), false)); }
+    let _turn = most::turn()?.map_err(|(full, all)| Not(PERSON, most::refusal(full, &all)))?;
+    let shell = std::env::var("SHELL").ok().filter(|it| it.starts_with('/')).unwrap_or_else(|| "/bin/zsh".to_owned());
+    let request = Request { argv: vec![shell], cwd: env::home().unwrap_or_else(|| "/".to_owned()), label: Some(label), account: None, tree: None, provider: None, full_access: None, first: None };
+    let id = launch::session(&request)?;
+    daemon::write(&id, command)?;
+    Ok((id, true))
+}
+
+// ---- Afterwards.
+
+/// The letter to who asked. English, as every letter of battle's.
+fn letter(it: &Asked) -> String {
+    let names = |all: Vec<&Wish>| all.iter().map(|it| it.name.clone()).listed().join(", ");
+    if it.state == State::No { return format!("The person said no to adding {}. Nothing was changed. Don't ask again unless they bring it up.", names(it.all.iter().filter(|it| it.trouble.is_none()).collect())); }
+    let mut out = "The person agreed, and this is what came of the machines:\n".to_owned();
+    for own in it.all.iter().filter(|it| it.is_on) {
+        let name = &own.name;
+        if own.is_added {
+            out.push_str(&format!("- {name} is in the list{}.", if own.path.is_empty() || !own.key.is_empty() { "" } else { ", and battle was put there" }));
+            if !own.step.is_empty() { out.push_str(&format!(" One thing is left for the person ({}): `battle machine check {name}` says what, and `battle machine fix {name}` opens a terminal with it.", own.step)); }
+        } else {
+            let why = own.trouble.clone().unwrap_or(Trouble::NoAnswer);
+            let (title, words, command) = trouble_words(&own.host(), &why);
+            out.push_str(&format!("- {name} was not added ({}). {title}. {}{}", why.code(), words.replace("\n\n", " "), if command.is_some() { format!(" `battle machine fix {}` opens a terminal with the command for them.", plain(&own.to)) } else { String::new() }));
+        }
+        out.put('\n');
+    }
+    let left = it.all.iter().filter(|it| !it.is_on && it.trouble.is_none()).collect::<Vec<_>>();
+    if !left.is_empty() { out.push_str(&format!("The person left out {}. Don't ask for that again.\n", names(left))); }
+    if it.all.iter().any(|it| it.is_added) {
+        out.push_str(if it.lead { "Agents may give work there: battle start --on NAME --cwd DIR.\n" } else { "Agents may not give work there yet, as the person left that off. Tell them how to turn it on if they want you to use these machines: in battle's settings (Command-comma), under Machines, the switch below the machine's name.\n" });
+    }
+    out.push_str("Tell the person in a line or two.");
+    out
+}
+
+fn told(number: u64) -> Result<(), Not> {
+    let it = asked::find(number).filter(|it| matches!(it.state, State::Done | State::No) && !it.by.id.is_empty()).ok_or_else(|| Not(FAILED, format!("nothing to tell of {number}")))?;
+    talk::note(&it.by, letter(&it))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_letter_says_what_came_of_each() {
+        crate::words::speak("en");
+        let of = |name: &str| Wish { name: name.to_owned(), to: format!("me@{name}"), is_on: true, ..Wish::default() };
+        let mut it = Asked { number: 1, by: talk::Party::default(), at: 0, state: State::Done, lead: false, all: vec![
+            Wish { is_added: true, path: "~/x".to_owned(), step: "no_login".to_owned(), ..of("ws") }, Wish { trouble: Some(Trouble::Key), ..of("pc") }, Wish { is_on: false, ..of("nas") }] };
+        let said = letter(&it);
+        assert!(said.contains("- ws is in the list, and battle was put there. One thing is left for the person (no_login)") && said.contains("- pc was not added (key)") && said.contains("fix me@pc") && said.contains("left out nas") && said.contains("may not give work"), "{said}");
+        it.state = State::No;
+        assert!(letter(&it).starts_with("The person said no to adding ws, nas."), "{}", letter(&it));
+    }
+
+    #[test]
+    fn no_word_says_yes() {
+        for word in ["yes", "accept", "answer", "agree", "allow", "remove"] { assert!(matches!(run(&[word.to_owned()]), Err(Not(MISUSED, _))), "{word}"); }
+        assert!(matches!(run(&["add".to_owned()]), Err(Not(MISUSED, _))) && matches!(run(&["check".to_owned(), "-oX".to_owned()]), Err(Not(MISUSED, _))));
+        assert!(run(&["--help".to_owned()]).is_ok());
+    }
+}

@@ -4,6 +4,8 @@
 # Without an ARGUMENT, which is where most of them put their pictures, those go to out/pictures/NAME. If it is only words, as in `talk names`,
 # they are a part of the drive that is done alone, and its pictures go to out/pictures/NAME-names.
 # What they try is in English, and the pictures are in en-XA. BATTLE_LANGUAGE=de has the pictures in German instead.
+# Whether words have room isn't for a picture: `tools/test.sh have_room` measures it in every language without the app (docs/WHY.md 272). Where only
+# words or translations differ no picture is needed, and --affected takes only a drive that looks for those words.
 # drive.sh --affected [--list] [BASE]: those that are near to what differs from main (or BASE), one after the other, a line for each. What
 # they said is in out/drives. --list only names them. ALL=1 takes all that check something here, for after a merge, and says which it leaves out.
 # Which parts a drive has is read from the drive itself, by tools/affected.py: there is no list to keep.
@@ -94,8 +96,19 @@ finish() {
       kill -9 "$pid" 2> /dev/null
     done
   fi
-  rm -rf "$TARAE_HOME"
+  rm -rf "$TARAE_HOME" "$person"
 }
+# Whatever a drive starts finds these agents, which only repeat what they are given, and never the person's own with their account (docs/WHY.md 305).
+# Its git has nothing of the person's settings either. Some have a home of their own below this one.
+person=$TARAE_HOME-p
+rm -rf "$person"
+mkdir -p "$person/bin"
+for it in claude codex; do
+  printf '#!/bin/sh\n[ "$1" = --version ] && { echo 2.0.0; exit 0; }\n[ "$1" = auth ] && exit 1\nexec /bin/cat\n' > "$person/bin/$it"
+  chmod +x "$person/bin/$it"
+done
+for it in .zprofile .bash_profile .profile; do echo 'PATH="$HOME/bin:/usr/bin:/bin:/usr/sbin:/sbin"; export PATH' > "$person/$it"; done
+printf '[user]\n\tname = Someone\n\temail = one@example.invalid\n[init]\n\tdefaultBranch = main\n' > "$person/.gitconfig"
 trap 'finish || true' EXIT
 case "$*" in
   *[!a-z\ -]*) ;;
@@ -104,4 +117,8 @@ case "$*" in
     mkdir -p "$pictures"
     cd "$pictures" ;;
 esac
+# Only what a person runs by hand to look at their own records or agents has their home: OWN_HOME=1 tools/drive.sh pace mine
+# Where tools/old-check.py keeps what was published, for the drives that try sessions of those.
+export BATTLE_OLD=${BATTLE_OLD:-$HOME/.cache/battle-old}
+[ -n "${OWN_HOME:-}" ] || export HOME=$person
 limited "${SECONDS_MAX:-60}" "$here/out/$name" "$@"

@@ -5,6 +5,8 @@
 #   --notarize PROFILE            sends the zip to Apple, waits, and staples the answer to the app. It needs SIGN. PROFILE is
 #                                 a name that `xcrun notarytool store-credentials` has put into the keychain
 #
+#   NO_LINUX=1                    without the file for Linux, for which Docker is needed. That version's app then asks a person for it
+#
 # There is no step here that tags, pushes, uploads or publishes: those are for a person, and are printed at the end.
 # TARAE, YEOUL and RATTLE_HOME are as in tools/build.sh.
 set -euo pipefail
@@ -50,8 +52,18 @@ copy tarae "${TARAE:-$here/../tarae}"
 copy yeoul "${YEOUL:-$here/../yeoul}"
 echo "rattle $compiler" | tee -a "$out/commits.txt"
 
+unset TARAE YEOUL MAIN WORK TEST BACKGROUND LINUX_SUMS
+linux=
+if [ -z "${NO_LINUX:-}" ]; then
+  echo "== build for Linux"
+  # The compiler for ARM64 stands beside this checkout, and not beside the copy.
+  ARM64_HOME=${ARM64_HOME:-$here/../rattle-aarch64-linux} bash "$src/battle/tools/linux/release.sh" "$out"
+  export LINUX_SUMS=$out/SHA256SUMS
+  # Those that the app has a hash of, with their notices: the one for ARM64 too, if ARM64=1 had it built.
+  linux=$(cd "$out" && printf ' %s' $(awk '{ sub("[*]", "", $2); print $2 }' SHA256SUMS) battle-linux*-LICENSES.txt SHA256SUMS)
+fi
+
 echo "== build"
-unset TARAE YEOUL MAIN WORK TEST BACKGROUND
 RATTLE_HOME=$home OPT=1 bash "$src/battle/tools/bundle.sh" --release "$out"
 app=$out/battle.app
 exe=$app/Contents/MacOS/battle
@@ -64,8 +76,9 @@ wants=$(plutil -extract LSMinimumSystemVersion raw "$app/Contents/Info.plist")
 [ "$(vtool -show-build "$exe" | awk '$1 == "minos" { print $2 }')" = "$wants" ] || stop "the executable and Info.plist name different versions of macOS"
 [ -z "$(otool -L "$exe" | tail -n +2 | grep -vE '^[[:space:]]+(/System/Library/Frameworks|/usr/lib)/')" ] || stop "it needs a library that isn't the Mac's"
 # Of a folder or a person, there is to be nothing. Texts of the source stand there without a gap, so `/api/home` is taken out
-# first, as `/api/pair` may come right after it. `/private/tmp` alone is a name in the source too (src/phone/unasked.rt).
-found=$(strings -a "$exe" | sed 's,/api/home,,g' | grep -E "/Users/|/home/[a-z]|/private/tmp/|\.cache/|$(id -un)|$(hostname -s)" || true)
+# first, as `/api/pair` may come right after it. `/private/tmp/` alone is a name in the source too (src/back/made.rt), also with another right
+# after it: a folder of this Mac goes on with a name.
+found=$(strings -a "$exe" | sed 's,/api/home,,g' | grep -E "/Users/|/home/[a-z]|/private/tmp/[^/]|\.cache/|$(id -un)|$(hostname -s)" || true)
 [ -z "$found" ] || stop "the executable has names from this Mac in it: $(printf %s "$found" | wc -l) or more lines of strings(1)"
 # Not grep -q, which ends at the first match: codesign would then fail for want of a reader, now and then.
 codesign -d --verbose=2 "$app" 2>&1 | grep 'flags=.*runtime' > /dev/null || stop "no hardened runtime"
@@ -104,4 +117,6 @@ echo "== what is left"
 [ -z "$profile" ] || echo "- the disk image: tools/dmg.sh $profile, with the same SIGN"
 echo "- by hand, once it was opened on another Mac:
     git tag -a v$version $(git -C "$src/battle" rev-parse --short=12 HEAD) -m 'battle $version' && git push origin v$version
-    gh release create v$version --verify-tag --draft $(basename "$zip") $(basename "$zip").sha256"
+    gh release create v$version --verify-tag --draft $(basename "$zip") $(basename "$zip").sha256$linux"
+[ -z "$linux" ] || echo "  This app has the hash of that very battle-linux-x64 in it: a machine loads it from v$version and takes no other. Once it is public:
+    curl -sIL https://github.com/midagedev/battle/releases/download/v$version/battle-linux-x64 | grep -i '^HTTP'"

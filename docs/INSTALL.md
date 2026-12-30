@@ -146,7 +146,7 @@ tools/smoke.sh 묶음.app               # 저장소도 컴파일러도 git도 �
 3. `~/Applications/battle.app/Contents/MacOS/battle daemon stop`. 옛 데몬이 끝난다. 세션은 keeper가 쥐고 있어서 산다.
 4. battle을 연다. 새 데몬이 떠서 세션을 다시 찾는다.
 
-3을 빼면 새 앱이 옛 데몬과 일한다. 이미 돌던 세션의 keeper는 그 세션이 끝날 때까지 옛것이다.
+3을 빼도 된다: 판이 다르면 새 앱이 조용한 때에 데몬을 바꾼다(`docs/WHY.md` 292). `VERSION`이 같은 개발 빌드끼리는 타래의 커밋이 같으면 구별하지 못하니 3을 한다. 이미 돌던 세션의 keeper는 그 세션이 끝날 때까지 옛것이다.
 
 **실행 파일을 제자리에서 덮어쓰지 않는다**(`cp 새것 battle.app/Contents/MacOS/battle`). 서명이 맞지 않게 되어 새로 뜨는 것이 죽고,
 돌던 것도 죽을 수 있다. 그렇게 됐으면 1을 다시 하면 고쳐진다.

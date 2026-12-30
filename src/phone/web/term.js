@@ -21,7 +21,7 @@ const battleTerm = (() => {
   /// PNG file, which say how large it is, and then the 32 letters of the name to ask the Mac for it by.
   const PICTURES = 8 << 20, STANDS = 56;
 
-  let on = { token: () => "", ask: async () => ({ ok: false, status: 0 }), change() {}, copied() {}, link() {}, write() {}, tint() {}, reading() {}, picture() {}, newest() {}, live: () => true, asks: () => false, failed() {} };
+  let on = { painted() {}, token: () => "", ask: async () => ({ ok: false, status: 0 }), change() {}, copied() {}, link() {}, write() {}, tint() {}, reading() {}, picture() {}, newest() {}, live: () => true, asks: () => false, failed() {} };
 
   // ---- Its parts, which come only when a terminal is wanted for the first time.
 
@@ -180,6 +180,8 @@ const battleTerm = (() => {
     view.setTheme(all, it.contrast);
     box.style.background = it.back;
     box.style.color = it.fore;
+    $("session").style.setProperty("--fore", it.fore);
+    $("session").style.setProperty("--under", it.back);
     // What is around the terminal has its ground too, if the phone is as light or dark as the Mac: its letters are those of the phone.
     const light = color => { const [r, g, b] = color.match(/[\da-f]{2}/gi).map(it => parseInt(it, 16)); return .3 * r + .6 * g + .1 * b > 127; };
     const page = getComputedStyle($("app")).getPropertyValue("--page").trim(), same = /^#[\da-f]{6}$/i.test(page) && light(page) === light(it.back);
@@ -509,7 +511,8 @@ const battleTerm = (() => {
     show(null);
     on.failed(id);
   }
-  // Whatever it is that doesn't come or can't be drawn: with a connection and no terminal after 7 seconds there won't be one.
+  // Whatever it is that doesn't come or can't be drawn: with a connection and no terminal after 7 seconds there won't be one. While the Mac has none to the
+  // machine of the session either, nothing can come.
   setInterval(() => {
     if (!at || at.shown || at.over || document.hidden || !on.live()) return;
     if (++at.waited >= 14) giveUp();
@@ -559,6 +562,7 @@ const battleTerm = (() => {
           paint() {
             if (at && !view.info.modes.synchronizedOutput) drawnTop = view.engine.firstRow() + view.info.history - view.info.frame.offset;
             if (at && !at.draws) place();
+            on.painted();
             if (at && at.shown) { if (!at.draws) trace(); small.follow(); watch(); }
           }, failure() { if (at && at.stop) { at.faults++; at.stop.abort(); if (at.faults >= 3) setTimeout(giveUp); } } });
         view.setActive(true);
@@ -1018,6 +1022,8 @@ const battleTerm = (() => {
     wake() { if (at && !at.stream && !at.over && at.timer) { if (at.stop) at.stop.abort(); at.wait = 300; run(at, true); } },
     /// Whether there is anything on it yet.
     isWritten: () => !!at && !!view && at.shown && !!letters(view.engine.copy([0, 0], [view.rows - 1, view.cols - 1], false)),
+    /// What is on it, line by line.
+    lines: () => !at || !view || !at.shown ? [] : Array.from({ length: view.rows }, (_, n) => view.engine.copy([n, 0], [n, view.cols - 1], false)),
     /// What the keyboard of the phone is still making, where the program will write it. `sent` stays until the program has drawn it.
     compose(text, sent) { if (view) view.compose(text, sent); },
     /// How far down the row of the cursor is on the page.

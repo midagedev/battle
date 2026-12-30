@@ -1,0 +1,220 @@
+//! What the records of the agents other than Claude Code and pi say of a conversation, line by line.
+
+use super::{Kind, LINE, MOST_PICTURES, Part, count, given, opened, picture_of_message, said, sent, sides};
+use crate::back;
+use crate::phone::drawn::unbase64;
+use crate::post;
+use crate::record::{self, Json, field, items, opencode, text};
+use std::io::Read;
+use tarae_vt::lists::Grow;
+
+/// A row of OpenCode's: a message, or a part of an answer once it is finished.
+pub(super) fn of_opencode(line: &[u8], begin: u64, out: &mut Vec<Part>) -> Option<()> {
+    let it = opencode::line(line)?;
+    let at = it.at;
+    let saw = |is_me: bool| (0..opencode::pictures(&it).len().min(MOST_PICTURES)).map(move |n| Part::Saw { is_me, line: begin, n, sides: None }).collect::<Vec<Part>>();
+    match it.kind {
+        b"user" => {
+            let words = field(it.data, "text").and_then(text)?;
+            // A letter that was pasted.
+            if !back::is_typed(&words) && !words.trim().is_empty() { out.put_all(post::received(&words, true).into_iter().map(|post| Part::Letter { at, line: begin, post })); return None; }
+            let pictures = saw(true);
+            let words = if pictures.is_empty() { said(true, at, begin, &words)? } else { Part::Said { is_me: true, at, line: begin, text: words.trim().to_owned() } };
+            out.put_all(pictures);
+            out.put(words);
+        }
+        // Letters that came by the hooks.
+        b"synthetic" => given(field(it.data, "text")?, true, at, begin, out),
+        b"part" => {
+            if field(it.data, "type") == Some(b"\"text\"") { out.put(said(false, at, begin, &field(it.data, "text").and_then(text)?)?); return Some(()); }
+            let call = opencode::call(it.data)?;
+            if let Some(files) = call.edits() {
+                if !call.has_failed() { out.put_all(files.into_iter().map(|it| Part::Edited(it.0))); }
+            // Its own list of what is to do is no work.
+            } else if !call.name.starts_with("todo") { out.put(Part::Ran); }
+            out.put_all(saw(false));
+            if let Some(it) = call.content() { sent(it, at, begin, out); }
+        }
+        b"end" => out.put(Part::Spent { answer: it.message, tokens: opencode::tokens(it.data)? }),
+        b"idle" => out.put(Part::Took(opencode::number(it.data).filter(|it| *it > 0)?)),
+        _ => return None,
+    }
+    Some(())
+}
+
+/// The pictures that a line of agy's speaks of. They are files in the folder of the conversation.
+pub(super) fn shown(line: &[u8]) -> Vec<&[u8]> {
+    let is_one = |it: &&[u8]| field(it, "mime_type").is_some_and(|it| it.starts_with(b"\"image/"));
+    field(line, "media").map(|it| items(it)).into_iter().flatten().filter(is_one).collect()
+}
+
+pub(super) fn of_agy(line: &[u8], begin: u64, out: &mut Vec<Part>) -> Option<()> {
+    let kind = field(line, "type")?;
+    if !matches!(kind, b"\"USER_INPUT\"" | b"\"PLANNER_RESPONSE\"" | b"\"GENERIC\"") { return None; }
+    let at = field(line, "created_at").and_then(|it| Json { text: it, at: 0 }.string()).and_then(record::time)?;
+    let is_me = kind == b"\"USER_INPUT\"";
+    let pictures = shown(line).len().min(MOST_PICTURES);
+    out.put_all((0..pictures).map(|n| Part::Saw { is_me, line: begin, n, sides: None }));
+    if kind == b"\"GENERIC\"" { if let Some(it) = field(line, "content") { sent(it, at, begin, out); } return Some(()); }
+    let content = field(line, "content").and_then(text).unwrap_or_default();
+    if is_me {
+        // What the person wrote stands between these, and after it what agy adds.
+        let words = content.trim_start().strip_prefix("<USER_REQUEST>").map_or(content.as_str(), |it| it.rsplit_once("</USER_REQUEST>").map_or(it, |(it, _)| it));
+        if !words.trim().is_empty() && !back::is_typed(words) { out.put_all(post::received(words, true).into_iter().map(|post| Part::Letter { at, line: begin, post })); return None; }
+        out.put(if pictures > 0 { Part::Said { is_me, at, line: begin, text: words.trim().to_owned() } } else { said(is_me, at, begin, words)? });
+        return Some(());
+    }
+    out.put_all(said(false, at, begin, &content));
+    for it in field(line, "tool_calls").map(|it| items(it)).into_iter().flatten() {
+        out.put(match field(it, "name")? {
+            b"\"edit_file\"" | b"\"write_file\"" | b"\"write_to_file\"" | b"\"replace_file_content\"" | b"\"multi_replace_file_content\"" => {
+                let path = field(it, "args").and_then(|it| field(it, "Path").or_else(|| field(it, "TargetFile"))).and_then(text);
+                Part::Edited(path.unwrap_or_default())
+            }
+            // Its own notes, and not work.
+            b"\"update_steps\"" | b"\"manage_task\"" | b"\"ask_question\"" => continue,
+            _ => Part::Ran,
+        });
+    }
+    Some(())
+}
+
+/// The pictures that a line of tongs speaks of: one that the person sent, or those that a tool gave.
+pub(super) fn blobs(line: &[u8]) -> Vec<&[u8]> { field(line, "images").map(|it| items(it)).unwrap_or_default().into_iter().chain(field(line, "image")).collect() }
+
+/// Its journal is a tree, as the person can go back and say something else. Here it is in the order in which it was written, as Claude's is.
+pub(super) fn of_tongs(line: &[u8], begin: u64, out: &mut Vec<Part>) -> Option<()> {
+    let it = record::tongs::line(line)?;
+    let (at, words) = (it.at, |it: &[u8]| field(it, "text").and_then(text));
+    let saw = |is_me: bool| blobs(line).into_iter().take(MOST_PICTURES).enumerate().map(move |(n, it)| {
+        let side = |name: &str| field(it, name).and_then(count).and_then(|it| u32::try_from(it).ok());
+        Part::Saw { is_me, line: begin, n, sides: side("width").zip(side("height")) }
+    }).collect::<Vec<Part>>();
+    match it.kind {
+        b"user" => {
+            // Its own notes stand there under another name.
+            if field(line, "origin")? == b"\"note\"" { return None; }
+            let (pictures, words) = (saw(true), words(line)?);
+            if !back::is_typed(&words) && !words.trim().is_empty() { out.put_all(post::received(&words, true).into_iter().map(|post| Part::Letter { at, line: begin, post })); return None; }
+            let words = if pictures.is_empty() { said(true, at, begin, &words)? } else { Part::Said { is_me: true, at, line: begin, text: words.trim().to_owned() } };
+            out.put_all(pictures);
+            out.put(words);
+        }
+        b"assistant" | b"empty" => {
+            if let Some(tokens) = record::tongs::tokens(&it) { out.put(Part::Used { answer: it.id, tokens }); }
+            if let Some(it) = field(line, "answer").and_then(words) { out.put_all(said(false, at, begin, &it)); }
+            // Its own list of what is to do is no work.
+            out.put_all(record::tongs::calls(&it).iter().filter(|it| it.name != "todo").map(|it| match it.edits() { Some(path) => Part::Edited(path), None => Part::Ran }));
+        }
+        // One that the person stopped. After another end it is asked again, and says the same from the start.
+        b"partial" if field(line, "ended") == Some(b"\"cancelled\"") => out.put(said(false, at, begin, &words(field(line, "answer")?)?)?),
+        b"tool" => {
+            out.put_all(saw(false));
+            if let Some(it) = field(line, "result").and_then(|it| field(it, "output")).and_then(|it| field(it, "text")) { sent(it, at, begin, out); }
+        }
+        // Letters that came while it worked.
+        b"hook" if field(line, "hook") == Some(b"\"battle\"") => given(field(line, "text")?, false, at, begin, out),
+        _ => return None,
+    }
+    Some(())
+}
+
+/// The pictures in a line of Codex's: what the person sent, or what a tool gave. Each is an address with the picture itself in it.
+pub(super) fn shot(line: &[u8]) -> Vec<String> {
+    let Some(payload) = field(line, "payload") else { return Vec::new() };
+    let parts = field(payload, "content").or_else(|| field(payload, "output")).map(|it| items(it)).unwrap_or_default();
+    parts.into_iter().filter(|it| field(it, "type") == Some(b"\"input_image\"")).filter_map(|it| {
+        let address = text(field(it, "image_url")?)?;
+        address.strip_prefix("data:image/")?.split_once(";base64,").map(|it| it.1.to_owned())
+    }).collect::<Vec<String>>()
+}
+
+/// Up to 0.145 what was said had events of its own; since 0.153 all are items that were completed. No version writes both.
+pub(super) fn of_codex(line: &[u8], begin: u64, out: &mut Vec<Part>) -> Option<()> {
+    let kind = field(line, "type")?;
+    if kind == b"\"response_item\"" {
+        let payload = field(line, "payload")?;
+        let is_me = match field(payload, "type")? {
+            b"\"message\"" if field(payload, "role") == Some(b"\"user\"") => true,
+            b"\"function_call_output\"" | b"\"custom_tool_call_output\"" => false,
+            _ => return None,
+        };
+        out.put_all(shot(line).iter().take(MOST_PICTURES).enumerate().map(|(n, it)| Part::Saw { is_me, line: begin, n, sides: sides(it.as_bytes()) }));
+        return Some(());
+    }
+    if kind != b"\"event_msg\"" { return None; }
+    let payload = field(line, "payload")?;
+    let at = || field(line, "timestamp").and_then(|it| Json { text: it, at: 0 }.string()).and_then(record::time);
+    let me = |words: String, has_picture: bool| {
+        if words.trim().is_empty() { return if has_picture { Some(Part::Said { is_me: true, at: at()?, line: begin, text: String::new() }) } else { None }; }
+        if back::is_typed(&words) { said(true, at()?, begin, &words) } else { None }
+    };
+    let letters = |words: &str, out: &mut Vec<Part>| if let Some(at) = at() { out.put_all(post::received(words, true).into_iter().map(|post| Part::Letter { at, line: begin, post })); };
+    match field(payload, "type")? {
+        b"\"item_completed\"" => {}
+        b"\"task_complete\"" => { out.put(Part::Took(field(payload, "duration_ms").and_then(count)?)); return Some(()); }
+        b"\"token_count\"" => {
+            let info = field(payload, "info")?;
+            // It is said more than once for the same answer, with the same sum of all.
+            let answer = field(info, "total_token_usage").map_or(0, |it| record::id(it));
+            out.put(Part::Spent { answer, tokens: field(info, "last_token_usage").and_then(|it| field(it, "output_tokens")).and_then(count)? });
+            return Some(());
+        }
+        b"\"user_message\"" => {
+            let has_picture = ["images", "local_images"].iter().any(|it| field(payload, *it).is_some_and(|it| !items(it).is_empty()));
+            let words = text(field(payload, "message")?)?;
+            letters(&words, out);
+            out.put(me(words, has_picture)?);
+            return Some(());
+        }
+        b"\"agent_message\"" => { out.put(said(false, at()?, begin, &text(field(payload, "message")?)?)?); return Some(()); }
+        b"\"exec_command_end\"" => { out.put(Part::Ran); if let Some(it) = field(payload, "aggregated_output") { sent(it, at()?, begin, out); } return Some(()); }
+        b"\"patch_apply_end\"" => { changed(payload, out); return Some(()); }
+        _ => return None,
+    }
+    let item = field(payload, "item")?;
+    let content = || field(item, "content").map(|it| items(it)).unwrap_or_default();
+    let words = || content().into_iter().filter_map(|it| text(field(it, "text")?)).reduce(|a, b| format!("{a}\n{b}")).unwrap_or_default();
+    match field(item, "type")? {
+        b"\"UserMessage\"" => { letters(&words(), out); out.put(me(words(), content().iter().any(|it| matches!(field(it, "type"), Some(b"\"image\"" | b"\"local_image\""))))?) }
+        b"\"AgentMessage\"" => out.put(said(false, at()?, begin, &words())?),
+        b"\"CommandExecution\"" => { out.put(Part::Ran); if let Some(it) = field(item, "aggregated_output") { sent(it, at()?, begin, out); } }
+        b"\"FileChange\"" => changed(item, out),
+        _ => return None,
+    }
+    Some(())
+}
+
+/// The files of one edit of Codex's are the names in `changes`.
+pub(super) fn changed(edit: &[u8], out: &mut Vec<Part>) {
+    let had = out.len();
+    if let Some(all) = field(edit, "changes") {
+        let mut it = Json { text: all, at: 0 };
+        if it.begin(b'{').is_some() {
+            while let Some(name) = it.key() {
+                out.put_all(std::str::from_utf8(name).ok().and_then(|it| text(format!("\"{it}\"").as_bytes())).map(|it| Part::Edited(it)));
+                if it.skip().is_none() { break; }
+            }
+        }
+    }
+    if out.len() == had { out.put(Part::Edited(String::new())); }
+}
+
+/// The bytes of a picture that a line has itself, or that its agent keeps beside the record.
+pub(super) fn bytes_in(path: &str, line: &[u8], kind: Kind, n: usize) -> Option<Vec<u8>> {
+    if kind == Kind::Opencode { return opencode::bytes(path, opencode::pictures(&opencode::line(line)?).get(n)?, LINE as u64); }
+    if kind == Kind::Agy {
+        let uri = text(field(shown(line).get(n)?, "uri")?)?;
+        let folder = std::fs::canonicalize(record::agy::folder(path)?).ok()?;
+        let real = std::fs::canonicalize(uri.strip_prefix("file://").unwrap_or(&uri)).ok()?;
+        // Whatever the line says, only what belongs to this conversation.
+        if !real.starts_with(&folder) { return None; }
+        let mut out = Vec::new();
+        opened(real.to_str()?)?.take(LINE as u64).read_to_end(&mut out).ok()?;
+        return Some(out);
+    }
+    if kind == Kind::Tongs { return record::tongs::blob(path, &text(field(blobs(line).get(n)?, "sha256")?)?, LINE as u64); }
+    if kind != Kind::Codex { return picture_of_message(line, n); }
+    let mut out = Vec::new();
+    if unbase64(shot(line).get(n)?.as_bytes(), &mut out) { Some(out) } else { None }
+}

@@ -1,0 +1,376 @@
+//! What battle asks of Linux, in the place of the Mac's `src/system.rt`: about processes, files and this machine. Nearly all of it is in
+//! `/proc`, which tells of everybody's processes, so whose one is has to be looked at.
+
+use std::ffi::{CStr, CString, c_char, c_int, c_long, c_short};
+use std::fs::{self, File};
+use std::io::Read;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::sync::atomic::{AtomicU64, Ordering};
+use tarae::sys::c;
+use tarae_vt::lists::{Grow, ToList};
+
+pub mod command;
+mod hash;
+pub use hash::digest;
+
+pub const NAME: &str = "linux";
+pub const FOLDER: &str = ".config/battle";
+pub const CACHES: &str = ".cache/battle";
+pub const NAMELESS: &str = "linux";
+pub const TONGS: &str = ".local/share/tongs";
+/// Every Linux has this one, and few have zsh.
+pub const SHELL: &str = "/bin/sh";
+/// The one that needs no package. A name that isn't there gives programs the plain C one, without Hangul.
+pub const LOCALE: &str = "C.UTF-8";
+/// How `battle load` begins the line about it.
+pub const HERE: &str = "machine: ";
+
+unsafe extern "C" {
+    fn getsid(pid: c_int) -> c_int;
+    fn waitid(kind: c_int, id: u32, told: *mut u64, options: c_int) -> c_int;
+    fn posix_spawn_file_actions_addchdir_np(actions: *mut c::posix_spawn_file_actions_t, path: *const c_char) -> c_int;
+    #[link_name = "posix_spawn_file_actions_addopen"]
+    fn open_as(actions: *mut c::posix_spawn_file_actions_t, fd: c_int, path: *const c_char, flags: c_int, mode: u32) -> c_int;
+    fn clock_gettime(which: c_int, out: *mut i64) -> c_int;
+    fn statx(at: c_int, path: *const c_char, flags: c_int, wanted: u32, out: *mut u64) -> c_int;
+    fn statvfs(path: *const c_char, out: *mut u64) -> c_int;
+    #[link_name = "syscall"]
+    fn pidfd_open(number: c_long, pid: c_long, flags: c_long) -> c_long;
+    #[link_name = "ioctl"]
+    fn ioctl_copy(to: c_int, what: u64, from: c_int) -> c_int;
+}
+
+// ---- Processes.
+
+/// A line of `/proc/PID/stat`. The name in it is in parentheses and can have any letters, also `)`, so it ends at the last of those.
+pub struct Stat { pub name: String, rest: Vec<i64> }
+
+impl Stat {
+    pub fn of(pid: i32) -> Option<Stat> { Stat::read(&fs::read(format!("/proc/{pid}/stat")).ok()?) }
+    fn read(line: &[u8]) -> Option<Stat> {
+        let (from, to) = (line.iter().position(|it| *it == b'(')? + 1, line.iter().rposition(|it| *it == b')')?);
+        let name = String::from_utf8_lossy(line.get(from..to)?).into_owned();
+        let mut words = std::str::from_utf8(line.get(to + 1..)?).ok()?.split_ascii_whitespace();
+        let mut rest = vec![i64::from(*words.next()?.as_bytes().first()?)];
+        // Some are larger than that, and none of those is asked for.
+        for it in words { rest.put(it.parse::<i64>().unwrap_or(0)); }
+        (rest.len() > 21).then_some(Stat { name, rest })
+    }
+    /// As `man proc_pid_stat` counts them: 3 is the state.
+    pub fn at(&self, number: usize) -> i64 { self.rest[number - 3] }
+    /// It has ended, and its parent hasn't asked about it yet.
+    pub fn is_over(&self) -> bool { matches!(self.at(3) as u8, b'Z' | b'X') }
+    /// In microseconds since the machine started. Unlike a date, it is the same after the clock was set.
+    pub fn started(&self) -> u64 { (self.at(22).max(0) as u64).saturating_mul(1_000_000) / ticks() }
+}
+
+/// How many ticks the times in `/proc` have in a second.
+pub fn ticks() -> u64 {
+    // SAFETY: no conditions.
+    unsafe { c::sysconf(c::_SC_CLK_TCK) }.max(1) as u64
+}
+
+/// The clock that began when the machine started, and goes on while it sleeps, in microseconds.
+pub fn uptime() -> u64 { read_clock(7) }
+
+/// 0 is the time of day, 1 the clock that stops while the machine sleeps.
+fn read_clock(which: c_int) -> u64 {
+    let mut out = [0i64; 2];
+    // SAFETY: room for a `timespec`.
+    unsafe { clock_gettime(which, out.as_mut_ptr()); }
+    (out[0].max(0) as u64).saturating_mul(1_000_000) + out[1].max(0) as u64 / 1000
+}
+
+pub fn is_mine(pid: i32) -> bool {
+    // SAFETY: no conditions.
+    fs::metadata(format!("/proc/{pid}")).is_ok_and(|it| it.uid() == unsafe { c::getuid() })
+}
+
+/// Every process of the machine.
+pub fn all() -> Vec<i32> {
+    fs::read_dir("/proc").map(|all| all.flatten().filter_map(|it| it.file_name().to_str()?.parse::<i32>().ok()).listed()).unwrap_or_default()
+}
+
+fn about(pid: i32) -> Option<Stat> { if is_mine(pid) { Stat::of(pid).filter(|it| !it.is_over()) } else { None } }
+
+/// Who started a process.
+pub fn parent(pid: i32) -> Option<i32> { about(pid).map(|it| it.at(4) as i32) }
+
+/// When it started, in microseconds since 1970. It is the same each time that this process asks, though the two clocks are never read at once
+/// and one of them is set: it also tells one process from another.
+pub fn born(pid: i32) -> Option<u64> {
+    static BEGAN: AtomicU64 = AtomicU64::new(0);
+    let it = about(pid)?;
+    if BEGAN.load(Ordering::Acquire) == 0 { let _ = BEGAN.compare_exchange(0, read_clock(0).saturating_sub(uptime()).max(1), Ordering::AcqRel, Ordering::Acquire); }
+    Some(BEGAN.load(Ordering::Acquire).saturating_add(it.started()))
+}
+
+/// Those that it started and that still run, 256 at most.
+pub fn below(pid: i32) -> Vec<i32> {
+    // Each of its threads has its own. Not every kernel is built with this file.
+    let Ok(threads) = fs::read_dir(format!("/proc/{pid}/task")) else { return Vec::new() };
+    let (mut out, mut is_there) = (Vec::new(), false);
+    for it in threads.flatten() {
+        let Ok(text) = fs::read_to_string(it.path().join("children")) else { continue };
+        is_there = true;
+        for it in text.split_ascii_whitespace() { if let Ok(it) = it.parse::<i32>() { out.put(it); } }
+    }
+    if !is_there { for it in all() { if Stat::of(it).is_some_and(|own| own.at(4) == i64::from(pid)) { out.put(it); } } }
+    out.truncate(256);
+    out
+}
+
+/// The name of its program, 15 letters at most.
+pub fn program(pid: i32) -> String { about(pid).map(|it| it.name.clone()).unwrap_or_default() }
+
+fn links(pid: i32) -> Vec<String> {
+    let Ok(all) = fs::read_dir(format!("/proc/{pid}/fd")) else { return Vec::new() };
+    all.flatten().filter_map(|it| fs::read_link(it.path()).ok()?.to_str().map(|it| it.to_owned())).listed()
+}
+
+/// The paths of the files that it has open.
+pub fn files(pid: i32) -> Vec<String> { links(pid).into_iter().filter(|it| it.starts_with('/')).listed() }
+
+/// Whether it listens at a TCP port.
+pub fn has_port(pid: i32) -> bool {
+    let own: Vec<String> = links(pid).iter().filter_map(|it| Some(it.strip_prefix("socket:[")?.strip_suffix(']')?.to_owned())).listed();
+    if own.is_empty() { return false; }
+    ["tcp", "tcp6"].iter().any(|it| {
+        let text = fs::read_to_string(format!("/proc/{pid}/net/{it}")).unwrap_or_default();
+        text.lines().skip(1).any(|line| {
+            let words: Vec<&str> = line.split_ascii_whitespace().listed();
+            // 0A is LISTEN, and the tenth is the number of the socket.
+            words.get(3) == Some(&"0A") && words.get(9).is_some_and(|it| own.iter().any(|own| own == it))
+        })
+    })
+}
+
+// ---- Starting one.
+
+/// Starts a program in a session of its own, so that it has no terminal to take and can be ended with all it started, and
+/// gives its id and the end of a pipe that it prints to.
+pub fn start(argv: &[&str], env: &[String], cwd: Option<&str>) -> Result<(c_int, c_int), i32> {
+    const INVALID: i32 = 22;
+    let argv = command::Texts::new(argv.iter().copied()).ok_or(INVALID)?;
+    let env = command::Texts::new(env.iter().map(|it| it.as_str())).ok_or(INVALID)?;
+    let cwd = CString::new(cwd.filter(|home| fs::metadata(*home).is_ok_and(|m| m.is_dir())).unwrap_or("/")).map_err(|_| INVALID)?;
+    let null = CString::new("/dev/null").map_err(|_| INVALID)?;
+    let (argv_at, env_at) = (argv.pointers(), env.pointers());
+    let mut ends = [-1 as c_int; 2];
+    let mut pid: c_int = 0;
+    // SAFETY: every pointer outlives the calls, zeroed is valid storage for what the `init`s fill in, and each of the
+    // two is destroyed once.
+    let failed = unsafe {
+        if c::pipe2(ends.as_mut_ptr(), c::SOCK_CLOEXEC) != 0 { return Err(*c::errno()); }
+        c::fcntl_set(ends[0], c::F_SETFL, c::O_NONBLOCK);
+        let mut actions: c::posix_spawn_file_actions_t = std::mem::zeroed();
+        c::posix_spawn_file_actions_init(&mut actions);
+        let mut failed = open_as(&mut actions, 0, null.as_ptr(), 0, 0);
+        if failed == 0 { failed = c::posix_spawn_file_actions_adddup2(&mut actions, ends[1], 1); }
+        if failed == 0 { failed = open_as(&mut actions, 2, null.as_ptr(), 1, 0); }
+        if failed == 0 { failed = posix_spawn_file_actions_addchdir_np(&mut actions, cwd.as_ptr()); }
+        if failed == 0 { failed = command::spawn(&mut pid, argv_at[0], &actions, c::POSIX_SPAWN_SETSID, &argv_at, &env_at); }
+        c::posix_spawn_file_actions_destroy(&mut actions);
+        c::close(ends[1]);
+        if failed != 0 { c::close(ends[0]); }
+        failed
+    };
+    if failed == 0 { Ok((pid, ends[0])) } else { Err(failed) }
+}
+
+/// Whether our child has ended, without taking its number from it.
+pub fn has_ended(pid: c_int) -> bool {
+    const BY_ID: c_int = 1;
+    const EXITED_NOW_AND_KEEP: c_int = 4 | 1 | 0x0100_0000;
+    // A `siginfo_t`, whose first field is the signal: none if there was nothing to tell.
+    let mut told = [0u64; 16];
+    // SAFETY: 128 bytes, as Linux has it.
+    let failed = unsafe { waitid(BY_ID, pid as u32, told.as_mut_ptr(), EXITED_NOW_AND_KEEP) } != 0;
+    failed || told[0] as u32 != 0
+}
+
+/// The processes in the session of `leader` but itself.
+pub fn others(leader: c_int) -> Vec<c_int> {
+    // SAFETY: only asks.
+    all().into_iter().filter(|pid| *pid > 0 && *pid != leader && unsafe { getsid(*pid) } == leader).listed()
+}
+
+// ---- Waiting.
+
+pub const CLOEXEC: c_int = 0o2_000_000;
+/// C's `mode_t`.
+pub type Mode = u32;
+
+#[repr(C)]
+#[derive(Clone, Copy, Drop)]
+struct Wanted { fd: c_int, events: c_short, came: c_short }
+
+/// Sleeps until something is in a pipe or a process has ended.
+#[derive(Drop)]
+pub struct Ear { pipe: c_int, process: i32, /** Its end. A kernel from before 5.3 has no such thing. */ end: Option<File>, _writer: File }
+
+impl Ear {
+    pub fn new(pipe: &File, process: i32) -> Option<Ear> {
+        // Whoever looks whether somebody hears opens the pipe and closes it again. With no writer left it would be "closed" from then on, and
+        // nobody could sleep on it, so there always is one.
+        let writer = fs::OpenOptions::new().write(true).custom_flags(c::O_NONBLOCK).open(format!("/proc/self/fd/{}", pipe.as_raw_fd())).ok()?;
+        // SAFETY: a number and no flags; what it gives is nobody else's.
+        let end = unsafe { let fd = pidfd_open(434, process as c_long, 0); (fd >= 0).then(|| File::from_raw_fd(fd as c_int)) };
+        Some(Ear { pipe: pipe.as_raw_fd(), process, end, _writer: writer })
+    }
+    /// False if the process has ended.
+    pub fn wait(&self) -> bool {
+        unsafe extern "C" { fn poll(all: *mut Wanted, count: u64, time: c_int) -> c_int; }
+        let of = |fd: c_int| Wanted { fd, events: 1, came: 0 };
+        // One that is below zero isn't looked at.
+        let mut all = [of(self.pipe), of(self.end.as_ref().map_or(-1, |it| it.as_raw_fd()))];
+        loop {
+            // SAFETY: two of them.
+            let count = unsafe { poll(all.as_mut_ptr(), 2, if self.end.is_some() { -1 } else { 2000 }) };
+            if count > 0 && all[1].came != 0 { return false; }
+            if count > 0 { return true; }
+            if self.end.is_none() && Stat::of(self.process).is_none_or(|it| it.is_over()) { return false; }
+        }
+    }
+}
+
+/// Nothing here has lines to other machines that stay, so nobody would hear it.
+pub fn shout(_: &CStr) {}
+pub fn hear(_: &CStr) -> Option<File> { None }
+
+// ---- This machine.
+
+/// Tells it from any other. The number that systemd gives each machine isn't to be told to others as it is, by its own manual, so this is
+/// made from it.
+pub fn machine() -> [u8; 16] {
+    let own = ["/etc/machine-id", "/var/lib/dbus/machine-id"].iter().filter_map(|it| fs::read_to_string(it).ok()).map(|it| it.trim().to_owned()).find(|it| !it.is_empty());
+    let own = own.unwrap_or_else(|| host());
+    let mut out = [0u8; 16];
+    for (to, from) in out.iter_mut().zip(digest(format!("battle {own}").as_bytes())) { *to = from; }
+    out
+}
+
+pub fn host() -> String { fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_owned() }
+pub fn called() -> String { host() }
+
+/// When it last woke up, in milliseconds since 1970; 0 if it never slept. Linux says only for how long it slept in all, so whoever stays
+/// sees that grow, and a command that has just begun can't tell.
+pub fn woke() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SLEPT: AtomicU64 = AtomicU64::new(u64::MAX);
+    static WOKE: AtomicU64 = AtomicU64::new(0);
+    let slept = uptime().saturating_sub(read_clock(1)) / 1000;
+    let before = SLEPT.swap(slept, Ordering::AcqRel);
+    if before != u64::MAX && slept > before.saturating_add(1000) { WOKE.store(read_clock(0) / 1000, Ordering::Release); }
+    WOKE.load(Ordering::Acquire)
+}
+
+// ---- Files.
+
+/// Tells a folder from any other, also from a later one of its name. ext4 gives the number of a file that is gone to the next one, often at
+/// once, so the time at which it was made is a part of this.
+pub fn mark(path: &str) -> Option<String> {
+    let about = fs::metadata(path).ok()?;
+    // A `struct statx` of 256 bytes, with the time of birth from 80 on.
+    let mut out = [0u64; 32];
+    // SAFETY: the path ends with a zero, and there is room. -100 is the folder that a relative path begins at, and 0x800 asks for the birth.
+    let is_read = unsafe { statx(-100, format!("{path}\0").as_ptr().cast(), 0, 0x800, out.as_mut_ptr()) } == 0;
+    let born = if is_read && out[0] as u32 & 0x800 != 0 { (out[10], out[11] as u32) } else { (0, 0) };
+    Some(format!("{}.{}.{}{:09}", about.dev(), about.ino(), born.0, born.1))
+}
+
+/// A copy without room for a second one, where the disk can do that, as btrfs and xfs do. False if it can't.
+pub fn clone(from: &str, to: &str) -> bool {
+    let Ok(about) = fs::symlink_metadata(from) else { return false };
+    if !about.is_file() { return false; }
+    let made = || -> std::io::Result<bool> {
+        let source = File::open(from)?;
+        let new = fs::OpenOptions::new().write(true).create_new(true).mode(about.mode() & 0o777).open(to)?;
+        // SAFETY: two open files. It is FICLONE.
+        Ok(unsafe { ioctl_copy(new.as_raw_fd(), 0x4004_9409, source.as_raw_fd()) } == 0)
+    };
+    match made() {
+        Ok(true) => true,
+        Ok(false) => { let _ = fs::remove_file(to); false }
+        Err(_) => false,
+    }
+}
+
+/// The size of the volume with this path, and what of it this person can write now, in bytes.
+pub fn space(path: &str) -> (u64, u64) {
+    // A `struct statvfs`, 112 bytes: the size of a block is the second, then all, free, and free to us.
+    let mut out = [0u64; 14];
+    // SAFETY: the path ends with a zero, and `out` is as large as what is filled.
+    if unsafe { statvfs(format!("{path}\0").as_ptr().cast(), out.as_mut_ptr()) } != 0 { return (0, 0); }
+    (out[2].saturating_mul(out[1]), out[4].saturating_mul(out[1]))
+}
+
+/// There is no Keychain: a login is in the program's own file, and that was looked at before.
+pub fn has_login(_: &str, _: Option<&str>) -> Option<bool> { Some(false) }
+
+pub fn has_git() -> bool { true }
+
+/// The account's home and shell, by `/etc/passwd`. The C library's own way asks what a machine has for its accounts, such as LDAP, with parts
+/// of the machine's own C library, and an older one of those ends a program that has the library in itself. Whoever isn't in the file has
+/// `$HOME` and `$SHELL` from the login.
+pub fn account() -> Option<(String, String)> {
+    // SAFETY: no conditions.
+    account_in(&text("/etc/passwd"), unsafe { c::getuid() })
+}
+fn account_in(file: &str, uid: u32) -> Option<(String, String)> {
+    file.lines().map(|it| it.split(':').listed()).find(|it| it.len() > 6 && it[2].parse() == Ok(uid)).map(|it| (it[5].to_owned(), it[6].to_owned()))
+}
+
+/// What a file has, as far as it goes.
+pub fn text(path: &str) -> String { let mut out = String::new(); if let Ok(mut it) = File::open(path) { let _ = it.read_to_string(&mut out); } out }
+
+/// Whether this is root, whose sessions Claude Code gives no full access.
+pub fn is_root() -> bool {
+    // SAFETY: it takes nothing and always answers.
+    unsafe { c::getuid() == 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_about_a_process_is_read_from_its_end() {
+        let more = "S 7 8 9 34816 10 4194304 1 2 3 4 50 60 70 80 20 5 1 0 12345 1000 200 18446744073709551615";
+        let it = Stat::read(format!("42 (a) b (c) {more}").as_bytes()).unwrap();
+        assert_eq!((it.name.as_str(), it.at(4), it.at(8), it.at(14), it.at(19), it.at(22)), ("a) b (c", 7, 10, 50, 5, 12345));
+        assert!(!it.is_over() && Stat::read(format!("42 (x) {}", more.replacen('S', "Z", 1)).as_bytes()).unwrap().is_over());
+        for no in ["", "42", "42 (x", "42 (x) S 1"] { assert!(Stat::read(no.as_bytes()).is_none(), "{no}"); }
+    }
+
+    #[test]
+    fn an_account_has_a_home_and_a_shell() {
+        let file = "root:x:0:0:root:/root:/bin/bash\n# no\n\nme:x:1000:1000:Me,,,:/home/me:/usr/bin/zsh\n+::::::\n";
+        assert_eq!(account_in(file, 1000), Some(("/home/me".to_owned(), "/usr/bin/zsh".to_owned())));
+        assert!(account_in(file, 1).is_none() && account_in("", 0).is_none());
+    }
+
+    #[test]
+    fn a_folder_of_the_same_name_is_another_one() {
+        let path = format!("{}/battle-mark-{}", std::env::temp_dir().display(), std::process::id());
+        let made = || { fs::create_dir(&path).unwrap(); let own = mark(&path).unwrap(); fs::write(format!("{path}/a"), "").unwrap(); assert_eq!(mark(&path).as_ref(), Some(&own)); fs::remove_dir_all(&path).unwrap(); own };
+        let one = made();
+        // The time at which it was made goes in steps of some milliseconds, and no session is there again as soon as that.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let two = made();
+        assert!(one != two && mark(&path).is_none(), "{one}");
+    }
+
+    #[test]
+    fn it_knows_this_process() {
+        let own = std::process::id() as i32;
+        assert!(parent(own).is_some_and(|it| below(it).contains(&own)) && !has_port(own));
+        assert_eq!(born(own), born(own));
+        assert!(born(own).is_some_and(|it| it / 1_000_000 <= read_clock(0) / 1_000_000 + 1) && program(own) != "" && parent(i32::MAX).is_none());
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(has_port(own));
+        drop(port);
+        assert!(space("/").0 > space("/").1 && space("/no/such") == (0, 0));
+    }
+}

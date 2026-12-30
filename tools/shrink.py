@@ -748,10 +748,10 @@ def tightened(it, is_lessened=False):
 
 class Alone:
     """A function by itself, as same.py asks for it, before there is a link: at HERE, with the jumps to the runtime that it
-    needs behind it. What else it refers to has an address that nothing is at."""
+    needs behind it, and those of the `pieces` that it goes to. What else it refers to has an address that nothing is at."""
     HERE, ELSEWHERE = 4096, 1 << 40
 
-    def __init__(self, symbol, contents, references):
+    def __init__(self, symbol, contents, references, pieces):
         self.places, self.all, self.at, near = {symbol: self.HERE}, [], {}, {}
         self.jumps = None
         self.end = self.HERE + len(contents)
@@ -763,6 +763,9 @@ class Alone:
                     near[target] = len(self.all)
                     self.put(struct.pack("<I", JUMP), [(0, BRANCH, target)])
                 self.all[at] |= (near[target] - at) << 5
+            elif target in pieces and target not in self.places:
+                self.places[target] = self.HERE + 4 * len(self.all)
+                self.put(pieces[target].contents, pieces[target].references)
 
     def put(self, contents, references):
         start = self.HERE + 4 * len(self.all)
@@ -795,10 +798,10 @@ class Alone:
         return self.jumps
 
 
-def does_same(symbol, before, after, stays=()):
+def does_same(symbol, before, after, pieces=(), stays=()):
     """Whether same.py finds that a function does what it did. Both are the instructions and the references, and `stays` has
     what is in place of a symbol by now, if it is another one."""
-    made = Alone(symbol, *after)
+    made = Alone(symbol, *after, pieces)
     stays = dict(stays)
     try:
         checker.compared(checker.Before(*before), made, made.HERE, lambda target: [made.address(stays.get(target, target))])
@@ -903,18 +906,38 @@ def resolve(code, at, field, distance):
         struct.pack_into("<I", code, at, (distance + 4) >> 32 & 0xFFFFFFFF)
 
 
+# Where time matters, by the start of the name: what draws, reads what a program writes, looks for something, and computes. A
+# shared piece costs a call and a return each time, and the processor takes fewer instructions at once.
+HOT = tuple(it.encode() for it in """
+core:: alloc:: heap:: os:: global:: access:: std:: yeoul:: tarae_ring:: tarae_vt:: tarae::json tarae::keeper tarae::queue
+tarae::session tarae::daemon tarae::attach battle::paint battle::mac battle::boxes battle::select battle::view battle::surface
+battle::phone::drawn battle::find battle::seek battle::link battle::hover battle::list battle::flow battle::instant
+battle::look_back battle::said battle::record battle::theme battle::phone::push battle::phone::voice battle::phone::http battle::back::
+battle::clean battle::words battle_main""".split())
 # The routines of the runtime that use no stack: Overflow and Panic end the process, and Copy, Fill, Compare and Remainder work
 # with registers only. The others call C.
 NO_STACK = {(RUNTIME, number, 0) for number in (1, 12, 7, 13, 14, 16)}
+WORTH = 3  # instructions that a piece has to save
 
 
 def further(items, order, forms, was, stays, alike, apart):
-    """What needs to know of all functions: which don't have to look at the stack. Writes the functions in `forms` anew. Each
-    that isn't found to do the same as `was` of it, and of those in `alike` that it stands for, stays as it is."""
+    """What needs to know of all functions: which don't have to look at the stack, and what several have in common. Writes the
+    functions in `forms` anew, and gives the symbols of the new ones. Each that isn't found to do the same as `was` of it, and
+    of those in `alike` that it stands for, stays as it is."""
     taken = {stays.get(target, target) for s in order for _, field, target in items[s].references
              if items[s].kind != CODE or s[0] == RECIPE or field == ADDRESS}
     forms = {s: (renamed(known, stays), first) for s, (known, first) in forms.items() if stays[s] == s}
     flow.unchecked(forms, taken, apart, NO_STACK)
+    is_hot = {s for s in forms if any(items[o].name.startswith(HOT) for o in (s, *alike.get(s, ())))}
+
+    def name(number):
+        symbol = FUNCTION, child(root(b"outlined"), b"%d" % number)
+        check(symbol not in items, "two items have one hash")
+        return symbol
+
+    pieces = {}
+    for number, (symbol, (words, references)) in enumerate(flow.outlined(forms, lambda s: s not in is_hot, WORTH, name).items()):
+        pieces[symbol] = Item(symbol, b"outlined#%d" % number, b"", CODE, struct.pack("<%dI" % len(words), *words), references, 1)
 
     def look(symbol):
         try:
@@ -924,16 +947,19 @@ def further(items, order, forms, was, stays, alike, apart):
         if len(now[0]) >= len(items[symbol].contents):
             return None
         its = {was[o][0]: was[o] for o in (symbol, *alike.get(symbol, ())) if o in was}
-        return now if all(does_same(symbol, it, now, stays) for it in its.values()) else False
+        return now if all(does_same(symbol, it, now, pieces, stays) for it in its.values()) else False
 
     those = sorted(forms, key=lambda s: -len(items[s].contents))
-    stay = 0
+    used, stay = set(), 0
     for symbol, now in zip(those, Workers(look).all(those)):
         stay += now is False
         if now:
             items[symbol].contents, items[symbol].references = now
+            used.update(target for _, _, target in now[1])
     if stay:
         print(f"shrink.py: {stay} functions could be shorter, but it isn't clear that they would do the same", file=sys.stderr)
+    items.update(pieces)
+    return [symbol for symbol in pieces if symbol in used]
 
 
 def shrink(objects, crate):
@@ -1004,7 +1030,7 @@ def shrink(objects, crate):
         if stays[symbol] != symbol:
             alike.setdefault(stays[symbol], []).append(symbol)
     order = [s for s in order if stays[s] == s]
-    further(items, order, forms, was, stays, alike, outside | {main})
+    order += further(items, order, forms, was, stays, alike, outside | {main})
     code = [s for s in order if items[s].kind == CODE]
 
     # The start code refers to the recipes of copies, and to those of statics that hold tables.

@@ -3,14 +3,14 @@
 //! Each has two threads that sleep: one waits for the end of `battle link`, which it then starts again, and one for the next event of
 //! the daemon over there, or, while there is no line, for a change of the file where `link` says how it is.
 
-use super::{FILE, Host, Link, full, full_folder, ssh};
+use super::facts::{self, Book, Told};
+use super::{FILE, Host, Link, full, full_folder, ssh, whose};
 use crate::list::{Place, Session};
 use crate::{daemon, settings};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::lang::rust::native::sync::{Condvar, Mutex};
-use std::os::darwin::process::{ChildStdin, Command, Stdio};
-use std::os::fd::FromRawFd;
+use crate::system::command::{ChildStdin, Command, Stdio};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -44,6 +44,8 @@ struct Line {
     opened: Vec<(Value, u64)>,
     /// What is being closed from here, by its id and mark, and at which count it was, once it is.
     closing: Vec<(String, String, Option<u64>)>,
+    /// What the battle there knows of them.
+    facts: Book,
     /// Whether the usual places for the program have been looked through.
     has_searched: bool,
 }
@@ -51,7 +53,7 @@ struct Line {
 impl Line {
     fn new(host: Host, link: Link) -> Line {
         let turn = TURNS.fetch_add(1, Ordering::Relaxed) + 1;
-        Line { host, turn, link, said: String::new(), pipe: None, all: Vec::new(), raw: Vec::new(), is_fresh: false, places: Vec::new(), asked: Vec::new(), lists: 0, opened: Vec::new(), closing: Vec::new(), has_searched: false }
+        Line { host, turn, link, said: String::new(), pipe: None, all: Vec::new(), raw: Vec::new(), is_fresh: false, places: Vec::new(), asked: Vec::new(), lists: 0, opened: Vec::new(), closing: Vec::new(), facts: Book::default(), has_searched: false }
     }
 
     /// One that was started and closed before it was in a list has no mark.
@@ -61,13 +63,15 @@ impl Line {
     fn hear(&mut self, all: Vec<Session>, raw: Vec<Value>, at: u64) {
         lists::keep(&mut self.opened, |(one, then)| *then >= at && !all.iter().any(|it| one.get("id").and_then(Value::as_str) == Some(it.id.as_str())));
         lists::keep(&mut self.closing, |it| it.2.is_none_or(|then| then >= at));
+        self.facts.listed(&all);
         (self.all, self.raw, self.is_fresh) = (all, raw, true);
     }
 
     /// The sessions there: those that were heard of last, with what was started from here since and without what was closed from here.
     /// Nobody asks for the parts, so a session that the person has just opened is never missing.
     fn sessions(&self) -> Vec<Session> {
-        self.all.iter().cloned().chain(self.opened.iter().map(|it| daemon::far_session(&it.0))).filter(|it| !self.is_closing(it)).map(|it| Session { away: !self.is_fresh, ..it }).listed()
+        let now = crate::talk::now();
+        self.all.iter().cloned().chain(self.opened.iter().map(|it| daemon::far_session(&it.0))).filter(|it| !self.is_closing(it)).map(|it| self.facts.with(Session { away: !self.is_fresh, ..it }, now)).listed()
     }
     fn raw(&self) -> Vec<Value> {
         self.raw.iter().chain(self.opened.iter().map(|it| &it.0)).filter(|it| !self.is_closing(&daemon::far_session(it))).cloned().listed()
@@ -94,6 +98,9 @@ pub fn begin_with(holds: bool) {
 
 /// Calls `told`, on any thread, whenever a machine or one of its sessions is otherwise.
 pub fn on_change(told: fn()) { TOLD.lock().put(told); }
+
+/// Has all who listen look again, as when something is known of a session that they show.
+pub fn tell_all() { tell(); }
 
 fn tell() {
     CHANGED.notify_all();
@@ -125,6 +132,8 @@ pub fn refresh() {
             if let Some(old) = before.iter_mut().find(|it| host.is_on && it.host.is_on && it.host.name == host.name && it.host.to == host.to) {
                 (line.all, line.raw, line.places) = (std::mem::take(&mut old.all), std::mem::take(&mut old.raw), std::mem::take(&mut old.places));
                 (line.lists, line.opened, line.closing) = (old.lists, std::mem::take(&mut old.opened), std::mem::take(&mut old.closing));
+                line.facts = std::mem::take(&mut old.facts);
+                line.facts.is_asking = false;
             }
             if host.is_on { new.put((host.clone(), line.turn)); }
             lines.put(line);
@@ -195,17 +204,9 @@ fn nudge(which: impl Fn(&Line) -> bool + Drop) {
     for it in LINES.lock().iter_mut().filter(|it| which(it)) { if let Some(pipe) = &mut it.pipe { let _ = pipe.write_all(b"\n"); } }
 }
 
-unsafe extern "C" {
-    fn notify_register_file_descriptor(name: *const u8, fd: *mut i32, flags: i32, token: *mut i32) -> u32;
-    fn notify_post(name: *const u8) -> u32;
-}
-
 /// What the phone's server calls when somebody there presses "try again": the lines are the app's. It says nothing but that.
 const CALLED: &std::ffi::CStr = c"battle.hosts.again";
-pub fn call_again() {
-    // SAFETY: a name that ends with 0.
-    unsafe { notify_post(CALLED.as_ptr().cast()); }
-}
+pub fn call_again() { crate::system::shout(CALLED); }
 
 /// When the Mac comes into another network, a line that is up is probably dead, and one that is down may come back. That the Mac has
 /// slept, `link` finds out itself.
@@ -220,12 +221,7 @@ fn notice_networks() {
 
 fn notice(name: &'static std::ffi::CStr, wait: u64, which: fn(&Line) -> bool) {
     crate::thread::aside(move || {
-        let (mut fd, mut token) = (-1, 0);
-        // SAFETY: a name that ends with 0, and room for the two answers. The descriptor is then ours.
-        let mut from = unsafe {
-            if notify_register_file_descriptor(name.as_ptr().cast(), &mut fd, 0, &mut token) != 0 || fd < 0 { return; }
-            fs::File::from_raw_fd(fd)
-        };
+        let Some(mut from) = crate::system::hear(name) else { return };
         let mut buffer = [0u8; 256];
         while from.read(&mut buffer).is_ok_and(|n| n > 0) {
             std::thread::sleep(Duration::from_millis(wait));
@@ -271,7 +267,7 @@ fn take_state(turn: u64, state: Option<&tarae::hosts::State>) -> Option<bool> {
     let mut search = None;
     let (is_other, is_up) = with(turn, |it| {
         let said = state.and_then(|it| it.why.as_deref()).unwrap_or("");
-        let (why, is_missing) = ssh::why(said, &it.host.to, &it.host.name);
+        let (why, is_missing) = super::trouble::why(said, &it.host.to, &it.host.name);
         let link = match state.map(|it| it.state.as_str()) {
             Some("up") => Link::Up,
             Some("down") => Link::Down { since: state.map_or(0, |it| it.since * 1000), why },
@@ -303,10 +299,16 @@ fn listen(name: &str, turn: u64) -> Result<(), ()> {
     daemon::tell_colors(&mut events);
     events.call("events", Value::object([])).map_err(drop)?.map_err(drop)?;
     let mut asks = tarae::hosts::connect(name).map_err(drop)?;
+    with(turn, |it| it.facts.begin()).ok_or(())?;
     ask(turn, &mut asks)?;
     let mut events = events.into_stream();
     // One that never ends is none.
-    let mut next = |events: &mut BufReader<UnixStream>| { let mut line = String::new(); matches!(events.take(1 << 20).read_line(&mut line), Ok(n) if n > 0) && line.ends_with('\n') };
+    let mut next = |events: &mut BufReader<UnixStream>| {
+        let mut line = String::new();
+        if !matches!(events.take(1 << 20).read_line(&mut line), Ok(n) if n > 0) || !line.ends_with('\n') { return false; }
+        if let Ok(event) = tarae::json::parse(line.trim()) { let _ = with(turn, |it| it.facts.happened(name, &event)); }
+        true
+    };
     while next(&mut events) {
         // What came meanwhile is in the same list.
         while events.buffer().contains(&b'\n') { if !next(&mut events) { return Ok(()); } }
@@ -345,10 +347,80 @@ fn take(turn: u64, all: Value, at: u64) {
         }
         ask
     });
+    if let Some((name, all)) = with(turn, |it| (it.host.name.clone(), it.all.clone())) { crate::restore::heard(&name, &all, HOLDS.load(Ordering::Acquire)); }
     tell();
+    gather(turn);
     let Some(ask) = ask.filter(|it| !it.is_empty()) else { return };
     crate::thread::aside(move || learn(turn, &ask));
 }
+
+// ---- What the battle there knows of its sessions.
+
+/// Things happen together, and this long they are waited for.
+const TOGETHER: Duration = Duration::from_millis(200);
+/// How often a question that wasn't answered is asked again before the next thing happens, and after how long.
+const TRIES: u32 = 3;
+const AGAIN: Duration = Duration::from_secs(5);
+
+/// Asks about those of which there is something new, one question at a time. Without any there is no thread and no question.
+fn gather(turn: u64) {
+    let is_mine = with(turn, |it| it.is_fresh && !it.facts.is_asking && it.facts.is_due() && { it.facts.is_asking = true; true }) == Some(true);
+    if !is_mine { return; }
+    crate::thread::aside(move || {
+        let (mut tries, mut was_refused) = (0, false);
+        loop {
+            std::thread::sleep(TOGETHER);
+            let Some(Some((name, numbers))) = with(turn, |it| {
+                let numbers = if it.is_fresh { it.facts.due() } else { Vec::new() };
+                it.facts.is_asking = !numbers.is_empty();
+                it.facts.is_asking.then(|| (it.host.name.clone(), numbers))
+            }) else { return };
+            let ids = Value::Array(numbers.iter().map(|it| it.as_str().into()).listed());
+            let (from, began) = (crate::talk::now(), std::time::Instant::now());
+            let answer = super::tell(&name, facts::WORD, Value::object([("ids", ids)]));
+            let to = crate::talk::now();
+            // The Mac slept while it was on its way, or its clock was set, and what time it is there isn't known by it.
+            let is_odd = to.abs_diff(from.saturating_add(began.elapsed().as_millis() as u64)) > 1000;
+            match answer {
+                Ok(it) if !is_odd => {
+                    (tries, was_refused) = (0, false);
+                    let Some((accounts, later)) = with(turn, |own| own.facts.hear(&it, from, to)) else { return };
+                    whose::run_as(&name, accounts);
+                    for (id, at) in later { look_again(turn, id, at); }
+                    tell();
+                }
+                // One from before there was this says no each time. It is asked when the line begins anew, and may be another by then. Once can
+                // have been for lack of a connection.
+                Err((_, true)) if was_refused => { let _ = with(turn, |it| { it.facts.is_refused(); it.facts.is_asking = false; }); return; }
+                other => {
+                    was_refused = matches!(other, Err((_, true)));
+                    tries += 1;
+                    // Then they wait for the next thing that happens.
+                    let _ = with(turn, |it| { it.facts.missed(&numbers); it.facts.is_asking = tries <= TRIES; });
+                    if tries > TRIES { return; }
+                    std::thread::sleep(AGAIN);
+                }
+            }
+        }
+    });
+}
+
+/// Asks once more about this one at that time, if nothing has happened in it until then.
+fn look_again(turn: u64, id: String, at: u64) {
+    crate::thread::aside(move || {
+        std::thread::sleep(Duration::from_millis(at.saturating_sub(crate::talk::now()).min(3_600_000) + 500));
+        if with(turn, |it| it.facts.look_again(&id, at)) == Some(true) { gather(turn); }
+    });
+}
+
+fn known<R: Drop>(id: &str, f: impl FnOnce(&Told) -> R + Drop) -> Option<R> {
+    let name = super::apart(id).0?;
+    LINES.lock().iter().find(|it| it.host.name == name)?.facts.told(id).map(f)
+}
+/// What was said there last, by the person and by the agent.
+pub fn told(id: &str) -> Option<Told> { known(id, |it| it.clone()) }
+/// The same as the line in the list has it: [`crate::last::both`].
+pub fn last_words(id: &str) -> Option<(String, String)> { known(id, |it| it.last.clone()) }
 
 /// Asks where these folders are, as only the machine itself can read git's files there.
 fn learn(turn: u64, ask: &[(String, String)]) {
@@ -375,13 +447,13 @@ fn place_of(it: &Value, name: &str, folder: &str) -> Option<Place> {
 /// How the line is, in the process that knows it; in another one, as `link` wrote it down. Why is said in the language of now.
 pub fn link(name: &str) -> Link {
     if let Some(it) = LINES.lock().iter().find(|it| it.host.name == name) {
-        let why = || ssh::why(&it.said, &it.host.to, &it.host.name).0;
+        let why = || super::trouble::why(&it.said, &it.host.to, &it.host.name).0;
         return match &it.link { Link::Down { since, .. } if !it.said.is_empty() => Link::Down { since: *since, why: why() }, Link::Refused(_) if !it.said.is_empty() => Link::Refused(why()), other => other.clone() };
     }
     if HAS_BEGUN.load(Ordering::Acquire) { return Link::Off; }
     let Some(host) = super::find(name).filter(|it| it.is_on) else { return Link::Off };
     let Some(state) = tarae::hosts::state(name).filter(|it| is_running(it.pid)) else { return Link::Off };
-    let why = ssh::why(state.why.as_deref().unwrap_or(""), &host.to, name).0;
+    let why = super::trouble::why(state.why.as_deref().unwrap_or(""), &host.to, name).0;
     match state.state.as_str() { "up" => Link::Up, "down" => Link::Down { since: state.since * 1000, why }, "refused" => Link::Refused(why), _ => Link::Joining }
 }
 
@@ -408,6 +480,9 @@ pub fn opened(name: &str, what: &Value, answer: &Value) {
 
 /// This session is being closed from here, and for the person it is gone. The mark is empty for one that hasn't got any yet.
 pub fn closing(id: &str, mark: &str) { on_line(id, |it| it.closing.put((id.to_owned(), mark.to_owned(), None))); }
+
+/// Whether the one with this mark is on its way out still.
+pub fn is_closing(mark: &str) -> bool { LINES.lock().iter().any(|it| it.closing.iter().any(|own| own.1 == mark && own.2.is_none())) }
 
 /// It is closed; or it couldn't be, and is there again.
 pub fn closed(id: &str, mark: &str, is_gone: bool) {

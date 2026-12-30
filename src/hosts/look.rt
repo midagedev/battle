@@ -1,0 +1,241 @@
+//! What a machine has to be told apart by before it is added: its system, who one is there, whether battle and the agents are there and signed in,
+//! and how much room it has. Nothing is written there, and no file with a key or a login is opened: an agent is asked by its own command,
+//! and only by the number that it ends with, as what it prints has the person's address in it.
+
+use super::trouble::Step;
+use super::{Host, There, Trouble, ssh};
+use tarae::json::Value;
+use tarae_vt::lists::{Grow, ToList};
+
+/// One of the agents there.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Agent {
+    pub program: String,
+    /// The folder it is in.
+    pub folder: String,
+    /// `None` if it has no command to say so, or didn't answer.
+    pub is_signed_in: Option<bool>,
+}
+
+/// What was found. Only what `trouble` says is known if there is any but that battle isn't there.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+pub struct Look {
+    pub trouble: Option<Trouble>,
+    /// `macos`, `windows` or `linux`, and `arm64` or `x64`, or as the machine says it.
+    pub system: String,
+    pub cpu: String,
+    pub name: String,
+    pub user: String,
+    pub is_root: bool,
+    /// Usual accounts there that can sign in. Only looked for if one comes in as root.
+    pub others: Vec<String>,
+    /// The version of the battle there.
+    pub battle: String,
+    pub agents: Vec<Agent>,
+    /// In MB, where the person's folder is.
+    pub room: Option<u64>,
+    /// What its processor hasn't got of what battle is made for.
+    pub lacks: Vec<String>,
+    /// An ARM one without glibc, or with one from before 2.34, which battle for that needs.
+    pub has_no_glibc: bool,
+    /// It has what it takes to load battle itself.
+    pub can_load: bool,
+    /// All that is the person's ends there when they sign out.
+    pub ends_sessions: bool,
+}
+
+/// For any `sh`. What it asks the agents ends at once by itself; `--help` first, as one from before there was `auth` would take the words for a
+/// request and send it. A shell that the person has set up knows more folders than one that `ssh` starts.
+const SCRIPT: &str = r#"LC_ALL=C; export LC_ALL
+echo 'BATTLE-LOOK 1'
+echo "system $(uname -s)"
+echo "cpu $(uname -m)"
+echo "name $(uname -n)"
+echo "user $(id -un)"
+uid=$(id -u)
+echo "uid $uid"
+set -- $(df -Pk "$HOME" 2>/dev/null | tail -n 1)
+echo "room $4"
+if [ "$(uname -s)" = Linux ]; then
+  case $(uname -m) in
+    x86_64|amd64) for it in NEEDS; do grep -m 1 '^flags' /proc/cpuinfo | grep -qw "$it" || echo "lacks $it"; done;;
+    aarch64|arm64)
+      own=$(getconf GNU_LIBC_VERSION 2>/dev/null); own=${own#glibc 2.}; own=${own%%.*}
+      [ "$own" -ge 34 ] 2>/dev/null || echo noglibc;;
+  esac
+  command -v curl >/dev/null && command -v sha256sum >/dev/null && echo loads
+  login() { busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager "$1" 2>/dev/null; }
+  if [ "$(login KillUserProcesses)" = "b true" ] && ! [ -e "/var/lib/systemd/linger/$(id -un)" ]; then
+    login KillExcludeUsers | grep -qF "\"$(id -un)\"" || echo ends
+  fi
+fi
+own=$("${SHELL:-/bin/sh}" -lc env </dev/null 2>/dev/null | sed -n 's/^PATH=//p' | tail -n 1)
+PATH="$own:$PATH:$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$HOME/.npm-global/bin:$HOME/.bun/bin:$HOME/.volta/bin"
+for it in "$HOME"/.nvm/versions/node/*/bin; do [ -d "$it" ] && PATH="$PATH:$it"; done
+export PATH
+if [ "$uid" = 0 ]; then
+  { getent passwd 2>/dev/null || cat /etc/passwd; } | while IFS=: read -r n x u g c h s; do
+    case $s in ''|*/nologin|*/false|*/sync) continue;; esac
+    [ "$u" -ge 1000 ] 2>/dev/null && [ "$u" -lt 60000 ] && echo "other $n"
+  done
+fi
+for it in PLACES; do command -v "$it" >/dev/null 2>&1 && echo "battle $it"; done
+for it in AGENTS; do
+  at=$(command -v "$it" 2>/dev/null) || continue
+  case $at in /*) ;; *) continue;; esac
+  is=unknown
+  case $it in
+    claude) if claude auth --help </dev/null 2>/dev/null | grep -q 'claude auth'; then claude auth status </dev/null >/dev/null 2>&1; is=$?; fi;;
+    codex) codex login status </dev/null >/dev/null 2>&1; is=$?;;
+  esac
+  echo "agent $it $is ${at%/*}"
+done
+echo end
+"#;
+
+fn script() -> String {
+    let agents = crate::agent::all().iter().map(|it| it.program).listed().join(" ");
+    // Without quotes, so that the shell puts the person's folder in the place of `~`.
+    SCRIPT.replace("PLACES", &ssh::PLACES.join(" ")).replace("AGENTS", &agents).replace("NEEDS", &super::put::NEEDS.join(" "))
+}
+
+/// What came of [`SCRIPT`]: a look, and whether there is a battle.
+#[derive(Debug, Drop)]
+enum Read { All(Look, bool), /** It stopped before its end, so what it didn't say isn't known either. */ Cut, /** It wasn't a shell of that kind that answered. */ Other }
+
+fn read(said: &str) -> Read {
+    let mut lines = said.lines().skip_while(|it| it.trim() != "BATTLE-LOOK 1");
+    if lines.next().is_none() { return Read::Other; }
+    let (mut out, mut has_battle, mut is_whole) = (Look::default(), false, false);
+    for line in lines {
+        let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
+        let rest = crate::notify::plain(rest);
+        match word {
+            "system" => out.system = match rest.as_str() { "Darwin" => "macos".to_owned(), "Linux" => "linux".to_owned(), it if ["MINGW", "MSYS", "CYGWIN"].iter().any(|own| it.starts_with(own)) => "windows".to_owned(), it => super::only(it, " _-") },
+            "cpu" => out.cpu = match rest.as_str() { "arm64" | "aarch64" => "arm64".to_owned(), "x86_64" | "amd64" => "x64".to_owned(), it => super::only(it, " _-") },
+            "name" => out.name = rest,
+            "user" => out.user = super::only(&rest, "._-"),
+            "uid" => out.is_root = rest == "0",
+            "room" => out.room = rest.parse::<u64>().ok().map(|it| it / 1024),
+            // It may get into a command.
+            "other" => if out.others.len() < 20 && !rest.is_empty() && !rest.starts_with('-') && rest.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) { out.others.put(rest); },
+            "lacks" => if out.lacks.len() < 10 && super::put::NEEDS.contains(&rest.as_str()) { out.lacks.put(rest); },
+            "loads" => out.can_load = true,
+            "noglibc" => out.has_no_glibc = true,
+            "ends" => out.ends_sessions = true,
+            "battle" => has_battle = true,
+            "end" => is_whole = true,
+            "agent" => {
+                let mut parts = rest.splitn(3, ' ');
+                let (Some(program), Some(is), Some(folder)) = (parts.next(), parts.next(), parts.next()) else { continue };
+                if crate::agent::of(program).is_none() || out.agents.len() > 20 { continue; }
+                out.agents.put(Agent { program: program.to_owned(), folder: folder.to_owned(), is_signed_in: match is { "0" => Some(true), "1" => Some(false), _ => None } });
+            }
+            _ => {}
+        }
+    }
+    if is_whole { Read::All(out, has_battle) } else { Read::Cut }
+}
+
+/// Looks at it. Not on the main thread: it takes some seconds, and half a minute at most.
+pub fn look(host: &Host) -> Look {
+    if !super::is_plain_name(&host.to) { return Look { trouble: Some(Trouble::OddName), ..Look::default() }; }
+    let done = match ssh::shell(host, &script(), 20, &ssh::Stop::default()) { Ok(it) => it, Err(why) => return Look { trouble: Some(why), ..Look::default() } };
+    let of = |there: Result<There, Trouble>, mut out: Look| {
+        match there {
+            Ok(it) => { out.battle = it.battle; if !it.system.is_empty() { out.system = it.system; } if !it.name.is_empty() { out.name = it.name; } }
+            Err(why) => out.trouble = Some(super::put::explained(&out, why)),
+        }
+        out
+    };
+    let (out, has_battle) = match read(&done.out) {
+        Read::All(out, has_battle) => (out, has_battle),
+        Read::Cut => return Look { trouble: Some(Trouble::NoAnswer), ..Look::default() },
+        Read::Other => {
+            let why = if done.code.is_none() { Trouble::NoAnswer } else { ssh::trouble(&ssh::last_of(&done.err)) };
+            let never = matches!(why, Trouble::NoAnswer | Trouble::NoName | Trouble::NoSsh | Trouble::Key | Trouble::NewHost | Trouble::ChangedHost) || matches!(&why, Trouble::Other(it) if it.starts_with("ssh: "));
+            // Without `sh` it is Windows, as a rule, and what is known then is what its battle says.
+            return if never { Look { trouble: Some(why), ..Look::default() } } else { of(super::answers(host), Look::default()) };
+        }
+    };
+    if out.system != "windows" && !has_battle { return Look { trouble: Some(super::put::explained(&out, Trouble::NoBattle)), ..out }; }
+    of(super::answers(host), out)
+}
+
+/// Only what the machine says of itself, for one whose battle doesn't answer. `None` if it has no `sh`, the line isn't there or was cut, or it is stopped.
+pub fn glance(host: &Host, stop: &ssh::Stop) -> Option<Look> {
+    match read(&ssh::shell(host, &script(), 20, stop).ok()?.out) { Read::All(out, _) => Some(out), _ => None }
+}
+
+impl Look {
+    /// What is left to do there for the person. What matters most is first.
+    pub fn step(&self) -> Option<Step> {
+        // Nothing is known of the agents of a machine that has no `sh`.
+        if self.user.is_empty() || self.system == "windows" { return None; }
+        if self.is_root && self.system == "linux" { return Some(Step::Root(self.others.first().cloned())); }
+        if self.ends_sessions { return Some(Step::Logout); }
+        if self.agents.is_empty() { return Some(Step::NoAgent); }
+        let is_good = |it: &str| !it.is_empty() && it.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+@".contains(c));
+        self.agents.iter().find(|it| it.is_signed_in == Some(false) && is_good(&it.folder)).map(|it| Step::NoLogin(it.program.clone(), it.folder.clone()))
+    }
+
+    /// `Linux on x64`, for a person.
+    pub fn system_words(&self) -> String {
+        [super::system_words(&self.system), self.cpu.as_str()].into_iter().filter(|it| !it.is_empty()).listed().join(" ")
+    }
+
+    pub fn to_value(&self) -> Value {
+        let words = |all: &[String]| Value::Array(all.iter().map(|it| Value::from(it.as_str())).listed());
+        Value::object([
+            ("system", self.system.as_str().into()), ("cpu", self.cpu.as_str().into()), ("name", self.name.as_str().into()), ("user", self.user.as_str().into()),
+            ("root", self.is_root.into()), ("other_accounts", words(&self.others)), ("battle", self.battle.as_str().into()),
+            ("sessions_end_at_logout", self.ends_sessions.into()), ("free_mb", self.room.map_or(Value::Null, Value::from)),
+            ("agents", Value::Array(self.agents.iter().map(|it| Value::object([("program", it.program.as_str().into()), ("signed_in", it.is_signed_in.map_or(Value::Null, Value::from))])).listed())),
+        ])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_machine_says_is_read_and_what_is_left_is_one_thing() {
+        let Read::All(it, has) = read("motd\nBATTLE-LOOK 1\nsystem Linux\ncpu x86_64\nname ws\nuser root\nuid 0\nroom 2097152\nother dev\nother -x\nother a;b\nagent claude 1 /root/.local/bin\nagent evil 0 /x\nend\n") else { panic!("not whole") };
+        assert!(!has && it.is_root && it.others.join(" ") == "dev" && it.room == Some(2048) && it.system == "linux" && it.cpu == "x64" && it.agents.len() == 1);
+        assert_eq!(it.step(), Some(Step::Root(Some("dev".to_owned()))));
+        assert_eq!(Look { is_root: false, ..it.clone() }.step(), Some(Step::NoLogin("claude".to_owned(), "/root/.local/bin".to_owned())));
+        assert_eq!(Look { is_root: false, agents: Vec::new(), ..it.clone() }.step(), Some(Step::NoAgent));
+        assert_eq!(Look { is_root: false, agents: Vec::new(), ends_sessions: true, ..it.clone() }.step(), Some(Step::Logout));
+        assert!(matches!(read("'sh' is not recognized"), Read::Other));
+        // Without its end it doesn't say that there is no battle.
+        assert!(matches!(read("BATTLE-LOOK 1\nsystem Linux\ncpu x86_64\nuser me\n"), Read::Cut));
+        // What it calls itself can't pass for more than that.
+        let Read::All(it, _) = read(&format!("BATTLE-LOOK 1\nsystem {}\ncpu x64 · me@bank.example\nuser a\u{202e}·b@c\nlacks all sense\nend\n", "Free BSD".repeat(9))) else { panic!("not whole") };
+        assert_eq!((it.system.as_str(), it.cpu.as_str(), it.user.as_str(), it.lacks.len()), ("Free BSDFree BSDFree BSD", "x64  mebankexample", "abc", 0));
+    }
+
+    /// The script itself, in a folder that has a `claude` and a `codex` of the test's.
+    #[test]
+    fn the_script_writes_nothing_and_shows_nothing_of_a_login() {
+        use crate::system::command::{Command, Stdio};
+        let home = std::env::temp_dir().join(format!("battle-look-{}", std::process::id()));
+        let bin = home.join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let put = |name: &str, words: &str| { let at = bin.join(name); std::fs::write(&at, words).unwrap(); std::fs::set_permissions(&at, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap(); };
+        put("claude", "#!/bin/sh\ncase \"$2\" in --help) echo 'Usage: claude auth [command]';; status) echo user@example.com; exit 1;; esac\n");
+        put("codex", "#!/bin/sh\necho user@example.com >&2\n");
+        let file = home.join("script");
+        std::fs::write(&file, script()).unwrap();
+        let mut command = Command::new("/bin/sh");
+        command.args(&[file.to_str().unwrap()]).env("HOME", home.to_str().unwrap()).env("SHELL", "/bin/sh").env("PATH", "/usr/bin:/bin").stdin(Stdio::null());
+        let out = String::from_utf8_lossy(&command.output().unwrap().stdout).into_owned();
+        let all = std::fs::read_dir(&home).unwrap().count();
+        let _ = std::fs::remove_dir_all(&home);
+        let Read::All(it, has) = read(&out) else { panic!("{out}") };
+        assert!(!out.contains("example.com") && out.ends_with("end\n") && all == 2, "{out}");
+        assert!(it.system == crate::system::NAME && it.room.is_some() && !it.user.is_empty(), "{out}");
+        let _ = has;
+        assert!(it.agents.iter().map(|it| format!("{}={:?}", it.program, it.is_signed_in)).listed().join(" ").starts_with("claude=Some(false) codex=Some(true)"), "{out}");
+    }
+}

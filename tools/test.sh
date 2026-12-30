@@ -10,6 +10,12 @@ set -euo pipefail
 renice -n 10 -p $$ > /dev/null 2>&1 || true
 here=$(cd "$(dirname "$0")/.." && pwd)
 words=("$@")
+texts() {
+  # The texts and their translations: a second, and it says more than a test would.
+  /usr/bin/python3 -I "$here/tools/words.py" check
+  # Whether Windows and Linux have the names that the files they share ask for, as nothing here compiles those: another second.
+  /usr/bin/python3 -I "$here/tools/names.py"
+}
 branch=$(git -C "$here" branch --show-current 2> /dev/null || true)
 picked=
 if [ $# = 0 ] && [ -z "${ALL:-}${CI:-}" ] && [ -n "$branch" ] && [ "$branch" != main ]; then
@@ -17,7 +23,7 @@ if [ $# = 0 ] && [ -z "${ALL:-}${CI:-}" ] && [ -n "$branch" ] && [ "$branch" != 
   picked=$(python3 -I "$here/tools/affected.py" --unit) || picked=all
   case $picked in
     all) picked= ;;
-    "") echo "test.sh: nothing that a test could notice differs from main. ALL=1 runs all" >&2; exec /usr/bin/python3 -I "$here/tools/words.py" check ;;
+    "") echo "test.sh: nothing that a test could notice differs from main. ALL=1 runs all" >&2; texts; exit ;;
     *) echo "test.sh: the $(($(wc -l <<< "$picked"))) tests that what differs from main can touch (tools/affected.py says why). ALL=1 runs all" >&2 ;;
   esac
 fi
@@ -26,8 +32,7 @@ if [ ${#words[@]} = 0 ] && [ -z "$picked" ] && [ -z "${BATTLE_TURN:-}" ] && [ -x
   echo "test.sh: one full run at a time; this one begins when the others are through" >&2
   ALL=1 BATTLE_TURN=1 exec /usr/bin/lockf -k "/tmp/battle-tests.$(id -u)" bash "$here/tools/test.sh"
 fi
-# The texts and their translations: a second, and it says more than a test would.
-/usr/bin/python3 -I "$here/tools/words.py" check
+texts
 # The files of the phone's page without what nobody reads there.
 /usr/bin/python3 -I "$here/tools/test_pack.py"
 opt=${OPT:-}

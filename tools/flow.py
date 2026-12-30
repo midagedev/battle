@@ -1,13 +1,15 @@
-"""What tools/shrink.py leaves out of a function because of what goes on around it, block by block. Two things:
+"""What tools/shrink.py leaves out of a function because of what goes on around it, block by block. Three things:
   - `lessened`: values that a register has already, instructions whose result nobody reads, comparisons that a jump can do by
     itself, and the same end of several blocks.
   - `unchecked`: looks at whether the stack has room, where a function that called this one has looked for both.
+  - `outlined`: instructions in a row that are there several times become one function, in the modules where time matters less.
 
 None of this has to be trusted: shrink.py asks same.py about each function that comes out of here, and keeps what it had if the
 answer isn't yes. `unchecked` does have a rule of its own, and test_shrink.py goes over the calls of the whole program for it.
 
 A function is a dictionary of blocks, as shrink.blocks makes it: the instructions with what they refer to, and how it ends.
 Registers are bits: 0-30 are x0-x30, 31 is sp and 32 the flags."""
+import array
 import collections
 
 import same
@@ -631,3 +633,151 @@ def in_order(calls):
                 if pending:
                     low[pending[-1][0]] = min(low[pending[-1][0]], low[at])
     return circles, order
+
+
+# --- instructions in a row that are there several times
+
+LONGEST = 48  # instructions of one piece
+PUSH, POP = 0xA9BF7BFD, 0xA8C17BFD  # stp x29, x30, [sp, #-16]! and ldp x29, x30, [sp], #16
+NEVER, INSIDE, CALLS, TO_THE_END, LAST = range(5)  # where in a piece an instruction may be: a call only as the last one
+
+
+def link_is_saved(known, first):
+    """For each block, whether the way back lies on the stack as it begins, so that a call does no harm to it."""
+    saved, pending = {first: False}, [first]
+    while pending:
+        at = pending.pop()
+        now = saved[at]
+        for words, refers in known[at][0]:
+            if not refers and words[0] == PUSH:
+                now = True
+            elif not refers and (words[0] == POP or (about(words[0]) or (0, ALL))[1] & LINK and not is_call(words[0])):
+                now = False
+        for to in s.leads(known[at][1]):
+            if to not in saved or saved[to] and not now:
+                saved[to] = now
+                pending.append(to)
+    return saved
+
+
+def is_call(word):
+    return word >> 26 == 0x25 or word & 0xFFFFFC1F == 0xD63F0000
+
+
+def role(words, refers, is_saved, end, is_last):
+    """Where in a piece this may be, in a block that ends so."""
+    word = words[0]
+    is_end = end[0] == s.ENDS
+    if is_end and is_last:
+        return LAST if word == s.RETURN or refers and s.is_jump(word) else NEVER
+    if refers:
+        it = INSIDE if len(words) == 2 else CALLS if is_call(word) else NEVER
+    elif is_call(word):
+        it = CALLS
+    elif about(word) is None or word in (PUSH, 0x910003FD):  # and mov x29, sp
+        return NEVER
+    elif word == POP or about(word)[1] & SP:
+        return TO_THE_END if is_end else NEVER
+    else:
+        it = NEVER if (about(word)[0] | about(word)[1]) & LINK else INSIDE
+    if not is_saved and it in (INSIDE, CALLS):
+        return TO_THE_END if is_end else NEVER  # a jump there leaves the way back as it is
+    return it
+
+
+def outlined(functions, is_cold, least, name):
+    """Puts calls of new functions, or jumps to them, in place of what is there several times in the cold ones, if that saves
+    `least` instructions or more. Gives the new functions: symbols, which `name` makes of a number, with the instructions and
+    their references. The longest go first."""
+    ids, entries, tokens, roles, where = {}, [], [], [], []
+    for symbol, (known, first) in functions.items():
+        if not is_cold(symbol):
+            continue
+        saved = link_is_saved(known, first)
+        for at, (body, end) in known.items():
+            is_saved, stop = saved.get(at, False), len(body) - (3 if end[0] == s.CHOOSES else 0)
+            for number, entry in enumerate(body):
+                words, refers = entry
+                if words[0] in (PUSH, POP) and not refers:
+                    is_saved = words[0] == PUSH
+                it = ids.get(entry)
+                if it is None:
+                    it = ids[entry] = len(entries)
+                    entries.append(entry)
+                tokens.append(it)
+                roles.append(role(words, refers, is_saved, end, number == len(body) - 1) if number < stop else NEVER)
+                where.append((symbol, at, number))
+            tokens.append(-1)
+            roles.append(NEVER)
+            where.append(None)
+    levels = repeated(tokens, roles)
+    used, pieces, sites = bytearray(len(tokens) + LONGEST), [], {}
+    while levels:
+        length, groups = levels.pop()
+        for group in groups:
+            free, last = [], -1
+            for at in group:
+                if at >= last and not any(used[at:at + length]):
+                    free.append(at)
+                    last = at + length
+            if len(free) < 2:
+                continue
+            at = free[0]
+            ends_by = roles[at + length - 1]
+            size = sum(len(entries[it][0]) for it in tokens[at:at + length])
+            if len(free) * (size - 1) - size - (ends_by not in (CALLS, LAST)) < least:
+                continue
+            for at in free:
+                used[at:at + length] = b"\1" * length
+                sites.setdefault(where[at][:2], []).append((where[at][2], length, len(pieces), ends_by == LAST))
+            pieces.append(([entries[it] for it in tokens[at:at + length]], ends_by))
+    symbols = [name(number) for number in range(len(pieces))]
+    for (symbol, at), those in sites.items():
+        known, _ = functions[symbol]
+        body, end = known[at]
+        body = list(body)
+        for number, length, piece, is_jump in sorted(those, reverse=True):
+            body[number:number + length] = [((s.JUMP if is_jump else 0x94000000,), (s.BRANCH, symbols[piece]))]
+        known[at] = body, end
+    made = {}
+    for symbol, (body, ends_by) in zip(symbols, pieces):
+        words, references = [], []
+        for its, refers in body:
+            if refers:
+                references.append((4 * len(words), *refers))
+            words.extend(its)
+        if ends_by == CALLS:  # what it calls goes back to where this was called from
+            words[-1] = s.JUMP if words[-1] >> 26 == 0x25 else 0xD61F0000 | words[-1] & 0x3E0
+        elif ends_by != LAST:
+            words.append(s.RETURN)
+        made[symbol] = words, references
+    return made
+
+
+def repeated(tokens, roles):
+    """For each length, the groups of places where the same is, if it could be a piece. The same of one more is the same of one
+    less, and then the same one."""
+    until, count = [0], 0  # how many before each place are for a piece that goes on to the end
+    for it in roles:
+        count += it == TO_THE_END
+        until.append(count)
+    levels, parts = [], collections.defaultdict(list)
+    for at, (token, it) in enumerate(zip(tokens, roles)):
+        if it != NEVER:
+            parts[token].append(at)
+    for length in range(1, LONGEST + 1):
+        groups = [array.array("i", part) for part in parts.values() if len(part) > 1]
+        if not groups:
+            break
+        fit, parts = [], {}
+        for number, those in enumerate(groups):
+            if length > 1:
+                # The same instructions can have other roles elsewhere, where the way back isn't on the stack.
+                part = those if roles[those[0] + length - 1] == LAST else [at for at in those if until[at] == until[at + length]]
+                if len(part) > 1:
+                    fit.append(part)
+            for at in those:
+                if roles[at + length - 1] in (INSIDE, TO_THE_END) and roles[at + length] != NEVER:
+                    parts.setdefault((number, tokens[at + length]), []).append(at)
+        levels.append((length, fit))
+    return levels

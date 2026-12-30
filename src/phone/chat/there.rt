@@ -1,0 +1,266 @@
+//! The conversation of a session on another machine: its battle reads the record there and says of it what this one would have read here
+//! (`hosts/chat.rt`). Whoever wants a conversation asks for it as for one of this Mac, and only here is it another way. `docs/WHY.md` 310.
+//!
+//! What comes is in memory alone. Nothing is asked of a machine without a line, and what goes wrong is one of three: there is no record, the
+//! battle there is too old to say, or it can't be had now.
+
+use super::{Asked, Part, Page, Source, There, Kind};
+use crate::hosts::{self, Link};
+use crate::phone::api::{self, Answer};
+use crate::phone::drawn::unbase64;
+use crate::phone::names;
+use crate::phone::picture::{self, Picture};
+use crate::said::{Helper, Made, Shown};
+use crate::seek::How;
+use crate::thing::What;
+use crate::{agent, back, daemon};
+use std::lang::rust::native::sync::{Arc, Mutex};
+use tarae::json::Value;
+use tarae_vt::lists::{Grow, ToList};
+
+/// An answer that takes longer isn't waited for. It is a page of text, or one picture.
+const SECONDS: u64 = 12;
+/// Small pictures that stay in memory, in bytes.
+const KEPT: usize = 12 << 20;
+
+/// Why there is nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub(crate) enum Miss { /** It has no record. */ None, /** The battle there doesn't know the question. */ Old(String), /** It could be there the next time. */ Now(String) }
+
+/// Machines whose battle is too old for this, as far as they were asked, and whether the person was told.
+static OLD: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+
+fn ask(session: &str, what: &str, agent: &str, more: Vec<(&str, Value)>) -> Result<Value, Miss> {
+    let (Some(host), own) = hosts::apart(session) else { return Err(Miss::None) };
+    let Some(machine) = hosts::find(host) else { return Err(Miss::Now(hosts::gone(host))) };
+    if hosts::link(host) != Link::Up { return Err(Miss::Now(hosts::no_line(host))); }
+    let mut asked = Value::object([("session", own.into()), ("what", what.into())]);
+    if !agent.is_empty() { asked["agent"] = agent.into(); }
+    for (key, it) in more { asked[key] = it; }
+    let answer = hosts::ask_for(&machine, "chat", &asked, SECONDS).map_err(|why| if why == hosts::too_old(host) {
+        let mut all = OLD.lock();
+        if !all.iter().any(|it| it.0 == host) { all.put((host.to_owned(), false)); }
+        Miss::Old(hosts::too_old(host))
+    } else { Miss::Now(why) })?;
+    // It may have been updated since.
+    tarae_vt::lists::keep(&mut *OLD.lock(), |it| it.0 != host);
+    match answer.get("refused").and_then(Value::as_str) { None => Ok(answer), Some("not_here") => Err(Miss::Old(hosts::too_old(host))), Some(_) => Err(Miss::None) }
+}
+/// Whether the person hasn't been told yet that this machine's battle is too old. Once for each.
+pub(crate) fn is_news(session: &str) -> bool {
+    let Some(host) = hosts::apart(session).0 else { return true };
+    OLD.lock().iter_mut().find(|it| it.0 == host).is_none_or(|it| !std::mem::replace(&mut it.1, true))
+}
+
+/// What there is to do about a session's conversation before it is here.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub(crate) enum Ahead { /** It is read from the disk, in no time. */ Read, /** It takes a moment, and this says so. */ Wait(String), /** Nothing is to be expected, but it may be asked for. */ Quiet, /** This program keeps no record. */ Nothing }
+
+/// On the main thread, so nobody is asked.
+pub(crate) fn ahead(session: &str) -> Ahead {
+    let Some(host) = hosts::apart(session).0 else { return Ahead::Read };
+    let program = hosts::sessions().into_iter().find(|it| it.id == session).map(|it| it.program.clone());
+    let Some(program) = program else { return Ahead::Quiet };
+    if agent::of(&program).is_none_or(|it| Kind::of(it.record).is_none()) { return Ahead::Nothing; }
+    if hosts::link(host) != Link::Up || OLD.lock().iter().any(|it| it.0 == host) { return Ahead::Quiet; }
+    Ahead::Wait(wait_words(host))
+}
+fn wait_words(host: &str) -> String { say!("Getting the conversation from {host}…", host) }
+
+impl Source {
+    /// What to say while it is asked for. Nothing for one of this Mac.
+    pub fn wait_words(&self) -> String { self.host().map(|it| wait_words(it)).unwrap_or_default() }
+    /// The machine that it is on, if that isn't this one.
+    pub fn host(&self) -> Option<&str> { hosts::apart(&self.there.as_ref()?.session).0 }
+}
+
+// ---- A page for the window
+
+/// Which part of whose conversation the window wants: what is new after `after`, what is before `before`, or the end of it. `calls`: how are
+/// those to whom these handed work?
+#[derive(Clone, Debug, Drop)]
+pub(crate) struct Look { pub session: String, pub source: Option<Source>, pub is_helper: bool, pub after: Option<u64>, pub before: Option<u64>, pub to: u64, pub calls: Vec<String> }
+
+/// What there is of it. `is_other`: the session has another record than the one that was asked about.
+#[derive(Drop)]
+pub(crate) struct Seen { pub source: Option<Source>, pub is_other: bool, pub page: Result<Page, Miss>, pub names: Vec<(String, Option<String>)>, pub made: Vec<Made>, pub helpers: Vec<Helper> }
+
+/// Not on the main thread.
+pub(crate) fn look(it: Look) -> Seen { if hosts::is_far(&it.session) { far(it) } else { here(it) } }
+
+fn here(it: Look) -> Seen {
+    // An agent's own record stays where it is. That of a session can be another one from now on. If nobody could be asked, that says nothing of it.
+    let now = if it.is_helper { it.source.clone() } else { daemon::own(&it.session).map_or_else(|| it.source.clone(), |own| Source::of(&own)) };
+    let is_other = now != it.source;
+    let page = now.as_ref().and_then(|source| match (it.before, it.after) {
+        (Some(before), _) if !is_other => source.before(before, it.to),
+        (None, Some(after)) if !is_other => source.after(after).or_else(|| source.last()),
+        _ => source.last(),
+    });
+    let (asked, paths, made) = page.as_ref().filter(|it| !it.parts.is_empty()).map(|page| names::made_in(&page.parts, &back::folders(&it.session))).unwrap_or_default();
+    let calls = it.calls.iter().map(|it| it.as_str()).listed();
+    let helpers = now.as_ref().filter(|_| !calls.is_empty()).map(|it| it.handed(&calls)).unwrap_or_default().iter().filter_map(helper).listed();
+    Seen { source: now, is_other, page: page.ok_or(Miss::None), names: asked.into_iter().zip(paths).listed(), made, helpers }
+}
+
+fn helper(it: &Value) -> Option<Helper> {
+    let text = |name: &str| it.get(name).and_then(|it| it.as_str()).map(|it| it.to_owned());
+    let number = |name: &str| it.get(name).and_then(|it| it.as_u64()).unwrap_or(0);
+    Some(Helper { id: text("id")?, call: text("call")?, is_over: it.get("over").and_then(|it| it.as_bool()) == Some(true), began: number("began"), moved: number("moved") })
+}
+
+fn far(it: Look) -> Seen {
+    let agent = it.source.as_ref().and_then(|it| it.there.as_ref()).map(|it| it.agent.clone()).unwrap_or_default();
+    let file = it.source.as_ref().map(|it| it.path.clone()).filter(|it| !it.is_empty());
+    let asked = Asked { before: it.before, after: if it.before.is_some() { None } else { it.after }, to: it.to, file: file.clone() };
+    let not = |why: Miss| Seen { source: it.source.clone(), is_other: false, page: Err(why), names: Vec::new(), made: Vec::new(), helpers: Vec::new() };
+    // What moves in a shell isn't a reason to ask that machine for what a shell never has.
+    if ahead(&it.session) == Ahead::Nothing { return not(Miss::None); }
+    let answer = match page_of(&it.session, &agent, &asked, &it.calls) { Ok(it) => it, Err(why) => return not(why) };
+    let host = hosts::apart(&it.session).0.unwrap_or("");
+    let Some(page) = Page::received(&answer) else { return not(Miss::Now(odd(host))) };
+    let name = text(&answer, "file");
+    let is_other = file.is_some_and(|it| it != name);
+    let kind = if !agent.is_empty() { Kind::Helper } else if text(&answer, "kind") == "claude" { Kind::Claude } else { Kind::Codex };
+    let source = Source { kind, path: name, there: Some(There { session: it.session.clone(), agent }) };
+    // A path from there says which machine it is of, as a folder does. So nothing here takes it for one of this Mac.
+    let own = |path: &str| if path.is_empty() { String::new() } else { hosts::full_folder(host, path) };
+    let names = list(&answer, "names").iter().filter_map(|it| { let it = it.as_array()?; Some((it.first()?.as_str()?.to_owned(), Some(own(it.get(1)?.as_str()?)))) }).listed();
+    let made = made(&answer).into_iter().map(|it| Made { path: own(&it.path), ..it }).listed();
+    let parts = page.parts.iter().map(|it| match it {
+        Part::Edited(path) => Part::Edited(own(path)),
+        Part::Gave { path, size } => Part::Gave { path: own(path), size: *size },
+        Part::Shown { call, path, url, title } => Part::Shown { call: call.clone(), path: own(path), url: if crate::link::is_web(url) { url.clone() } else { String::new() }, title: title.clone() },
+        it => it.clone(),
+    }).listed();
+    Seen { source: Some(source), is_other, page: Ok(Page { parts, begin: page.begin, end: page.end, is_next: page.is_next }), names, made, helpers: list(&answer, "agents").iter().filter_map(helper).listed() }
+}
+
+fn odd(host: &str) -> String { say!("{host} gave an answer that battle can't read", host) }
+
+fn page_of(session: &str, agent: &str, it: &Asked, calls: &[String]) -> Result<Value, Miss> {
+    let mut more: Vec<(&str, Value)> = Vec::new();
+    for (key, it) in [("before", it.before), ("after", it.after), ("to", Some(it.to).filter(|it| *it < u64::MAX))] { if let Some(it) = it { more.put((key, it.into())); } }
+    if let Some(it) = &it.file { more.put(("file", it.as_str().into())); }
+    if !calls.is_empty() { more.put(("calls", as_list(calls.iter().map(|it| it.as_str())))); }
+    ask(session, "page", agent, more)
+}
+
+fn as_list<'a>(all: impl Iterator<Item = &'a str> + Drop) -> Value { Value::Array(all.map(|it| Value::from(it)).collect()) }
+fn text(it: &Value, key: &str) -> String { it.get(key).and_then(Value::as_str).unwrap_or("").to_owned() }
+fn list<'a>(it: &'a Value, key: &str) -> &'a [Value] { it.get(key).and_then(Value::as_array).map_or(&[], |it| it.as_slice()) }
+fn made(answer: &Value) -> Vec<Made> {
+    list(answer, "made").iter().filter_map(|it| { let it = it.as_array()?; let number = |n: usize| it.get(n).and_then(Value::as_u64).unwrap_or(0); Some(Made { path: it.first()?.as_str()?.to_owned(), born: number(1), moved: number(2) }) }).listed()
+}
+
+// ---- Pictures
+
+fn bytes_of(session: &str, agent: &str, file: &str, line: u64, n: usize, is_small: bool) -> Result<Vec<u8>, String> {
+    let answer = ask(session, "picture", agent, vec![("file", file.into()), ("line", line.into()), ("n", (n as u64).into()), ("small", is_small.into())])
+        .map_err(|it| match it { Miss::None => tr!("The picture isn't in the record any more").to_owned(), Miss::Old(why) | Miss::Now(why) => why })?;
+    let mut out = Vec::new();
+    if unbase64(text(&answer, "bytes").as_bytes(), &mut out) && !out.is_empty() { Ok(out) } else { Err(odd(hosts::apart(session).0.unwrap_or(""))) }
+}
+
+pub(super) fn picture(source: &Source, line: u64, n: usize) -> Result<Vec<u8>, String> {
+    let Some(it) = &source.there else { return Err(String::new()) };
+    bytes_of(&it.session, &it.agent, &source.path, line, n, false)
+}
+
+type Small = ((String, u64, usize), Arc<Vec<u8>>);
+/// The one that was wanted last is the last.
+static SMALL: Mutex<Vec<Small>> = Mutex::new(Vec::new());
+/// They come one after the other, so that a page with many leaves room on the line for the words.
+static ONE: Mutex<()> = Mutex::new(());
+
+pub(super) fn small(source: &Source, line: u64, n: usize) -> Option<Arc<Vec<u8>>> {
+    let it = source.there.as_ref()?;
+    small_of(&it.session, &it.agent, &source.path, line, n)
+}
+fn small_of(session: &str, agent: &str, file: &str, line: u64, n: usize) -> Option<Arc<Vec<u8>>> {
+    let key = (format!("{file} {session}"), line, n);
+    let had = || { let mut all = SMALL.lock(); let at = all.iter().position(|it| it.0 == key)?; let it = all.remove(at); let bytes = Arc::clone(&it.1); all.put(it); Some(bytes) };
+    if let Some(it) = had() { return Some(it); }
+    let _one = ONE.lock();
+    if let Some(it) = had() { return Some(it); }
+    let bytes = bytes_of(session, agent, file, line, n, true).ok()?;
+    // A machine that can't make them small sends them as they are.
+    let bytes = Arc::new(if bytes.len() > picture::SMALL_ENOUGH { picture::inside(bytes, true)?.bytes.clone() } else { bytes });
+    let mut all = SMALL.lock();
+    all.put((key, Arc::clone(&bytes)));
+    let mut size: usize = all.iter().map(|it| it.1.len()).sum();
+    while size > KEPT && all.len() > 1 { size -= all.remove(0).1.len(); }
+    Some(bytes)
+}
+
+// ---- Looking for something
+
+/// What was handed over, with the text that it stands with: the line, when that was, and how it begins.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub(crate) struct Thing { pub what: What, pub line: u64, pub at: u64, pub said: String }
+
+#[derive(Drop)]
+pub(crate) struct Found { pub how: How, pub read: Option<String>, pub places: Vec<(u64, usize)>, pub things: Vec<Thing> }
+
+pub(crate) fn all_found(source: &Source, written: &str) -> Result<Found, Miss> {
+    let Some(it) = &source.there else { return Err(Miss::None) };
+    let host = hosts::apart(&it.session).0.unwrap_or("");
+    let answer = ask(&it.session, "seek", &it.agent, vec![("q", written.into())])?;
+    let places = list(&answer, "places").iter().filter_map(|it| { let it = it.as_array()?; Some((it.first()?.as_u64()?, usize::try_from(it.get(1)?.as_u64()?).ok()?)) }).listed();
+    let things = list(&answer, "given").iter().filter_map(|it| {
+        let number = |key: &str| it.get(key).and_then(Value::as_u64).unwrap_or(0);
+        let what = if let Some(at) = it.get("picture").and_then(Value::as_array) { What::Picture(at.first()?.as_u64()?, usize::try_from(at.get(1)?.as_u64()?).ok()?, String::new()) }
+            else if it.get("path").is_some() { What::File(hosts::full_folder(host, &text(it, "path"))) }
+            else if let Some(calls) = it.get("calls").and_then(Value::as_array) {
+                let calls = calls.iter().filter_map(|it| { let it = it.as_array()?; Some((it.first()?.as_str()?.to_owned(), hosts::full_folder(host, it.get(1)?.as_str()?))) }).listed();
+                What::Shown(Shown { url: text(it, "url"), title: text(it, "title"), calls })
+            } else { let url = text(it, "url"); if url.is_empty() { return None; } What::Web(url, text(it, "title")) };
+        Some(Thing { what, line: number("line"), at: number("at"), said: text(it, "said") })
+    }).listed();
+    Ok(Found { how: if text(&answer, "how") == "near" { How::Near } else { How::Words }, read: Some(text(&answer, "read")).filter(|it| !it.is_empty()), places, things })
+}
+
+// ---- For the phone, which has words of its own for each of these
+
+fn refusal(it: Miss) -> Answer {
+    match it { Miss::None => api::error(404, "no_chat", "this session has no record that can be read"), Miss::Old(why) => api::error(409, "too_old", &why), Miss::Now(why) => api::error(503, "offline", &why) }
+}
+
+/// The page, the name of its file, and what was made.
+pub(super) fn page(session: &str, agent: &str, it: &Asked) -> Result<(Page, String, Vec<Made>), Answer> {
+    let answer = page_of(session, agent, it, &[]).map_err(refusal)?;
+    let page = Page::received(&answer).ok_or_else(|| refusal(Miss::Now(odd(hosts::apart(session).0.unwrap_or("")))))?;
+    Ok((page, text(&answer, "file"), made(&answer)))
+}
+pub(super) fn handed(session: &str, calls: &[&str]) -> Result<Vec<Value>, Answer> {
+    ask(session, "agents", "", vec![("calls", as_list(calls.iter().copied()))]).map(|it| list(&it, "agents").to_vec()).map_err(refusal)
+}
+pub(super) fn find(session: &str, agent: &str, written: &str, before: u64, is_of_things: bool) -> Result<Value, Answer> {
+    let mut more = vec![("q", Value::from(written)), ("things", is_of_things.into())];
+    if before < u64::MAX { more.put(("before", before.into())); }
+    ask(session, "find", agent, more).map_err(refusal)
+}
+pub(super) fn picture_of(session: &str, agent: &str, file: &str, line: u64, n: usize, is_small: bool) -> Option<Picture> {
+    if is_small { return small_of(session, agent, file, line, n).map(|it| Picture::small(&it)); }
+    picture::as_it_is(bytes_of(session, agent, file, line, n, false).ok()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_of_another_machine_opens_no_file_here() {
+        let path = std::env::temp_dir().join(format!("battle-there-{}.jsonl", std::process::id()));
+        std::fs::write(&path, r#"{"type":"user","timestamp":"2026-12-24T12:00:00.000Z","promptSource":"typed","message":{"content":"here"}}"#.to_owned() + "\n").unwrap();
+        let path = path.to_str().unwrap().to_owned();
+        assert!(Source::here(Kind::Claude, path.clone()).last().is_some());
+        let far = Source { kind: Kind::Claude, path: path.clone(), there: Some(There { session: "nowhere/1".to_owned(), agent: String::new() }) };
+        let mut count = 0;
+        far.every(&mut |_| { count += 1; true });
+        assert!(far.last().is_none() && far.after(0).is_none() && far.said(0).is_none() && far.first(&|_| true).is_none() && far.changed() == 0 && count == 0);
+        assert!(far.picture(0, 0).is_err() && far.small(0, 0).is_none() && far.handed(&["a"]).is_empty());
+        assert!(far.helper("a1").is_some_and(|it| it.path.is_empty() && it.is_far()));
+        let _ = std::fs::remove_file(path);
+    }
+}

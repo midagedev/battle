@@ -231,7 +231,7 @@ def runtime_is_near():
     # sub x6, sp, #4096; cmp x6, x27; b.ge over the jump; sub sp, sp, #4096
     looks = words(0xD14007E6, 0xEB1B00DF, 0x5400004A, 0x14000000, 0xD14007FF)
     routine = s.RUNTIME, 1, 0
-    # Then movk x0, #number, lsl #n, never the same few in a row.
+    # Then movk x0, #number, lsl #n, never the same few in a row, or that would become a function of its own.
     far = [function(n, looks + words(*(0xF2800000 | (k * (2 * n + 1) & 0x3FFFF) << 5 for k in range(150_000)), 0x914007FF, R),
                     [(12, s.BRANCH, routine)]) for n in range(1, 4)]
     _, rest, _, known = program(*far, calls=[f(1), f(2), f(3)])
@@ -402,6 +402,22 @@ def looks_go():
     assert not looks["f1"] and not looks["top::two"], "they are shallow, and so is what they call"
     assert looks["f3"] and not looks["f6"], "one leads to C, and what calls that is shallow"
     assert looks["f4"] and looks["f5"], "one calls itself, and one goes too deep"
+
+
+def rows_are_shared():
+    """What is there several times becomes a function, but not where time matters or the way back would be lost."""
+    row = [0xF9000001 | n << 10 for n in range(6)]  # str x1, [x0, #8 * n]
+    def those(name):
+        framed = [function(n, words(PUSH, A + n, *row, 0x91000C00 + (n << 10), POP, R), called=name % n) for n in range(1, 5)]
+        return framed + [function(9, words(A, *row, B, R), called=name % 9)]
+
+    _, rest, _, known = program(*those(b"top::f%d"), calls=[f(1), f(2), f(3), f(4), f(9)])
+    called = [name for _, _, its in known["units"] for _, names in its for name in names]
+    assert called.count("outlined#0") == 1
+    size = sum(len(it.contents) for it in rest)
+    _, rest, _, known = program(*those(b"core::f%d"), calls=[f(1), f(2), f(3), f(4), f(9)])
+    assert "outlined#0" not in [name for _, _, its in known["units"] for _, names in its for name in names]
+    assert size < sum(len(it.contents) for it in rest)
 
 
 def is_same(before, after):
@@ -1009,7 +1025,7 @@ if __name__ == "__main__":
     else:
         for test in (unused_goes, same_becomes_one, identity_stays, calls_lead_there, copies_wait, one_adapter, constants_pack,
                      free_words_go, ends_are_shared, runtime_is_near, tables_stay,
-                     few_become_one, unknown_stays, same_sees, less_is_done, looks_go, room_is_kept,
+                     few_become_one, unknown_stays, same_sees, less_is_done, looks_go, rows_are_shared, room_is_kept,
                      another_compiler, written_as_read):
             test()
             print("ok ", test.__name__)

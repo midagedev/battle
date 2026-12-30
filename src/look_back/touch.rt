@@ -1,0 +1,419 @@
+//! What the pointer is on while looking back, and what there is for that: its shape, a card that is lit, what a press does in words, and buttons for
+//! the card at the hand. All of it, and the press itself, goes by [`Back::under`], so nothing says that it can be pressed and then does
+//! nothing. While something moves there is only the shape. `docs/WHY.md` 296.
+
+use super::*;
+use crate::hover::About;
+
+/// What a press there is for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Under {
+    /// A picture that is seen alone: it goes away.
+    Alone,
+    /// Where one writes.
+    Field,
+    /// The bar, which is pulled.
+    Time,
+    Mark(usize),
+    /// One that was at work too, by its name.
+    Other(usize),
+    /// A card, or the name below it. `on`: the card itself; `given`: which of the things that it names.
+    Card { key: Key, on: Key, is_hand: bool, is_talk: bool, is_name: bool, given: Option<usize> },
+    Act(Act),
+}
+/// What can be done with the card at the hand.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Act { Go, Larger, Open }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Shape { #[default] Arrow, Hand, Sides, Beam }
+
+#[derive(Drop)]
+struct Button { act: Act, at: Rect, layer: usize, /** As it is, and under the pointer. */ images: [Image; 2] }
+
+#[derive(Default, Drop)]
+pub struct Touch {
+    /// Where the pointer is, if it is within.
+    at: Option<Point>, on: Option<Under>, shape: Shape,
+    pub lit: Option<Key>,
+    pub is_moving: bool,
+    /// Where the hand and the cards stood when something moved the last time, and for how many pictures they have.
+    stood: Vec<(Key, [f64; 5])>, stands: u8,
+    /// The buttons that are there, and the layers of the last ones; and whether they are waited for.
+    buttons: Vec<Button>, layers: Vec<usize>, is_due: bool,
+}
+
+unsafe extern "C" {
+    #[link_name = "objc_msgSend"]
+    fn send_later(to: Id, sel: Sel, what: Sel, with: Id, seconds: f64) -> Id;
+    #[link_name = "objc_msgSend"]
+    fn cancel(to: Id, sel: Sel, target: Id, what: Sel, with: Id);
+    #[link_name = "objc_msgSend"]
+    fn insert_layer(to: Id, sel: Sel, it: Id, at: u32);
+}
+
+/// Without AppKit's own animations.
+pub fn at_once(f: impl FnOnce() + Drop) {
+    // SAFETY: a transaction of ours around what is put into layers.
+    unsafe {
+        send(class("CATransaction\0"), sel("begin\0"));
+        send_flag(class("CATransaction\0"), sel("setDisableActions:\0"), true);
+        f();
+        send(class("CATransaction\0"), sel("commit\0"));
+    }
+}
+
+fn grown(it: Rect, by: f64) -> Rect { rect(it.origin.x - by, it.origin.y - by, it.size.w + by * 2.0, it.size.h + by * 2.0) }
+
+impl Back {
+    /// What a press would be for: nothing where it would do nothing.
+    pub fn under(&self, at: Point) -> Option<Under> {
+        if self.closer.is_some() { return Some(Under::Alone); }
+        if self.space.beats.is_empty() { return None; }
+        if self.finding.is_on && is_in(at, &field::area(self.size)) { return Some(Under::Field); }
+        if let Some(it) = self.touch.buttons.iter().find(|it| is_in(at, &it.at)) { return Some(Under::Act(it.act)); }
+        let y = at.y - theme::back_bar(self.size.h);
+        if y >= -BACK_REACH { return if y < BACK_HOLD { Some(Under::Time) } else { None }; }
+        if y >= -BACK_MARK_AT { return self.mark_at(at).filter(|it| self.space.beats[*it].x != self.to).map(|it| Under::Mark(it)); }
+        if self.has_others() && let Some(it) = self.others_at.iter().find(|it| is_in(at, &it.1)) { return Some(Under::Other(it.0)); }
+        let is_card = |it: &&Placed| is_in(at, &it.at) && it.light > BACK_THERE;
+        if at.y < theme::back_floor(self.size.h).round() + BACK_BELOW && let Some(it) = self.placed.iter().filter(is_card).max_by(|a, b| a.near.total_cmp(&b.near)) {
+            return self.card(it.key, it.on, it.is_talk, false, self.given_under(it, at));
+        }
+        // A name is that of the card above it, and does what that does.
+        let (_, _, on) = self.names_at.iter().find(|it| is_in(at, &it.1))?;
+        self.card(Back::own(*on), *on, false, true, None)
+    }
+    /// The same for a card, if a press does something: that at the hand is gone to, and any other one comes to the hand.
+    fn card(&self, key: Key, on: Key, is_talk: bool, is_name: bool, given: Option<usize>) -> Option<Under> {
+        let is_hand = !is_talk && self.hand_key() == Some(key);
+        let comes = || (0..self.space.beats.len()).find(|n| self.key(*n) == Some(key)).is_some_and(|beat| if self.is_folded() { is_talk || self.row.stops.binary_search(&beat).is_ok() } else { self.space.beats[beat].x != self.to });
+        if is_hand || comes() { Some(Under::Card { key, on, is_hand, is_talk, is_name, given }) } else { None }
+    }
+    fn has_others(&self) -> bool { !self.others.is_empty() && self.stacked() < 0.5 && self.row.much < 0.5 }
+
+    /// Shows a session that was at work too: beside the others, or where there is only the middle, with its last words at the hand.
+    pub fn go_beside(&mut self, who: usize) {
+        if theme::back_sides(self.size.w) > 0 { self.pinned = Some(who); return; }
+        let last = self.space.beats.iter().rev().find(|it| it.session == who && it.x <= self.to).map(|it| it.x);
+        if let Some(x) = last { self.go_to(x); self.row.is_step = true; }
+    }
+
+    // ---- What a card names
+
+    fn set_of(&self, on: Key) -> Option<&Set> { self.held.iter().find(|it| it.key == on)?.sets.last() }
+    pub fn given_at(&self, on: Key, n: usize) -> Option<(What, f64)> { self.set_of(on)?.given.get(n).cloned() }
+    fn given_area(&self, it: &Placed, n: usize) -> Option<Rect> {
+        let set = self.set_of(it.on)?;
+        if it.words.size.h <= 0.0 { return None; }
+        let by = it.words.size.h / set.high;
+        let high = BACK_THING * by;
+        Some(rect(it.words.origin.x, it.words.origin.y + it.words.size.h - high * (set.given.len() - n) as f64, set.given.get(n)?.1 * by, high))
+    }
+    fn given_under(&self, it: &Placed, at: Point) -> Option<usize> { (0..self.set_of(it.on)?.given.len()).find(|n| self.given_area(it, *n).is_some_and(|it| is_in(at, &it))) }
+
+    // ---- What is lit
+
+    /// The pointer is on this now: its shape, the card or the name that is lit, and the project that stands out.
+    fn meet(&mut self, on: Option<Under>) {
+        self.touch.on = on;
+        self.touch.shape = if self.is_held { Shape::Sides } else { match on { None => Shape::Arrow, Some(Under::Time) => Shape::Sides, Some(Under::Field) => Shape::Beam, Some(_) => Shape::Hand } };
+        if self.touch.is_moving { return; }
+        self.light(match on { Some(Under::Card { on, .. }) => Some(on), Some(Under::Act(_)) => self.hand_placed().map(|it| it.on), _ => None }, true);
+        let ground = match on {
+            Some(Under::Card { on, is_name: true, .. }) => self.names_at.iter().find(|it| it.2 == on).map(|it| it.1),
+            Some(Under::Other(who)) => self.others_at.iter().find(|it| it.0 == who).map(|it| it.1),
+            Some(Under::Mark(beat)) => self.marks.iter().find(|it| it.beat == beat && !it.is_picture).and_then(|it| it.at),
+            _ => None,
+        };
+        self.put_ground(ground.map(|it| grown(it, TIGHT)));
+        for it in &self.touch.buttons { unsafe { fill(it.layer, it.images[usize::from(on == Some(Under::Act(it.act)))].id()); } }
+        let project = self.project_at(self.touch.at.unwrap_or_default(), on);
+        self.stand_out(project);
+    }
+    /// Only the colours of layers change, and nothing is drawn. `is_soft`: what was lit goes back in its time.
+    fn light(&mut self, on: Option<Key>, is_soft: bool) {
+        let is_soft = is_soft && sidebar::has_motion();
+        let is_there = on.is_none_or(|on| self.held.iter().any(|it| it.key == on && it.glow != 0));
+        if self.touch.lit == on && is_there { return; }
+        let old = std::mem::replace(&mut self.touch.lit, on);
+        at_once(|| {
+            for (key, is_on) in [(old.filter(|it| Some(*it) != on), false), (on, true)] {
+                let Some((key, dim)) = key.map(|key| (key, self.placed.iter().find(|it| it.on == key).map_or(0.0, |it| it.dim))) else { continue };
+                let Some(held) = self.held.iter_mut().find(|it| it.key == key) else { continue };
+                let (dim, was) = if is_on { (theme::back_dim_lit(dim), dim) } else { (dim, theme::back_dim_lit(dim)) };
+                // SAFETY: layers of ours; colours of our own.
+                unsafe {
+                    if held.glow == 0 {
+                        let it = layer(NIL);
+                        send_id(it, sel("setBackgroundColor:\0"), self.colors.of(if held.is_me { Ink::MineLit } else { Ink::ItsLit }));
+                        insert_layer(held.inner as Id, sel("insertSublayer:atIndex:\0"), it, 0);
+                        held.glow = it as usize;
+                    }
+                    frame(held.glow, 0.0, 0.0, get_rect(held.inner as Id, sel("bounds\0")).size);
+                    for it in [held.glow, held.dim] { send(it as Id, sel("removeAllAnimations\0")); }
+                    fade(held.glow, if is_on { 1.0 } else { 0.0 });
+                    fade(held.dim, dim);
+                    send_id(held.edge as Id, sel("setBorderColor:\0"), self.colors.of(if is_on { Ink::EdgeLit } else { Ink::Edge }));
+                    if !is_on && is_soft { theme::come_from(held.glow as Id, "opacity", 1.0, Motion::Dims); theme::come_from(held.dim as Id, "opacity", was, Motion::Dims); }
+                }
+            }
+        });
+    }
+    fn put_ground(&self, at: Option<Rect>) {
+        let spot = self.layers.spot;
+        // SAFETY: as above.
+        at_once(|| unsafe {
+            hide(spot, at.is_none());
+            if let Some(at) = at { send_id(spot as Id, sel("setBackgroundColor:\0"), self.colors.of(Ink::NameLit)); send_real(spot as Id, sel("setCornerRadius:\0"), ROUND); frame(spot, at.origin.x, at.origin.y, at.size); }
+        });
+    }
+    /// Something moves, or is done: nothing is lit and nothing is said.
+    fn unlight(&mut self) { self.light(None, false); self.put_ground(None); self.put_acts(false, false); }
+
+    // ---- What can be done with the card at the hand
+
+    fn hand_placed(&self) -> Option<Placed> { let key = self.hand_key()?; self.placed.iter().rev().find(|it| it.key == key && !it.is_talk).copied() }
+    /// Only what does something there.
+    pub fn acts(&self) -> Vec<Act> {
+        let Some(it) = self.hand_placed() else { return Vec::new() };
+        [Act::Go, Act::Larger, Act::Open].into_iter().filter(|act| match act { Act::Go => true, Act::Larger => self.grows(it.on), Act::Open => self.given_with(it.key).is_some() }).listed()
+    }
+    /// Whether there is more to be seen of it alone: its picture is larger than on the card, or not all of its words are there.
+    fn grows(&self, on: Key) -> bool {
+        let key = Back::own(on);
+        let Some(word) = self.words.get(key.0).and_then(|it| it.iter().find(|it| it.line == key.1)) else { return false };
+        if word.shots.is_empty() { return self.set_of(on).is_some_and(|it| !it.is_all) || word.text.chars().count() > gather::LETTERS; }
+        let n = self.named(&word.shots).unwrap_or(0);
+        let (Some(card), Some(got)) = (self.sized(on, self.placed.iter().find(|it| it.on == on).map_or(0.0, |it| it.at.size.w), 0.0), self.shots.iter().find_map(|all| all.iter().find(|it| it.key == key && it.n == n)?.image.as_ref())) else { return true };
+        let ((w, h), Some(has)) = (got.0.size(), card.0.each.get(n)) else { return true };
+        // One that was made smaller for the card has more to show.
+        if w.max(h) as usize >= SIDES[1] && !self.shots[0].iter().any(|it| it.key == key && it.n == n && it.image.is_some()) || w.max(h) as usize >= SIDES[0] { return true; }
+        let (w, h) = (f64::from(w.max(1)), f64::from(h.max(1)));
+        w * ((self.size.w - BACK_SIDE * 2.0) / w).min((self.size.h - BACK_SIDE * 2.0) / h).min(1.0) > has.w * BACK_LARGER
+    }
+    /// Where a button is on the card at the hand, for VoiceOver also while it isn't seen.
+    pub fn act_area(&self, act: Act) -> Rect { self.touch.buttons.iter().find(|it| it.act == act).map(|it| it.at).or(self.hand_placed().map(|it| rect(it.at.origin.x, theme::back_acts_at(it.at), it.at.size.w, BACK_ACT))).unwrap_or_default() }
+
+    fn put_acts(&mut self, is: bool, is_soft: bool) {
+        self.touch.is_due = false;
+        if !is {
+            if std::mem::take(&mut self.touch.buttons).is_empty() { return; }
+            let all = self.layers.acts;
+            // SAFETY: as above.
+            at_once(|| unsafe { fade(all, 0.0); if is_soft && sidebar::has_motion() { theme::come_from(all as Id, "opacity", 1.0, Motion::Dims); } });
+            return;
+        }
+        let Some(card) = self.hand_placed().filter(|_| self.touch.buttons.is_empty()) else { return };
+        let (scale, dark) = (self.scale, self.is_dark);
+        let mut all = self.acts().into_iter().map(|act| { let (name, key) = act.says(); let (image, wide) = ink::act(name, key, false, scale, dark); (act, wide, [image, ink::act(name, key, true, scale, dark).0]) }).listed();
+        let long = |all: &Vec<(Act, f64, [Image; 2])>| all.iter().map(|it| it.1 + BACK_ACT_GAP).sum::<f64>() - BACK_ACT_GAP;
+        // Where there is no room for all, that goes which a press on the card does, too.
+        while all.len() > 1 && long(&all) > card.at.size.w - BACK_ACT_SIDE * 2.0 { all.remove(0); }
+        let mut x = card.at.origin.x + card.at.size.w - BACK_ACT_SIDE - long(&all);
+        let y = theme::back_acts_at(card.at);
+        let on = self.layers.acts;
+        // SAFETY: as above.
+        at_once(|| unsafe {
+            for it in std::mem::take(&mut self.touch.layers) { drop_layer(it); }
+            for (act, wide, images) in all {
+                let at = rect((x * scale).round() / scale, y, wide, BACK_ACT);
+                let layer = layer(on as Id) as usize;
+                fill(layer, images[0].id());
+                frame(layer, at.origin.x, at.origin.y, at.size);
+                x += wide + BACK_ACT_GAP;
+                self.touch.layers.put(layer);
+                self.touch.buttons.put(Button { act, at, layer, images });
+            }
+            send(on as Id, sel("removeAllAnimations\0"));
+            fade(on, 1.0);
+            if sidebar::has_motion() { theme::come_from(on as Id, "opacity", 0.0, Motion::Hint); }
+        });
+    }
+
+    // ---- What it says
+
+    /// What is said where, by a name that stays the same for as long as it is about the same.
+    fn tip(&self, on: Option<Under>) -> Option<(String, Rect)> {
+        match on? {
+            Under::Card { key, on, given: Some(n), .. } => Some((format!("back given {on:?} {n} {key:?}"), self.given_area(self.placed.iter().find(|it| it.on == on)?, n)?)),
+            Under::Card { on, is_hand: false, is_name: true, .. } => Some((format!("back name {on:?}"), self.names_at.iter().find(|it| it.2 == on)?.1)),
+            Under::Card { on, is_hand: false, .. } => Some((format!("back card {on:?}"), self.placed.iter().find(|it| it.on == on)?.at)),
+            Under::Other(who) => Some((format!("back other {who}"), self.others_at.iter().find(|it| it.0 == who)?.1)),
+            Under::Mark(beat) => { let it = self.marks.iter().find(|it| it.beat == beat)?; Some((format!("back mark {:?}", it.key), it.at?)) }
+            _ => None,
+        }
+    }
+    /// Where the words of the day are, and not all of their layer.
+    pub fn title_at(&self) -> Rect { rect(BACK_SIDE, BACK_TITLE_AT, ink::title_wide(&self.title), BACK_TITLE.h) }
+    fn tells(&self, on: Option<Under>) -> Option<About> {
+        let word = |key: Key| self.words.get(key.0)?.iter().find(|it| it.line == key.1);
+        let when = |at: u64| ink::when(at, self.now);
+        let off = self.title_at();
+        Some(match on? {
+            Under::Card { on, given: Some(n), .. } => {
+                let what = match self.given_at(on, n)?.0 { What::Web(address, _) => address, What::File(path) => path, it => gather::name_of(&it) };
+                About::Told { what, when: String::new(), more: tr!("Press with ⌘ to open it").to_owned(), is_above: false, off }
+            }
+            Under::Card { key, on, is_talk, is_name, .. } => {
+                // What came after the words at the hand lies below them, and there it is told, too. Above a name is its card.
+                let is_after = is_name || is_talk && self.hand_placed().zip(self.placed.iter().find(|it| it.on == on)).is_some_and(|(hand, it)| it.at.origin.y > hand.at.origin.y);
+                About::Told { what: self.who.get(key.0)?.name.clone(), when: when(word(key)?.at), more: tr!("Press to go to these words").to_owned(), is_above: !is_after, off }
+            }
+            Under::Other(who) => {
+                let last = self.space.beats.iter().rev().find(|it| it.session == who && it.x <= self.to).map_or(String::new(), |it| when(it.at));
+                let more = if theme::back_sides(self.size.w) > 0 { tr!("Press to see it beside these") } else { tr!("Press to go to its last words") };
+                About::Told { what: self.who.get(who)?.name.clone(), when: last, more: more.to_owned(), is_above: true, off }
+            }
+            Under::Mark(beat) => {
+                let (key, at) = (self.key(beat)?, self.space.beats[beat].at);
+                let (who, word) = (self.who.get(key.0)?, word(key)?);
+                let what = match word.shots.first() { Some(it) if self.space.beats[beat].has_picture => gather::name_of(it), _ => word.text.split_whitespace().collect::<Vec<&str>>().join(" ") };
+                About::Told { what, when: String::new(), more: format!("{} · {}", who.name, when(at)), is_above: true, off }
+            }
+            _ => return None,
+        })
+    }
+
+    /// Whether the hand or a card is somewhere else than before, by a point: they come to their places in ever smaller steps. Of its light that is
+    /// what nobody sees.
+    fn has_moved(&mut self) -> bool {
+        let hand = [self.place(self.x), self.place(0.0), self.place(self.fold.end()), 0.0, 0.0];
+        let of = |it: &Placed| (it.on, [it.at.origin.x, it.at.origin.y, it.at.size.w, it.at.size.h, it.light / theme::BACK_NOTHING]);
+        let mut all = std::mem::take(&mut self.touch.stood);
+        let is_same = |a: &(Key, [f64; 5]), b: (Key, [f64; 5])| a.0 == b.0 && a.1.iter().zip(b.1).all(|(a, b)| (a - b).abs() <= 1.0);
+        let is = all.len() != self.placed.len() + 1 || !is_same(&all[0], ((0, 0), hand)) || !all[1..].iter().zip(&self.placed).all(|(a, b)| is_same(a, of(b)));
+        if is { all.clear(); all.put(((0, 0), hand)); for it in &self.placed { all.put(of(it)); } }
+        self.touch.stood = all;
+        is
+    }
+
+    /// For a drive.
+    pub fn pointed_now(&self) -> Pointed {
+        let it = &self.touch;
+        // SAFETY: a layer of ours.
+        let dim = it.lit.and_then(|on| self.held.iter().find(|it| it.key == on)).map_or(0.0, |it| f64::from(unsafe { get_single(it.dim as Id, sel("opacity\0")) }));
+        Pointed { shape: format!("{:?}", it.shape), on: format!("{:?}", it.on), lit: it.lit.map(|it| Back::own(it)), dim, acts: it.buttons.iter().map(|it| (it.act.says().0.to_owned(), it.at)).listed() }
+    }
+}
+
+impl Act {
+    /// What it does, and the key that does the same.
+    pub fn says(self) -> (&'static str, &'static str) {
+        match self { Act::Go => (tr!("Go to the talk"), "↩"), Act::Larger => (tr!("See larger"), tr!("Space")), Act::Open => (tr!("Open"), "⌘↩") }
+    }
+}
+
+// ---- When
+
+pub fn take(view: Id) {
+    crate::hover::cover(true);
+    // SAFETY: our view in its window. Whatever it covers has its own shapes for the pointer, which would come through.
+    let at = unsafe {
+        let window = send(view, sel("window\0"));
+        send(window, sel("disableCursorRects\0"));
+        // Of a window that has the keys only, as the pointer is about nothing else.
+        if get_flag(window, sel("isKeyWindow\0")) { Some(convert_point(view, sel("convertPoint:fromView:\0"), get_point(window, sel("mouseLocationOutsideOfEventStream\0")), NIL)) } else { None }
+    };
+    with(|it| { it.touch.is_moving = true; let all = rect(0.0, 0.0, it.size.w, it.size.h); it.touch.at = at.filter(|at| is_in(*at, &all)); });
+    // The terminal says once more what shape it has when it is covered.
+    later(view, "battleShape:\0");
+}
+pub fn give_back(view: Id) {
+    wait(view, false);
+    crate::hover::cover(false);
+    // SAFETY: as above.
+    unsafe {
+        let window = send(view, sel("window\0"));
+        send(window, sel("enableCursorRects\0"));
+        if get_flag(window, sel("isKeyWindow\0")) { send(send(class("NSCursor\0"), sel("arrowCursor\0")), sel("set\0")); }
+    }
+}
+fn wait(view: Id, is: bool) {
+    // SAFETY: our view, which doesn't go before this is taken back.
+    unsafe {
+        cancel(class("NSObject\0"), sel("cancelPreviousPerformRequestsWithTarget:selector:object:\0"), view, sel("battleRested:\0"), NIL);
+        if is { send_later(view, sel("performSelector:withObject:afterDelay:\0"), sel("battleRested:\0"), NIL, crate::motion::REST); }
+    }
+}
+
+/// Gives the pointer its shape. Another window has its own.
+pub fn shape(view: Id, _: Id) {
+    let Some(shape) = with(|it| if it.touch.at.is_some() || it.is_held { Some(it.touch.shape) } else { None }).flatten() else { return };
+    let name = match shape { Shape::Arrow => "arrowCursor\0", Shape::Hand => "pointingHandCursor\0", Shape::Sides => "resizeLeftRightCursor\0", Shape::Beam => "IBeamCursor\0" };
+    // SAFETY: a class method of NSCursor.
+    unsafe { if get_flag(send(view, sel("window\0")), sel("isKeyWindow\0")) { send(send(class("NSCursor\0"), sel(name)), sel("set\0")); } }
+}
+
+pub fn moved(view: Id, event: Id) {
+    let at = where_is(view, event);
+    let Some((on, tip, waits, is_quiet)) = with(|it| {
+        it.touch.at = Some(at);
+        let mut on = it.under(at);
+        // Between the buttons and the name below them there is a hair of ground.
+        if on.is_none() && !it.touch.buttons.is_empty() && it.hand_placed().is_some_and(|it| is_in(at, &grown(it.at, BACK_NAME_AT))) { on = it.touch.on; }
+        it.meet(on);
+        let is_quiet = it.touch.is_moving || it.is_held;
+        let is_at_hand = matches!(on, Some(Under::Card { is_hand: true, .. } | Under::Act(_)));
+        if !is_at_hand || is_quiet { it.put_acts(false, true); }
+        let waits = is_at_hand && !is_quiet && it.touch.buttons.is_empty();
+        // It waits from when the pointer came there, and not from when it stood still.
+        let begins = waits && !it.touch.is_due;
+        it.touch.is_due = waits;
+        (on, it.tip(on), if waits { if begins { Some(true) } else { None } } else { Some(false) }, is_quiet)
+    }) else { return };
+    shape(view, NIL);
+    if let Some(is) = waits { wait(view, is); }
+    match tip {
+        Some((key, at)) if !is_quiet => {
+            // SAFETY: as above.
+            let (window, at) = unsafe { (send(view, sel("window\0")), convert_rect(view, sel("convertRect:toView:\0"), at, NIL)) };
+            crate::hover::point_over(event, window, &key, at, &|| with(|it| it.tells(on)).flatten());
+        }
+        _ => crate::hover::leave_over(event),
+    }
+}
+pub fn left(view: Id, _: Id) {
+    wait(view, false);
+    with(|it| { it.touch.at = None; it.meet(None); it.put_acts(false, true); });
+    crate::hover::leave_over(NIL);
+}
+/// The pointer has been on the card at the hand for long enough.
+pub fn rested(_: Id, _: Id) { with(|it| if it.touch.is_due && !it.touch.is_moving { it.put_acts(true, true); }); }
+
+/// The person does something: what was said is gone at once.
+pub fn hush() {
+    crate::hover::dismiss();
+    with(|it| it.put_acts(false, false));
+}
+/// Something else is under a pointer that lies still. Its shape and what is lit go by that, and nothing is said.
+pub fn again() {
+    let Some(view) = with(|it| { let on = it.touch.at.and_then(|at| it.under(at)); it.meet(on); it.view }) else { return };
+    shape(view as Id, NIL);
+}
+/// So many pictures that are the same are no part of a movement.
+const STANDS: u8 = 3;
+/// After each picture. That another one is to come doesn't mean that something moves: words that weren't there yet come, too, and what is said at the
+/// pointer stays for that.
+pub fn after(goes_on: bool) {
+    let is_other = with(|it| {
+        it.touch.stands = if it.has_moved() { 0 } else { it.touch.stands.saturating_add(1) };
+        let count = it.touch.stands;
+        // Fingers that turn it slowly have it stand between two pictures.
+        let is_turned = it.x != it.to || it.speed != 0.0 || it.is_held;
+        let is_moving = it.has_fingers || goes_on && (is_turned || count == 0 || it.touch.is_moving && count < STANDS);
+        if is_moving == it.touch.is_moving { return None; }
+        it.touch.is_moving = is_moving;
+        if is_moving { it.unlight(); it.stand_out(None); }
+        Some(is_moving)
+    }).flatten();
+    match is_other { Some(true) => crate::hover::dismiss(), Some(false) => again(), None => {} }
+}
+
+pub fn press(act: Act) {
+    match act {
+        Act::Go => choose(None),
+        Act::Larger => { with(|it| it.look_closer()); again(); }
+        Act::Open => open_given(None, None),
+    }
+}

@@ -407,6 +407,8 @@ const battleChat = (() => {
   }
 
   const own = v => v.agent ? { agent: v.agent } : {};
+  /// Where the words will be, as long as there are none.
+  function waits(v, text) { if (v !== at) return; $("chat-wait").textContent = text; $("chat-wait").hidden = !text; }
   async function look() {
     clearTimeout(timer);
     timer = 0;
@@ -414,17 +416,26 @@ const battleChat = (() => {
     if (!v || document.hidden) return;
     if (v.reads) { v.again = true; return; }
     v.reads = true;
+    // From another machine it takes a moment.
+    const host = hooks.host(v.id), slow = host && !v.file && setTimeout(() => waits(v, t("Getting the conversation from {host}…", { host })), 250);
     try {
       const page = await hooks.ask(v.id, { ...own(v), ...v.file ? { file: v.file, after: v.end } : {} });
+      clearTimeout(slow);
+      waits(v, "");
       if (kept.get(v.id) === (v.main || v)) take(v, page);
-    } catch (error) { if (error.body && error.body.error === "no_chat" && v === at && !v.agent) { v.reads = false; return hooks.none(v.id); } }
+    } catch (error) {
+      clearTimeout(slow);
+      const why = error.body && error.body.error;
+      if ((why === "no_chat" || why === "too_old") && v === at && !v.agent) { v.reads = false; waits(v, ""); return hooks.none(v.id, why === "too_old"); }
+      if (host && !v.file) waits(v, t("The Mac can't reach {host}", { host }));
+    }
     v.reads = false;
     if (v.again) { v.again = false; soon(); }
   }
   /// The screen changes many times while one text is written. After its last change the record can still be behind, so one look comes later.
   function soon() {
     if (!at) return;
-    if (!timer) timer = setTimeout(look, 700);
+    if (!timer) timer = setTimeout(look, hooks.host(at.id) ? 2000 : 700);
     clearTimeout(late);
     late = setTimeout(look, 3000);
   }
@@ -846,6 +857,7 @@ const battleChat = (() => {
       timer = 0;
       of.hidden = true;
       stop();
+      $("chat-wait").hidden = true;
       if (!id) { at = null; list.replaceChildren(); return; }
       if (!kept.has(id)) kept.set(id, blank(id));
       lines.textContent = "";

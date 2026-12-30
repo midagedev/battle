@@ -4,13 +4,14 @@
 //! The question is a JSON object on stdin, and the answer one on stdout, behind a line that says where it begins: a shell may have printed
 //! something before. What goes wrong is `{"error": …}` in the person's words, and the code 1. Windows has a `far.rt` of its own.
 
+mod give;
 mod once;
 
 use crate::list;
 use crate::options::{FIRST_SEEN, RECENT_FOLDERS, SESSION_FULL_ACCESS};
 use crate::start::{self, Request};
 use crate::worktree::Tree;
-use crate::{account, agent, daemon, env, hosts, launch, load, projects, provider, quota};
+use crate::{account, agent, daemon, env, hosts, launch, load, projects, provider, quota, restore, system};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
@@ -53,21 +54,36 @@ fn answer(word: &str, what: &Value) -> Result<Value, String> {
     match word {
         "about" => Ok(about(what.get("who").and_then(Value::as_bool) == Some(true))),
         "load" => Ok(how_it_does()),
+        hosts::facts::WORD => Ok(hosts::facts::answer(what)),
         "login" => sign_in(text(what, "program").unwrap_or("")),
         "provide" => provide(what),
-        "folders" => folders(text(what, "path").unwrap_or("~")),
+        "folders" => {
+            let mut it = folders(text(what, "path").unwrap_or("~"))?;
+            // Only for who wants to know, as git takes its time.
+            let path = text(&it, "path").unwrap_or("").to_owned();
+            if flag(what, "start") { it["start"] = crate::worktree::Starts::of(&path).and_then(|it| it.at("")).map_or(Value::Null, |it| it.name.as_str().into()); }
+            if flag(what, "loose") { it["loose"] = crate::worktree::uncommitted(&path).unwrap_or(0).into(); }
+            Ok(it)
+        }
         "start" => once::by_name(what, || begin(what)),
+        "again" => once::by_name(what, || restore::answer(word, what)),
+        "past" | "talks" | "back" | "drop" => restore::answer(word, what),
         "places" => places(what),
         "post" => hosts::post::serve(what),
         "open" => hosts::post::open(what),
         "brief" => hosts::post::brief(what),
         "close" => hosts::post::end(what),
         "branch" => hosts::branch::about(what),
+        "give" => Ok(give::take(what)),
+        "clean" => { crate::pasted::clean_now(); Ok(Value::object([])) }
+        "chat" => hosts::chat::serve(what),
         _ => Err(say!("battle on that machine doesn't know “{word}”. A newer one may", word)),
     }
 }
 
 fn text<'a>(of: &'a Value, key: &str) -> Option<&'a str> { of.get(key).and_then(Value::as_str).filter(|it| !it.trim().is_empty()) }
+
+fn flag(of: &Value, key: &str) -> bool { of.get(key).and_then(Value::as_bool) == Some(true) }
 
 /// With `asks` the programs are asked who is signed in, where nobody has done that yet: each takes a second.
 fn about(asks: bool) -> Value {
@@ -91,8 +107,8 @@ fn about(asks: bool) -> Value {
         one
     }).listed();
     Value::object([
-        ("battle", env::VERSION.into()), ("tarae", tarae::daemon::VERSION.into()), ("system", "macos".into()),
-        ("home", env::home().unwrap_or_default().as_str().into()), ("name", name().as_str().into()), ("id", hosts::post::machine().as_str().into()), ("programs", Value::Array(programs)),
+        ("battle", env::VERSION.into()), ("tarae", tarae::daemon::VERSION.into()), ("system", system::NAME.into()),
+        ("home", env::home().unwrap_or_default().as_str().into()), ("name", system::called().as_str().into()), ("id", hosts::post::machine().as_str().into()), ("programs", Value::Array(programs)),
         ("recent", Value::Array(RECENT_FOLDERS.list().iter().filter(|it| !it.is_empty()).take(30).map(|it| it.as_str().into()).listed())),
         ("projects", Value::Array(projects::known().iter().map(|it| Value::object([("path", it.path.as_str().into()), ("at", it.at.into()), ("near", it.is_near.into())])).listed())),
         ("full_access", full), ("accounts", Value::Array(accounts(asks))), ("providers", Value::Array(providers)), ("offers", offers),
@@ -133,7 +149,7 @@ fn accounts(asks: bool) -> Vec<Value> {
 }
 
 /// What is asked often, so nothing here asks a shell or a program: how much of the machine is in use, which account each session has, and
-/// what has been seen of the limits.
+/// what has been seen of the limits; and what each session has done in the last minutes, as numbers.
 fn how_it_does() -> Value {
     load::glance();
     // The CPU takes two looks.
@@ -147,11 +163,17 @@ fn how_it_does() -> Value {
     // No daemon is started for it.
     let sessions = tarae::client::Client::connect_existing().ok().and_then(|mut it| daemon::sessions(&mut it).ok()).unwrap_or(Value::Null);
     for id in sessions.as_array().into_iter().flatten().filter_map(|it| text(it, "id")) { running[id] = account::of(id).unwrap_or_default().as_str().into(); }
+    // Only those that have done something lately, or say that they do.
+    let mut work = Value::object([]);
+    for it in crate::pace::Watch::default().look(&sessions, &|_| None) {
+        if it.source != crate::pace::Source::Record || it.still.is_none() && it.tokens.iter().all(|it| *it == 0) { continue; }
+        work[it.session.as_str()] = Value::object([("tokens", Value::Array(it.tokens.iter().map(|it| u64::from(*it).into()).listed())), ("still", it.still.into())]);
+    }
     Value::object([
         ("cores", u64::from(mac.cores).into()), ("cpu", if knows_cpu { Value::Number(json::Number::Float(mac.cpu)) } else { Value::Null }),
         ("memory", mac.memory.into()), ("memory_used", mac.memory_used.into()), ("disk", mac.disk.into()), ("disk_free", mac.disk_free.into()),
         ("short_cpu", mac.short_cpu.into()), ("short_memory", mac.short_memory.into()), ("short_disk", mac.short_disk.into()),
-        ("running", running), ("limits", limits),
+        ("running", running), ("limits", limits), ("work", work),
     ])
 }
 
@@ -168,7 +190,7 @@ fn sign_in(program: &str) -> Result<Value, String> {
     if own.program == "codex" { argv.put("--device-auth".to_owned()); }
     let cwd = env::home().unwrap_or_default();
     let id = launch::session(&Request {
-        argv, cwd: cwd.clone(), label: Some(format!("{}: {}", tr!("Sign in"), account::title(own.program))), account: Some(own.id.clone()), tree: None, provider: None, full_access: None,
+        argv, cwd: cwd.clone(), label: Some(format!("{}: {}", tr!("Sign in"), account::title(own.program))), account: Some(own.id.clone()), tree: None, provider: None, full_access: None, first: None,
     })?;
     Ok(Value::object([("id", id.as_str().into()), ("cwd", cwd.as_str().into())]))
 }
@@ -180,12 +202,6 @@ fn provide(what: &Value) -> Result<Value, String> {
     let new = provider::from_value(what).ok_or_else(|| tr!("This provider can't be written down there").to_owned())?;
     let own = match provider::all().into_iter().find(|it| it.address == new.address && it.name == new.name) { Some(it) => it, None => provider::add(new)? };
     Ok(Value::object([("id", own.id.as_str().into()), ("has_key", has_key(&own).map_or(Value::Null, |it| it.into()))]))
-}
-
-/// What the person calls this Mac.
-fn name() -> String {
-    let said = env::output(&["/usr/sbin/scutil", "--get", "ComputerName"], &[], env::LIMITS).unwrap_or_default();
-    String::from_utf8_lossy(&said).trim().to_owned()
 }
 
 /// A folder that is there, by what a person writes.
@@ -228,15 +244,16 @@ pub(crate) fn request(what: &Value) -> Result<Request, String> {
     Ok(Request {
         argv, cwd: folder(text(what, "cwd").unwrap_or("~"))?, label: text(what, "label").map(|it| it.trim().to_owned()), account: text(what, "account").map(|it| it.to_owned()), tree,
         provider: what.get("provider").and_then(provider::from_json), // The other battle always says it. One that doesn't is older, and its window may have said that this would ask.
-        full_access: Some(what.get("full_access").and_then(Value::as_bool) == Some(true)),
+        full_access: Some(what.get("full_access").and_then(Value::as_bool) == Some(true)), first: None,
     })
 }
 
 fn begin(what: &Value) -> Result<Value, String> {
     let request = request(what)?;
-    let id = launch::session(&request)?;
+    let ran = launch::record::Record::new();
+    let id = launch::record::hear(&ran, || launch::session(&request))?;
     let cwd = daemon::folder(&id).unwrap_or_else(|| request.cwd.clone());
-    Ok(Value::object([("id", id.as_str().into()), ("cwd", cwd.as_str().into()), ("account", account::of(&id).unwrap_or_default().as_str().into())]))
+    Ok(Value::object([("id", id.as_str().into()), ("ran", ran.as_json()), ("cwd", cwd.as_str().into()), ("account", account::of(&id).unwrap_or_default().as_str().into())]))
 }
 
 fn places(what: &Value) -> Result<Value, String> {
@@ -274,7 +291,7 @@ mod tests {
     #[test]
     fn it_says_what_is_here_and_nothing_secret() {
         let it = about(false);
-        assert_eq!(text(&it, "system"), Some("macos"));
+        assert_eq!(text(&it, "system"), Some(system::NAME));
         for key in ["battle", "tarae", "home"] { assert!(text(&it, key).is_some(), "{key}"); }
         assert!(it["programs"].as_array().is_some_and(|it| !it.is_empty()));
         // Of a variable only its name, and whether it is there.

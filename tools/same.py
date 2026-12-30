@@ -859,12 +859,10 @@ class Function:
             if t.lasts[a]:
                 return a
             name, more, *of = t.what[a]
-            if name in LEAVES or not of:
-                return None
-            of = [anew(b) for b in of]
-            if None in of:
-                return None
-            return t.make(t.width[a], name, more, *(sorted(of) if name in SWAPS else of))
+            # Each only once, as a term can be in another one along very many ways.
+            of = [None] if name in LEAVES or not of else [anew(b) for b in of]
+            names[a] = None if None in of else t.make(t.width[a], name, more, *(sorted(of) if name in SWAPS else of))
+            return names[a]
 
         facts = {}
         for a, so in list(self.facts.items())[-MOST:]:
@@ -906,12 +904,13 @@ class Function:
         be anything after, if not `strictly`."""
         if a == b or (a, b) in self.same_terms:
             return True
-        what, pending, found = self.t.what, [(a, b)], []
+        what, pending, found, been = self.t.what, [(a, b)], [], set()
         given = False
         while pending:
             a, b = pending.pop()
-            if a == b or (a, b) in self.same_terms:
+            if a == b or (a, b) in self.same_terms or (a, b) in been:
                 continue
+            been.add((a, b))
             if self.facts:
                 was, a, b = (a, b), self.fact(a), self.fact(b)
                 given = given or was != (a, b)
@@ -1218,7 +1217,7 @@ class Function:
         while pending:
             here, there, old, new, steps, moved, self.facts = pending.pop()
             self.ways += 1
-            check(self.ways < 20000 or not self.loops, "too many ways")
+            check(self.ways < (20_000 if self.loops else 200_000), "too many ways")
             what, first = self.go_old(old, here, first), False
             if what[0] == "cut":
                 goes = moved or new.count < old.count

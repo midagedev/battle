@@ -6,6 +6,7 @@
 //! nowhere else. So `check` looks for all of it first, and whatever it can't find out counts as something to lose.
 
 use super::{NO_HOOKS, clone_file, from, home, is_rooted, is_same, left, run, the_git, variables};
+use crate::launch::record;
 use crate::options::{REPOSITORIES, WORKTREE_DISPOSABLE, WORKTREE_FOLDER};
 use crate::talk::sys::real;
 use std::fs;
@@ -116,13 +117,13 @@ fn make_as(folder: &str, wanted: &str, is_near: bool) -> Result<String, String> 
     if there.iter().any(|it| it.path == path) {
         return Err(say!("The folder is gone, but git still lists it as a worktree: {path}\nRun `git worktree prune` in the repository to clear it.", path));
     }
-    let base = if is_new { Some(base(folder, &branch, &known)?) } else { None };
+    let base = if is_new { Some(Starts::among(folder, known)?.at(&branch)?.commit.clone()) } else { None };
 
     // From here on there is something to take back. Both the branch and the folder are made by a step that fails if
     // someone else was first, so what is taken back is always our own.
     above(&path)?;
     if let Some(base) = &base {
-        ask(folder, &["branch", "--no-track", "--", &branch, base]).map_err(|e| say!("Couldn't make the branch: {e}", e))?;
+        make_branch(folder, &branch, base).map_err(|e| say!("Couldn't make the branch: {e}", e))?;
     }
     let made = check_out(folder, &about.repository.common, &path, &["--", &path, &branch], Some(choosing), &marked(&branch, base.as_deref()));
     if let Err(why) = made {
@@ -137,6 +138,14 @@ fn make_as(folder: &str, wanted: &str, is_near: bool) -> Result<String, String> 
     for problem in bring(&main, &path) { eprintln!("battle: worktree {path}: {problem}"); }
     let within = format!("{path}/{}", about.inside.trim_end_matches('/'));
     Ok(if !about.inside.is_empty() && Path::new(within.as_str()).is_dir() { within } else { path })
+}
+
+/// At this commit.
+pub(super) fn make_branch(folder: &str, branch: &str, commit: &str) -> Result<(), String> {
+    let runs = record::runs(|| format!("git branch --no-track {branch} {}", commit.get(..7).unwrap_or(commit)));
+    let made = ask(folder, &["branch", "--no-track", "--", branch, commit]);
+    runs.ends(match &made { Ok(said) => said, Err(why) => why });
+    made.map(drop)
 }
 
 /// Makes the folders above it.
@@ -156,7 +165,12 @@ pub(super) fn check_out<T: Drop>(folder: &str, common: &str, path: &str, words: 
     if has_folder {
         let mut all = vec!["-c", NO_HOOKS, "-c", "checkout.workers=6", "worktree", "add"];
         all.extend_from_slice(words);
-        made = run(&program, folder, &all, &variables(true), LONG, 1 << 20).and_then(|said| said.good()).and_then(|_| mark(path, mark_it));
+        // Without the settings that are only for this, and `--`.
+        let shown = || format!("git worktree add {} …", words.iter().filter(|it| **it != "--").map(|it| if *it == path { crate::sidebar::tilde(path, &std::env::var("HOME").unwrap_or_default()) } else { (*it).to_owned() }).collect::<Vec<String>>().join(" "));
+        let runs = record::runs(shown);
+        let said = run(&program, folder, &all, &variables(true), LONG, 1 << 20);
+        runs.ends(&match &said { Ok(it) => format!("{}\n{}", it.err, String::from_utf8_lossy(&it.out)), Err(why) => why.clone() });
+        made = said.and_then(|said| said.good()).and_then(|_| mark(path, mark_it));
     }
     let Err(why) = made else { return Ok(()) };
     let mut why = say!("Couldn't make the worktree: {why}", why);
@@ -205,30 +219,86 @@ fn refs(folder: &str) -> Result<Vec<Ref>, String> {
     }).listed())
 }
 
-/// Which commit a new branch starts at: the remote's branch of that name if there is one, or the remote's default
-/// branch, or what `folder` has now. Only what is here already; nothing is fetched. This Mac's own branch of the default's name comes
-/// before the remote's if it has all of that and more: what wasn't pushed would be missing otherwise.
-fn base(folder: &str, branch: &str, known: &[Ref]) -> Result<String, String> {
+/// Where the work in a new worktree begins.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Start {
+    /// As git calls it: `origin/main`, `main`, or how the commit begins if there is no branch.
+    pub name: String,
+    pub commit: String,
+    /// There is such a branch on this Mac already, and the worktree has that one.
+    pub is_there: bool,
+}
+
+/// Where each branch of a repository would begin, as that was at one moment. Who says it to the person asks this, as does who makes the
+/// worktree: `docs/WHY.md` 281.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Starts { known: Vec<Ref>, /** `refs/remotes/origin/`. */ front: Option<String>, usual: Result<Start, String> }
+
+impl Starts {
+    /// Asks git, so not on the main thread. Only what is here already; nothing is fetched.
+    pub fn of(folder: &str) -> Result<Starts, String> { Starts::among(folder, refs(folder)?) }
+
+    /// Of a machine that only says where a new branch would begin.
+    pub fn only(name: &str) -> Starts { Starts { known: Vec::new(), front: None, usual: Ok(Start { name: name.to_owned(), commit: String::new(), is_there: false }) } }
+
+    fn among(folder: &str, known: Vec<Ref>) -> Result<Starts, String> {
+        let mut front = None;
+        if known.iter().any(|it| it.name.starts_with("refs/remotes/")) {
+            let remotes = ask(folder, &["remote"])?;
+            front = remotes.lines().find(|it| *it == "origin").or_else(|| remotes.lines().next()).map(|it| format!("refs/remotes/{it}/"));
+        }
+        let usual = usual_start(folder, &known, front.as_deref());
+        Ok(Starts { known, front, usual })
+    }
+
+    /// The branch itself if it is here, or the remote's of that name if there is one, or else the usual place. An empty name is that of a
+    /// branch that nobody has yet.
+    pub fn at(&self, branch: &str) -> Result<Start, String> {
+        let of = |name: &str| self.known.iter().find(|it| it.name == name);
+        if let Some(own) = of(&format!("refs/heads/{branch}")) { return Ok(Start { name: branch.to_owned(), commit: own.commit.clone(), is_there: true }); }
+        let theirs = self.front.as_ref().and_then(|front| of(&format!("{front}{branch}")));
+        match theirs { Some(it) => Ok(started(it)), None => self.usual.clone() }
+    }
+
+    /// As if git had said that there are these: `origin/…` of the remote, and the others here.
+    #[cfg(test)]
+    pub fn told(names: &[&str], usual: &str) -> Starts {
+        let known = names.iter().map(|it| Ref { name: if it.starts_with("origin/") { format!("refs/remotes/{it}") } else { format!("refs/heads/{it}") }, commit: format!("commit of {it}"), to: String::new() }).listed();
+        Starts { known, front: Some("refs/remotes/origin/".to_owned()), usual: Ok(Start { name: usual.to_owned(), commit: format!("commit of {usual}"), is_there: false }) }
+    }
+}
+
+fn started(at: &Ref) -> Start {
+    let name = ["refs/heads/", "refs/remotes/"].iter().find_map(|it| at.name.strip_prefix(it)).unwrap_or(&at.name);
+    Start { name: name.to_owned(), commit: at.commit.clone(), is_there: false }
+}
+
+/// The remote's default branch, or what `folder` has now. This Mac's own branch of the default's name comes before the remote's if it has
+/// all of that and more: what wasn't pushed would be missing otherwise.
+fn usual_start(folder: &str, known: &[Ref], front: Option<&str>) -> Result<Start, String> {
     let of = |name: &str| known.iter().find(|it| it.name == name);
-    if known.iter().any(|it| it.name.starts_with("refs/remotes/")) {
-        let remotes = ask(folder, &["remote"])?;
-        if let Some(remote) = remotes.lines().find(|it| *it == "origin").or_else(|| remotes.lines().next()) {
-            let front = format!("refs/remotes/{remote}/");
-            if let Some(own) = of(&format!("{front}{branch}")) { return Ok(own.commit.clone()); }
-            let head = of(&format!("{front}HEAD")).filter(|it| !it.to.is_empty()).map(|it| it.to.clone());
-            let default = head.iter().map(|it| it.as_str()).chain([format!("{front}main").as_str(), format!("{front}master").as_str()]).find_map(|it| of(it).cloned());
-            if let Some(theirs) = default {
-                let ours = theirs.name.strip_prefix(front.as_str()).and_then(|it| of(&format!("refs/heads/{it}")));
-                if let Some(ours) = ours.filter(|it| it.commit != theirs.commit) {
-                    if git(folder, &["merge-base", "--is-ancestor", &theirs.commit, &ours.commit], SOON)?.code == Some(0) { return Ok(ours.commit.clone()); }
-                }
-                return Ok(theirs.commit.clone());
+    if let Some(front) = front {
+        let head = of(&format!("{front}HEAD")).filter(|it| !it.to.is_empty()).map(|it| it.to.clone());
+        let default = head.iter().map(|it| it.as_str()).chain([format!("{front}main").as_str(), format!("{front}master").as_str()]).find_map(|it| of(it).cloned());
+        if let Some(theirs) = default {
+            let ours = theirs.name.strip_prefix(front).and_then(|it| of(&format!("refs/heads/{it}")));
+            if let Some(ours) = ours.filter(|it| it.commit != theirs.commit) {
+                if git(folder, &["merge-base", "--is-ancestor", &theirs.commit, &ours.commit], SOON)?.code == Some(0) { return Ok(started(ours)); }
             }
+            return Ok(started(&theirs));
         }
     }
     let said = git(folder, &["rev-parse", "--verify", "--quiet", "--end-of-options", "HEAD^{commit}"], SOON)?;
-    if said.code == Some(0) { return said.text(); }
-    Err(tr!("This repository has no commits yet. Make the first one, then try again.").to_owned())
+    if said.code != Some(0) { return Err(tr!("This repository has no commits yet. Make the first one, then try again.").to_owned()); }
+    let commit = said.text()?;
+    let name = crate::list::place(folder).branch.unwrap_or_else(|| commit.get(..7).unwrap_or(&commit).to_owned());
+    Ok(Start { name, commit, is_there: false })
+}
+
+/// How many files around `folder` aren't in a commit, and so not in a new worktree either. Not on the main thread.
+pub fn uncommitted(folder: &str) -> Result<usize, String> {
+    let said = git(folder, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"], SOON)?.good()?;
+    Ok(said.out.split(|it| *it == 0).filter(|it| !it.is_empty()).count())
 }
 
 /// Whether battle made the worktree that this folder is in, by its mark alone: quick enough for a menu.
@@ -405,6 +475,18 @@ pub fn check(path: &str) -> Result<Verdict, String> { examine(path).map(|(verdic
 /// Checks again, and removes the worktree only if that says `Safe`. Its branch goes too if battle made it and its commits
 /// are all elsewhere. Whether a program still runs in the folder is for the caller to find out first.
 pub fn remove(path: &str) -> Result<(), String> { take_away(path, true) }
+
+/// [`remove`] for one in which nobody has done anything. What battle has brought there itself ([`bring`]) is nobody's work, as long as the main
+/// checkout has the same.
+pub fn remove_unused(path: &str) -> Result<(), String> {
+    if let (_, Some(it)) = examine(path)? && it.stays.is_empty() && it.commits.is_none() && it.files.open.is_empty() && !it.files.ignored.is_empty() {
+        let main = Repository::of(&it.top)?.main(None, &trees(&it.common)?)?;
+        let brought = left::every_file(&it.top, &it.files.ignored)?;
+        let is_same = |file: &String| fs::read(format!("{}/{file}", it.top)).is_ok_and(|own| fs::read(format!("{main}/{file}")).is_ok_and(|other| own == other));
+        if brought.iter().all(is_same) { for file in &brought { fs::remove_file(format!("{}/{file}", it.top)).map_err(|e| format!("{file}: {e}"))?; } }
+    }
+    remove(path)
+}
 
 /// The same, but its branch stays.
 pub fn remove_folder(path: &str) -> Result<(), String> { take_away(path, false) }

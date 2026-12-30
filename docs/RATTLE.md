@@ -98,12 +98,14 @@ C 호출 규칙은 `rattle/compiler/backend/abi/ffi/README.md`가 정본이다.
 - Apple silicon에서 `NSTextAlignment`는 가운데 1, 오른쪽 2다.
 - 단추와 팝업은 시스템의 "키보드 탐색"이 꺼져 있으면 Tab이 건너뛴다. `canBecomeKeyView`와 `acceptsFirstResponder`를 덮어쓴다.
 - 활성이 아닌 창에서는 세그먼트가 방향키를, 창이 Tab을 처리하지 않는다. 시트의 `sendEvent:`에서 직접 처리한다.
-- 시트는 별도 창이다. 시험은 `Driver { app, window: start::sheet().unwrap() }`로 키를 보내고, PNG는 `contentView`의 `superview`를 뜬다.
+- 시트는 별도 창이다. 시험은 `Driver { app, window: restore::sheet().unwrap() }`로 키를 보내고, PNG는 `contentView`의 `superview`를 뜬다.
 - 뷰마다 `setClipsToBounds:`를 켠다. 끄면 `drawRect:`가 뷰보다 큰 영역을 받아 옆 뷰 위에 칠한다.
-- ⌘ 단축키는 창의 `sendEvent:`가 아니라 `performKeyEquivalent:`에서 받는다. 한글 자판에서는 글자가 `ㅈ`이므로 키 코드도 본다. 시트가 떠 있어도 ⌘N·⌘↑↓는 메뉴로 새므로 시트의 `performKeyEquivalent:`에서 삼킨다.
+- ⌘ 단축키는 창의 `sendEvent:`가 아니라 `performKeyEquivalent:`에서 받는다. 한글 자판에서는 글자가 `ㅈ`이므로 키 코드도 본다. 시트가 떠 있어도 ⌘↑↓는 메뉴로 새므로 시트의 `performKeyEquivalent:`에서 삼킨다.
 - 누르고 있는 Enter가 다음 물음까지 답하지 않게 `isARepeat`을 거른다.
 - `objc_msgSend` 모양은 `src/mac/objc.rt`에 모은다. 없는 모양은 쓰는 파일에 `unsafe extern "C"`로 따로 선언하고 보고서에 적는다.
 - `NSTextField`는 조합 중인 글자를 `controlTextDidChange:`로 알리지 않는다. 편집기 `textStorage`의 `NSTextStorageDidProcessEditingNotification`을 받고, 처리는 다음 차례로 미룬다.
+- 글 칸의 Return과 Esc는 `control:textView:doCommandBySelector:`에서만 받는다. 거기 온 것은 입력기가 남긴 것이다: 한글은 음절을 넣은 뒤 `insertNewline:`을 넘기고, 일본어·중국어는 낱말을 고른 Return을 넘기지 않는다.
+  키가 눌릴 때의 `hasMarkedText`를 적어 두고 거르면 한글에서 두 번 눌러야 한다. 기본 단추의 `\r`도 입력기보다 늦게 온다. 시험은 `Driver::return_in_hangul`과 `return_in_kana`로 한다.
 - 한글 자판에서는 ⌃N·⌃P가 `moveDown:`·`moveUp:`으로 오지 않는다. 키 코드로 본다. ⌘와 함께면 라틴 글자가 온다.
 - 앱이 뒤에 있으면 `isKeyWindow`는 늘 NO이고 창이 키를 잃었다는 알림도 오지 않는다. 다른 창이 글자를 받기 전에 `view::finish_composing`을 직접 부른다.
 - 같은 이름의 `tools/drive.sh` 시험 둘을 동시에 돌리지 않는다. 폴더가 겹친다.

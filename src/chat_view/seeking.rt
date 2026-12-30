@@ -1,0 +1,616 @@
+//! ⌘F in the conversation, and the way to what was said or handed over there, from wherever somebody asks for it.
+
+use super::place::{HANDLE, from_end, least, place};
+use super::laid::Laid;
+use super::{Chat, Side, earlier, is_on, is_open, look_to, moved, observe, render, send_range, side, hint, stand, stands, strip, to_end, to_terminal, toggle, top_of, with};
+use crate::mac::objc::*;
+use crate::phone::chat::{Part, Source, inside};
+use crate::said::{self, Press};
+use crate::seek::{How, Wanted};
+use crate::sidebar;
+use crate::theme::{self, EDGE, NEAR, Role};
+use crate::thing::{Thing, What};
+use std::lang::rust::native::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
+use tarae_vt::lists::{Grow, ToList};
+
+unsafe extern "C" {
+    #[link_name = "objc_msgSend"]
+    fn forget(to: Id, sel: Sel, who: Id, name: Id, of: Id);
+    /// `addTemporaryAttribute:value:forCharacterRange:` and `removeTemporaryAttribute:forCharacterRange:`.
+    #[link_name = "objc_msgSend"]
+    fn mark_with(to: Id, sel: Sel, name: Id, value: Id, range: Range);
+    #[link_name = "objc_msgSend"]
+    fn unmark(to: Id, sel: Sel, name: Id, range: Range);
+}
+
+/// Something that was handed over, by its line and by what a press on it does (`Press::text`). It has an edge until the next key, press or scroll.
+#[derive(Clone, Debug, Drop)]
+pub(super) struct Pointed { line: u64, link: String, pub is_on_way: bool }
+
+/// Something is looked for in the conversation. What was found is by its line in the record and its number there, the last one first.
+#[derive(Default, Drop)]
+pub(super) struct Seek {
+    asked: String,
+    hits: Vec<(u64, usize)>,
+    /// Nothing has it as it was written, and these are only near.
+    is_near: bool,
+    /// What the words were taken for, if the keyboard was set to the other language.
+    read: Option<String>,
+    /// The line to begin with, if it isn't the last one that was found.
+    to: Option<u64>,
+    /// The one that is on the page, or is to be. Or else what was handed over there: its line, and what a press on it does.
+    at: Option<usize>,
+    thing: Option<(u64, String)>,
+    pub is_on_way: bool,
+    turn: u64,
+    /// When something was typed last.
+    typed: Option<Instant>,
+    is_over: bool,
+    /// Texts on the page that have their marks.
+    marked: Vec<(u64, usize)>,
+}
+
+impl Chat {
+    /// What was handed over and has an edge now, or gets one: its line, and what a press on it does.
+    pub(super) fn stands_at(&self) -> Option<(u64, String)> {
+        match &self.seeks { Some(it) => it.thing.clone(), None => self.points.as_ref().map(|it| (it.line, it.link.clone())) }
+    }
+}
+
+/// What a search has found, the texts first and what was handed over when that is known too.
+#[derive(Drop)]
+enum Found { Texts(How, Option<String>, Vec<(u64, usize)>), Things(Vec<strip::Item>), /** Only what was here of that machine's was looked through. */ Part(String) }
+
+/// The search that is on, or that was. It only goes up, so what comes of an older one is known by it.
+static SEEKS: AtomicU64 = AtomicU64::new(0);
+
+static FOUND: Mutex<Vec<(u64, Found)>> = Mutex::new(Vec::new());
+
+/// Which ⌘F it is. A record is read for all letters of one.
+static OPENS: AtomicU64 = AtomicU64::new(0);
+
+/// ⌘F: the line below the words becomes a field. Again, and what is in it is selected.
+pub fn seek() {
+    if !is_open() || with(|it| it.talk.is_none()) { return; }
+    point_no_more();
+    let (field, is_new) = with(|it| { let is_new = it.seeks.is_none(); if is_new { it.seeks = Some(Seek { is_over: true, ..Seek::default() }); } (it.field as Id, is_new) });
+    place();
+    // SAFETY: our field in our window, on the main thread.
+    unsafe { send_id(send(field, sel("window\0")), sel("makeFirstResponder:\0"), field); send_id(field, sel("selectText:\0"), NIL); }
+    // The field says nothing of a syllable that is still being put together, but its editor's text does.
+    // SAFETY: our view hears of it once, however often the field is opened: the editor is the window's.
+    unsafe {
+        let (text, name) = (send(send(field, sel("currentEditor\0")), sel("textStorage\0")), string("NSTextStorageDidProcessEditingNotification"));
+        let (center, view) = (send(class("NSNotificationCenter\0"), sel("defaultCenter\0")), with(|it| it.view as Id));
+        forget(center, sel("removeObserver:name:object:\0"), view, name, NIL);
+        if !text.is_null() { observe(center, sel("addObserver:selector:name:object:\0"), view, sel("battleEdited:\0"), name, text); }
+    }
+    say_count();
+    // Before a letter is written: the record is read, and what was handed over comes.
+    if is_new { look_for(String::new()); }
+}
+
+pub(super) fn asked(view: Id, _: Id) {
+    let is_on = with(|it| it.seeks.as_mut().map(|it| it.typed = Some(Instant::now())).is_some());
+    if is_on { sidebar::call_later(view, "battleSeek:\0", theme::CHAT_TYPED); }
+}
+/// In the middle of a change, where nothing can be asked of the text.
+pub(super) fn edited(view: Id, _: Id) { later(view, "controlTextDidChange:\0"); }
+/// Only the last letter begins a search.
+pub(super) fn paused(view: Id, _: Id) {
+    let is_last = with(|it| it.seeks.as_ref().and_then(|it| it.typed).is_some_and(|it| it.elapsed().as_secs_f64() > theme::CHAT_TYPED * 0.5));
+    if is_last { begin_seek(view, NIL); }
+}
+/// What is in the field, with the syllable that is still being put together.
+fn wanted() -> String {
+    let field = with(|it| it.field as Id);
+    // SAFETY: our field, and its editor while it has one.
+    let text = text_of(unsafe { let editor = send(field, sel("currentEditor\0")); if editor.is_null() { send(field, sel("stringValue\0")) } else { send(editor, sel("string\0")) } });
+    text.trim().to_owned()
+}
+
+fn begin_seek(_: Id, _: Id) {
+    let asked = wanted();
+    if with(|it| it.seeks.as_ref().is_some_and(|it| it.asked != asked)) { look_for(asked); }
+}
+
+fn look_for(asked: String) {
+    let Some((source, session, turn, parts)) = with(|it| {
+        let source = it.talk.as_ref()?.source.clone()?;
+        let parts = if source.is_far() { it.talk.as_ref()?.parts.clone() } else { Vec::new() };
+        let session = it.session.clone();
+        let seek = it.seeks.as_mut()?;
+        *seek = Seek { asked: asked.clone(), turn: SEEKS.fetch_add(1, Ordering::AcqRel) + 1, typed: seek.typed, is_over: asked.is_empty(), to: seek.to, ..Seek::default() };
+        Some((source, session, seek.turn, parts))
+    }) else { return };
+    say_count();
+    if asked.is_empty() { unmark_all(); }
+    strip::stand_at(None);
+    let dark = theme::in_dark(with(|it| it.view as Id));
+    let opened = OPENS.load(Ordering::Acquire);
+    crate::thread::aside(move || {
+        let is_open = || OPENS.load(Ordering::Acquire) == opened;
+        let is_now = || SEEKS.load(Ordering::Acquire) == turn;
+        let tell = |it: Found| { FOUND.lock().put((turn, it)); later(with(|it| it.view) as Id, "battleFound:\0"); };
+        if source.is_far() { return there(&source, &asked, &parts, &is_now, &|it| tell(it)); }
+        // The next letter goes on with what this one has read.
+        let Some(texts) = inside::texts(&source, &|| is_open()) else { return };
+        let wanted = Wanted::new(&asked);
+        let mut is_near = true;
+        if !wanted.is_empty() {
+            let found = inside::found(&texts, &wanted, &|| is_now());
+            if !is_now() { return; }
+            let (how, hits, read) = found.unwrap_or((How::Near, Vec::new(), None));
+            is_near = how == How::Near;
+            tell(Found::Texts(how, read, hits.into_iter().map(|at| (texts[at].line, texts[at].n)).listed()));
+        }
+        let Some(given) = inside::given(&source, &|| crate::back::folders(&session), &|| is_now()) else { return };
+        let (_, all) = inside::fitting(&given, &texts, &wanted, is_near);
+        let all = all.into_iter().map(|at| {
+            let it = &given[at];
+            let with = it.with.and_then(|it| texts.get(it));
+            strip::Item { thing: Thing { what: it.what.clone(), source: Some(source.clone()) }, line: it.line, at: with.map_or(0, |it| it.at), said: with.map(|it| crate::back::plain::opening(&it.text, 60)).unwrap_or_default() }
+        }).listed();
+        strip::prepare(&all, dark, &|| is_now());
+        tell(Found::Things(all));
+        // It was closed meanwhile, and nobody else would let go of it.
+        if !is_open() { inside::forget(); }
+    });
+}
+
+/// The same in a conversation of another machine, whose battle looks there. If it can't, what is here of it is looked through, and the person is told.
+fn there(source: &Source, asked: &str, parts: &[Part], is_now: &dyn Fn() -> bool, tell: &dyn Fn(Found)) {
+    // One question at a time. Whoever waited and isn't wanted any more asks nothing.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock();
+    if !is_now() { return; }
+    match crate::phone::chat::there::all_found(source, asked) {
+        Ok(it) => {
+            if !asked.is_empty() { tell(Found::Texts(it.how, it.read, it.places)); }
+            tell(Found::Things(it.things.into_iter().map(|it| strip::Item { thing: Thing { what: it.what, source: Some(source.clone()) }, line: it.line, at: it.at, said: crate::back::plain::opening(&it.said, 60) }).listed()));
+        }
+        Err(_) if asked.is_empty() => {}
+        Err(_) => {
+            let texts = inside::texts_in(parts);
+            let (how, hits, read) = inside::found(&texts, &Wanted::new(asked), is_now).unwrap_or((How::Near, Vec::new(), None));
+            tell(Found::Texts(how, read, hits.into_iter().map(|at| (texts[at].line, texts[at].n)).listed()));
+            tell(Found::Part(source.host().unwrap_or("").to_owned()));
+        }
+    }
+}
+
+pub(super) fn found(_: Id, _: Id) {
+    for (turn, it) in std::mem::take(&mut *FOUND.lock()) {
+        if !with(|it| it.seeks.as_ref().is_some_and(|it| it.turn == turn)) { continue; }
+        match it {
+            Found::Part(host) => hint(&say!("Only what is on the page was searched, as {host} can't be asked", host)),
+            Found::Things(all) => { strip::made(NIL, NIL); strip::put(all); fit_strip(); }
+            Found::Texts(how, read, hits) => {
+                with(|it| if let Some(it) = &mut it.seeks { (it.is_near, it.read, it.hits, it.is_over) = (how == How::Near && !hits.is_empty(), read, hits, true); });
+                if with(|it| it.seeks.as_ref().is_some_and(|it| it.hits.is_empty())) { unmark_all(); say_count(); continue; }
+                // Only the first time: the next letters are the person's own.
+                let first = with(|it| it.seeks.as_mut().map_or(0, |it| it.to.take().and_then(|line| it.hits.iter().position(|it| it.0 == line)).unwrap_or(0)));
+                go_to(first);
+            }
+        }
+    }
+}
+
+/// The row of what was handed over has come or gone. It takes its room from the words, which stay where they are.
+fn fit_strip() {
+    let (y, _, _) = stands();
+    with(|it| it.is_at_end = false);
+    place();
+    stand(y);
+    let is_at_end = from_end() < NEAR;
+    with(|it| it.is_at_end = is_at_end);
+}
+
+/// What is to be found at the line that somebody wants to go to: a word, or something that was handed over there.
+#[derive(Clone, Debug, Drop)]
+pub(super) enum Aim { Word(String), Thing(String) }
+/// Where the person wants to go in a conversation that may not be here yet: the session, and the line of its record.
+pub(super) static WILL: Mutex<Option<(String, u64, Aim)>> = Mutex::new(None);
+pub(super) fn is_wanted(session: &str) -> bool { WILL.lock().as_ref().is_some_and(|it| it.0 == session) }
+
+/// To what was said in this session's conversation, as soon as that is here. One that is turned off comes back for it, if the window has room.
+pub fn will_go(session: &str, line: u64, word: &str) { *WILL.lock() = Some((session.to_owned(), line, Aim::Word(word.to_owned()))); }
+pub fn go_to_said(session: &str, line: u64, word: &str) { will_go(session, line, word); go_now(session); }
+/// The same to something that was handed over there, which has an edge until the next key, press or scroll.
+pub fn will_go_to_given(session: &str, line: u64, thing: &Thing) { will_go_to_press(session, line, &press_of(thing).text()); }
+pub fn go_to_given(session: &str, line: u64, thing: &Thing) { go_to_press(session, line, &press_of(thing).text()); }
+
+fn go_now(session: &str) {
+    if with(|it| it.session == session) && !is_on() {
+        // Without room nobody is led there later, when the conversation is turned on for something else.
+        if !has_room() { *WILL.lock() = None; return; }
+        toggle();
+    }
+    go_if_here();
+}
+/// Whether the conversation and the terminal both have what they need at least, with the line of ⌘F.
+pub(super) fn has_room() -> bool {
+    let terminal = with(|it| it.terminal as Id);
+    // SAFETY: our view, or nil, which has no size.
+    let all = unsafe { get_rect(terminal, sel("bounds\0")).size };
+    side(all.w) != Side::Above || all.h >= least() * 2.0 + HANDLE + theme::BUTTON
+}
+
+/// The keys stay with the terminal: the person came to go on there. To a word it is as with ⌘F.
+pub(super) fn go_if_here() {
+    if !is_open() || with(|it| it.talk.is_none()) { return; }
+    let session = with(|it| it.session.clone());
+    let Some((_, line, aim)) = WILL.lock().take_if(|it| it.0 == session) else { return };
+    end_seek();
+    point_no_more();
+    let word = match aim {
+        Aim::Word(word) => word,
+        Aim::Thing(link) => { with(|it| it.points = Some(Pointed { line, link, is_on_way: true })); watch(); return reach(); }
+    };
+    if word.is_empty() { with(|it| it.goal = Some(line)); return reach_line(); }
+    let field = with(|it| { it.seeks = Some(Seek { to: Some(line), ..Seek::default() }); it.field as Id });
+    // SAFETY: our field, on the main thread.
+    unsafe { send_id(field, sel("setStringValue:\0"), string(&word)); }
+    place();
+    begin_seek(NIL, NIL);
+}
+
+/// Whatever the person does next takes the edge away: keys, buttons and the wheel.
+fn watch() {
+    static IS_ON: AtomicBool = AtomicBool::new(false);
+    if IS_ON.swap(true, Ordering::AcqRel) { return; }
+    let call: extern "C" fn(Id, Id) -> Id = acted;
+    // SAFETY: a block of ours that lives as long as the app.
+    if let Some(block) = block(call) { unsafe { send_int_id(class("NSEvent\0"), sel("addLocalMonitorForEventsMatchingMask:handler:\0"), 1 << 1 | 1 << 3 | 1 << 10 | 1 << 22 | 1 << 25, block); } }
+}
+extern "C" fn acted(_: Id, event: Id) -> Id {
+    // SAFETY: an event from AppKit. 22 is the wheel, which may still run on from the list that somebody came from.
+    let is_running_on = unsafe { get_int(event, sel("type\0")) == 22 && get_int(event, sel("momentumPhase\0")) != 0 };
+    if !is_running_on { point_no_more(); }
+    event
+}
+fn point_no_more() {
+    // On its way there is nothing to see yet, and the person still wants to get there.
+    if with(|it| if it.points.as_ref().is_some_and(|it| !it.is_on_way) { it.points.take() } else { None }).is_none() { return; }
+    unmark_all();
+    // SAFETY: our view, which may have a line around something.
+    unsafe { send_flag(with(|it| it.words as Id), sel("setNeedsDisplay:\0"), true); }
+}
+
+pub(super) fn older(_: Id, _: Id) { if let Some(at) = beside_this(true) { go_to(at); } }
+pub(super) fn newer(_: Id, _: Id) { if let Some(at) = beside_this(false) { go_to(at); } }
+/// The one that was found before this place, or after it.
+fn beside_this(is_older: bool) -> Option<usize> {
+    with(|it| {
+        let seek = it.seeks.as_ref()?;
+        let at = match (&seek.thing, seek.at) {
+            (Some((line, _)), _) => if is_older { seek.hits.iter().position(|it| it.0 < *line)? } else { seek.hits.iter().rposition(|it| it.0 > *line)? },
+            (None, Some(at)) => if is_older { at + 1 } else { at.checked_sub(1)? },
+            (None, None) => 0,
+        };
+        (at < seek.hits.len()).then_some(at)
+    })
+}
+pub(super) fn done(_: Id, _: Id) {
+    end_seek();
+    to_terminal(with(|it| it.words as Id));
+    place();
+    // It may have been away from the end only by the row that is gone.
+    if from_end() < NEAR { with(|it| it.is_at_end = true); place(); }
+}
+pub(super) fn end_seek() {
+    if with(|it| it.seeks.take()).is_none() { return; }
+    for it in [&SEEKS, &OPENS] { it.fetch_add(1, Ordering::AcqRel); }
+    unmark_all();
+    // SAFETY: our field, and what is hidden can't have the keys.
+    unsafe {
+        send_flag(with(|it| it.words as Id), sel("setNeedsDisplay:\0"), true);
+        if strip::has_keys() || !send(with(|it| it.field as Id), sel("currentEditor\0")).is_null() { to_terminal(with(|it| it.words as Id)); }
+        send_id(with(|it| it.field as Id), sel("setStringValue:\0"), string(""));
+    }
+    strip::clear();
+    crate::thread::aside(|| inside::forget());
+}
+
+fn go_to(at: usize) {
+    let is_one = with(|it| match &mut it.seeks { Some(it) if at < it.hits.len() => { (it.at, it.thing, it.is_on_way) = (Some(at), None, true); true } _ => false });
+    if is_one { strip::stand_at(None); say_count(); reach(); }
+}
+/// What a press on it does where it stands.
+pub(super) fn press_of(it: &Thing) -> Press { match &it.what { What::Picture(line, n, _) => Press::Picture(*line, *n), What::File(path) => Press::File(path.clone()), What::Web(url, _) => Press::Web(url.clone()), What::Shown(it) => Press::Web(it.url.clone()) } }
+/// To where it was handed over.
+pub(super) fn go_to_thing(it: &strip::Item) {
+    let press = press_of(&it.thing);
+    let line = it.line;
+    if with(|it| it.seeks.as_mut().map(|it| (it.at, it.thing, it.is_on_way) = (None, Some((line, press.text())), true)).is_some()) { say_count(); reach(); }
+}
+
+/// To what was said there, as soon as it is on the page.
+pub(super) fn reach_line() {
+    let Some((line, begin)) = with(|it| Some((it.goal?, it.talk.as_ref()?.begin))) else { return };
+    if line < begin { return look_to(Some(begin), line); }
+    let at = with(|it| {
+        it.goal = None;
+        let mut start = 0;
+        for set in &it.set {
+            if let Some(place) = set.places.iter().find(|it| it.0 >= line) { return Some(start + place.1); }
+            start += set.length;
+        }
+        None
+    });
+    let Some(at) = at else { return to_end() };
+    with(|it| it.is_at_end = false);
+    place();
+    stand(top_of(at) - theme::EDGE);
+    moved(NIL, NIL);
+}
+
+/// To what is looked for, as soon as it is on the page.
+pub(super) fn reach() {
+    let Some((mut line, n, link, begin)) = with(|it| {
+        let begin = it.talk.as_ref()?.begin;
+        if let Some((line, link)) = it.stands_at() { return Some((line, None, link, begin)); }
+        let seek = it.seeks.as_ref()?;
+        let (line, n) = *seek.hits.get(seek.at?)?;
+        Some((line, Some(n), String::new(), begin))
+    }) else { return };
+    // While something else is read it is asked for when that has come.
+    if line < begin { return look_to(Some(begin), line); }
+    with(|it| {
+        if let Some(seek) = &mut it.seeks { seek.is_on_way = false; }
+        if let Some(it) = &mut it.points { it.is_on_way = false; }
+        it.is_at_end = false;
+        let is_pointed = it.points.is_some();
+        let Some(talk) = &mut it.talk else { return };
+        let mut turns = said::turns(&talk.parts);
+        said::hand(&mut turns, &talk.made);
+        let is_it = |it: &said::Card| match (Press::of(&link), &it.shown) { (Some(Press::Web(url)), Some(it)) => it.url == url, (Some(Press::File(path)), None) => it.path == path, _ => false };
+        // Who comes from elsewhere may know only the line where it was made, which has no words.
+        if is_pointed && !turns.iter().any(|it| it.its.iter().chain(it.me.iter()).any(|it| it.line == line)) {
+            let own = turns.iter().rev().find(|it| it.cards.iter().any(|it| is_it(it))).and_then(|it| it.its.last());
+            if let Some(at) = own.map(|it| it.line).or_else(|| turns.iter().flat_map(|it| it.me.iter().chain(it.its.iter())).map(|it| it.line).filter(|it| *it > line).min()) { line = at; }
+        }
+        if let Some(it) = &mut it.points { it.line = line; }
+        let last = turns.iter().rposition(|it| !it.its.is_empty()).unwrap_or(0);
+        // On the way to an answer it may be folded, by one line or altogether.
+        if let Some((n, turn)) = turns.iter().enumerate().find(|it| it.1.its.iter().rev().skip(1).any(|it| it.line == line)) {
+            if (n >= last) == talk.opened.between.contains(&turn.id()) { said::toggle(&mut talk.opened.between, turn.id()); }
+        }
+        if !talk.opened.whole.contains(&line) { talk.opened.whole.put(line); }
+        // Only the first cards of a turn are there.
+        if let Some(turn) = turns.iter().find(|it| it.its.iter().any(|it| it.line == line) && it.cards.iter().skip(said::CARDS).any(|it| is_it(it))) && !talk.opened.cards.contains(&turn.id()) { talk.opened.cards.put(turn.id()); }
+    });
+    render();
+    place();
+    // What it stood with is gone from the page: then at least to the end of that.
+    let Some((from, to, all)) = on_page(line, n) else { if with(|it| it.points.take()).is_some() { with(|it| it.goal = Some(line)); reach_line(); } return };
+    unmark_all();
+    let first = match n { Some(n) => mark_text(from, to, true).inspect(|_| with(|it| if let Some(it) = &mut it.seeks { it.marked.put((line, n)); })), None => find_link(&link, from, all).inspect(|it| mark_link(*it)).map(|it| it.location) };
+    let (_, high, _) = stands();
+    let y = (top_of(first.unwrap_or(from)) - high * theme::CHAT_FOUND).round();
+    stand(y);
+    mark_seen();
+    // SAFETY: our view, which may have a line around something.
+    if n.is_none() { unsafe { send_flag(with(|it| it.words as Id), sel("setNeedsDisplay:\0"), true); } }
+    // What was said before it belongs to it, so it goes on until that is there.
+    if y < 0.0 && begin > 0 { with(|it| match (&mut it.seeks, &mut it.points) { (Some(it), _) => it.is_on_way = true, (_, Some(it)) => it.is_on_way = true, _ => {} }); earlier(); }
+}
+
+/// Where a text stands on the page, or the first one of its line, and all of the turn that it is in.
+fn on_page(line: u64, n: Option<usize>) -> Option<(usize, usize, Range)> {
+    with(|it| {
+        let mut start = 0;
+        for set in &it.set {
+            let its = set.places.iter().enumerate().filter(|it| it.1.0 == line).map(|it| it.0).listed();
+            if let Some(at) = its.get(n.unwrap_or(0)).or(its.last()) {
+                let end = set.places.get(at + 1).map_or(set.length, |it| it.1);
+                return Some((start + set.places[*at].1, start + end, Range { location: start, length: set.length }));
+            }
+            start += set.length;
+        }
+        None
+    })
+}
+
+/// Marks what was found between two places, and says where the first of it is. Of the one that the count speaks of (`is_this`) that place is the
+/// strong one.
+fn mark_text(from: usize, to: usize, is_this: bool) -> Option<usize> {
+    let (words, asked) = with(|it| (it.words as Id, it.seeks.as_ref().map(|it| it.asked.clone()).unwrap_or_default()));
+    // SAFETY: our view, and a range of its text.
+    let text = text_of(unsafe { send_range(send(words, sel("string\0")), sel("substringWithRange:\0"), Range { location: from, length: to - from }) });
+    let all = inside::places_on_page(&text, &Wanted::new(&asked));
+    for (n, it) in all.iter().enumerate() { mark_as(Range { location: from + it.0, length: it.1 - it.0 }, is_this && n == 0); }
+    all.first().map(|it| from + it.0)
+}
+/// `is_this`: it is the one that the count speaks of.
+fn mark_as(range: Range, is_this: bool) {
+    let looks: &[(&str, Role)] = if is_this { &[("NSBackgroundColor", Role::Name), ("NSColor", Role::Talk)] } else { &[("NSBackgroundColor", Role::Track)] };
+    // SAFETY: our view, and a range of its text.
+    unsafe {
+        let layout = send(with(|it| it.words as Id), sel("layoutManager\0"));
+        for (name, role) in looks { mark_with(layout, sel("addTemporaryAttribute:value:forCharacterRange:\0"), string(name), theme::color(*role), range); }
+    }
+}
+
+/// The place of what a press leads to, in the turn `all`: the first one from its words on.
+fn find_link(link: &str, from: usize, all: Range) -> Option<Range> {
+    let bare = link.trim_end_matches('/');
+    let mut found: Option<Range> = None;
+    Laid::now().each("NSLink", all, all, &mut |it, range| {
+        if it.is_null() || text_of(it).trim_end_matches('/') != bare { return true; }
+        if range.location >= from { found = Some(range); return false; }
+        found = found.or(Some(range));
+        true
+    });
+    found
+}
+/// A picture has a line around it instead: `draw_behind`.
+fn mark_link(range: Range) {
+    let is_picture = !Laid::now().at("NSAttachment", range.location).is_null();
+    if !is_picture { mark_as(range, true); }
+}
+
+/// Marks what was found in the texts that are in sight and have no marks yet.
+pub(super) fn mark_seen() {
+    let Some(thing) = with(|it| { let thing = it.stands_at(); (thing.is_some() || it.seeks.as_ref().is_some_and(|it| !it.hits.is_empty())).then_some(thing) }) else { return };
+    let (y, high, _) = stands();
+    let seen = Laid::now().between(y, high + EDGE);
+    let new = with(|it| {
+        let mut new = Vec::new();
+        let Some(seek) = &mut it.seeks else { return new };
+        let mut start = 0;
+        for set in &it.set {
+            if start >= seen.location + seen.length { break; }
+            if start + set.length > seen.location {
+                let mut before: Option<(u64, usize)> = None;
+                for (at, (line, from)) in set.places.iter().enumerate() {
+                    let one = (*line, before.filter(|it| it.0 == *line).map_or(0, |it| it.1 + 1));
+                    before = Some(one);
+                    let (from, to) = (start + from, start + set.places.get(at + 1).map_or(set.length, |it| it.1));
+                    if from >= seen.location + seen.length || to <= seen.location || seek.marked.contains(&one) || !seek.hits.iter().any(|it| it.0 == *line) { continue; }
+                    seek.marked.put(one);
+                    new.put((from, to, seek.at.is_some_and(|at| seek.hits.get(at) == Some(&one))));
+                }
+            }
+            start += set.length;
+        }
+        new
+    });
+    for (from, to, is_this) in new { mark_text(from, to, is_this); }
+    // Over the marks of the words.
+    if let Some((line, link)) = thing && let Some((from, _, all)) = on_page(line, None) && let Some(it) = find_link(&link, from, all) { mark_link(it); }
+}
+
+pub(super) fn unmark_all() {
+    let words = with(|it| { if let Some(it) = &mut it.seeks { it.marked.clear(); } it.words as Id });
+    // SAFETY: our view, and all of its text.
+    unsafe {
+        let layout = send(words, sel("layoutManager\0"));
+        let all = Range { location: 0, length: get_int(send(words, sel("textStorage\0")), sel("length\0")) as usize };
+        for name in ["NSBackgroundColor", "NSColor"] { unmark(layout, sel("removeTemporaryAttribute:forCharacterRange:\0"), string(name), all); }
+    }
+}
+
+pub(super) fn say_count() {
+    let Some((text, short)) = with(|it| {
+        let seek = it.seeks.as_ref()?;
+        let count = seek.hits.len();
+        let text = if seek.asked.is_empty() { String::new() } else if !seek.is_over { "…".to_owned() } else if count == 0 { tr!("Nobody said that").to_owned() } else { match seek.at { Some(at) => format!("{} / {count}", at + 1), None => say!("{count} found", count) } };
+        // Where the words have no room, only the figure.
+        let short = if seek.asked.is_empty() || !seek.is_over || count > 0 && seek.at.is_some() { text.clone() } else { count.to_string() };
+        // As ⌘K says it. The count keeps its place before that.
+        if !seek.is_near { return Some((text, short)); }
+        let near = crate::find::taken_for(seek.read.as_deref());
+        Some((format!("{text}  {near}"), format!("{short}  {near}")))
+    }) else { return };
+    let (count, older, newer) = with(|it| (it.count as Id, it.older as Id, it.newer as Id));
+    // SAFETY: our views.
+    unsafe {
+        let bare = text.split("  ").next().unwrap_or("");
+        let has_room = theme::width(bare, theme::Face::Small) + theme::INSET * 2.0 <= get_rect(count, sel("frame\0")).size.w;
+        send_id(count, sel("setStringValue:\0"), string(if has_room { &text } else { &short }));
+        send_id(count, sel("setToolTip:\0"), string(&text));
+        // The count comes first, and what the words were taken for may lose its end.
+        send_int(count, sel("setTag:\0"), text.contains("  ") as isize);
+        send_flag(older, sel("setEnabled:\0"), beside_this(true).is_some());
+        send_flag(newer, sel("setEnabled:\0"), beside_this(false).is_some());
+    }
+}
+
+/// In the field: Return and the arrows go through what was found, Esc closes it.
+pub(super) extern "C" fn command(_: Id, _: Sel, _: Id, editor: Id, what: Sel) -> bool {
+    let what = name_of(what);
+    if !matches!(what.as_str(), "insertNewline:" | "cancelOperation:" | "moveDown:" | "moveUp:" | "insertTab:" | "insertBacktab:") { return false; }
+    // SAFETY: the editor of our field, and the key that is being pressed.
+    let is_shifted = unsafe {
+        if get_flag(editor, sel("hasMarkedText\0")) { send(editor, sel("unmarkText\0")); return true; }
+        let event = send(send(class("NSApplication\0"), sel("sharedApplication\0")), sel("currentEvent\0"));
+        !event.is_null() && get_int(event, sel("modifierFlags\0")) & 1 << 17 != 0
+    };
+    match what.as_str() {
+        "cancelOperation:" => done(NIL, NIL),
+        "insertTab:" | "insertBacktab:" => return strip::take_keys(),
+        // Above the field, where there is no text to go to.
+        "moveUp:" if with(|it| it.seeks.as_ref().is_some_and(|it| it.hits.is_empty())) => { strip::take_keys(); }
+        "moveDown:" => newer(NIL, NIL),
+        "insertNewline:" if is_shifted => newer(NIL, NIL),
+        // What was typed may not have been looked for yet.
+        "insertNewline:" if is_waiting() => begin_seek(NIL, NIL),
+        _ => older(NIL, NIL),
+    }
+    true
+}
+fn is_waiting() -> bool {
+    let text = wanted();
+    with(|it| it.seeks.as_ref().is_some_and(|it| it.asked != text))
+}
+
+// ---- For tests
+
+/// What the line of the search says.
+pub fn count() -> String { text_of(unsafe { send(with(|it| it.count as Id), sel("stringValue\0")) }) }
+/// What is in the field has yet to be looked for, or is being looked for.
+pub fn is_looking() -> bool { is_waiting() || with(|it| it.seeks.as_ref().is_some_and(|it| !it.is_over)) }
+/// The same as `will_go_to_given` and `go_to_given`, by what a press does.
+pub fn will_go_to_press(session: &str, line: u64, press: &str) { *WILL.lock() = Some((session.to_owned(), line, Aim::Thing(press.to_owned()))); }
+pub fn go_to_press(session: &str, line: u64, press: &str) { will_go_to_press(session, line, press); go_now(session); }
+/// Whether what has the edge is to be seen.
+pub fn is_gone_in_sight() -> bool {
+    let Some((line, link)) = gone_to() else { return false };
+    let Some(it) = on_page(line, None).and_then(|it| find_link(&link, it.0, it.2)) else { return false };
+    let ((y, high, _), at) = (stands(), top_of(it.location));
+    at >= y - EDGE && at < y + high
+}
+/// What the page stands at: the line of the record, and what a press on it does.
+pub fn gone_to() -> Option<(u64, String)> { with(|it| it.stands_at()) }
+pub fn field() -> Id { with(|it| it.field as Id) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fit;
+
+    fn lines(eye: &mut fit::Eye, terminal: Id, behind: Id) {
+        crate::settings::afresh();
+        for wide in [fit::wide(theme::REST), fit::wide(theme::chat_beside()), 600.0, 900.0] {
+            // SAFETY: views of ours that are in no window.
+            unsafe { for it in [behind, terminal] { send_size(it, sel("setFrameSize:\0"), Size { w: wide, h: 700.0 }); } }
+            super::super::speak();
+            let mut see = |state: &str, fresh: usize, seeks: Option<Seek>| {
+                with(|it| (it.is_at_end, it.fresh, it.seeks) = (false, fresh, seeks));
+                place();
+                say_count();
+                eye.at("the conversation", state, wide);
+                let (view, scroll) = with(|it| (it.view as Id, it.scroll as Id));
+                // SAFETY: as above. What was said is laid out by AppKit.
+                unsafe {
+                    send_flag(view, sel("setHidden:\0"), false);
+                    send_flag(scroll, sel("setHidden:\0"), true);
+                    eye.read(view);
+                    let field = with(|it| it.field as Id);
+                    if !get_flag(field, sel("isHidden\0")) { eye.least("what the field asks for", 1.0, text_of(send(field, sel("placeholderString\0"))).len() as f64); }
+                }
+            };
+            for fresh in [0, 1, 128] { see("reading back", fresh, None); }
+            let hits = |n: usize| (0..n).map(|it| (it as u64, 0)).listed();
+            let seek = |hits: Vec<(u64, usize)>, at: Option<usize>, is_near: bool| Some(Seek { asked: "pay".into(), hits, at, is_near, is_over: true, ..Seek::default() });
+            see("⌘F", 0, Some(Seek { is_over: true, ..Seek::default() }));
+            see("⌘F, nothing", 0, seek(Vec::new(), None, false));
+            see("⌘F, found", 0, seek(hits(288), Some(188), false));
+            see("⌘F, at a picture", 0, seek(hits(288), None, false));
+            see("⌘F, near", 0, seek(hits(28), Some(18), true));
+            with(|it| it.seeks = None);
+        }
+    }
+    #[test]
+    fn the_lines_of_the_conversation_have_room_for_their_words() {
+        let behind = fit::paper(900.0, 700.0);
+        crate::view::register();
+        let terminal = crate::view::create(rect(0.0, 0.0, 900.0, 700.0), crate::paint::Look::main(&crate::look::letters()));
+        // SAFETY: views of ours that are in no window.
+        unsafe { send_id(behind, sel("addSubview:\0"), terminal); send_id(behind, sel("addSubview:\0"), super::super::create(terminal)); }
+        fit::everywhere(|eye| lines(eye, terminal, behind));
+    }
+}

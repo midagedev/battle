@@ -1,0 +1,169 @@
+//! What Linux says of the processes and of the whole machine, for `load.rt`, in the place of the Mac's `src/load/sys.rt`.
+
+use super::plain::{BUSY, is_short_of_disk};
+use super::{Key, Mac, NO_TERMINAL, Proc, SWAPPING, Ticks, Used, busy, sort};
+use crate::system::{self, Stat, text, ticks};
+use crate::agent;
+use std::ffi::c_int;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+use tarae::sys::c;
+use tarae_vt::lists::{Grow, ToList};
+
+pub const SIGSTOP: c_int = 19;
+pub const SIGCONT: c_int = 18;
+pub const STOPPED: u32 = 4;
+pub const SLOWED: u32 = 1;
+
+/// What was put behind others with `nice` or the idle class can't be put back without an administrator, so nothing is.
+pub const CAN_SLOW: bool = false;
+pub fn background(_: i32, _: bool) -> bool { false }
+
+/// The clock of [`Key`], in microseconds: that of the machine, as the day's can be set.
+pub fn clock() -> u64 { system::uptime() }
+
+unsafe extern "C" { fn getsid(pid: c_int) -> c_int; }
+
+pub fn session_of(pid: i32) -> i32 {
+    // SAFETY: no conditions.
+    unsafe { getsid(pid) }
+}
+
+/// Only of this person's processes: others can't be touched.
+pub fn read(pid: i32) -> Option<Proc> {
+    if !system::is_mine(pid) { return None; }
+    let stat = Stat::of(pid).filter(|it| !it.is_over())?;
+    let mut name = [0u8; 32];
+    for (to, from) in name.iter_mut().zip(stat.name.as_bytes()) { *to = *from; }
+    let mut it = Proc {
+        key: (pid, stat.started()), parent: stat.at(4) as i32, group: stat.at(5) as i32, flags: 0,
+        status: if matches!(stat.at(3) as u8, b'T') { STOPPED } else { 2 },
+        terminal: if stat.at(7) == 0 { NO_TERMINAL } else { stat.at(7) as u32 }, front: stat.at(8) as i32, agent: false, name,
+    };
+    // Claude Code's program is called after its version.
+    it.agent = agent::all().iter().any(|own| it.is(own.program)) || (it.name[0].is_ascii_digit() && path(pid).contains("/claude/"));
+    Some(it)
+}
+
+fn path(pid: i32) -> String { std::fs::read_link(format!("/proc/{pid}/exe")).ok().and_then(|it| it.to_str().map(|it| it.to_owned())).unwrap_or_default() }
+
+/// By their numbers.
+pub fn table() -> Vec<Proc> {
+    let mut pids = system::all();
+    sort(&mut pids, |a, b| a < b);
+    let mut out = Vec::with_capacity(pids.len());
+    for pid in pids { if pid > 1 && let Some(it) = read(pid) { out.put(it); } }
+    out
+}
+
+/// The number that is never used again, its own and that of the process that started it. Linux forgets the second when that one ends, so
+/// it is told only while it runs.
+pub fn unique(pid: i32) -> Option<(u64, u64)> {
+    let one = |it: &Stat, pid: i32| (it.started() << 22) ^ pid as u64;
+    let own = Stat::of(pid)?;
+    let parent = own.at(4) as i32;
+    Some((one(&own, pid), if parent > 1 { Stat::of(parent).map_or(0, |it| one(&it, parent)) } else { 0 }))
+}
+
+/// A line such as `VmHWM:     1234 kB`, in bytes.
+fn size(all: &str, name: &str) -> Option<u64> {
+    let line = all.lines().find_map(|it| it.strip_prefix(name)?.strip_prefix(':'))?;
+    Some(line.split_ascii_whitespace().next()?.parse::<u64>().ok()? * 1024)
+}
+
+pub fn used(pid: i32) -> Option<Used> {
+    let stat = Stat::of(pid)?;
+    let seconds = |from: usize| (stat.at(from) + stat.at(from + 1)).max(0) as f64 / ticks() as f64;
+    let own = seconds(14);
+    let status = text(&format!("/proc/{pid}/status"));
+    // What is only a file's, such as the program itself, isn't its own, and is there once for all who have it.
+    let part = |name: &str| size(&status, name).unwrap_or(0);
+    let memory = part("RssAnon") + part("RssShmem") + part("VmSwap");
+    Some(Used { own, total: own + seconds(16), memory, peak: part("VmHWM").max(memory), exact: true })
+}
+
+/// Percent of the last ten seconds in which some, or all, waited for memory.
+fn pressure(all: &str) -> u32 {
+    let part = |name: &str| all.lines().find(|it| it.starts_with(name)).and_then(|it| it.split("avg10=").nth(1)?.split(' ').next()?.parse::<f64>().ok()).unwrap_or(0.0);
+    if part("full") >= 10.0 { 4 } else if part("some") >= 10.0 { 2 } else { 1 }
+}
+
+/// The first line of `/proc/stat`: user, nice, system, idle, waiting for a disk, two kinds of interrupts, and what the host took.
+fn cpu(all: &str) -> [u32; 4] {
+    let mut parts = [0u64; 8];
+    for (to, from) in parts.iter_mut().zip(all.lines().next().unwrap_or("").split_ascii_whitespace().skip(1)) { *to = from.parse().unwrap_or(0); }
+    let [user, nice, kernel, idle, waits, hard, soft, stolen] = parts;
+    [user as u32, (kernel + hard + soft + stolen) as u32, (idle + waits) as u32, nice as u32]
+}
+
+pub fn mac(before: Option<(Ticks, f64)>) -> (Mac, Ticks) {
+    let memory = text("/proc/meminfo");
+    let of = |name: &str| size(&memory, name).unwrap_or(0);
+    let swapped = text("/proc/vmstat").lines().find_map(|it| it.strip_prefix("pswpout ")?.parse::<u64>().ok()).unwrap_or(0);
+    let now = Ticks { cpu: cpu(&text("/proc/stat")), swapouts: swapped };
+    // SAFETY: no conditions. 84 is _SC_NPROCESSORS_ONLN, and 30 _SC_PAGESIZE.
+    let (cores, page) = unsafe { (c::sysconf(84).max(1) as u32, c::sysconf(30).max(4096) as f64) };
+    let mut it = Mac {
+        cores, memory: of("MemTotal"), memory_used: of("MemTotal").saturating_sub(of("MemAvailable")),
+        swap: of("SwapTotal"), swap_used: of("SwapTotal").saturating_sub(of("SwapFree")), pressure: pressure(&text("/proc/pressure/memory")), ..Mac::default()
+    };
+    if let Some((then, passed)) = before {
+        it.cpu = busy(&then, &now) * f64::from(cores);
+        it.swapping = now.swapouts.saturating_sub(then.swapouts) as f64 * page / passed.max(0.001);
+    }
+    it.short_cpu = it.cpu >= f64::from(cores) * BUSY;
+    // Without swap there is no pressure to see before it is too late.
+    it.short_memory = it.pressure >= 2 || it.swapping >= SWAPPING || of("MemAvailable") < it.memory / 20;
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+    (it.disk, it.disk_free) = system::space(&home);
+    it.short_disk = is_short_of_disk(it.disk, it.disk_free);
+    (it, now)
+}
+
+/// Every process with how much of a core it uses and its name, as `ps -Axo pid=,pcpu=,comm=` of the Mac has them. The one of Linux only knows
+/// how much it was since the process began, and small systems have none, so this looks twice.
+pub fn processes() -> String {
+    let look = || system::all().into_iter().filter_map(|pid| { let it = Stat::of(pid)?; Some((pid, it.at(14) + it.at(15), it.name)) }).listed();
+    let (began, before) = (Instant::now(), look());
+    std::thread::sleep(Duration::from_millis(250));
+    let (now, spent) = (look(), began.elapsed().as_secs_f64() * system::ticks() as f64);
+    let mut out = String::new();
+    for (pid, used, name) in &now {
+        let was = before.iter().find(|it| it.0 == *pid).map_or(*used, |it| it.1);
+        out.push_str(&format!("{pid} {:.1} {name}\n", (used - was).max(0) as f64 * 100.0 / spent));
+    }
+    out
+}
+
+// ---- Sleeping until somebody rings. Only the window's own watch does, so a look now and then is enough.
+
+static RUNG: AtomicU64 = AtomicU64::new(0);
+pub fn hang_bell() {}
+pub fn wake() { RUNG.fetch_add(1, Ordering::AcqRel); }
+pub fn doze(time: Duration) {
+    let (before, began) = (RUNG.load(Ordering::Acquire), Instant::now());
+    while began.elapsed() < time && RUNG.load(Ordering::Acquire) == before { std::thread::sleep(Duration::from_millis(200).min(time)); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_the_kernel_writes_is_read() {
+        assert_eq!(cpu("cpu  10 2 30 400 5 1 2 3 0 0\ncpu0 1 1 1 1\n"), [10, 36, 405, 2]);
+        assert_eq!((size("Name:\tx\nVmHWM:\t   12 kB\n", "VmHWM"), size("VmHWM2: 1 kB", "VmHWM")), (Some(12288), None));
+        let of = |some: &str, full: &str| pressure(&format!("some avg10={some} avg60=0.00 avg300=0.00 total=1\nfull avg10={full} avg60=0.00 avg300=0.00 total=1\n"));
+        assert_eq!([of("0.00", "0.00"), of("12.50", "1.00"), of("40.00", "11.00"), pressure("")], [1, 2, 4, 1]);
+    }
+
+    #[test]
+    fn it_knows_this_machine_and_this_process() {
+        let own = std::process::id() as i32;
+        let it = read(own).unwrap();
+        assert!(it.key.0 == own && it.key.1 <= clock() && used(own).is_some_and(|it| it.memory > 100_000 && it.peak >= it.memory) && unique(own).is_some());
+        assert!(table().iter().any(|one| one.key == it.key) && read(1).is_none_or(|it| it.key.0 == 1));
+        let (it, _) = mac(None);
+        assert!(it.cores > 0 && it.memory > it.memory_used && it.memory_used > 0 && it.disk > 0);
+    }
+}

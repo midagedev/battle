@@ -184,6 +184,24 @@ class Test(unittest.TestCase):
             self.assertEqual((it.units, it.near, it.maybe, it.all), ([], [], [], []))
         self.assertEqual(tests(change("src/table.rt", "WIDE = 4", "WIDE = 5", base), base, ["words/ko.txt"]) & WORDS, WORDS)
 
+    def test_a_translation_is_measured_by_the_tests_that_do_so(self):
+        base = {**BASE, "src/lib.rt": BASE["src/lib.rt"] + "#[cfg(test)]\nmod fit;\n", "src/fit.rt": "pub fn everywhere(page: fn()) { page(); }\n",
+                "src/desk.rt": BASE["src/desk.rt"].replace("    #[test]\n", "    #[test]\n    fn a_desk_has_room() { crate::fit::everywhere(|| {}); }\n    #[test]\n", 1)}
+        it = affected.pick(base, base, ["words/de.txt"])
+        self.assertEqual((it.units, it.near, it.maybe, it.is_words), (["battle::desk::tests::a_desk_has_room"], [], [], True))
+
+    def test_other_words_are_near_only_to_a_drive_that_looks_for_them(self):
+        base = {**BASE, "src/ink.rt": BASE["src/ink.rt"].replace("{ self.left - 1 }", '{ show(tr!("Dark ink")); self.left - 1 }')}
+        now = change("src/ink.rt", "Dark ink", "Very dark ink", base)
+        it = affected.pick(now, base, ["words/de.txt"])
+        self.assertEqual((it.near, it.maybe, it.is_words), ([], [], True))
+        self.assertIn("ink::tests::it_draws", tests(now, base))
+        looks = {**base, "examples/desk.rt": 'use battle::desk;\nfn main() { desk::work(); find("Dark ink"); }\n'}
+        self.assertEqual([row[0] for row in affected.pick({**looks, "src/ink.rt": now["src/ink.rt"]}, looks).near], ["desk"])
+        # More than the words, or a text that isn't for a person.
+        self.assertFalse(affected.pick(change("src/ink.rt", "Dark ink", "Very dark ink", {**base, "src/ink.rt": base["src/ink.rt"].replace("left - 1", "left - 2")}), base).is_words)
+        self.assertFalse(affected.pick(change("src/desk.rt", "press:", "pressed:"), BASE).is_words)
+
     def test_what_several_drives_share(self):
         base = {**BASE, "examples/tongue.rt": "pub fn it() -> usize { 1 }\n", **{f"examples/{it}.rt": "mod tongue;\n" + BASE[f"examples/{it}.rt"] for it in ("draw", "desk")}}
         it = affected.pick(change("examples/tongue.rt", "1", "2", base), base)

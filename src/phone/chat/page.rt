@@ -1,0 +1,389 @@
+//! A part of a conversation, as it is read from the record from its end on, and as the battle of another machine sends it here
+//! ([`Page::sent`] and [`Page::received`]). No system in here, so that whatever machine a session is on can answer with it.
+
+use super::{FAR, Kind, Lines, Part, Source, There, rows_after, seen, take};
+use crate::back;
+use crate::phone::drawn::unbase64;
+use crate::post::{self, Post};
+use crate::record::{self, Json, field, pi, text};
+use crate::talk::Mailbox;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use tarae::json::Value;
+use tarae_vt::lists::{Grow, ToList};
+
+/// What one page has at least, if there is as much: so many texts, and so much of what the person said.
+pub(super) const TEXTS: usize = 30;
+pub(super) const ASKED: usize = 2;
+/// And at most. Of the file it is [`FAR`].
+pub(super) const MOST: usize = 200;
+/// Back to a text that was found, in one go.
+pub(super) const MOST_BACK: usize = 1000;
+/// Bytes of a line that has a picture.
+pub(super) const LINE: usize = 32 << 20;
+
+/// Calls that one question is about.
+pub(crate) const MOST_CALLS: usize = 200;
+/// Bytes that a page of another machine has at most: the last one, which the person waits for, and one that goes back to a place. The line
+/// takes 4 MB in one answer (`hosts/ssh.rt`), and in JSON a text is a little longer.
+const FIRST_BYTES: usize = 200 << 10;
+const MOST_BYTES: usize = 5 << 19;
+
+/// Which part of a conversation: what is before a place and all of it back to `to`, what is new after one, or else the end. `file` is the name of
+/// the file that the places are of.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub(crate) struct Asked { pub before: Option<u64>, pub after: Option<u64>, pub to: u64, pub file: Option<String> }
+
+impl Source {
+    pub fn of(session: &Value) -> Option<Source> { Source::asked(session, None) }
+    /// That of a session, or that of an agent to which it handed work.
+    pub fn asked(session: &Value, agent: Option<&str>) -> Option<Source> {
+        let (kind, path) = back::file_of(session)?;
+        let it = Source::here(Kind::of(kind)?, path);
+        let Some(agent) = agent else { return Some(it) };
+        it.helper(agent).filter(|it| std::fs::metadata(&it.path).is_ok())
+    }
+    /// That of an agent to which this one handed work.
+    pub fn helper(&self, agent: &str) -> Option<Source> {
+        if self.kind != Kind::Claude || !is_name(agent) { return None; }
+        if let Some(it) = &self.there { return Some(Source { kind: Kind::Helper, path: String::new(), there: Some(There { session: it.session.clone(), agent: agent.to_owned() }) }); }
+        Some(Source::here(Kind::Helper, format!("{}/agent-{agent}.jsonl", helpers(&self.path)?)))
+    }
+    /// The end of it. Like the two below, this reads the file, so of another machine's there is none: `there.rt` asks for that.
+    pub fn last(&self) -> Option<Page> { self.before(u64::MAX, u64::MAX) }
+    pub fn before(&self, place: u64, to: u64) -> Option<Page> { if self.is_far() { return None; } older(&self.path, self.kind, place, to).map(|it| with_letters(it)) }
+    /// None where it isn't the file that it was, or there is too much of it.
+    pub fn after(&self, place: u64) -> Option<Page> { if self.is_far() { return None; } newer(&self.path, self.kind, place).map(|it| with_letters(it)) }
+    pub fn page(&self, it: &Asked) -> Option<Page> {
+        // The session has gone on in another file, so nothing that somebody has of it fits any more.
+        let is_same = it.file.as_ref().is_none_or(|it| *it == self.name());
+        let page = match (it.after, it.before) {
+            (Some(after), _) if is_same => self.after(after),
+            // All of it back to a place, for a text that was found there.
+            (None, Some(before)) if is_same => self.before(before, it.to),
+            _ => None,
+        };
+        page.or_else(|| self.last())
+    }
+    /// The same, no longer than what goes to another machine at once.
+    pub fn page_to_send(&self, it: &Asked) -> Option<Page> {
+        let page = self.page(it)?;
+        // Of so much that is new the end is enough.
+        if page.is_next && page.size() > MOST_BYTES { return self.last().map(|it| it.within(FIRST_BYTES)); }
+        Some(if page.is_next { page } else { page.within(if it.before.is_some() && it.to < u64::MAX { MOST_BYTES } else { FIRST_BYTES }) })
+    }
+    pub fn is_claude(&self) -> bool { self.kind == Kind::Claude }
+    /// How those are to whom work was handed by these calls, as `/api/chat/agents` says it.
+    pub fn handed(&self, calls: &[&str]) -> Vec<Value> { if self.is_far() || self.kind != Kind::Claude { return Vec::new(); } helpers(&self.path).map(|it| handed(&it, calls)).unwrap_or_default() }
+}
+
+pub(super) fn is_name(text: &str) -> bool { (1..=100).contains(&text.len()) && text.bytes().all(|it| it.is_ascii_alphanumeric() || matches!(it, b'-' | b'_')) }
+
+pub(super) fn helpers(path: &str) -> Option<String> { Some(format!("{}/subagents", path.strip_suffix(".jsonl")?)) }
+
+pub(super) fn handed(folder: &str, calls: &[&str]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(agent) = name.strip_prefix("agent-").and_then(|it| it.strip_suffix(".meta.json")).filter(|it| is_name(it)) else { continue };
+        let Some(about) = std::fs::read_to_string(format!("{folder}/{name}")).ok().and_then(|it| tarae::json::parse(&it).ok()) else { continue };
+        let Some(call) = about.get("toolUseId").and_then(Value::as_str).filter(|it| calls.contains(it)) else { continue };
+        let path = format!("{folder}/agent-{agent}.jsonl");
+        let moved = std::fs::metadata(&path).and_then(|it| it.modified()).ok().and_then(|it| it.duration_since(std::time::UNIX_EPOCH).ok()).map(|it| it.as_millis() as u64);
+        let mut start = Vec::new();
+        let _ = File::open(&path).ok().map(|it| it.take(1 << 20).read_to_end(&mut start));
+        let began = start.split(|it| *it == b'\n').next().and_then(|it| field(it, "timestamp")).and_then(|it| Json { text: it, at: 0 }.string()).and_then(record::time);
+        out.put(Value::object([("id", agent.into()), ("call", call.into()), ("over", (about.get("finished").and_then(Value::as_bool) == Some(true)).into()), ("began", began.into()), ("moved", moved.into())]));
+    }
+    out
+}
+
+/// The letters of a page with their text, each once: what a hook gave can be in the record twice.
+pub(super) fn with_letters(mut page: Page) -> Page {
+    if !page.parts.iter().any(|it| matches!(it, Part::Letter { .. })) { return page; }
+    let mailbox = Mailbox::open().ok();
+    let (mut had, mut out) = (Vec::new(), Vec::new());
+    for it in std::mem::take(&mut page.parts) {
+        let Part::Letter { at, line, post } = it else { out.put(it); continue };
+        for post in post::filled(vec![post], mailbox.as_ref()) {
+            let name = (post.number, post.is_mine);
+            if had.contains(&name) { continue; }
+            had.put(name);
+            out.put(Part::Letter { at, line, post });
+        }
+    }
+    page.parts = out;
+    page
+}
+
+/// From `begin` to `end` in the file. `is_next` says that it goes on where the last one ended.
+#[derive(Drop)]
+pub(crate) struct Page { pub parts: Vec<Part>, pub begin: u64, pub end: u64, pub is_next: bool }
+
+impl Page {
+    fn size(&self) -> usize { self.parts.iter().map(|it| weight(it)).sum() }
+    /// Only its end, if it is longer than that: from the beginning of a text on, and at least the last one. What is before it is asked for as
+    /// anything else that is.
+    fn within(mut self, most: usize) -> Page {
+        let (mut size, mut from) = (0, None);
+        for (n, it) in self.parts.iter().enumerate().rev() {
+            size += weight(it);
+            if size > most && from.is_some() { break; }
+            // Texts of one line stay together, as a page begins with a line, and so do the pictures that came with them.
+            let Some(line) = line_of(it) else { continue };
+            if n == 0 || line_of(&self.parts[n - 1]) != Some(line) { from = Some((n, line)); }
+        }
+        let Some((n, line)) = from.filter(|_| size > most) else { return self };
+        self.parts.drain(..n);
+        self.begin = line;
+        self
+    }
+    /// For the battle of another machine, with nothing left out and in the order in which it was: [`Page::received`] makes the same of it. How
+    /// it is told to a phone is something else ([`Page::value`]), and made where the phone asks.
+    pub fn sent(&self) -> Value {
+        let mut all: Vec<Value> = Vec::new();
+        let list = |name: &str, rest: Vec<Value>| { let mut it = vec![Value::from(name)]; it.put_all(rest); Value::Array(it) };
+        let mut ran = 0u64;
+        for (n, it) in self.parts.iter().enumerate() {
+            if *it == Part::Ran {
+                ran += 1;
+                if self.parts.get(n + 1) != Some(&Part::Ran) { all.put(list("ran", vec![std::mem::take(&mut ran).into()])); }
+                continue;
+            }
+            all.put(match it {
+                Part::Said { is_me, at, line, text } => list(if *is_me { "me" } else { "said" }, vec![(*at).into(), (*line).into(), text.as_str().into()]),
+                Part::Edited(path) => list("edited", vec![path.as_str().into()]),
+                Part::Used { answer, tokens } => list("used", vec![(*answer).into(), (*tokens).into()]),
+                Part::Spent { answer, tokens } => list("spent", vec![(*answer).into(), (*tokens).into()]),
+                Part::Took(time) => list("took", vec![(*time).into()]),
+                Part::Handed { call, name } => list("handed", vec![call.as_str().into(), name.as_str().into()]),
+                Part::Saw { is_me, line, n, sides } => {
+                    let mut it = vec![Value::from(*line), (*n as u64).into()];
+                    if let Some((w, h)) = sides { it.put_all([u64::from(*w).into(), u64::from(*h).into()]); }
+                    list(if *is_me { "sent" } else { "saw" }, it)
+                }
+                Part::Gave { path, size } => list("gave", vec![path.as_str().into(), (*size).into()]),
+                Part::Shown { call, path, url, title } => list("shown", [call, path, url, title].iter().map(|it| Value::from(it.as_str())).listed()),
+                Part::Letter { at, line, post } => list("letter", vec![post.to_value(*at, *line)]),
+                Part::Ran => continue,
+            });
+        }
+        Value::object([("begin", self.begin.into()), ("end", self.end.into()), ("next", self.is_next.into()), ("parts", Value::Array(all))])
+    }
+    /// What [`Page::sent`] made. A newer battle may have parts that this one doesn't know, which are left out.
+    pub fn received(it: &Value) -> Option<Page> {
+        const MOST_RAN: u64 = 100_000;
+        let number = |key: &str| it.get(key).and_then(Value::as_u64);
+        let mut parts: Vec<Part> = Vec::new();
+        for it in it.get("parts")?.as_array()? {
+            let Some(it) = it.as_array() else { continue };
+            let number = |n: usize| it.get(n).and_then(Value::as_u64);
+            let text = |n: usize| it.get(n).and_then(Value::as_str).map(|it| it.to_owned());
+            let kind = it.first().and_then(Value::as_str).unwrap_or("");
+            let one = || Some(match kind {
+                "me" | "said" => Part::Said { is_me: kind == "me", at: number(1)?, line: number(2)?, text: text(3)? },
+                "edited" => Part::Edited(text(1)?),
+                "used" => Part::Used { answer: number(1)?, tokens: number(2)? },
+                "spent" => Part::Spent { answer: number(1)?, tokens: number(2)? },
+                "took" => Part::Took(number(1)?),
+                "handed" => Part::Handed { call: text(1)?, name: text(2)? },
+                "sent" | "saw" => {
+                    let side = |n: usize| number(n).and_then(|it| u32::try_from(it).ok()).filter(|it| *it > 0);
+                    Part::Saw { is_me: kind == "sent", line: number(1)?, n: usize::try_from(number(2)?).ok()?, sides: side(3).zip(side(4)) }
+                }
+                "gave" => Part::Gave { path: text(1)?, size: number(2)? },
+                "shown" => Part::Shown { call: text(1)?, path: text(2)?, url: text(3)?, title: text(4)? },
+                "letter" => { let (at, line, post) = Post::from_value(it.get(1)?)?; Part::Letter { at, line, post } }
+                _ => return None,
+            });
+            if kind == "ran" { for _ in 0..number(1).unwrap_or(0).min(MOST_RAN) { parts.put(Part::Ran); } } else if let Some(it) = one() { parts.put(it); }
+        }
+        Some(Page { parts, begin: number("begin")?, end: number("end")?, is_next: it.get("next").and_then(Value::as_bool) == Some(true) })
+    }
+    /// How much was done stands with the text that came after it, and at the end with nothing yet.
+    pub(super) fn value(self, file: &str) -> Value {
+        let (mut ran, mut edited, mut all) = (0u64, Vec::new(), Vec::new());
+        // What the person sent comes right before their words, what the agent looked at before what it said of it.
+        let (mut sent, mut seen, mut gave) = (Vec::new(), Vec::new(), Vec::new());
+        let mut shown = Vec::new();
+        let (mut used, mut agents, mut took, mut spent, mut letters) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for it in &self.parts {
+            // A picture in the person's name that no words of theirs followed was shown to the agent by its own tool.
+            if !sent.is_empty() && matches!(it, Part::Ran | Part::Edited(_) | Part::Said { is_me: false, .. }) { seen.append(&mut sent); }
+            match it {
+                // Its number needs to be another one only among a few, and has to fit into one of JavaScript.
+                Part::Used { answer, tokens } => used.put(Value::Array([Value::from(*answer & 0xffff_ffff), (*tokens).into()].into())),
+                Part::Handed { call, name } => agents.put(Value::Array([Value::from(call.as_str()), name.as_str().into()].into())),
+                // It is said after the last text, which may have been in the page before.
+                Part::Took(time) => took.put(Value::Array([Value::from(all.len() as u64), (*time).into()].into())),
+                Part::Spent { answer, tokens } => spent.put(Value::Array([Value::from(all.len() as u64), Value::from(*answer & 0xffff_ffff), (*tokens).into()].into())),
+                Part::Shown { call, path, url, title } => shown.put(Value::Array([call, path, url, title].map(|it| Value::from(it)).into())),
+                Part::Ran => ran += 1,
+                Part::Letter { at, line, post } => letters.put(post.to_value(*at, *line)),
+                Part::Edited(path) => edited.put(Value::from(path)),
+                Part::Gave { path, size } => gave.put(Value::Array([Value::from(path), (*size).into()].into())),
+                Part::Saw { is_me, line, n, sides } => {
+                    let mut it = vec![Value::from(*line), (*n as u64).into()];
+                    if let Some((w, h)) = sides { it.put_all([u64::from(*w).into(), u64::from(*h).into()]); }
+                    if *is_me { &mut sent } else { &mut seen }.put(Value::Array(it));
+                }
+                Part::Said { is_me, at, line, text } => {
+                    let files = if *is_me { Vec::new() } else { std::mem::take(&mut gave) };
+                    let pictures = std::mem::take(if *is_me { &mut sent } else { &mut seen });
+                    all.put(Value::object([("me", (*is_me).into()), ("at", (*at).into()), ("line", (*line).into()), ("text", text.as_str().into()), ("ran", ran.into()), ("used", Value::Array(std::mem::take(&mut used))), ("agents", Value::Array(std::mem::take(&mut agents))), ("edited", Value::Array(std::mem::take(&mut edited))), ("letters", Value::Array(std::mem::take(&mut letters))), ("pictures", Value::Array(pictures)), ("gave", Value::Array(files)), ("shown", Value::Array(if *is_me { Vec::new() } else { std::mem::take(&mut shown) }))]));
+                    ran = 0;
+                }
+            }
+        }
+        Value::object([("file", file.into()), ("begin", self.begin.into()), ("end", self.end.into()), ("next", self.is_next.into()),
+            ("said", Value::Array(all)), ("took", Value::Array(took)), ("spent", Value::Array(spent)), ("used", Value::Array(used)), ("agents", Value::Array(agents)), ("ran", ran.into()), ("edited", Value::Array(edited)), ("letters", Value::Array(letters)), ("pictures", Value::Array(seen)), ("gave", Value::Array(gave)), ("shown", Value::Array(shown))])
+    }
+}
+
+/// About as many bytes as it is on the way.
+fn weight(it: &Part) -> usize {
+    40 + match it { Part::Said { text, .. } => text.len(), Part::Edited(path) | Part::Gave { path, .. } => path.len(), Part::Letter { post, .. } => post.text.len() + 120, Part::Shown { path, url, title, .. } => path.len() + url.len() + title.len(), _ => 0 }
+}
+/// Where the line begins that it is of, if it says that.
+fn line_of(it: &Part) -> Option<u64> { match it { Part::Said { line, .. } | Part::Saw { line, .. } | Part::Letter { line, .. } => Some(*line), _ => None } }
+
+/// A page from before a place, and all of it back to `to`.
+pub(super) fn older(path: &str, kind: Kind, before: u64, to: u64) -> Option<Page> {
+    // Pi writes its record with the first answer, and until then nothing was said that could be shown.
+    if kind == Kind::Pi && std::fs::metadata(path).is_err() { return Some(Page { parts: Vec::new(), begin: 0, end: 0, is_next: false }); }
+    let mut lines = Lines::before(path, kind, before)?;
+    let mut branch = (kind == Kind::Pi).then(|| pi::Branch::before(path, before));
+    // What stands behind the last line break is still being written, or is nothing.
+    lines.next()?;
+    let mut end = lines.place();
+    let (mut parts, mut texts, mut asked, mut begin) = (Vec::new(), 0, 0, end);
+    // Codex writes the pictures that the person sent in a line of their own, right before the words.
+    let is_cut = |parts: &Vec<Part>| kind == Kind::Codex && matches!(parts.last(), Some(Part::Said { is_me: true, .. }));
+    while (((texts < TEXTS || asked < ASKED) && texts < MOST) || is_cut(&parts) || (begin > to && to < before && texts < MOST_BACK)) && let Some(line) = lines.next() {
+        // The page before this one goes on from a line that is in the conversation.
+        if branch.as_mut().is_some_and(|it| !it.has(line)) { continue; }
+        let from = parts.len();
+        let line = line.to_vec();
+        begin = lines.place();
+        take(&line, kind, begin, &mut parts);
+        if kind == Kind::Pi { parts.put_all(pi::took(path, &line, begin).map(Part::Took)); }
+        parts[from..].reverse();
+        for it in &parts[from..] { if let Part::Said { is_me, .. } = it { texts += 1; asked += usize::from(*is_me); } }
+    }
+    parts.reverse();
+    if lines.place() == 0 { begin = 0; }
+    wait_for_words(&mut parts, &mut end);
+    let begin = lines.begin(begin);
+    Some(Page { parts, begin, end, is_next: false })
+}
+
+pub(super) fn newer(path: &str, kind: Kind, after: u64) -> Option<Page> {
+    if kind == Kind::Opencode {
+        let (lines, end) = rows_after(path, after)?;
+        let mut parts = Vec::new();
+        for (place, line) in &lines { take(line, kind, *place, &mut parts); }
+        return Some(Page { parts, begin: after, end, is_next: true });
+    }
+    let mut file = File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    // Shorter than it was, or so much more that a new page is less.
+    if size < after || size - after > FAR / 4 { return None; }
+    let mut bytes = vec![0; (size - after) as usize];
+    file.seek(SeekFrom::Start(after)).ok()?;
+    file.read_exact(&mut bytes).ok()?;
+    let whole = bytes.iter().rposition(|it| *it == b'\n').map_or(0, |at| at + 1);
+    let (mut parts, mut at) = (Vec::new(), after);
+    let mut onward = (kind == Kind::Pi).then(|| pi::Onward::after(path, after));
+    for line in bytes[..whole].split(|it| *it == b'\n') {
+        // It has gone back to an earlier place, and what the page has is no longer the conversation.
+        if onward.as_mut().is_some_and(|it| !it.has(line)) { return None; }
+        take(line, kind, at, &mut parts);
+        if kind == Kind::Pi { parts.put_all(pi::took(path, line, at).map(Part::Took)); }
+        at += line.len() as u64 + 1;
+    }
+    let mut end = after + whole as u64;
+    wait_for_words(&mut parts, &mut end);
+    Some(Page { parts, begin: after, end, is_next: true })
+}
+
+/// Pictures of the person at the end, whose words are still to come, are left for the next look.
+pub(super) fn wait_for_words(parts: &mut Vec<Part>, end: &mut u64) {
+    while let Some(Part::Saw { is_me: true, line, .. }) = parts.last() { *end = *line; parts.pop(); }
+}
+
+/// A line of a file, by where it begins.
+pub(super) fn line_at(path: &str, begin: u64) -> Option<Vec<u8>> {
+    let mut file = File::open(path).ok()?;
+    file.seek(SeekFrom::Start(begin)).ok()?;
+    let (mut line, mut some) = (Vec::new(), vec![0u8; 1 << 18]);
+    let end = loop {
+        let count = file.read(&mut some).ok()?;
+        if count == 0 { return None; }
+        let had = line.len();
+        line.extend_from_slice(&some[..count]);
+        if let Some(at) = some[..count].iter().position(|it| *it == b'\n') { break had + at; }
+        if line.len() > LINE { return None; }
+    };
+    line.truncate(end);
+    Some(line)
+}
+
+/// One that a message has in it, of Claude Code's record or pi's.
+pub(super) fn picture_of_message(line: &[u8], n: usize) -> Option<Vec<u8>> {
+    let content = match field(line, "message") { Some(it) => field(it, "content")?, None => field(field(line, "attachment")?, "prompt")? };
+    let mut out = Vec::new();
+    if unbase64(text(seen(content).get(n)?)?.as_bytes(), &mut out) { Some(out) } else { None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::talk::Kind as Letters;
+
+    fn said(is_me: bool, line: u64, text: &str) -> Part { Part::Said { is_me, at: 1_700_000_000_000 + line, line, text: text.to_owned() } }
+    /// Through the text that goes over the line.
+    pub(crate) fn over(page: &Page) -> Page { Page::received(&tarae::json::parse(&page.sent().to_string()).unwrap()).unwrap() }
+
+    /// One of each, and in an order that the phone's form of a page doesn't keep: a file that was sent and that nothing was said of before the
+    /// person went on, and work that was done after the last words.
+    #[test]
+    fn another_machine_says_it_as_it_was() {
+        let post = Post { number: 7, kind: Letters::Ask, is_mine: true, wakes: false, id: "3".to_owned(), who: "이름 \"x\"".to_owned(), text: "a\nb".to_owned() };
+        let text = |it: &str| it.to_owned();
+        let parts = vec![
+            Part::Saw { is_me: true, line: 5, n: 1, sides: Some((640, 480)) }, said(true, 5, "두 줄\n\"입니다\" \u{1b}[1m"), Part::Used { answer: u64::MAX, tokens: 3 }, Part::Ran, Part::Ran, Part::Edited(text("/a/b.rs")), Part::Ran, Part::Edited(String::new()),
+            Part::Handed { call: text("toolu_1"), name: text("Look") }, Part::Saw { is_me: false, line: 6, n: 2000, sides: None }, said(false, 7, ""), said(false, 7, "again"),
+            Part::Letter { at: 9, line: 8, post: post.clone() }, Part::Letter { at: 9, line: 8, post: Post { kind: Letters::Reply, is_mine: false, wakes: true, id: String::new(), ..post.clone() } }, Part::Letter { at: 9, line: 8, post: Post { kind: Letters::Tell, ..post } },
+            Part::Gave { path: text("/a/c.pdf"), size: 12 }, Part::Took(4000), said(true, 9, "next"), Part::Spent { answer: 1 << 63, tokens: 42 },
+            Part::Shown { call: text("c"), path: text("/a/d.html"), url: String::new(), title: text("D") }, Part::Shown { call: text("c"), path: String::new(), url: text("https://claude.ai/artifact/1"), title: String::new() }, Part::Ran,
+        ];
+        let page = Page { parts, begin: 5, end: 99, is_next: true };
+        let back = over(&page);
+        assert!(back.parts == page.parts && (back.begin, back.end, back.is_next) == (5, 99, true));
+        // So the window makes the same turns of them, and the phone is told the same.
+        assert_eq!(back.value("f").to_string(), page.value("f").to_string());
+    }
+
+    #[test]
+    fn what_this_one_does_not_know_is_left_out() {
+        let it = tarae::json::parse(r#"{"begin":1,"end":2,"parts":[["new",1],["said",1],3,[],["ran",2],["said",1,2,"x"],["ran",999999999]]}"#).unwrap();
+        let page = Page::received(&it).unwrap();
+        assert!(page.parts[..3] == [Part::Ran, Part::Ran, Part::Said { is_me: false, at: 1, line: 2, text: "x".to_owned() }] && page.parts.len() < 200_000 && !page.is_next);
+        for no in ["{}", r#"{"parts":[]}"#, r#"{"begin":1,"end":2,"parts":3}"#] { assert!(Page::received(&tarae::json::parse(no).unwrap()).is_none(), "{no}"); }
+    }
+
+    #[test]
+    fn a_long_page_begins_later_and_loses_nothing() {
+        let long = "x".repeat(1000);
+        let mut parts = Vec::new();
+        for n in 0..20u64 { parts.put(Part::Ran); parts.put(Part::Saw { is_me: true, line: n * 10, n: 0, sides: None }); parts.put(said(true, n * 10, &long)); parts.put(said(false, n * 10 + 5, &long)); parts.put(said(false, n * 10 + 5, "more")); }
+        let whole = Page { parts: parts.clone(), begin: 0, end: 500, is_next: false };
+        assert!(whole.within(1 << 20).parts == parts);
+        let some = Page { parts: parts.clone(), begin: 0, end: 500, is_next: false }.within(5000);
+        assert!(some.parts.len() < 20 && some.end == 500 && parts.ends_with(&some.parts), "{}", some.parts.len());
+        // The place is where its first line begins, with all that is of that line.
+        assert!(line_of(&some.parts[0]) == Some(some.begin) && parts[..parts.len() - some.parts.len()].iter().all(|it| line_of(it) != Some(some.begin)));
+        // One text that is longer than all that has room is there all the same.
+        assert!(Page { parts: vec![said(true, 1, "a"), said(false, 2, &long)], begin: 0, end: 9, is_next: false }.within(10).parts == [said(false, 2, &long)]);
+    }
+}

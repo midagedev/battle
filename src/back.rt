@@ -1,4 +1,5 @@
-//! What a person sees who comes back to a session: what they said last, and what is asked now, or what the agent answered, or what it is at.
+//! What a person sees who comes back to a session: what they said last, and what is asked now, or what the agent left for them to decide, or
+//! what it answered, or what it is at.
 //! The last three things done since are for the card (`hover.rt`). `battle back SESSION` prints them too, as they were run.
 //!
 //! For the views:
@@ -14,14 +15,20 @@
 //!
 //! What other programs type into the terminal can't be told from the person's keys, except for what battle itself writes.
 
+pub mod made;
 pub mod plain;
 
+use made::Made;
+use plain::Question;
+pub(crate) use plain::{is_typed, whole};
 use crate::agent::{self, Record};
 use crate::record::{self, codex, field, items, opencode, pi, text, tongs, Backward, Json};
 use crate::{brief, hook, pace, talk};
 use tarae_vt::lists::{Grow, ToList};
 use tarae_vt::table::Table;
+use std::lang::rust::native::sync::{Arc, Mutex};
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 use tarae::client::Client;
 use tarae::json::Value;
 
@@ -41,6 +48,8 @@ const COMMAND: usize = 200;
 pub struct Back {
     /// `None` if it is too far back, or if no person has said anything.
     pub said: Option<Said>,
+    /// If that is only "yes" or "go on": the last words before it that say by themselves what the work is.
+    pub before: Option<Said>,
     /// The last things done since, the oldest first; at most [`MOST`].
     pub done: Vec<Done>,
     /// How many came before those. At least so many, if `said` is `None`.
@@ -49,8 +58,12 @@ pub struct Back {
     pub asks: Option<String>,
     /// How the agent's last words begin, once it neither works nor asks. See [`plain::opening`].
     pub answer: Option<String>,
+    /// What those words ask of the person, if they do. It is nothing but a part of them: the session doesn't ask in tarae's sense.
+    pub question: Option<Question>,
     /// What it is at while it works, if the record has words for that.
     pub now: Option<Now>,
+    /// Where it has committed since, only from [`read_by`]. `None` if that isn't known.
+    pub made: Option<Made>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Drop)]
@@ -101,7 +114,7 @@ pub enum End {
 }
 
 impl Back {
-    pub fn is_empty(&self) -> bool { self.said.is_none() && self.done.is_empty() && self.asks.is_none() && self.answer.is_none() && self.now.is_none() }
+    pub fn is_empty(&self) -> bool { self.said.is_none() && self.done.is_empty() && self.asks.is_none() && self.answer.is_none() && self.question.is_none() && self.now.is_none() }
 }
 
 /// Whether to show it to somebody who opens a session that they left at `left`; `None` if they weren't there yet.
@@ -114,7 +127,7 @@ pub fn read(session: &Value) -> Option<Back> {
     let (kind, path) = file_of(session).filter(|it| it.0 != Record::Agy)?;
     let mut seen = Seen::default();
     // While a turn runs, or after one that was broken off, these are older than what the person said.
-    if kind == Record::Claude && let Some(facts) = hook::facts(&string(session, "id")) && facts.is_over { seen.answer = Some(plain::opening(&facts.said, LONGEST)); }
+    if kind == Record::Claude && let Some(facts) = hook::facts(&string(session, "id")) && facts.is_over { seen.answered(&facts.said); }
     if kind == Record::Opencode {
         let mut lines = opencode::Rows::open(&path, FARTHEST)?;
         while !seen.is_over && let Some(line) = lines.next() { seen.take_opencode(line); }
@@ -133,6 +146,22 @@ pub fn read(session: &Value) -> Option<Back> {
     // It has answered, though commands go on in the background.
     let state = if hook::only_background(session) { "done".to_owned() } else { state(session) };
     Some(seen.finish(&state, &brief::message(session)))
+}
+
+/// The same, and where it has committed since the person spoke, if it is through with that and it is known before `until`. Nobody waits longer
+/// for that: then it isn't said at all.
+pub fn read_by(session: &Value, until: Instant) -> Option<Back> {
+    let mut found = read(session)?;
+    let state = state(session);
+    let is_over = !matches!(state.as_str(), "blocked" | "working") || (state == "working" && hook::only_background(session));
+    let Some(since) = found.said.as_ref().map(|it| it.at).filter(|_| is_over) else { return Some(found) };
+    let (given, session) = (Arc::new(Mutex::new((false, None))), session.clone());
+    let ours = Arc::clone(&given);
+    // On a thread of its own, as neither a disk nor git can be told to be quick.
+    crate::thread::aside(move || { let made = made::read(&session, since, until); *ours.lock() = (true, made); });
+    while !given.lock().0 && Instant::now() < until { std::thread::sleep(Duration::from_millis(2)); }
+    found.made = given.lock().1.take();
+    Some(found)
 }
 
 /// Only what it is at, for a list that asks every few seconds about each session that works: no more is read than the last message.
@@ -257,6 +286,10 @@ struct Seen {
     words: Option<(Option<Said>, usize)>,
     /// The agent's last words; empty if the last turn ended without any, and `None` before that is known.
     answer: Option<String>,
+    question: Option<Question>,
+    /// The person's words before the last ones, and what was done since those.
+    before: Option<Said>,
+    since: Option<Vec<Act>>,
     /// What the last call is for, and whether it has its answer. One that hasn't counts before others of the same message.
     now: Option<(bool, Option<Now>)>,
 }
@@ -335,10 +368,25 @@ impl Seen {
     fn person(&mut self, content: &[u8], at: u64) -> Option<()> {
         let said = whole(content);
         if said.as_ref().is_some_and(|it| !is_typed(it)) { return None; }
-        self.is_over = true;
-        self.said = said.map(|it| brief::one_line(&unpictured(&it), LONGEST)).filter(|it| !it.is_empty() && at > 0).map(|text| Said { text, at });
+        self.heard(said.map(|it| brief::one_line(&unpictured(&it), LONGEST)).filter(|it| !it.is_empty() && at > 0).map(|text| Said { text, at }));
         Some(())
     }
+
+    /// Words of the person, the last ones first. It is over with those that say what the work is, or if the last can't be read.
+    fn heard(&mut self, said: Option<Said>) {
+        let is_telling = said.as_ref().is_some_and(|it| crate::last::is_telling(&it.text));
+        if self.said.is_some() {
+            if is_telling { (self.before, self.is_over) = (said, true); }
+            return;
+        }
+        self.is_over = is_telling || said.is_none();
+        self.said = said;
+        self.since = Some(std::mem::take(&mut self.acts));
+        // What the agent said before was no answer to it.
+        if self.answer.is_none() { self.answer = Some(String::new()); }
+    }
+
+    fn answered(&mut self, said: &str) { (self.answer, self.question) = (Some(plain::opening(said, LONGEST)), plain::question(said, LONGEST)); }
 
     /// The next line towards the beginning, of Codex's record. Commands that run aren't there before they have ended.
     fn take_codex(&mut self, line: &[u8]) -> Option<()> {
@@ -346,7 +394,7 @@ impl Seen {
         let payload = field(line, "payload")?;
         let kind = field(payload, "type")?;
         if self.answer.is_none() && matches!(kind, b"\"task_complete\"" | b"\"turn_aborted\"" | b"\"task_started\"") {
-            self.answer = Some(field(payload, "last_agent_message").and_then(text).map(|it| plain::opening(&it, LONGEST)).unwrap_or_default());
+            self.answered(&field(payload, "last_agent_message").and_then(text).unwrap_or_default());
         }
         match kind {
             b"\"task_started\"" => {
@@ -354,7 +402,7 @@ impl Seen {
                 // An automation has a turn begun as well.
                 if field(payload, "turn_attribution").and_then(|it| field(it, "turn_trigger")) != Some(b"\"user\"") { return None; }
                 self.acts.truncate(after);
-                (self.said, self.is_over) = (said, true);
+                self.heard(said);
             }
             b"\"item_completed\"" => {
                 let at = field(line, "timestamp").and_then(|it| Json { text: it, at: 0 }.string()).and_then(record::time)?;
@@ -418,7 +466,7 @@ impl Seen {
                 if self.newest != it.message { self.is_past = true; }
                 let is_last = !self.is_closed && !self.is_past;
                 if field(it.data, "type") == Some(b"\"text\"") {
-                    if self.answer.is_none() { self.answer = field(it.data, "text").and_then(text).filter(|it| !it.trim().is_empty()).map(|it| plain::opening(&it, LONGEST)); }
+                    if self.answer.is_none() && let Some(said) = field(it.data, "text").and_then(text).filter(|it| !it.trim().is_empty()) { self.answered(&said); }
                     return Some(());
                 }
                 let call = opencode::call(it.data)?;
@@ -461,8 +509,7 @@ impl Seen {
                 self.is_closed = true;
                 let said = whole(content?)?;
                 if !is_the_persons(&said) { return None; }
-                self.is_over = true;
-                self.said = Some(brief::one_line(&unpictured(&pi::typed(&said)), LONGEST)).filter(|it| !it.is_empty()).map(|text| Said { text, at });
+                self.heard(Some(brief::one_line(&unpictured(&pi::typed(&said)), LONGEST)).filter(|it| !it.is_empty()).map(|text| Said { text, at }));
             }
             b"toolResult" => {
                 let is_error = field(message, "isError") == TRUE;
@@ -476,7 +523,7 @@ impl Seen {
                 let is_last = !self.is_closed && id == self.newest;
                 self.is_past |= id != self.newest;
                 let said = content.and_then(whole).unwrap_or_default();
-                if self.answer.is_none() { self.answer = Some(if pi::is_end(message) { plain::opening(&said, LONGEST) } else { String::new() }); }
+                if self.answer.is_none() { self.answered(if pi::is_end(message) { &said } else { "" }); }
                 for it in items(content?).into_iter().rev().filter(|it| field(it, "type") == Some(b"\"toolCall\"")) {
                     let Some(call) = field(it, "id").and_then(|it| Json { text: it, at: 0 }.id()) else { continue };
                     let answer = self.answers.remove(&call);
@@ -521,7 +568,7 @@ impl Seen {
                 let calls = tongs::calls(&it);
                 if self.answer.is_none() {
                     let said = field(line, "answer").and_then(|it| field(it, "text")).and_then(text).unwrap_or_default();
-                    self.answer = Some(if calls.is_empty() { plain::opening(&said, LONGEST) } else { String::new() });
+                    self.answered(if calls.is_empty() { &said } else { "" });
                 }
                 let is_last = !self.is_closed && !self.is_past;
                 self.is_past = true;
@@ -649,7 +696,7 @@ impl Seen {
 
     fn finish(self, state: &str, message: &str) -> Back {
         let mut done: Vec<Done> = Vec::new();
-        for act in self.acts.into_iter().rev() {
+        for act in self.since.unwrap_or(self.acts).into_iter().rev() {
             // A call without an answer may be the one that is asked about, or its program is gone.
             if let What::Ran { end: End::Running, .. } = &act.done.what
                 && (state == "exited" || (!act.is_answered && state != "working")) { continue; }
@@ -666,9 +713,11 @@ impl Seen {
             if let What::Ran { command, .. } = &mut it.what { *command = shown(command); }
         }
         let asks = if state == "blocked" { Some(brief::one_line(message, LONGEST)).filter(|it| !it.is_empty()) } else { None };
-        let answer = self.answer.filter(|it| !it.is_empty() && !matches!(state, "blocked" | "working"));
+        let is_said = !matches!(state, "blocked" | "working");
+        let answer = self.answer.filter(|it| !it.is_empty() && is_said);
+        let question = self.question.filter(|_| is_said);
         let now = self.now.and_then(|it| it.1).filter(|_| state == "working");
-        Back { said: self.said, done, more, asks, answer, now }
+        Back { said: self.said, before: self.before, done, more, asks, answer, question, now, made: None }
     }
 }
 
@@ -713,33 +762,10 @@ fn now(call: &[u8]) -> Option<Now> {
     }
 }
 
-/// The text of a message, which is a string or has parts.
-pub(crate) fn whole(content: &[u8]) -> Option<String> {
-    if content.first() == Some(&b'"') { return text(content); }
-    let mut out = Vec::new();
-    for it in items(content) {
-        if field(it, "type") == Some(b"\"text\"") { out.put(text(field(it, "text")?)?); }
-    }
-    Some(out.join("\n"))
-}
-
 /// The words without the paths of pictures that battle keeps for the person, or that there was one if that was all.
 fn unpictured(said: &str) -> String {
     let (words, all) = crate::clipboard::lifted(said);
     if words.trim().is_empty() && !all.is_empty() { "[Image]".to_owned() } else { words }
-}
-
-/// Not what battle wrote for the person, nor what is left of a command such as `/clear` or `!ls`.
-pub(crate) fn is_typed(said: &str) -> bool {
-    const MARKS: [&str; 13] = ["<command-name>", "<command-message>", "<command-args>", "<local-command-", "<bash-input>", "<bash-stdout>",
-        "<bash-stderr>", "<task-notification>", "<system-reminder>", "<agent-message", "<cross-session-message", "<teammate-message",
-        "[Request interrupted by user"];
-    let said = said.trim();
-    // `/clear`, but not `/tmp/a.png`.
-    let is_command = said.split_whitespace().next().and_then(|it| it.strip_prefix('/'))
-        .is_some_and(|it| !it.is_empty() && it.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':')));
-    !is_command && !pace::GO_ON.contains(&said) && !MARKS.iter().any(|it| said.starts_with(*it))
-        && !(said.starts_with("[battle mail] ") && talk::seal_in(said).is_some())
 }
 
 /// What a shell was given to run, or the command as a line.
@@ -999,7 +1025,10 @@ fn is_secret(word: &str) -> bool {
 // ---- The command.
 
 const USAGE: &str = "battle back SESSION [--json]: what you said last in a session, the last three things done there since, and what it \
-asks now. Nothing for a program whose conversation isn't known";
+asks now, or what it left for you to decide, or how its answer begins, or what it is at. Nothing for a program whose conversation isn't known";
+
+/// Whoever asks on a command line waits longer than somebody at a window does.
+const PATIENCE: Duration = Duration::from_secs(20);
 
 /// `battle back`
 pub fn main(words: &[String]) -> ExitCode {
@@ -1012,7 +1041,7 @@ pub fn main(words: &[String]) -> ExitCode {
         Ok(it) => it,
         Err(why) => { eprintln!("battle back: {why}"); return ExitCode::from(1); }
     };
-    let it = read(&session);
+    let it = read_by(&session, Instant::now() + PATIENCE);
     if is_json { println!("{}", it.as_ref().map_or(Value::Null, to_json)); } else if let Some(it) = it { print!("{}", tell(&it, talk::now())); }
     ExitCode::SUCCESS
 }
@@ -1035,7 +1064,7 @@ fn tell(it: &Back, now: u64) -> String {
         format!("{}{lines}", brief::one_line(&it.path, COMMAND))
     };
     let mut out = String::new();
-    if let Some(said) = &it.said { out.push_str(&format!("you said ({}): {}\n", ago(said.at), said.text)); }
+    for said in it.before.iter().chain(&it.said) { out.push_str(&format!("you said ({}): {}\n", ago(said.at), said.text)); }
     if it.more > 0 { out.push_str(&format!("  {} more before\n", it.more)); }
     for done in &it.done {
         let what = match &done.what {
@@ -1054,7 +1083,21 @@ fn tell(it: &Back, now: u64) -> String {
         };
         out.push_str(&format!("  {what}\n"));
     }
-    if let Some(asks) = &it.asks { out.push_str(&format!("asks now: {asks}\n")); }
+    let one = match (&it.asks, &it.question, &it.answer, &it.now) {
+        (Some(asks), ..) => format!("asks now: {asks}\n"),
+        (_, Some(question), ..) => format!("left for you: {}\n", question.text),
+        (_, _, Some(answer), _) => format!("it said: {answer}\n"),
+        (.., Some(Now::Does(it))) => format!("is at: {it}\n"),
+        (.., Some(Now::Edits(file))) => format!("is at: editing {file}\n"),
+        _ => String::new(),
+    };
+    out.push_str(&one);
+    for place in it.made.iter().flat_map(|it| &it.places) {
+        let folder = brief::one_line(&place.folder, COMMAND);
+        let short: Vec<&str> = place.commits.iter().filter_map(|it| it.get(..10)).listed();
+        if !short.is_empty() { out.push_str(&format!("commits in {folder}: {}\n", short.join(" "))); }
+        if place.loose > 0 { out.push_str(&format!("uncommitted files in {folder}: {}\n", place.loose)); }
+    }
     out
 }
 
@@ -1083,10 +1126,18 @@ pub fn to_json(it: &Back) -> Value {
         }
         object(out)
     };
+    let said = |it: &Option<Said>| it.as_ref().map_or(Value::Null, |it| Value::object([("text", (&it.text).into()), ("at", it.at.into())]));
+    let words = |it: Option<&String>| it.map_or(Value::Null, |it| it.into());
     Value::object([
-        ("said", it.said.as_ref().map_or(Value::Null, |it| Value::object([("text", (&it.text).into()), ("at", it.at.into())]))),
+        ("said", said(&it.said)), ("before", said(&it.before)),
         ("done", Value::Array(it.done.iter().map(done).listed())), ("more", (it.more as u64).into()),
-        ("asks", it.asks.as_ref().map_or(Value::Null, |it| it.into())),
+        ("asks", words(it.asks.as_ref())), ("question", words(it.question.as_ref().map(|it| &it.text))), ("answer", words(it.answer.as_ref())),
+        ("now", match &it.now { Some(Now::Does(it)) => it.into(), Some(Now::Edits(file)) => format!("editing {file}").into(), None => Value::Null }),
+        // Null if it isn't known, and empty if nothing was found.
+        ("made", it.made.as_ref().map_or(Value::Null, |it| Value::Array(it.places.iter().map(|it| Value::object([
+            ("folder", (&it.folder).into()), ("commits", Value::Array(it.commits.iter().map(|it| it.into()).listed())), ("count", (it.commits.len() as u64).into()),
+            ("uncommitted", (it.loose as u64).into()),
+        ])).listed()))),
     ])
 }
 
@@ -1270,6 +1321,32 @@ mod tests {
     }
 
     #[test]
+    fn what_a_short_word_was_about_stands_before_it() {
+        let record = typed(1, "색인을 다시 만들지 않게 고쳐 줘") + &good("a", "make old") + &typed(2, "계속") + &typed(3, "<command-name>/clear</command-name>") + &good("b", "make") + &typed(4, "응") + &good("c", "make new");
+        let it = of(&record, "done", "");
+        assert!(it.said == Some(Said { text: "응".to_owned(), at: FIRST + 240_000 }) && it.before == Some(Said { text: "색인을 다시 만들지 않게 고쳐 줘".to_owned(), at: FIRST + 60_000 }));
+        // What was done is still counted from the last words.
+        assert_eq!((short(&it).as_str(), it.more), ("make new=Good", 0));
+        assert!(of(&(record + &typed(5, "이제 시험을 모두 돌려 보고 알려 줘")), "done", "").before.is_none() && of(&typed(1, "응"), "done", "").before.is_none());
+        assert_eq!(tell(&it, FIRST + 300_000), "you said (4 min ago): 색인을 다시 만들지 않게 고쳐 줘\nyou said (1 min ago): 응\n  good: make new\n");
+    }
+
+    #[test]
+    fn what_the_agent_left_to_decide_is_no_state() {
+        let mut seen = Seen::default();
+        seen.answered("Fixed it.\n\nPush it to main now?");
+        let it = seen.finish("done", "");
+        assert!(it.asks.is_none() && it.answer.as_deref() == Some("Fixed it.") && it.question.as_ref().is_some_and(|it| it.text == "Push it to main now?"));
+        assert_eq!(tell(&it, FIRST), "left for you: Push it to main now?\n");
+        assert!(to_json(&it).to_string().contains("\"question\":\"Push it to main now?\""));
+        for state in ["working", "blocked"] {
+            let mut seen = Seen::default();
+            seen.answered("Push it to main now?");
+            assert!(seen.finish(state, "").question.is_none());
+        }
+    }
+
+    #[test]
     fn what_was_typed_meanwhile_counts() {
         let queued = |origin: &str, mode: &str| format!("{{\"attachment\":{{\"type\":\"queued_command\",\"prompt\":\"그것도\",\"commandMode\":\"{mode}\",\"origin\":{{\"kind\":\"{origin}\"}}}},\"type\":\"attachment\",{}}}\n", at(4));
         assert_eq!(said(&(typed(1, "이것") + &queued("human", "prompt"))), "그것도");
@@ -1441,6 +1518,7 @@ mod tests {
             hide(&text);
             plain::called(&text);
             plain::opening(&text, LONGEST);
+            plain::question(&text, LONGEST);
         }
     }
 

@@ -1,0 +1,418 @@
+//! Closing sessions of another machine and opening them again, in the whole app: from where one was closed, from its row, and from the page of
+//! past sessions, with a machine that goes away, one that doesn't answer and one with an older battle. The other machine is a second home on this
+//! Mac, and in the place of `ssh` is a script that runs there what `ssh` would. `claude` is a script here, in home folders made up for this.
+//! `SECONDS_MAX=200 tools/drive.sh far_again DIR` puts the pictures into DIR.
+#![dialect(Rust)]
+use battle::drive::{self, CMD, Driver};
+use battle::hosts::{self, Host, Link};
+use battle::mac::objc::*;
+use battle::sidebar::{self, Choice};
+use battle::start::Request;
+use battle::{app, daemon, ended, new_page, restore};
+use std::ffi::CString;
+use std::lang::rust::native::sync::Mutex;
+use std::os::darwin::process::{Command, Stdio};
+use std::os::unix::fs::PermissionsExt;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tarae::client::Client;
+use tarae::json::{self, Value};
+
+static BAD: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "C" {
+    fn setenv(name: *const u8, value: *const u8, over: i32) -> i32;
+    fn execv(path: *const u8, argv: *const *const u8) -> i32;
+}
+
+/// Keeps `sessions/PID.json` and a record of what was said, as the real one does.
+const CLAUDE: &str = r#"#!/bin/sh
+cfg=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
+mkdir -p "$cfg/sessions"
+before= id=
+for word in "$@"; do [ "$before" = --resume ] && id=$word; before=$word; done
+[ -n "$id" ] || id=$(uuidgen | tr A-Z a-z)
+file=$cfg/sessions/$$.json
+printf '{"pid":%s,"sessionId":"%s","cwd":"%s","startedAt":%s}' $$ "$id" "$PWD" "$(date +%s)000" > "$file"
+trap 'rm -f "$file"; exit 129' HUP
+echo "ready $*"
+while read -r line; do
+  [ "$line" = /exit ] && break
+  at=$cfg/projects/$(pwd -P | LC_ALL=C sed 's/[^A-Za-z0-9]/-/g'); mkdir -p "$at"
+  printf '{"type":"user","message":{"role":"user","content":"%s"},"uuid":"%s","timestamp":"%s"}\n' "$line" "$(uuidgen)" "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" >> "$at/$id.jsonl"
+  echo "did $line"
+done
+rm -f "$file"
+"#;
+/// Says how to bring it back, and that is no conversation that battle knows.
+const TOOL: &str = r#"#!/bin/sh
+say() { front="pid=$$:time=$(date +%s):$1"; mac=$(printf '%s:%s' "$front" "$OSC7577_TOKEN" | shasum -a 256 | cut -c1-64); printf '\033]7577;%s:mac=%s\033\\' "$front" "$mac"; }
+coded() { printf %s "$1" | base64 | tr -d '\n'; }
+say "argv=$(coded tool),$(coded --session),$(coded "my work"):cwd=$(coded "$PWD")"
+echo "tool $*"
+exec cat
+"#;
+
+fn main() -> ExitCode {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    match words.first().map_or("", |it| it.as_str()) {
+        "link" | "bridge" | "--host" | "report" | "run" | "rm" | "read" | "ls" => tarae::cli::main(words),
+        "far" => battle::far::main(&words[1..]),
+        // As battle's own daemon does it.
+        "daemon" if words.len() == 1 => { restore::recorder(); drive::main(body) }
+        "daemon" | "kill" | "__keeper" => drive::main(body),
+        _ => { if std::env::var_os("BATTLE_SSH").is_none() { again(&words); } drive::main(body) }
+    }
+}
+
+/// The same program with the script in the place of `ssh` and a home of its own: what a program has in its environment is read once.
+fn again(words: &[String]) {
+    let all: Vec<String> = [own()].into_iter().chain(words.iter().cloned()).map(|it| it + "\0").collect();
+    let argv: Vec<*const u8> = all.iter().map(|it| it.as_ptr()).chain([std::ptr::null()]).collect();
+    let (script, me) = (format!("{}/ssh\0", home()), format!("{}/me\0", home()));
+    // SAFETY: strings that end with a zero, and a list of them that does, too.
+    unsafe { setenv("BATTLE_SSH\0".as_ptr(), script.as_ptr(), 1); setenv("HOME\0".as_ptr(), me.as_ptr(), 1); execv(argv[0], argv.as_ptr()); }
+}
+
+fn check(what: &str, good: bool) {
+    println!("{} {what}", if good { "ok    " } else { "WRONG " });
+    if !good { BAD.store(true, Ordering::Relaxed); println!("       {:?}; {}", ended::now(), sheet_says().replace('\n', " | ")); }
+}
+
+fn home() -> String { std::env::var("TARAE_HOME").unwrap_or_default() }
+fn own() -> String { std::env::current_exe().unwrap().to_str().unwrap().to_owned() }
+fn mode(what: &str) { std::fs::write(format!("{}/mode", home()), what).unwrap(); }
+fn put(path: &str, text: &str) { std::fs::create_dir_all(&path[..path.rfind('/').unwrap()]).unwrap(); std::fs::write(path, text).unwrap(); }
+fn run(path: &str, text: &str) { put(path, text); std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+fn shell(words: &str) -> String {
+    let out = Command::new("/bin/sh").args(&["-c", words]).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+/// How often the other machine was asked this.
+fn asked(word: &str) -> usize { std::fs::read_to_string(format!("{}/asked", home())).unwrap_or_default().lines().filter(|it| it.ends_with(&format!("far {word}"))).count() }
+
+fn homes() {
+    let (home, own) = (home(), own());
+    for at in [format!("{home}/me"), format!("{home}-f/me")] {
+        run(&format!("{at}/bin/claude"), CLAUDE);
+        run(&format!("{at}/bin/tool"), TOOL);
+        for file in [".zprofile", ".bash_profile", ".profile"] { put(&format!("{at}/{file}"), "PATH=\"$HOME/bin:/usr/bin:/bin\"; export PATH\n"); }
+        std::fs::create_dir_all(format!("{at}/.claude/projects")).unwrap();
+        for it in ["orchard", "press", "gone"] { put(&format!("{at}/src/{it}/.git/HEAD"), "ref: refs/heads/main\n"); }
+    }
+    std::fs::create_dir_all(format!("{home}-f/settings")).unwrap();
+    // `ssh -G` knows nothing here, and what stands behind `--` is the address and the command. One that is `old` has a battle from before this, and
+    // one that is `mute` does what it is asked and can't say so.
+    run(&format!("{home}/ssh"), &format!("#!/bin/sh\n[ \"$1\" = -G ] && exit 1\nwhile [ \"$1\" != -- ]; do shift; done\nshift 2\n\
+        m=$(cat {home}/mode)\n[ \"$m\" = dead ] && {{ echo 'ssh: connect to host desk port 22: Connection refused' >&2; exit 255; }}\necho \"$1\" >> {home}/asked\n\
+        export TARAE_HOME={home}-f BATTLE_HOME={home}-f/settings HOME={home}-f/me\nunset TARAE_SESSION BATTLE_SSH\ncase \"$1\" in *bridge) echo $$ > {home}/pid;; esac\n\
+        case \"$m $1\" in 'old '*far\\ about|'old '*far\\ load|'old '*far\\ places) ;; 'old '*far\\ *) echo 'BATTLE-FAR 1'; echo \"{{\\\"error\\\":\\\"battle auf dem anderen Rechner kennt „${{1##* }}“ nicht\\\"}}\"; exit 1;;\n\
+        'mute '*far\\ again) $1 > /dev/null; echo 'Connection to desk closed by remote host.' >&2; exit 255;; 'slow '*far\\ past) sleep 2;; esac\nexec $1\n"));
+    let me = std::process::id();
+    let after = format!("while kill -0 {me} 2>/dev/null; do sleep 0.3; done; export TARAE_HOME={home}-f; for it in {home}-f/sessions/*/; do {own} kill $(basename $it); done; {own} daemon stop; sleep 1; rm -rf {home}-f");
+    Command::new("/bin/sh").args(&["-c", &after]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+}
+
+fn say(id: &str, line: &str) { std::thread::sleep(std::time::Duration::from_millis(100)); let (host, own) = hosts::apart(id); let to = match host { Some(host) => tarae::hosts::connect(host), None => Client::connect() }; if let Ok(mut it) = to { let _ = it.call("type", Value::object([("session", own.into()), ("text", format!("{line}\n").into())]));
+} }
+/// As the hooks of the real one say it.
+fn says_how(id: &str) {
+    let (Some(host), own) = hosts::apart(id) else { return };
+    let Ok(mut it) = tarae::hosts::connect(host) else { return };
+    for state in ["working", "idle"] { let _ = it.call("report", Value::object([("session", own.into()), ("state", state.into())])); std::thread::sleep(std::time::Duration::from_millis(300)); }
+}
+/// Those that run there or here under this name.
+fn live(name: &str) -> Vec<String> { daemon::list().unwrap_or_default().into_iter().chain(hosts::sessions()).filter(|it| !it.exited && it.label.as_deref() == Some(name)).map(|it| it.id.clone()).collect() }
+fn there(name: &str) -> Vec<String> { live(name).into_iter().filter(|it| hosts::is_far(it)).collect() }
+fn is_open(on: &Driver, name: &'static str) -> bool { on.until(25.0, move || !live(name).is_empty()) }
+fn is_closed(on: &Driver, name: &'static str) -> bool { on.until(25.0, move || live(name).is_empty()) }
+
+/// Starts one there and says something in it.
+fn begin(on: &Driver, argv: &[&str], folder: &str, name: &'static str, words: &str) -> String {
+    app::started(Request { argv: argv.iter().map(|it| (*it).to_owned()).collect(), cwd: format!("desk:{}-f/me/src/{folder}", home()), label: Some(name.to_owned()), account: None, tree: None, provider: None, full_access: Some(false), first: None });
+    is_open(on, name);
+    on.until(25.0, move || hosts::sessions().iter().any(|it| it.label.as_deref() == Some(name) && it.mark.is_some()));
+    let id = live(name).first().cloned().unwrap_or_default();
+    on.wait(0.6);
+    // By hand, as nobody is asked about one in which battle has seen no word.
+    if !words.is_empty() {
+        app::show(&id);
+        on.wait(1.2);
+        on.write(&format!("{words}\n"));
+        // Its record has them.
+        let found = format!("grep -rlq '{words}' {}-f/me/.claude/projects && echo yes", home());
+        if !on.until(25.0, move || shell(&found).contains("yes")) { println!("       nobody heard {words}"); }
+        says_how(&id);
+        on.wait(0.3);
+    }
+    id
+}
+
+/// Every text in a view, one to a line; what can't be used is in brackets.
+fn texts(view: Id, all: &mut String) {
+    // SAFETY: views of an open window.
+    unsafe {
+        if get_flag(view, sel("isHidden\0")) { return; }
+        let has = |what: &str| get_flag_sel(view, sel("respondsToSelector:\0"), sel(what));
+        if has("title\0") {
+            let title = text_of(send(view, sel("title\0")));
+            all.push_str(&if get_flag(view, sel("isEnabled\0")) { format!("{title}\n") } else { format!("[{title}]\n") });
+            return;
+        }
+        if has("placeholderString\0") { all.push_str(&text_of(send(view, sel("stringValue\0")))); all.push('\n'); return; }
+        let below = send(view, sel("subviews\0"));
+        for at in 0..get_int(below, sel("count\0")) { texts(send_int(below, sel("objectAtIndex:\0"), at), all); }
+    }
+}
+fn sheet_says() -> String {
+    let Some(window) = restore::sheet() else { return String::new() };
+    let mut said = String::new();
+    // SAFETY: the sheet's window.
+    texts(unsafe { send(window, sel("contentView\0")) }, &mut said);
+    said
+}
+/// Opens the page of past sessions and waits until it says this.
+fn sheet(on: &Driver, words: &'static str) -> bool { if restore::sheet().is_none() { restore::open(); } on.until(25.0, move || sheet_says().contains(words)) }
+/// Chooses the row with this name, as a click does.
+fn pick(on: &Driver, name: &str) -> bool {
+    let Some(window) = restore::sheet() else { return false };
+    // SAFETY: the table of the sheet, which is what has the keyboard as it opens.
+    let table = unsafe {
+        let mut all = vec![send(window, sel("contentView\0"))];
+        let mut found = NIL;
+        while let Some(it) = all.pop() {
+            if get_flag_id(it, sel("isKindOfClass:\0"), class("NSTableView\0")) { found = it; break; }
+            let below = send(it, sel("subviews\0"));
+            for at in 0..get_int(below, sel("count\0")) { all.push(send_int(below, sel("objectAtIndex:\0"), at)); }
+        }
+        found
+    };
+    if table.is_null() { return false; }
+    // SAFETY: rows and cells of that table.
+    unsafe {
+        for at in 0..get_int(table, sel("numberOfRows\0")) {
+            let mut said = String::new();
+            texts(row_view(table, sel("rowViewAtRow:makeIfNecessary:\0"), at, true), &mut said);
+            if said.lines().any(|it| it == name) {
+                send_id(table, sel("selectRowIndexes:byExtendingSelection:\0"), send_int(class("NSIndexSet\0"), sel("indexSetWithIndex:\0"), at));
+                on.wait(0.2);
+                return true;
+            }
+        }
+    }
+    false
+}
+unsafe extern "C" { #[link_name = "objc_msgSend"] fn row_view(to: Id, sel: Sel, at: isize, makes: bool) -> Id; }
+/// A key with Command, straight to the sheet: in the background AppKit would only ask the menu.
+fn sheet_key(key: &str, code: u16) {
+    let Some(window) = restore::sheet() else { return };
+    // SAFETY: an event for a window of this process.
+    unsafe {
+        let event = new_key(class("NSEvent\0"), sel("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:\0"),
+            10, Point::default(), CMD, 0.0, get_int(window, sel("windowNumber\0")), NIL, string(key), string(key), false, code);
+        get_flag_id(window, sel("performKeyEquivalent:\0"), event);
+    }
+}
+fn both(on: &Driver, dir: &str, name: &str) {
+    for (dark, word) in [(false, "light"), (true, "dark")] {
+        on.wear(dark);
+        on.wait(0.5);
+        on.picture(&format!("{dir}/{name}-{word}.png"));
+    }
+    on.wear(false);
+    on.wait(0.3);
+}
+/// The sheet has a window of its own.
+fn sheet_picture(on: &Driver, dir: &str, name: &str) {
+    let Some(window) = restore::sheet() else { return };
+    for (word, look) in [("light", "NSAppearanceNameAqua"), ("dark", "NSAppearanceNameDarkAqua")] {
+        // SAFETY: the sheet's window, with the background that its content view doesn't draw.
+        let frame = unsafe {
+            send_id(window, sel("setAppearance:\0"), send_id(class("NSAppearance\0"), sel("appearanceNamed:\0"), string(look)));
+            on.wait(0.3);
+            send(send(window, sel("contentView\0")), sel("superview\0"))
+        };
+        drive::save(drive::image_of(frame, 2.0), &format!("{dir}/{name}-{word}.png"));
+    }
+}
+
+static MODAL: Mutex<Vec<String>> = Mutex::new(Vec::new());
+fn modal(what: &str, why: &str) { println!("       modal {what}: {why}"); MODAL.lock().push(format!("{what}: {why}")); }
+fn words() -> String { ended::now().map(|it| it.1.clone()).unwrap_or_default() }
+fn offers() -> bool { ended::now().is_some_and(|it| it.2.iter().any(|it| it == "Open Again")) }
+
+fn body(given: &[String]) -> bool {
+    let dir = given.first().cloned().unwrap_or_else(|| ".".to_owned());
+    let _ = std::fs::create_dir_all(&dir);
+    homes();
+    mode("up");
+    let home = home();
+    app::complain_to(modal);
+    let on = &Driver::open();
+    on.resize(1180.0, 760.0);
+    hosts::add(Host { name: "desk".to_owned(), to: "me@desk".to_owned(), program: Some(own()), is_on: true, lead: false }).unwrap();
+    check("the line to the other machine is up", on.until(25.0, || hosts::link("desk") == Link::Up));
+
+    // ---- Closed here, and opened again where that is said.
+    let first = begin(on, &["claude"], "press", "cider labels", "print the labels");
+    check("one runs there", hosts::is_far(&first));
+    let known = first.clone();
+    check("its machine says that it can be gone on with, without anybody asking", on.until(25.0, move || restore::comes_back(&known)));
+    app::show(&first);
+    on.wait(0.5);
+    sidebar::choose(&first, Choice::Finish);
+    check("so nobody is asked before it closes", is_closed(on, "cider labels"));
+    check("where it was it says that the conversation goes on, and has the button", on.until(25.0, || offers() && words().contains("The conversation goes on")));
+    on.wait(0.5);
+    both(on, &dir, "closed");
+    let before = asked("again");
+    ended::press(0);
+    ended::press(0);
+    check("a press opens it again there, and it is on screen", is_open(on, "cider labels") && on.until(25.0, || ended::now().is_none()));
+    on.wait(1.5);
+    println!("       {} there, asked {}", there("cider labels").len(), asked("again") - before);
+    check("two presses open one", there("cider labels").len() == 1 && asked("again") == before + 1);
+    let new = there("cider labels").first().cloned().unwrap_or_default();
+    check("with its conversation, by the login of that machine", shell(&format!("TARAE_HOME={home}-f {} read {}", own(), hosts::apart(&new).1)).contains("--resume"));
+    check("and it didn't come with more than it had", !shell(&format!("cat {home}-f/sessions/{}/spec | tr '\\0' ' '", hosts::apart(&new).1)).contains("dangerously"));
+
+    // ---- It ended by itself, and stays in the list.
+    say(&new, "/exit");
+    let known = new.clone();
+    check("one that ended there has the way back in its row", on.until(25.0, move || hosts::sessions().iter().any(|it| it.id == known && it.exited) && restore::comes_back(&known)));
+    app::show(&new);
+    check("and over its terminal", on.until(25.0, || offers()));
+    on.wait(0.5);
+    both(on, &dir, "ended");
+    sidebar::choose(&new, Choice::Again);
+    check("the row opens it again", is_open(on, "cider labels"));
+    let gone = new.clone();
+    check("and the old row is gone", on.until(25.0, move || !hosts::sessions().iter().any(|it| it.id == gone)));
+
+    // ---- The machine does it and can't say so.
+    let one = there("cider labels").first().cloned().unwrap_or_default();
+    let known = one.clone();
+    on.until(25.0, move || restore::comes_back(&known));
+    app::show(&one);
+    on.wait(0.4);
+    says_how(&one);
+    on.until(25.0, { let one = one.clone(); move || hosts::sessions().iter().any(|it| it.id == one && it.state == "idle") });
+    on.wait(0.3);
+    sidebar::choose(&one, Choice::Finish);
+    check("one that was opened again closes without a question", is_closed(on, "cider labels"));
+    check("closed once more, with the way back", on.until(25.0, || offers()));
+    mode("mute");
+    let before = asked("again");
+    ended::press(0);
+    check("without an answer it isn't said that it failed, but that nobody knows", on.until(90.0, || MODAL.lock().iter().any(|it| it.contains("It isn't known whether"))));
+    on.wait(2.0);
+    println!("       {:?} there, asked {}, {:?}", there("cider labels"), asked("again") - before, battle::opening::now());
+    check("nothing is sent again by itself, and there is one", asked("again") == before + 1 && there("cider labels").len() == 1);
+    mode("up");
+
+    // ---- The page of past sessions, with those of both machines.
+    let folder = format!("{home}/me/src/orchard");
+    let local = battle::launch::session(&Request { argv: vec!["claude".to_owned()], cwd: folder.clone(), label: Some("apple count".to_owned()), account: None, tree: None, provider: None, full_access: Some(false), first: None }).unwrap();
+    is_open(on, "apple count");
+    on.wait(0.6);
+    say(&local, "count the apples by tree");
+    let second = begin(on, &["claude"], "orchard", "pear count", "count the pears");
+    let tool = begin(on, &["tool"], "orchard", "a tool there", "");
+    let away = begin(on, &["claude"], "gone", "in a folder that went", "say something");
+    on.wait(2.5);
+    for id in [&second, &tool, &away] { battle::finish::finish(id, false).unwrap(); on.wait(0.3); }
+    battle::finish::finish(&local, false).unwrap();
+    shell(&format!("rm -rf {home}-f/me/src/gone"));
+    mode("slow");
+    check("the page is there at once with this Mac's, and says whom it asks", sheet(on, "apple count") && sheet_says().contains("Asking desk") && !sheet_says().contains("pear count"));
+    check("those of the machine come into the same list, with its name", on.until(25.0, || { let it = sheet_says(); it.contains("pear count") && it.contains("desk · ") && !it.contains("Asking") }));
+    let said = sheet_says();
+    let at = |name: &str| said.find(name).unwrap_or(usize::MAX);
+    check("the last one first, whichever machine it is of", at("apple count") < at("in a folder that went") && at("in a folder that went") < at("a tool there") && at("a tool there") < at("pear count") && at("pear count") != usize::MAX);
+    pick(on, "a tool there");
+    check("a command is there to be read first", sheet_says().contains("tool --session 'my work'"));
+    on.wait(0.3);
+    sheet_picture(on, &dir, "past");
+    pick(on, "in a folder that went");
+    check("what can't be opened says why", sheet_says().contains("The folder is gone: desk:") && sheet_says().contains("[Open Again]"));
+    sheet_key("\u{8}", 51);
+    check("one can be taken away there", on.until(25.0, || !sheet_says().contains("in a folder that went") && asked("drop") == 1));
+    pick(on, "pear count");
+    let before = asked("again");
+    sheet_key("\r", 36);
+    sheet_key("\r", 36);
+    check("⌘Return opens one again there", is_open(on, "pear count"));
+    on.wait(1.0);
+    check("once, and the page is gone", asked("again") == before + 1 && there("pear count").len() == 1 && restore::sheet().is_none());
+    mode("up");
+    sheet(on, "a tool there");
+    pick(on, "a tool there");
+    sheet_key("\r", 36);
+    check("the command that was read runs", is_open(on, "a tool there"));
+    let tool = there("a tool there").first().cloned().unwrap_or_default();
+    check("as it was read", on.until(25.0, move || shell(&format!("TARAE_HOME={}-f {} read {}", self::home(), own(), hosts::apart(&tool).1)).contains("tool --session my work")));
+    on.until(25.0, || restore::sheet().is_none());
+
+    // ---- What a machine takes, whoever asks.
+    let far = |word: &str, what: &str| shell(&format!("echo '{what}' | TARAE_HOME={home}-f BATTLE_HOME={home}-f/settings HOME={home}-f/me {} far {word}", own()));
+    let id = there("a tool there").first().map(|it| hosts::apart(it).1.to_owned()).unwrap_or_default();
+    battle::finish::finish(&hosts::full("desk", &id), false).unwrap();
+    let past = far("past", "{}");
+    let all = json::parse(past.lines().last().unwrap_or("")).unwrap_or(Value::Null);
+    let mark = all["past"].as_array().and_then(|all| all.iter().find(|it| it["name"].as_str() == Some("a tool there")).and_then(|it| it["mark"].as_str().map(|it| it.to_owned()))).unwrap_or_default();
+    let refused = [far("again", &format!("{{\"mark\":\"{mark}\"}}")), far("again", &format!("{{\"mark\":\"{mark}\",\"command\":\"tool --other\"}}"))];
+    check("a command that nobody has read isn't run", !mark.is_empty() && refused.iter().all(|it| it.contains("run a command again") && !it.contains("\"id\"")));
+    let heard = shell(&format!("echo '{{}}' | TARAE_SESSION=1 TARAE_HOME={home}-f BATTLE_HOME={home}-f/settings HOME={home}-f/me {} far past", own()));
+    check("an agent in a session gets nothing of it", heard.contains("only the user") && !heard.contains("a tool there"));
+
+    // ---- A new session in a project there.
+    let keeper = begin(on, &["tool"], "press", "bottles", "");
+    let _ = battle::finish::finish(&there("cider labels").first().cloned().unwrap_or_default(), false);
+    app::show(&keeper);
+    on.wait(0.5);
+    on.command("n", 45);
+    check("the page for a new session is open", on.until(25.0, || new_page::is_open()));
+    check("a project there has its last conversations", on.until(25.0, || new_page::says().3.iter().any(|it| it.contains("cider labels"))));
+    on.wait(0.3);
+    both(on, &dir, "new");
+    // SAFETY: a row of the page, which is a button for the keyboard too.
+    if let Some(it) = new_page::part("cider labels") { unsafe { send_id(it, sel("performClick:\0"), NIL); } }
+    check("and one goes on from there", is_open(on, "cider labels"));
+    let _ = battle::finish::finish(&there("cider labels").first().cloned().unwrap_or_default(), false);
+    is_closed(on, "cider labels");
+
+    // ---- ⌘K, by its name.
+    on.command("k", 40);
+    on.wait(1.5);
+    on.write("cider");
+    check("⌘K finds one there by its name", on.until(25.0, || battle::find::count() == 1));
+    on.wait(0.3);
+    both(on, &dir, "find");
+    on.key("\r", 36, 0);
+    check("and Return opens it", is_open(on, "cider labels"));
+
+    // ---- An older battle there.
+    mode("old");
+    sheet(on, "Past Sessions");
+    check("a machine with an older battle says to update it, and this Mac's are there", on.until(25.0, || { let it = sheet_says(); it.contains("The battle on desk is too old for this. Update it there") && it.contains("apple count") }));
+    sheet_picture(on, &dir, "past-old");
+    sheet_key("w", 13);
+    let one = there("cider labels").first().cloned().unwrap_or_default();
+    app::show(&one);
+    on.wait(0.4);
+    sidebar::choose(&one, Choice::Finish);
+    if live("cider labels").len() == 1 { battle::finish::finish(&one, false).unwrap(); }
+    is_closed(on, "cider labels");
+    check("one that is closed there says so where it was", on.until(25.0, || words().contains("too old for this") || offers()));
+
+    // ---- A machine that is gone.
+    mode("dead");
+    shell(&format!("kill -KILL $(cat {home}/pid)"));
+    check("the line is down", on.until(25.0, || matches!(hosts::link("desk"), Link::Down { .. })));
+    sheet(on, "Past Sessions");
+    check("the page says that it isn't there, and why", on.until(25.0, || { let it = sheet_says(); it.contains("desk") && !it.contains("Asking") && !it.contains("too old") && it.contains("apple count") }));
+    println!("       {}", sheet_says().lines().nth(1).unwrap_or(""));
+    sheet_picture(on, &dir, "past-away");
+    sheet_key("w", 13);
+    !BAD.load(Ordering::Relaxed)
+}

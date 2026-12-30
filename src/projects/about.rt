@@ -1,0 +1,370 @@
+//! What a project is, in the line below its name, and its last conversations: from the sessions that `restore.rt` has written down, and
+//! where nothing ran yet from the repository's own files. `docs/WHY.md` 261.
+//!
+//! Nothing of it is kept, and nothing is read where [`Around`] looks for nothing. It reads disks, so not on the main thread.
+
+use super::*;
+use crate::restore::{self, Kept};
+use crate::{agent, back, brief, hook, last};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+
+/// More than any row is wide.
+const LETTERS: usize = 160;
+/// What is read of a file at its beginning, or of a log at its end.
+const PART: u64 = 6 << 10;
+/// How many conversations of a project are offered.
+pub const TALKS: usize = 3;
+/// The same where the project has the page for itself.
+const WHOLE: usize = 8;
+/// How far back in a conversation somebody's words are looked for: an agent can work for long without either having spoken.
+const LINES: usize = 1000;
+
+/// A conversation of a project: that of a session that runs, or one that can be gone on with. How the session is the list of sessions knows, now
+/// and not when this was read: `sidebar::word_of`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+pub struct Talk {
+    /** Of the session, while it runs. */ pub id: Option<String>,
+    /** Where it is another one than the project's folder has. */ pub branch: Option<String>,
+    pub mark: String,
+    pub name: String,
+    /// When something was last said in it.
+    pub at: u64,
+    /// What the agent said last, on one line. What the person asked for is the line of the project.
+    pub last: String,
+    /// What the person asked for last, or what the agent left for them to decide. Only from [`Past::whole`], and empty if nothing tells it.
+    pub said: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+pub struct About {
+    /// The name of its repository's folder, and where it is in that.
+    pub name: String,
+    pub below: Option<String>,
+    /// What the person asked for there last, or else what it is, on one line. Empty if nothing says anything.
+    pub line: String,
+    /// What is checked out in the folder, and in the worktrees beside it. Without git there is neither.
+    pub branch: Option<String>,
+    pub trees: Vec<String>,
+    pub is_git: Option<bool>,
+    pub talks: Vec<Talk>,
+}
+
+impl About {
+    /// For the battle of another machine.
+    pub fn as_json(&self) -> Value {
+        let talks = self.talks.iter().map(|it| Value::object([("id", it.id.as_ref().into()), ("branch", it.branch.as_ref().into()), ("mark", it.mark.as_str().into()), ("name", it.name.as_str().into()),
+            ("at", it.at.into()), ("last", it.last.as_str().into()), ("said", it.said.as_str().into())])).listed();
+        Value::object([("name", self.name.as_str().into()), ("below", self.below.as_ref().into()), ("line", self.line.as_str().into()), ("branch", self.branch.as_ref().into()),
+            ("trees", Value::Array(self.trees.iter().map(|it| it.as_str().into()).listed())), ("is_git", self.is_git.map_or(Value::Null, |it| it.into())), ("talks", Value::Array(talks))])
+    }
+    /// The other way round, with `text` for what is somebody else's. The ids and marks are as they are there.
+    pub fn of_json(it: &Value, text: &dyn Fn(&Value, &str) -> Option<String>) -> About {
+        let words = |of: &Value, key: &str| text(of, key).unwrap_or_default();
+        let all = |key: &str| it.get(key).and_then(Value::as_array).into_iter().flatten().take(100).listed();
+        About {
+            name: words(it, "name"), below: text(it, "below"), line: words(it, "line"), branch: text(it, "branch"), trees: all("trees").into_iter().filter_map(Value::as_str).map(|it| line_of(it)).listed(),
+            is_git: it.get("is_git").and_then(Value::as_bool),
+            talks: all("talks").into_iter().filter_map(|it| Some(Talk {
+                id: text(it, "id"), branch: text(it, "branch"), mark: text(it, "mark")?, name: words(it, "name"), at: it.get("at").and_then(Value::as_u64).unwrap_or(0), last: words(it, "last"), said: words(it, "said"),
+            })).listed(),
+        }
+    }
+}
+
+/// The conversations that there are, each with the project that it was in.
+#[derive(Drop)]
+pub struct Past { around: Around, all: Vec<(String, u64, Kept)> }
+
+impl Past {
+    pub fn read() -> Past {
+        let around = Around::now();
+        let mut roots: Vec<(String, String)> = Vec::new();
+        let mut all: Vec<(String, u64, Kept)> = Vec::new();
+        for it in restore::every_talk() {
+            let known = roots.iter().find(|own| own.0 == it.cwd).map(|own| own.1.clone());
+            let root = known.unwrap_or_else(|| { let root = around.project_of(&it.cwd); roots.put((it.cwd.clone(), root.clone())); root });
+            // One that runs has not ended, so it is as old as its last word.
+            let at = if it.id.is_some() { it.source.as_ref().map_or(0, |it| it.changed()) } else { it.ended };
+            all.put((root, at, it));
+        }
+        lists::sort_by_key(&mut all, |it| (it.2.id.is_none(), u64::MAX - it.1));
+        Past { around, all }
+    }
+
+    pub fn of(&self, path: &str) -> About { self.about(path, false) }
+    /// The same, with what each conversation was about.
+    pub fn whole(&self, path: &str) -> About { self.about(path, true) }
+    fn about(&self, path: &str, is_whole: bool) -> About {
+        let is_guarded = self.around.is_guarded(path);
+        let place = if is_guarded { list::Place { root: path.to_owned(), ..list::Place::default() } } else { list::place(path) };
+        // All that run, as those are there now, and of the others as many as there is room for.
+        let mut asked = String::new();
+        let talks = self.all.iter().filter(|it| it.0 == path || is_in(&it.2.cwd, path)).enumerate().filter(|(n, it)| *n < if is_whole { WHOLE } else { TALKS } || it.2.id.is_some()).map(|(n, (_, at, it))| {
+            let (own, last) = said_in(it, is_whole || n == 0);
+            let said = if is_whole { left_in(it).unwrap_or_else(|| own.clone()) } else { String::new() };
+            if n == 0 { asked = own; }
+            Talk {
+            branch: if it.id.is_some() && !self.around.is_guarded(&it.cwd) { list::place(&it.cwd).branch } else { it.branch.clone() }.filter(|it| place.branch.as_ref() != Some(it)),
+            id: it.id.clone(), mark: it.mark.clone(), at: *at, last, said,
+            name: it.name().unwrap_or_else(|| agent::shown(&it.program).to_owned()),
+            }
+        }).listed();
+        let line = match talks.first() {
+            Some(it) => if asked.is_empty() { it.name.clone() } else { asked },
+            None => self.what_it_is(path, &place).unwrap_or_default(),
+        };
+        let git = [format!("{}/.git", place.root), place.root.clone()].into_iter().find(|it| !is_guarded && Path::new(format!("{it}/HEAD").as_str()).is_file());
+        let line = if line.is_empty() && !is_guarded && git.is_none() { tr!("Not a git repository").to_owned() } else { line };
+        About {
+            name: list::base(&place.root).to_owned(), below: place.below.clone(), line, talks, branch: place.branch.clone(),
+            trees: git.as_ref().map(|it| self.trees(it)).unwrap_or_default(), is_git: if is_guarded { None } else { Some(git.is_some()) },
+        }
+    }
+
+    /// What the worktrees of a repository have checked out, by git's own notes about them, without running it.
+    fn trees(&self, git: &str) -> Vec<String> {
+        let mut all = fs::read_dir(format!("{git}/worktrees")).into_iter().flatten().filter_map(|it| {
+            let own = it.ok()?.path().to_str()?.to_owned();
+            let folder = start_of(&format!("{own}/gitdir"))?.trim().strip_suffix("/.git")?.to_owned();
+            // Of one on another disk it isn't asked whether it is there still.
+            if !self.around.is_guarded(&folder) && !Path::new(folder.as_str()).is_dir() { return None; }
+            let head = start_of(&format!("{own}/HEAD"))?;
+            Some(head.trim().strip_prefix("ref: refs/heads/").map_or_else(|| list::base(&folder).to_owned(), |it| it.to_owned()))
+        }).listed();
+        lists::sort(&mut all);
+        all
+    }
+
+    /// Of one that nothing ran in: what it says of itself, or else what was last done in it.
+    fn what_it_is(&self, path: &str, place: &list::Place) -> Option<String> {
+        // Also not by way of a link.
+        let real = fs::canonicalize(path).ok()?.to_str()?.to_owned();
+        if self.around.is_guarded(path) || self.around.is_guarded(&real) { return None; }
+        let root = &place.root;
+        says(path, list::base(path)).or_else(|| {
+            let done = [format!("{root}/.git/logs/HEAD"), format!("{root}/logs/HEAD")].iter().find_map(|it| last_commit(&end_of(it)?));
+            let both = [place.branch.clone(), done].into_iter().flatten().listed();
+            if both.is_empty() { None } else { Some(line_of(&both.join(" · "))) }
+        })
+    }
+}
+
+fn line_of(text: &str) -> String { brief::one_line(text, LETTERS) }
+
+fn plain(text: &str) -> String { crate::sidebar::plain(&line_of(&back::plain::opening(text, LETTERS))).trim().to_owned() }
+
+/// What the agent left for the person to decide, if its turn is over.
+fn left_in(it: &Kept) -> Option<String> {
+    let facts = it.id.as_ref().and_then(|id| hook::facts(id)).filter(|it| it.is_over)?;
+    back::plain::question(&facts.said, LETTERS).map(|it| plain(it.at_once())).filter(|it| !it.is_empty())
+}
+
+/// What the person asked for last, as far as it says by itself what the work is, and what the agent said last. The first only if it is
+/// wanted: it can be far back.
+fn said_in(it: &Kept, is_wanted: bool) -> (String, String) {
+    let facts = it.id.as_ref().and_then(|id| hook::facts(id)).unwrap_or_default();
+    // A letter from another agent is nobody's wish.
+    let is_theirs = is_wanted && facts.asked > 0 && facts.asked >= facts.lettered && last::is_telling(&facts.task);
+    let (mut asked, mut answered) = (if is_theirs { plain(&facts.task) } else { String::new() }, plain(&facts.said));
+    let is_done = |asked: &str, answered: &str| (!is_wanted || !asked.is_empty()) && !answered.is_empty();
+    if let Some(source) = &it.source && !is_done(&asked, &answered) {
+        let count = std::cell::Cell::new(0);
+        source.every_before(u64::MAX, &|| { count.set(count.get() + 1); count.get() <= LINES }, &mut |it| {
+            if let crate::phone::chat::Heard::Said { is_me, text, .. } = it {
+                if !is_me && answered.is_empty() { answered = plain(&text); }
+                if is_me && is_wanted && asked.is_empty() && last::is_telling(&text) { asked = plain(&text); }
+            }
+            !is_done(&asked, &answered)
+        });
+    }
+    (asked, answered)
+}
+
+// ---- What a repository says of itself.
+
+/// The beginning of a file, if it is one: no link, and nothing that waits.
+fn start_of(path: &str) -> Option<String> {
+    if !fs::symlink_metadata(path).ok()?.is_file() { return None; }
+    let mut out = Vec::new();
+    File::open(path).ok()?.take(PART).read_to_end(&mut out).ok()?;
+    if out.contains(&0) { return None; }
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+fn end_of(path: &str) -> Option<String> {
+    if !fs::symlink_metadata(path).ok()?.is_file() { return None; }
+    let mut file = File::open(path).ok()?;
+    let long = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(long.saturating_sub(PART))).ok()?;
+    let mut out = Vec::new();
+    file.take(PART).read_to_end(&mut out).ok()?;
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+fn says(folder: &str, name: &str) -> Option<String> {
+    ["README.md", "README", "README.rst", "README.txt", "readme.md"].iter().find_map(|it| from_readme(&start_of(&format!("{folder}/{it}"))?, name))
+        .or_else(|| ["package.json", "Cargo.toml", "pyproject.toml"].iter().find_map(|it| described(&start_of(&format!("{folder}/{it}"))?)))
+}
+
+fn letters(text: &str) -> String { text.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase() }
+
+/// Its first heading, or if that is only the name again, its first paragraph. It is somebody else's text: only words are left of it.
+fn from_readme(text: &str, name: &str) -> Option<String> {
+    let text = without_tags(text);
+    let mut lines = text.lines().map(|it| it.trim_end()).listed();
+    // What stands before the text for a program that makes a page of it.
+    if lines.first() == Some(&"---") && let Some(end) = lines.iter().skip(1).position(|it| *it == "---") { lines.drain(..end + 2); }
+    let lines = lines.into_iter().map(|it| without_pictures(it)).filter_map(|it| it).listed();
+    let at = lines.iter().position(|it| !it.trim().is_empty())?;
+    let below = lines.get(at + 1).map_or("", |it| it.as_str());
+    let is_under = below.len() > 2 && (below.chars().all(|c| c == '=') || below.chars().all(|c| c == '-'));
+    let first = lines[at].trim();
+    let is_heading = first.starts_with("# ") || is_under;
+    let from = if !is_heading { at } else if is_under { at + 2 } else { at + 1 };
+    if is_heading {
+        let heading = back::plain::opening(first, LETTERS);
+        let own = letters(&heading);
+        if !own.is_empty() && own != letters(name) && !matches!(own.as_str(), "readme" | "introduction" | "overview" | "about") { return Some(heading); }
+    }
+    let rest = lines[from..].join("\n");
+    Some(back::plain::opening(&rest, LETTERS)).filter(|it| !it.is_empty())
+}
+
+/// Without tags and comments. A heading of HTML is one of Markdown.
+fn without_tags(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find('<') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let is_tag = rest[1..].starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?'));
+        let end = if rest.starts_with("<!--") { rest.find("-->").map(|it| it + 3) } else if is_tag { rest.find('>').map(|it| it + 1) } else { None };
+        match end {
+            Some(end) => { if rest[1..].to_ascii_lowercase().starts_with("h1") { out.push_str("# "); } rest = &rest[end..]; }
+            // One that the part that was read doesn't have the end of.
+            None if is_tag => { rest = ""; }
+            None => { out.put('<'); rest = &rest[1..]; }
+        }
+    }
+    out.push_str(rest);
+    for (from, to) in [("&nbsp;", " "), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"), ("&mdash;", "—"), ("&amp;", "&")] { if out.contains(from) { out = out.replace(from, to); } }
+    out
+}
+
+/// A line without its pictures. `None` if there was nothing but those and links: badges, and the way to other languages.
+fn without_pictures(line: &str) -> Option<String> {
+    if !line.contains('[') { return Some(line.to_owned()); }
+    // `[ref]: where`.
+    if line.starts_with('[') && line.contains("]: ") { return None; }
+    let all = line.chars().listed();
+    let get = |at: usize| all.get(at).copied().unwrap_or(' ');
+    // Where the bracket at `at` is closed.
+    let end = |at: usize| {
+        let (open, close) = if get(at) == '[' { ('[', ']') } else { ('(', ')') };
+        let mut deep = 0;
+        (at..all.len()).find(|n| { if get(*n) == open { deep += 1; } else if get(*n) == close { deep -= 1; } deep == 0 })
+    };
+    let (mut out, mut words, mut at, mut has_any) = (String::new(), String::new(), 0, false);
+    while at < all.len() {
+        let is_picture = get(at) == '!' && get(at + 1) == '[';
+        let from = if is_picture { at + 1 } else { at };
+        if get(from) == '[' && let Some(close) = end(from) && matches!(get(close + 1), '(' | '[') && let Some(after) = end(close + 1) {
+            has_any = true;
+            if !is_picture { out.push_str(&without_pictures(&all[from + 1..close].iter().collect::<String>()).unwrap_or_default()); }
+            at = after + 1;
+            continue;
+        }
+        out.put(get(at));
+        words.put(get(at));
+        at += 1;
+    }
+    if has_any && letters(&words).is_empty() { None } else { Some(out) }
+}
+
+/// `"description": "…"` and `description = "…"`.
+fn described(text: &str) -> Option<String> {
+    let at = text.find("\"description\"").map(|at| at + 13).or_else(|| {
+        let mut from = 0;
+        text.split_inclusive('\n').find_map(|line| { let at = from; from += line.len(); line.strip_prefix("description").filter(|it| it.trim_start().starts_with('=')).map(|_| at + 11) })
+    })?;
+    let rest = text[at..].trim_start().strip_prefix([':', '='])?.trim_start();
+    let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let (mut out, mut is_escaped) = (String::new(), false);
+    for c in rest[1..].chars() {
+        if is_escaped { is_escaped = false; out.put(if matches!(c, 'n' | 't' | 'r') { ' ' } else { c }); continue; }
+        if c == '\\' && quote == '"' { is_escaped = true; continue; }
+        if c == quote { break; }
+        out.put(c);
+    }
+    Some(line_of(&without_tags(&out))).filter(|it| it.chars().any(|c| c.is_alphanumeric()))
+}
+
+/// What the last commit is called, by git's own record of where `HEAD` was.
+fn last_commit(log: &str) -> Option<String> {
+    log.lines().rev().find_map(|it| it.split_once('\t')?.1.strip_prefix("commit")?.split_once(": ").map(|it| line_of(it.1))).filter(|it| !it.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_readme_says_what_it_is() {
+        for (from, to) in [
+            ("# Quilt\n\nPatches that stay in order.\n\n## Install", "Patches that stay in order."),
+            ("# Quilt: patches in order\n\nMore.", "Quilt: patches in order"),
+            ("Quilt\n=====\n\nPatches that **stay** in `order`.", "Patches that stay in order."),
+            // Badges, and the way to other languages.
+            ("<p align=\"center\">\n  <img src=\"x.png\"\n   width=3>\n</p>\n<h1 align=center>quilt</h1>\n\n[![ci](https://x/y.svg)](https://x) ![a](b)\n[English](README.md) | [한국어](README.ko.md)\n\nPatches &amp; more, see [the site](https://x).", "Patches & more, see the site."),
+            ("---\ntitle: x\n---\n<!-- a\nb -->\n# quilt\n\n```sh\nmake\n```\n\n> 순서를 지키는 조각들.", "순서를 지키는 조각들."),
+            ("# quilt", ""), ("", ""), ("![a](b)", ""), ("# quilt\n<img src=", ""), ("[a]: https://x\n\nWords\u{1b}[31m \u{202e}here", "Words [31m here"), ("a < b and 2 * 3", "a < b and 2 * 3"),
+        ] { assert_eq!(from_readme(from, "quilt").unwrap_or_default(), to, "{from}"); }
+        assert!(from_readme(&"long ".repeat(400), "quilt").unwrap().chars().count() <= LETTERS + 1);
+    }
+
+    #[test]
+    fn a_manifest_and_a_log_say_something_too() {
+        for (from, to) in [
+            ("{\"name\":\"a\",\"description\":\"Small \\\"things\\\"\"}", Some("Small \"things\"")), ("[package]\nname = \"a\"\ndescription = \"Patches\"\n", Some("Patches")),
+            ("description = 'One'", Some("One")), ("x_description = \"no\"", None), ("{\"description\": \"\"}", None), ("{\"description\": null}", None), ("", None),
+        ] { assert_eq!(described(from).as_deref(), to, "{from}"); }
+        let log = "0 1 me <a@example.invalid> 1 +0900\tcommit (initial): First\n1 2 me <a@example.invalid> 2 +0900\tcommit: Fix: the seam\n2 1 me <a@example.invalid> 3 +0900\tcheckout: moving from a to b\n";
+        assert_eq!(last_commit(log).as_deref(), Some("Fix: the seam"));
+        assert_eq!(last_commit("0 1 x\tclone: from https://x"), None);
+    }
+
+    /// `BATTLE_TIMES=/tmp/x tools/test.sh how_long_the_lines_take --include-ignored`: 200 repositories with a README each, and in 40 of them three
+    /// conversations of 3 MB, in which the person spoke last 600 lines before the end.
+    #[test]
+    #[ignore]
+    fn how_long_the_lines_take() {
+        let Ok(file) = std::env::var("BATTLE_TIMES") else { return };
+        let home = format!("{}/battle-lines-{}", fs::canonicalize("/tmp").unwrap().to_str().unwrap(), std::process::id());
+        let put = |path: &str, text: &str| { fs::create_dir_all(path.rsplit_once('/').unwrap().0).unwrap(); fs::write(path, text).unwrap(); };
+        let folders = (0..200).map(|n| format!("{home}/code/project-{n}")).listed();
+        for it in &folders {
+            put(&format!("{it}/.git/HEAD"), "ref: refs/heads/main\n");
+            put(&format!("{it}/README.md"), &format!("# {}\n\n[![ci](https://x/y.svg)](https://x)\n\nPatches that stay in order.\n\n{}", list::base(it), "Some more of it. ".repeat(600)));
+        }
+        let line = |kind: &str, more: &str, content: &str| format!("{{\"type\":\"{kind}\",{more}\"timestamp\":\"2026-12-28T01:00:00.000Z\",\"message\":{{\"id\":\"m\",\"content\":{content}}}}}\n");
+        let long = line("assistant", "", &format!("[{{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"Bash\",\"input\":{{\"command\":\"{}\"}}}}]", "x".repeat(3000)));
+        let talk = format!("{}{}{}{}", long.repeat(400), line("user", "\"promptSource\":\"typed\",", "\"Two patches come out in the wrong order\""), long.repeat(600), line("assistant", "", "[{\"type\":\"text\",\"text\":\"They are sorted now.\"}]"));
+        let all = (0..120).map(|n| {
+            let (path, cwd) = (format!("{home}/talks/{n}.jsonl"), folders[n % 40].clone());
+            put(&path, &talk);
+            (cwd.clone(), n as u64 + 1, Kept { id: None, mark: format!("m{n}"), label: Some("A name".to_owned()), program: "claude".to_owned(), cwd, branch: None, account: None, ended: 1, source: crate::phone::chat::Source::at(agent::of("claude").unwrap().record, path) })
+        }).listed();
+        let past = Past { around: Around { home: home.clone(), left_out: Vec::new(), disks: Vec::new(), away: crate::worktree::Away::none() }, all };
+        let mut said = String::new();
+        for _ in 0..5 {
+            let began = std::time::Instant::now();
+            for it in &folders[..5] { past.of(it); }
+            let first = began.elapsed();
+            for it in &folders[5..] { past.of(it); }
+            said.push_str(&format!("the first five in {first:?}, all 200 in {:?}\n", began.elapsed()));
+        }
+        assert_eq!((past.of(&folders[0]).line.as_str(), past.of(&folders[199]).line.as_str()), ("Two patches come out in the wrong order", "Patches that stay in order."));
+        fs::write(file.as_str(), &said).unwrap();
+        let _ = fs::remove_dir_all(home.as_str());
+    }
+}

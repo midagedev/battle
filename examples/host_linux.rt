@@ -1,0 +1,244 @@
+//! A real Linux machine in the whole app, over the real `ssh`: a made-up `claude` there that runs battle's hooks, letters both ways, its
+//! branch, a key by its name, long output, another size, and a line that is cut. `docs/LINUX.md` has how to make such a machine.
+//! `BATTLE_SSH=/a/script/with/its/own/config TO=box PROGRAM=/path/of/battle SECONDS_MAX=170 tools/drive.sh host_linux DIR`. The machine must be
+//! one for tests: this writes a `claude` into its `~/.local/bin` and folders into its home. PROGRAM should give battle a home of its own.
+#![dialect(Rust)]
+use battle::drive::{self, Driver};
+use battle::hosts::{self, Host, Link};
+use battle::mac::objc::*;
+use battle::sidebar;
+use battle::start::Request;
+use battle::theme::State;
+use battle::{app, daemon, host_tab, settings_view, talk, view};
+use std::process::ExitCode;
+use std::os::darwin::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+use tarae::json::Value;
+
+/// What Claude Code does with the settings that battle gives it, and nothing else of it. It answers a letter that it finds in a turn.
+const CLAUDE: &str = r#"#!/usr/bin/python3 -I
+import json, os, re, select, subprocess, sys, termios, tty
+if "--version" in sys.argv: print("2.1.999 (Claude Code)"); sys.exit()
+own = next((json.loads(it[11:]) for it in sys.argv if it.startswith("--settings=")), {})
+log = open(os.path.expanduser("~/claude.log"), "a")
+def note(*it): print(*it, file=log, flush=True)
+note("argv", *[it.split("=")[0] for it in sys.argv[1:]], "| key", os.environ.get("LX_KEY"), "| lang", os.environ.get("LANG"))
+waiting, told = [], []
+def fire(event, **more):
+    for group in own.get("hooks", {}).get(event, []):
+        for it in group["hooks"]:
+            put = json.dumps({"hook_event_name": event, "session_id": "0a0b0c0d-0000-4000-8000-000000000001", "cwd": os.getcwd(), **more})
+            p = subprocess.Popen(["/bin/sh", "-c", it["command"]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if it.get("asyncRewake"):
+                p.stdin.write(put); p.stdin.close(); waiting.append(p); continue
+            out, err = p.communicate(put)
+            note(event, p.returncode, out.strip()[:4000], err.strip()[:300])
+            if out.strip().startswith("{"): told.append(json.loads(out).get("hookSpecificOutput", {}).get("additionalContext", ""))
+def show(text): os.write(1, text.encode())
+def state(it): subprocess.run(["battle", "report", it], stdout=subprocess.DEVNULL)
+def turn(prompt):
+    state("working")
+    show(f"\r\n> {prompt[:200]}\r\n".replace("\n", "\r\n"))
+    fire("UserPromptSubmit", prompt=prompt)
+    text = "\n".join([prompt, *told]); told.clear()
+    note("turn", text)
+    for n in re.findall(r"battle reply (\d+)", text)[:1]:
+        done = subprocess.run(["battle", "reply", n, "리눅스에서 답함"], capture_output=True, text=True)
+        note("reply", n, done.returncode, done.stdout, done.stderr)
+    show("● 했습니다\r\n> ")
+    fire("Stop", last_assistant_message="했습니다", stop_hook_active=False)
+    state("idle")
+tty.setraw(0)
+show("\x1b[?2004h> ")
+fire("SessionStart", source="startup")
+state("idle")
+data = b""
+while True:
+    for p in [it for it in waiting if it.poll() is not None]:
+        waiting.remove(p); text = p.stderr.read(); note("woke", p.returncode, text)
+        if p.returncode == 2: turn(text)
+    if not select.select([0], [], [], 0.05)[0]: continue
+    got = os.read(0, 65536)
+    if not got: break
+    data += got
+    if data.endswith(b"\r"):
+        turn(data.replace(b"\x1b[200~", b"").replace(b"\x1b[201~", b"").decode(errors="replace").strip()); data = b""
+"#;
+
+unsafe extern "C" {
+    #[link_name = "objc_msgSend"]
+    fn send_action(to: Id, sel: Sel, action: Sel, target: Id, from: Id) -> bool;
+}
+
+mod mac;
+mod tongue;
+
+static BAD: AtomicBool = AtomicBool::new(false);
+
+fn main() -> ExitCode {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    match words.first().map_or("", |it| it.as_str()) {
+        "link" | "bridge" | "--host" | "report" => return tarae::cli::main(words),
+        "daemon" => { let _ = talk::main(&words); return drive::main(body); }
+        "__keeper" | "kill" => return drive::main(body),
+        _ => {}
+    }
+    if let Some(code) = hosts::words::main(&words) { return code; }
+    if let Some(code) = talk::main(&words) { return code; }
+    drive::main(body)
+}
+fn var(name: &str) -> String { std::env::var(name).unwrap_or_default() }
+fn check(what: &str, good: bool) {
+    println!("{} {what}", if good { "ok    " } else { "WRONG " });
+    if !good { BAD.store(true, Ordering::Relaxed); }
+}
+fn shell(words: &str) -> String {
+    let out = Command::new("/bin/sh").args(&["-c", words]).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+/// A command there, and one of battle here that a session's own program gives: who writes is told by the process.
+fn there(words: &str) -> String { shell(&format!("{} {} '{}' 2>&1", var("BATTLE_SSH"), var("TO"), words.replace('\'', "'\\''"))) }
+fn as_session(words: &str) -> String {
+    let at = format!("{}/order", var("TARAE_HOME"));
+    let _ = std::fs::remove_file(format!("{at}.out"));
+    std::fs::write(format!("{at}.new"), format!("{} {words}\n", std::env::current_exe().unwrap().display())).unwrap();
+    std::fs::rename(format!("{at}.new"), &at).unwrap();
+    shell(&format!("n=0; while [ ! -e {at}.out ] && [ $n -lt 300 ]; do sleep 0.1; n=$((n+1)); done; cat {at}.out"))
+}
+/// The program of that session.
+fn obeys() -> String { let at = format!("{}/order", var("TARAE_HOME")); format!("while :; do [ -e {at} ] && mv {at} {at}.now && {{ sh {at}.now > {at}.some 2>&1; mv {at}.some {at}.out; }}; sleep 0.1; done") }
+
+fn terminal(on: &Driver) -> Option<Id> {
+    // SAFETY: the views in our window.
+    unsafe {
+        let all = send(send(on.window, sel("contentView\0")), sel("subviews\0"));
+        (0..get_int(all, sel("count\0"))).map(|at| send_int(all, sel("objectAtIndex:\0"), at)).find(|it| get_flag_id(*it, sel("isKindOfClass:\0"), class("BattleTerminal\0")))
+    }
+}
+/// All that stands in the terminal in the window, with what has gone up.
+fn screen(on: &Driver) -> String {
+    let Some(view) = terminal(on) else { return String::new() };
+    // SAFETY: a view of ours, which has this method.
+    unsafe { send_id(view, sel("selectAll:\0"), NIL); }
+    view::selected_text(view).unwrap_or_default()
+}
+fn says(on: &Driver, text: &str, seconds: f64) -> bool { let (it, text) = (*on, text.to_owned()); on.until(seconds, move || screen(&it).contains(&text)) }
+fn write(on: &Driver, line: &str) { on.write(line); on.key("\r", 36, 0); }
+fn row(id: &str) -> Option<(String, State, String)> { sidebar::looks().into_iter().find(|it| it.0 == id) }
+fn both(on: &Driver, dir: &str, name: &str) {
+    tongue::follow(on, &tongue::long());
+    for (dark, word) in [(false, "light"), (true, "dark")] {
+        on.wear(dark);
+        on.wait(0.5);
+        on.picture(&format!("{dir}/{name}-{word}.png"));
+    }
+    on.wear(false);
+    tongue::follow(on, "en");
+}
+fn begin(argv: &[&str], cwd: &str, label: &str) -> String {
+    let id = battle::launch::session(&Request { argv: argv.iter().map(|it| (*it).to_owned()).collect(), cwd: cwd.to_owned(), label: Some(label.to_owned()), account: None, tree: None, provider: None, full_access: None, first: None });
+    if let Err(why) = &id { println!("not started: {why}"); }
+    id.unwrap_or_default()
+}
+
+fn body(given: &[String]) -> bool {
+    if var("TO").is_empty() || var("BATTLE_SSH").is_empty() { mac::not_tried("no machine for tests was named, see docs/LINUX.md") }
+    let all = Instant::now();
+    let dir = given.first().cloned().unwrap_or_else(|| ".".to_owned());
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::create_dir_all(var("TARAE_HOME")).unwrap();
+    std::fs::write(format!("{}/claude", var("TARAE_HOME")), CLAUDE).unwrap();
+    shell(&format!("{} {} 'mkdir -p ~/.local/bin && cat > ~/.local/bin/claude && chmod 755 ~/.local/bin/claude; rm -f ~/claude.log' < {}/claude", var("BATTLE_SSH"), var("TO"), var("TARAE_HOME")));
+    // The same repository on both, and a variable that only an interactive shell there has.
+    let repo = format!("{}/밭", var("TARAE_HOME"));
+    there(&format!("for it in $({0} ls | grep -o '\"id\":\"[0-9]*' | grep -o '[0-9]*$'); do {0} kill $it; {0} rm $it; done", var("PROGRAM")));
+    there("grep -q LX_KEY ~/.bashrc || echo 'export LX_KEY=only-there' >> ~/.bashrc; rm -rf ~/밭; git init -q -b main ~/밭; cd ~/밭; git config user.name t; git config user.email t@example.invalid; echo 하나 > a; git add a; git commit -qm one");
+    shell(&format!("{0} {1} 'cd ~/밭 && git bundle create - main 2>/dev/null' > {2}/b; git clone -q -b main {2}/b {repo}", var("BATTLE_SSH"), var("TO"), var("TARAE_HOME")));
+
+    let on = &Driver::open();
+    on.resize(1180.0, 760.0);
+    begin(&["/bin/sh", "-c", &obeys()], &repo, "여기 것");
+    hosts::add(Host { name: "buildbox".to_owned(), to: var("TO"), program: Some(var("PROGRAM")), is_on: true, lead: true }).unwrap();
+    check("the line is up", on.until(20.0, || hosts::link("buildbox") == Link::Up));
+
+    let claude = begin(&["claude"], "buildbox:~/밭", "리눅스의 claude");
+    let number = claude.rsplit('/').next().unwrap_or("").to_owned();
+    { let id = claude.clone(); check("an agent of its PATH starts there", !claude.is_empty() && on.until(12.0, move || row(&id).is_some())); }
+    app::show(&claude);
+    check("and is on screen", says(on, ">", 8.0));
+    write(on, "안녕 리눅스");
+    check("it takes a prompt in Hangul", says(on, "했습니다", 10.0));
+    on.wait(2.0);
+    println!("       {:?}", row(&claude));
+    let log = there("cat ~/claude.log");
+    check("its hooks run, and say nothing wrong", ["SessionStart 0", "UserPromptSubmit 0", "Stop 0"].iter().all(|it| log.contains(it)));
+    check("it has the variables of a login shell there", log.contains("key only-there") && log.contains("lang C.UTF-8"));
+    let told = as_session(&format!("tell {claude} '맥에서 보낸 편지'"));
+    println!("       {told}");
+    let is_told = on.until(15.0, || there("cat ~/claude.log").contains("맥에서 보낸 편지"));
+    check("a letter wakes it, without a word typed", is_told);
+    check("and its answer comes back", on.until(15.0, || as_session("mail").contains("리눅스에서 답함")));
+    println!("       {}", as_session("mail").replace('\n', "\n       "));
+    if BAD.load(Ordering::Relaxed) { println!("{}", there("cat ~/claude.log | cut -c1-1500")); }
+    both(on, &dir, "linux-claude");
+
+    there("cd ~/밭 && git checkout -qb 새가지 && echo 둘 >> a && git commit -qam two");
+    let got = as_session(&format!("fetch {claude} --cwd {repo}"));
+    println!("       {got}");
+    check("its branch comes here", shell(&format!("git -C {repo} log -1 --format=%s buildbox/새가지")) == "two");
+
+    let key = |name: &str| hosts::ask("buildbox", "provide", Value::object([("name", name.into()), ("address", "https://example.invalid/v1".into()), ("api", "openai".into()), ("key", name.into()), ("models", Value::Array(vec!["m".into()]))]));
+    let (has, lacks) = (key("LX_KEY"), key("LX_NONE"));
+    println!("       {has:?} {lacks:?}");
+    check("a key is known by its name, and whether it is there", has.is_ok_and(|it| it["has_key"].as_bool() == Some(true)) && lacks.is_ok_and(|it| it["has_key"].as_bool() == Some(false)));
+
+    let sh = begin(&["bash"], "buildbox:~", "셸");
+    { let id = sh.clone(); on.until(12.0, move || row(&id).is_some()); }
+    app::show(&sh);
+    says(on, "$", 8.0);
+    println!("       at {:.0} s", all.elapsed().as_secs_f64());
+    let began = Instant::now();
+    write(on, "seq 1 200000; echo 끝$((1+1))");
+    check("200,000 lines come to their end", says(on, "200000\n끝2", 60.0));
+    println!("       after {:.1} s", began.elapsed().as_secs_f64());
+    write(on, "clear; stty size");
+    on.wait(1.0);
+    let before = screen(on);
+    on.resize(900.0, 500.0);
+    on.wait(1.0);
+    write(on, "clear; stty size");
+    on.wait(1.5);
+    let after = screen(on);
+    let sizes = |it: &str| it.lines().rev().find(|it| it.split(' ').count() == 2 && it.split(' ').all(|it| it.parse::<u32>().is_ok())).unwrap_or("").to_owned();
+    println!("       {} and then {}", sizes(&before), sizes(&after));
+    check("it hears of another size", !sizes(&after).is_empty() && sizes(&before) != sizes(&after));
+    write(on, "printf '\\033[31m빨강\\033[0m 한글 가나다 🙂 ─┼─\\n'; ls -la --color=always / | head -8");
+    on.wait(1.0);
+    both(on, &dir, "linux-shell");
+    on.resize(1180.0, 760.0);
+
+    let pid = shell(&format!("pgrep -P $(pgrep -P {} -f 'link buildbox') -f bridge", std::process::id()));
+    shell(&format!("kill -9 {pid}"));
+    check("a cut is seen", on.until(12.0, || hosts::link("buildbox") != Link::Up));
+    check("and the line comes back", on.until(25.0, || hosts::link("buildbox") == Link::Up));
+    on.wait(1.0);
+    write(on, "clear; echo 다시_$((40+2))");
+    check("the session goes on", says(on, "다시_42", 8.0));
+
+    let load = hosts::ask("buildbox", "load", Value::object([])).unwrap();
+    println!("       {load}");
+    check("it says how it does", load["cores"].as_u64() > Some(0) && load["memory_used"].as_u64() > Some(0) && load["disk_free"].as_u64() > Some(0) && load["running"].get(number.as_str()).is_some());
+    // SAFETY: the app, on the main thread.
+    unsafe { send_action(on.app, sel("sendAction:to:from:\0"), sel("openAccounts:\0"), NIL, NIL); }
+    on.until(2.0, settings_view::is_open);
+    settings_view::go(settings_view::Tab::Machines);
+    on.until(2.0, || host_tab::view().is_some());
+    on.wait(4.0);
+    both(on, &dir, "linux-machine");
+    println!("       at {:.0} s", all.elapsed().as_secs_f64());
+    settings_view::close();
+    for it in [&claude, &sh] { let _ = daemon::end(it); let id = it.clone(); on.until(8.0, move || hosts::sessions().iter().any(|it| it.id == id && it.exited)); let _ = daemon::forget(it); }
+    hosts::remove("buildbox").unwrap();
+    !BAD.load(Ordering::Relaxed)
+}

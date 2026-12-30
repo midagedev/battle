@@ -8,25 +8,28 @@
 //! One hook, `wait`, stays behind while the session is at rest. Claude Code starts a turn when it exits with 2
 //! (`asyncRewake`), so nothing has to be typed into the terminal.
 
-use crate::{quota, record, settings, talk};
-use std::ffi::{c_char, c_int, c_void};
+use crate::{quota, record, settings, system, talk};
+use std::ffi::{c_char, c_int};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::FromRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 use tarae::json::{self, Value};
+use tarae::sys::c;
 use tarae_vt::lists::{Grow, ToList};
 
 pub mod pi;
 mod title;
+pub use title::called;
 mod facts;
 pub use facts::*;
 mod kept;
 pub use kept::*;
 mod say;
+mod shown;
 pub use say::LONGEST;
 use say::answer;
 
@@ -42,7 +45,7 @@ fn extra(session: &str) -> Option<String> { crate::task::context(session) }
 pub(crate) fn program() -> Option<String> {
     // The link stays where it is when the app is moved or replaced.
     let link = settings::folder().map(|it| it.join("bin/battle")).filter(|it| it.is_absolute() && it.exists());
-    link.or_else(|| fs::canonicalize(std::env::current_exe().ok()?).ok())?.to_str().map(|it| it.to_owned())
+    link.or_else(|| fs::canonicalize(tarae::sys::program().ok()?).ok())?.to_str().map(|it| it.to_owned())
 }
 
 /// Those of its tools that have the page as a file. The other words that artifacts have in common are many: `ArtifactData`, `list_artifacts`.
@@ -111,7 +114,7 @@ fn happened(session: &str, event: &str) -> Option<Value> {
     let mut text = String::new();
     input.read_to_string(&mut text).ok()?;
     let it = json::parse(&text).ok()?;
-    if event == "shown" { shown(&text, &it); return None; }
+    if event == "shown" { shown::shown(&text, &it); return None; }
     if it.get("agent_id").is_some() { return None; }
     if event == "limit" {
         if string(&it, "error") != "rate_limit" { return None; }
@@ -168,36 +171,14 @@ fn is_there(process: u64) -> bool {
     c_int::try_from(process).is_ok_and(|pid| pid > 1 && unsafe { kill(pid, 0) } == 0)
 }
 
-/// Keeps what an artifact looks like, as its file can be gone in a minute. It belongs to the record that the call is in.
-fn shown(text: &str, it: &Value) {
-    let raw = |key: &str| record::field(text.as_bytes(), key);
-    let Some((path, _)) = raw("tool_name").zip(raw("tool_input")).and_then(|(name, input)| crate::phone::chat::published(name, input)) else { return };
-    let (mut of, agent) = (string(it, "transcript_path"), string(it, "agent_id"));
-    if !agent.is_empty() {
-        if !agent.bytes().all(|it| it.is_ascii_alphanumeric() || matches!(it, b'-' | b'_')) { return; }
-        of = format!("{}/subagents/agent-{agent}.jsonl", of.trim_end_matches(".jsonl"));
-    }
-    if path.is_empty() || crate::cover::shown(&of, &[(string(it, "tool_use_id"), path)]).is_none() { return; }
-    crate::thumbs::settle();
-}
-
 // ---- Waiting at rest.
 
-#[repr(C)]
-#[derive(Clone, Copy, Drop)]
-struct Event { ident: usize, filter: i16, flags: u16, fflags: u32, data: isize, udata: *mut c_void }
-
 unsafe extern "C" {
-    fn mkfifo(path: *const c_char, mode: u16) -> c_int;
+    fn mkfifo(path: *const c_char, mode: system::Mode) -> c_int;
     #[link_name = "open"]
     fn open_plain(path: *const c_char, flags: c_int) -> c_int;
-    fn kqueue() -> c_int;
-    fn kevent(queue: c_int, changes: *const Event, count: c_int, events: *mut Event, room: c_int, timeout: *const c_void) -> c_int;
     fn getppid() -> c_int;
 }
-
-const NONBLOCK: c_int = 4;
-const CLOEXEC: c_int = 0x0100_0000;
 
 /// Without waiting for the other side: to write, somebody has to be reading.
 fn open_pipe(session: &str, to_write: bool) -> Option<File> {
@@ -205,7 +186,7 @@ fn open_pipe(session: &str, to_write: bool) -> Option<File> {
     // SAFETY: a path that ends with 0, and a descriptor that is nobody else's.
     unsafe {
         if !to_write { mkfifo(path.as_ptr(), 0o600); }
-        let fd = open_plain(path.as_ptr(), i32::from(to_write) | NONBLOCK | CLOEXEC);
+        let fd = open_plain(path.as_ptr(), i32::from(to_write) | c::O_NONBLOCK | system::CLOEXEC);
         (fd >= 0).then(|| File::from_raw_fd(fd))
     }
 }
@@ -219,33 +200,23 @@ fn wait(session: &str) -> Option<String> {
         lock.try_lock().is_ok()
     }) { return None; }
     let mut pipe = open_pipe(session, false)?;
-    // SAFETY: the events are ours, and the two descriptors are open until the end.
-    unsafe {
-        let parent = getppid();
-        let queue = kqueue();
-        if parent <= 1 || queue < 0 { return None; }
-        let nothing = std::ptr::null_mut();
-        // EVFILT_READ, and EVFILT_PROC with NOTE_EXIT; EV_ADD, and EV_CLEAR so that an end that was seen isn't told again.
-        let changes = [
-            Event { ident: pipe.as_raw_fd() as usize, filter: -1, flags: 0x21, fflags: 0, data: 0, udata: nothing },
-            Event { ident: parent as usize, filter: -5, flags: 0x1, fflags: 0x8000_0000, data: 0, udata: nothing },
-        ];
-        if kevent(queue, changes.as_ptr(), 2, std::ptr::null_mut(), 0, std::ptr::null()) != 0 { return None; }
-        let mut got = Vec::new();
-        loop {
-            let mut event = changes[0];
-            if kevent(queue, std::ptr::null(), 0, &mut event, 1, std::ptr::null()) != 1 || event.filter == -5 { return None; }
-            let mut part = [0u8; 4096];
-            while let Ok(n) = pipe.read(&mut part) {
-                if n == 0 { break; }
-                got.extend_from_slice(part.get(..n)?);
-            }
-            // It is between a one and a zero. What was cut short before it isn't used.
-            if got.last() == Some(&0) {
-                got.pop();
-                let from = got.iter().rposition(|it| *it == 1)? + 1;
-                return String::from_utf8(got.split_off(from)).ok();
-            }
+    // SAFETY: no conditions.
+    let parent = unsafe { getppid() };
+    if parent <= 1 { return None; }
+    let ear = system::Ear::new(&pipe, parent)?;
+    let mut got = Vec::new();
+    loop {
+        if !ear.wait() { return None; }
+        let mut part = [0u8; 4096];
+        while let Ok(n) = pipe.read(&mut part) {
+            if n == 0 { break; }
+            got.extend_from_slice(part.get(..n)?);
+        }
+        // It is between a one and a zero. What was cut short before it isn't used.
+        if got.last() == Some(&0) {
+            got.pop();
+            let from = got.iter().rposition(|it| *it == 1)? + 1;
+            return String::from_utf8(got.split_off(from)).ok();
         }
     }
 }

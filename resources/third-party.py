@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""third-party.py RATTLE YEOUL [windows] > resources/THIRD_PARTY.txt: the notices of what is inside battle's executable.
+"""third-party.py RATTLE YEOUL [windows | linux | linux-arm64] > resources/THIRD_PARTY.txt: the notices of what is inside battle's executable.
 
 RATTLE is a checkout of the compiler's repository at the commit that .github/compiler.sh names, with rattle/library,
 rattle/third_party, rattle/NOTICE and LICENSE. YEOUL is a checkout of yeoul. Run it again when that commit changes, or when
 something new goes into the executable; tools/release.sh refuses a file that was made for another commit. With `windows` it is
 for battle.exe and goes to resources/windows/THIRD_PARTY.txt: RATTLE is then rattle-foundation/rattle at the commit in
-tools/win/compiler.sh.
+tools/win/compiler.sh. With `linux` it is for the files of Linux, which have glibc in them, and goes to resources/linux/THIRD_PARTY.txt: RATTLE is
+anthropics/rattle at the commit that tools/linux/compiler.sh names. With `linux-arm64` it is for the one of ARM64, which has no glibc in it, and goes to
+resources/linux/THIRD_PARTY-arm64.txt: RATTLE is the checkout that tools/linux/arm64.sh takes.
 
 An executable has Rattle's library in it, and that library adapts or follows other work, which its NOTICE lists file by
 file. Every project is taken that the NOTICE ties to a source file of a crate that is linked, though most of it is not in
@@ -21,11 +23,14 @@ CRATES = "core|os|access|global|alloc|heap|std"
 NAMED = ["atomic-wait", "event-listener", "regex-syntax", "replace_with", "scopeguard"]
 
 rattle, yeoul = sys.argv[1:3]
-for_windows = sys.argv[3:] == ["windows"]
+for_windows, for_linux, for_arm = (sys.argv[3:] == [it] for it in ("windows", "linux", "linux-arm64"))
 system = "the DLLs that it calls are Windows's" if for_windows else "AppKit and the other frameworks are the Mac's"
-ported = ("to Windows by\nhttps://github.com/rattle-foundation/rattle" if for_windows else "to the Mac by\nhttps://github.com/punnerud/rattle-macos")
+ported = "" if for_linux else ", as ported to ARM64 by\nhttps://github.com/xymoxy/rattle, with one change to its runtime of ours" if for_arm else ", as ported " + ("to Windows by\nhttps://github.com/rattle-foundation/rattle" if for_windows else "to the Mac by\nhttps://github.com/punnerud/rattle-macos")
 commit = subprocess.run(["git", "-C", rattle, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
 inside = os.path.join(rattle, "rattle")
+if for_arm:
+    # The public commit that it is of. Ours on top of it change no notice.
+    commit = re.search(r"^commit=(\w{40})$", open(os.path.join(rattle, "linux-compiler.sh")).read(), re.M)[1]
 
 
 def read(*path):
@@ -84,12 +89,37 @@ for path in sorted(projects, key=lambda it: (it.split("/")[-1].lower(), it)):
         by_text.setdefault("\n".join(line.rstrip() for line in text.split("\n")), []).append(path.split("/")[-1].replace("_", "-"))
 
 line = "=" * 80
+others = f"""There is no other package, font, picture or framework in the app; {system} own.
+The icon is drawn by resources/icon.py."""
+glibc = ""
+if for_arm:
+    others = "The C library that it calls, glibc, is the machine's own and not in the file."
+if for_linux:
+    others = "Beside those there is only the C library in it, glibc, which is first."
+    glibc = f"""
+{line}
+The GNU C Library (glibc), under the GNU Lesser General Public License 2.1 or later
+{line}
+
+battle for Linux uses the GNU C Library, and has it in its file, as linked by `gcc -static`. The GNU C Library is
+Copyright (C) 1991-2025 Free Software Foundation, Inc., and is covered by the GNU Lesser General Public License, whose
+text is below. It is not modified. You may modify battle for your own use, and reverse-engineer it to debug that.
+
+Which one it is: the one of Debian 13, package libc6-dev-amd64-cross. tools/linux/release.sh writes its exact version
+into the notices beside each release.
+Its source: https://snapshot.debian.org/package/glibc/ has that of every version of Debian's, and
+https://ftp.gnu.org/gnu/glibc/ that of the GNU project.
+To put another glibc into battle: all of battle's source is at https://github.com/midagedev/battle, and that of what is
+below it at https://github.com/midagedev/tarae and https://github.com/midagedev/yeoul. `tools/linux/build.sh` compiles it and links it
+with the glibc of the C compiler that CC names. docs/LINUX.md has how.
+
+{read(os.path.dirname(os.path.abspath(__file__)), "linux", "LGPL-2.1.txt")}
+"""
 print(f"""battle is under the MIT License (LICENSE). This file has the notices of the other work in its executable.
 Made by resources/third-party.py for Rattle {commit}.
 
-There is no other package, font, picture or framework in the app; {system} own.
-The icon is drawn by resources/icon.py.
-
+{others}
+{glibc}
 {line}
 yeoul and tarae (https://github.com/midagedev/yeoul, https://github.com/midagedev/tarae)
 {line}
@@ -103,12 +133,12 @@ The Unicode Character Database, of which yeoul has tables
 {read(yeoul, "LICENSE-UNICODE")}
 
 {line}
-Rattle's library and runtime (https://github.com/anthropics/rattle), as ported {ported}
+Rattle's library and runtime (https://github.com/anthropics/rattle){ported}
 {line}
 
 {read(rattle, "NOTICE")}
 
-They are under the Apache License 2.0, whose text is at the end of this file. battle has them compiled and unmodified.
+They are under the Apache License 2.0, whose text is at the end of this file. battle has them compiled and {"with that change" if for_arm else "unmodified"}.
 
 The library adapts or follows the projects below. rattle/NOTICE in Rattle's repository says which file has what of whom.""")
 for text, names in by_text.items():

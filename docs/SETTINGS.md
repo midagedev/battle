@@ -99,7 +99,7 @@ battle look out.png [--theme …] [font.size=14 …]      견본을 그림으로
 - **폰 탭은 `src/phone_tab.rt`가 만든다.** 쪽은 자리만 준다: `open(settled)`이 뷰를, `lay(x, 폭)`이 높이를, `keys()`가 Tab의 차례를 준다. ⇧⌘P와 메뉴의 "폰 연결…"은 이 탭을 연다.
 - **계정 탭은 `src/account_tab.rt`가 같은 길로 만든다**(`settings_view.rt`의 `OWN`). 메뉴의 "계정…"은 이 탭을 연다. `account.claude`와 `account.codex`는 거기서 "기본으로"가 정하고, 이름으로 찾으면 메뉴로도 고른다.
 - **프로바이더 탭은 `src/provider_tab.rt`가 같은 길로 만든다.** 읽고 쓰는 것은 모두 그 파일의 표 `Ways`를 거친다. drive는 거기에 가짜를 넣는다(`pretend`).
-- **기계 탭은 `src/host_tab.rt`가 같은 길로 만든다.** 등록은 `hosts.txt`에 있고 `hosts.rt`가 읽고 쓴다. "리드가 여기에 일을 맡겨도 됨"은 거기의 `lead = yes`이고, 사람만 켠다. 찾은 기계는 `hosts/found.rt`(Tailscale)와 `hosts/ssh.rt`(ssh 설정)가 말한다. 기계마다의 계정·프로바이더·숫자는 `hosts/whose.rt`가 메모리에만 두고 파일에 적지 않는다. 무엇이 막았는지 가르는 곳은 `hosts/ssh.rt`의 `trouble` 하나이고, 할 일의 말은 `host_tab::trouble_words`다. drive는 `Ways`에 가짜를 넣는다(`host_tab`, `start_far`). `host_hands`는 넣지 않고 등록부터 세션까지 진짜로 간다.
+- **기계 탭은 `src/host_tab.rt`가 같은 길로 만든다.** 등록은 `hosts.txt`에 있고 `hosts.rt`가 읽고 쓴다. "리드가 여기에 일을 맡겨도 됨"은 거기의 `lead = yes`이고, 사람만 켠다. 찾은 기계는 `hosts/found.rt`(Tailscale)와 `hosts/ssh.rt`(ssh 설정)가 말한다. 기계마다의 계정·프로바이더·숫자는 `hosts/whose.rt`가 메모리에만 두고 파일에 적지 않는다. 무엇이 막았는지 가르는 곳은 `hosts/ssh.rt`의 `trouble` 하나이고, 할 일의 말은 `host_tab::trouble_words`다. drive는 `Ways`에 가짜를 넣는다(`host_tab`, `new_page_far`). `host_hands`는 넣지 않고 등록부터 세션까지 진짜로 간다.
 - macOS가 알림을 막았는지는 알림 탭을 열 때와 앱으로 돌아올 때 묻는다(`notify::look_up`). 허락을 청하지는 않는다. 시스템 설정에서 풀고 돌아오면 다시 켜지 않아도 알림이 간다.
 - 위의 견본에는 한글·영문·숫자, diff, 헷갈리는 글자(0O 1lI)가 있고, 굴려도 그 자리에 있다(모양 탭). 진짜 세션의 글은 넣지 않는다.
 - 수는 − 칸 + 이다. 칸에서 화살표로 한 칸씩, 숫자를 쳐서 Enter. 안 되는 값이면 까닭이 그 아래에 뜨고 설정은 그대로다. esc는 치던 것을 먼저 버린다.

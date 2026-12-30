@@ -1,0 +1,313 @@
+//! Puts the daemon of this battle in the place of another version's while sessions run. Their programs are held by a keeper each and hear
+//! nothing of it. `docs/WHY.md` 292 has what a daemon knows that no file does, and so when this has to wait.
+#![dialect(Rust)]
+use crate::{attach, daemon, finish, settings, switch, talk};
+use std::fs;
+use std::lang::rust::native::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use crate::system::command::{Command, Stdio};
+use tarae::client::{self, Client, Said, Silent};
+use tarae::json::Value;
+use tarae_vt::lists::{Grow, ToList};
+
+/// Who has typed so lately may go on in a moment.
+const TYPES_ON: Duration = Duration::from_secs(3);
+/// A daemon answers once it has read what its sessions wrote, and gives that five seconds at most.
+const ANSWERS: Duration = Duration::from_secs(8);
+/// How long one that comes or goes may take for it.
+const PASSES: Duration = Duration::from_secs(3);
+/// How long after one try the next one comes.
+const AGAIN: Duration = Duration::from_secs(10);
+
+/// How it stands.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub enum Now {
+    /// The daemon is this battle's.
+    Ours,
+    /// It took the place of this one.
+    Replaced(String),
+    /// Not now, and why. Nothing was touched, or it is as it was.
+    Waits(String),
+    /// This battle's daemon doesn't work here. The one of this version goes on.
+    Stays(String),
+    /// Neither does the one before it. The programs run on in their keepers.
+    Nobody,
+    /// Some process is the daemon and can't be asked, and nothing says which one. It isn't touched.
+    Held,
+}
+
+/// Tries it now, before the window has any session, and then until it is done, from a thread of its own. `tell` hears what a person should know.
+pub fn begin(tell: fn(&'static str, String)) {
+    let mut now = once();
+    let is_over = move |now: &Now| {
+        match now {
+            Now::Waits(_) => return false,
+            Now::Ours | Now::Replaced(_) => {}
+            Now::Stays(_) => tell(tr!("The last version still looks after the sessions"),
+                tr!("The part of the new one that does this didn’t start. Nothing in the sessions was lost, and new ones work as before.").to_owned()),
+            Now::Nobody => tell(tr!("The sessions can’t be reached"),
+                tr!("Their programs still run, and nothing in them was lost. But the part of battle that looks after them doesn’t answer. Quit battle and open it again.").to_owned()),
+            Now::Held => tell(tr!("The sessions can’t be reached"),
+                say!("Their programs still run, and nothing in them was lost. A process that doesn’t answer is in the way, and battle can’t be sure which one it is, so it has ended none. In Terminal, {command} names it. End it, and open battle again.",
+                    command = format!("lsof {}", lock().map(|it| it.display().to_string()).unwrap_or_default()))),
+        }
+        true
+    };
+    if is_over(&now) { return; }
+    crate::thread::aside(move || loop {
+        std::thread::sleep(AGAIN);
+        now = once();
+        if is_over(&now) { return; }
+    });
+}
+
+/// One try. Not on the main thread, as it can take seconds.
+pub fn once() -> Now {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock();
+    let info = match Client::connect_existing().and_then(|it| it.info(ANSWERS)) {
+        Ok(Said::Info(it)) => it,
+        // It would hold up all that ask it, for ever.
+        Ok(Said::Silent(it)) => {
+            attach::hold();
+            let now = if ended(it) { follow(String::new(), &[]) } else { left() };
+            attach::go_on();
+            return now;
+        }
+        Err(_) => return absent(),
+    };
+    let version = info.get("version").and_then(Value::as_str).unwrap_or("").to_owned();
+    if version == tarae::daemon::VERSION {
+        keep();
+        return Now::Ours;
+    }
+    // It didn't work the last time, and there is no reason why it should now.
+    if refused().is_some_and(|it| fs::read_to_string(it).is_ok_and(|it| it == tarae::daemon::VERSION)) { return Now::Waits("it failed before".to_owned()); }
+    if let Some(why) = busy() { return Now::Waits(why); }
+    if let Err(why) = rehearse() {
+        eprintln!("battle: the new daemon: {why}");
+        refuse();
+        return Now::Stays(version);
+    }
+    // That took a moment.
+    if let Some(why) = busy() { return Now::Waits(why); }
+    let knows = info.get("stops_when_quiet").and_then(Value::as_bool) == Some(true);
+    let Ok(mut client) = Client::connect_existing() else { return Now::Ours };
+    attach::hold();
+    let done = if knows { stop(&mut client) } else { stop_older(&mut client) };
+    let now = match done {
+        Err(why) => Now::Waits(why),
+        Ok(told) => {
+            drop(client);
+            follow(version, &told)
+        }
+    };
+    attach::go_on();
+    now
+}
+
+/// What of battle itself is halfway, or waits and shouldn't be disturbed.
+fn busy() -> Option<String> {
+    let is = |it: bool, why: &str| it.then(|| why.to_owned());
+    is(talk::is_carrying(), "a letter is being put in")
+        .or_else(|| is(!talk::askers().is_empty(), "a session waits for the answer of another"))
+        .or_else(|| is(!finish::all().is_empty(), "a session is being closed"))
+        .or_else(|| is(!switch::all().is_empty(), "a session changes accounts"))
+        .or_else(|| is(daemon::is_doing(), "a session is being started or written to"))
+        .or_else(|| is(attach::is_typed_at(TYPES_ON), "a person is typing"))
+}
+
+/// One that can do this itself: it refuses, or has all that was typed and begins nothing any more.
+fn stop(client: &mut Client) -> Result<Vec<Value>, String> {
+    let how = Value::object([("when_quiet", true.into())]);
+    client.call("daemon.stop", how).map_err(|e| e.to_string())?.map_err(|refused| refused.message)?;
+    let _ = client.next_line();
+    Ok(Vec::new())
+}
+
+/// One from before that stops at once. So the window parts from its sessions first, and what this daemon knows is asked for the next one.
+/// Gives its sessions.
+fn stop_older(client: &mut Client) -> Result<Vec<Value>, String> {
+    let mut list = || -> Result<Vec<Value>, String> {
+        let all = client.call("list", Value::object([])).map_err(|e| e.to_string())?.map_err(|refused| refused.message)?;
+        Ok(all.as_array().map(|all| all.to_vec()).unwrap_or_default())
+    };
+    let attached = |all: &[Value]| all.iter().filter_map(|it| it.get("attached").and_then(Value::as_u64)).sum::<u64>();
+    if attached(&list()?) > attach::joined() as u64 { return Err("somebody else is attached".to_owned()); }
+    if !attach::part(Duration::from_secs(1)) { return Err("a program doesn't read what was typed".to_owned()); }
+    let since = Instant::now();
+    let all = loop {
+        let all = list()?;
+        // It has read what was typed to the end, and only then lets go.
+        if attached(&all) == 0 { break all; }
+        if since.elapsed() > Duration::from_secs(1) { return Err("somebody is attached still".to_owned()); }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let _ = client.call("daemon.stop", Value::object([]));
+    let _ = client.next_line();
+    Ok(all)
+}
+
+/// The next one, or the one before it.
+fn follow(old: String, told: &[Value]) -> Now {
+    let mut silent = match answers() {
+        Answer::Version(it) => {
+            recall(told);
+            // Somebody who was attached with another battle was quicker, and has started that one's.
+            if it != tarae::daemon::VERSION { return Now::Waits("another battle has started its own again".to_owned()); }
+            keep();
+            return Now::Replaced(old);
+        }
+        Answer::Silent(it) => Some(it),
+        Answer::Nobody => None,
+    };
+    refuse();
+    let kept = kept().filter(|it| old.is_empty() || it.version == old);
+    if let Some(it) = &kept { client::daemon_from(it.program.clone()); }
+    // Others that lost their daemon may have started this version's once more.
+    for _ in 0..3 {
+        if let Some(it) = silent.take() { if !ended(it) { return left(); } }
+        let Some(kept) = &kept else { break };
+        match answers() {
+            Answer::Version(it) => {
+                recall(told);
+                return if it == kept.version { Now::Stays(old) } else { Now::Waits("another battle has started its own".to_owned()) };
+            }
+            Answer::Silent(it) => silent = Some(it),
+            Answer::Nobody => {}
+        }
+    }
+    if absent() == Now::Held { Now::Held } else { Now::Nobody }
+}
+
+enum Answer { Version(String), Silent(Silent), Nobody }
+
+/// Which daemon answers. One is started if there is none.
+fn answers() -> Answer {
+    let since = Instant::now();
+    loop {
+        // Each has all the time: one that has only just come up isn't silent.
+        match Client::connect().and_then(|it| it.info(ANSWERS)) {
+            Ok(Said::Info(it)) => return Answer::Version(it.get("version").and_then(Value::as_str).unwrap_or("").to_owned()),
+            Ok(Said::Silent(it)) => return Answer::Silent(it),
+            Err(_) if since.elapsed() >= ANSWERS => return Answer::Nobody,
+            // It was the one that is just ending.
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+/// Ends the daemon that was asked and said nothing. Not if it can't be known who that is.
+fn ended(it: Silent) -> bool {
+    match it.end() {
+        Ok(gone) => gone,
+        Err(why) => { eprintln!("battle: {why}"); false }
+    }
+}
+
+/// How it stands with one that was silent and is there still.
+fn left() -> Now {
+    match Client::connect_existing().and_then(|it| it.info(Duration::from_secs(1))) {
+        Ok(Said::Info(_)) => Now::Waits("it answers after all".to_owned()),
+        _ => Now::Held,
+    }
+}
+
+/// Nobody can be asked. Then the next call starts ours, unless some process has the place all the same. One that comes or goes has it for a moment.
+fn absent() -> Now {
+    let since = Instant::now();
+    while tarae::home::dir().and_then(|home| client::has_holder(&home)).unwrap_or(false) {
+        if Client::connect_existing().is_ok() { return Now::Waits("a daemon has just come".to_owned()); }
+        if since.elapsed() > PASSES { return Now::Held; }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Now::Ours
+}
+
+fn lock() -> Option<PathBuf> { Some(tarae::home::dir().ok()?.join("daemon.lock")) }
+
+/// Tells the new daemon what the older one said last: who had something half-written, and where nothing ran but helpers.
+fn recall(told: &[Value]) {
+    if told.is_empty() { return; }
+    let Ok(mut client) = Client::connect_existing() else { return };
+    for it in told {
+        let (Some(id), Some(status)) = (it.get("id").and_then(Value::as_str), it.get("status")) else { continue };
+        let is_idle = status.get("busy_children").and_then(Value::as_u64) == Some(0);
+        let _ = client.call("recall", Value::object([("session", id.into()), ("draft", status.get("draft").cloned().unwrap_or(Value::Null)), ("helpers", is_idle.into())]));
+    }
+}
+
+// ---- Before.
+
+/// Starts this version's daemon for a home without sessions, to see that it answers. The one that works isn't given up for one that doesn't.
+fn rehearse() -> Result<(), String> {
+    let program = tarae::sys::program().map_err(|e| e.to_string())?;
+    let home = std::env::temp_dir().join(format!("battle-try-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    fs::create_dir_all(&home).map_err(|e| e.to_string())?;
+    let (path, folder) = (program.to_str().ok_or("the path isn't text")?, home.to_str().ok_or("the path isn't text")?);
+    let mut child = Command::new(path).arg("daemon").env("TARAE_HOME", folder).env("BATTLE_HOME", &format!("{folder}/battle"))
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
+    let since = Instant::now();
+    let done = loop {
+        if let Ok(mut client) = Client::connect_to(&home.join("daemon.sock")) {
+            // It answers whoever it lets in at all: there is nothing here that it would have to read first.
+            let info = client.call("daemon.info", Value::object([]));
+            let is_ours = matches!(&info, Ok(Ok(info)) if info.get("version").and_then(Value::as_str) == Some(tarae::daemon::VERSION));
+            break if is_ours { Ok(()) } else { Err("another version answered".to_owned()) };
+        }
+        if let Ok(Some(_)) = child.try_wait() { break Err("it ended at once".to_owned()); }
+        if since.elapsed() > ANSWERS { break Err("it doesn't answer".to_owned()); }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&home);
+    done
+}
+
+// ---- The way back.
+
+struct Kept { version: String, program: PathBuf }
+
+/// The last battle whose daemon worked here. The app's own file is gone as soon as another version takes its place on the disk.
+fn folder() -> Option<PathBuf> { Some(settings::folder()?.join("last")) }
+/// Which version's daemon was tried here and didn't work.
+fn refused() -> Option<PathBuf> { Some(settings::folder()?.join("last-refused")) }
+fn refuse() { if let Some(it) = refused() { let _ = fs::write(it, tarae::daemon::VERSION); } }
+
+fn kept() -> Option<Kept> {
+    let folder = folder()?;
+    let it = Kept { version: fs::read_to_string(folder.join("version")).ok()?, program: folder.join("Contents/MacOS/battle") };
+    it.program.exists().then_some(it)
+}
+
+/// Keeps this one, whose daemon works.
+fn keep() {
+    if kept().is_some_and(|it| it.version == tarae::daemon::VERSION) { return; }
+    if let Err(why) = copy() { eprintln!("battle: no copy of this version is kept: {why}"); }
+}
+
+fn copy() -> Result<(), String> {
+    let (to, own) = (folder().ok_or("there is no folder for it")?, tarae::sys::program().map_err(|e| e.to_string())?);
+    let new = to.with_extension("new");
+    let _ = fs::remove_dir_all(&new);
+    fs::create_dir_all(new.join("Contents/MacOS")).map_err(|e| e.to_string())?;
+    alike(&own, &new.join("Contents/MacOS/battle"))?;
+    // The signature speaks of this file, too: macOS ends a program without it. It needs nothing else of the bundle.
+    if let Some(list) = own.parent().and_then(|it| it.parent()).map(|it| it.join("Info.plist")).filter(|it| it.exists()) { alike(&list, &new.join("Contents/Info.plist"))?; }
+    fs::write(new.join("version"), tarae::daemon::VERSION).map_err(|e| e.to_string())?;
+    let _ = fs::remove_dir_all(&to);
+    fs::rename(&new, &to).map_err(|e| e.to_string())
+}
+
+/// A copy that takes no room as long as the app is there itself, and that macOS doesn't take for one that was just downloaded.
+fn alike(from: &Path, to: &Path) -> Result<(), String> {
+    let (from, to) = (from.to_str().ok_or("the path isn't text")?, to.to_str().ok_or("the path isn't text")?);
+    if !crate::system::clone(from, to) { fs::copy(from, to).map_err(|e| format!("{from}: {e}"))?; }
+    unsafe extern "C" { fn removexattr(path: *const u8, name: *const u8, options: i32) -> i32; }
+    // SAFETY: both end with a zero. It fails if there is none.
+    unsafe { removexattr(format!("{to}\0").as_ptr(), "com.apple.quarantine\0".as_ptr(), 0); }
+    Ok(())
+}

@@ -38,7 +38,7 @@ compile() { # compile NAME ROOT SOURCES [OPTION]...
 }
 s=src/battle/src
 # The Mac's modules that know no system. src/win/lib.rt says why they are copied.
-for it in agent/plain agent/opencode/plain attach back/plain/opening boxes brief brief/plain charge clean daemon far/once hook/facts hook/kept hook/pi hook/say hosts/branch/plain hosts/post keys last later launch/leave link/plain list load/plain menu/contact meta most/plain motion notify/watch order pace/plain provider provider/form quota/plain record/plain select settings/text sidebar/said skill/plain talk theme/plain view/place words words/tests words/units worktree/plain; do
+for it in agent/opencode/plain agent/plain attach back/plain/opening back/plain/question back/plain/typed base64 boxes brief brief/plain charge clean cover/plain daemon draft far/give far/once find/past find/plain find/things/plain fresh hook/facts hook/kept hook/pi hook/say hosts/branch/plain hosts/chat hosts/post keys last later launch/leave launch/record link/plain list load/plain menu/contact meta most/plain motion notify/watch order pace/plain pasted/plain phone/chat/heard phone/chat/page phone/chat/plain post provider provider/form quota/plain record/pi/plain record/plain restore/kept said/plain seek/plain select settings/text sidebar/said skill/plain start/kept start/plus start/written talk talk/commands theme/plain thing/plain view/place words words/tests words/units worktree/plain; do
   case $it in view/*) to=${it##*/};; *) to=$it;; esac
   mkdir -p "$(dirname "$s/win/$to")"
   cp -p "$s/$it.rt" "$s/win/$to.rt"
@@ -49,7 +49,7 @@ cp -p $s/hook/pi.js $s/win/hook/
 v=$(cat src/tarae/VERSION 2> /dev/null || echo unknown)
 version=$(cat src/battle/VERSION.windows)
 t=src/tarae/crates
-tarae=(--feature tarae_ring/windows --feature tarae/rattle --feature tarae/windows --env "tarae/CARGO_PKG_VERSION=$v")
+tarae=(--feature tarae_ring/windows --feature tarae/rattle --feature tarae/windows --env "tarae/CARGO_PKG_VERSION=$v.$version")
 # The room for the tables of generic code is 256 MiB unless it is said, and Windows counts all of it as used memory, for each
 # process. So are the stacks, of 8 MiB. 2 MiB is what Rust gives a thread. A program that needs more than it has of either ends
 # without a word.

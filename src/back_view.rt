@@ -1,19 +1,22 @@
 //! What was going on in a session that the person comes back to: what they said, and below it one thing: what
-//! is asked now, or what the agent answered, or what it is at. Never a command. `docs/DESIGN.md` chapter 8.
+//! is asked now, or what the agent left for them to decide, or what it answered, or what it is at. Never a command. `docs/DESIGN.md` chapter 8.
 //!
 //! They are at the bottom, right under where the person types. The terminal goes up by as much and keeps its size, so nothing
 //! of what is said or typed there is covered, only its oldest rows are out of the window. They fold when the person sends
 //! something or clicks on them, or after [`STAYS`], which a ring at the right shows. While the mouse is over them the time stands
 //! still. [`back`] reads them from the record of the conversation, on a thread of its own; nothing here makes anything up.
+//!
+//! Last there may be where the session has committed since, with a button that shows it in the terminal for a moment. That isn't the
+//! agent's word but git's, `back/made.rt`. It comes with the other lines or not at all: one that came later would push away what is being read.
 
-use crate::back::{self, Back, Now};
+use crate::back::{self, Back, Now, made::{Made, Place}, plain::Question};
 use crate::mac::objc::*;
 use crate::motion::{self, Motion};
-use crate::theme::{self, APART, EDGE, Face, From, Piece, RING, ROW, Role};
-use crate::{hover, sidebar, tidy};
+use crate::theme::{self, APART, EDGE, Face, From, HAIR, NEAR, Piece, RING, ROW, Role, SIDE, TOUCH};
+use crate::{hover, instant, sidebar, tidy, view};
 use std::lang::rust::native::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tarae::json::Value;
 use tarae_vt::lists::{self, Grow, ToList};
 
@@ -22,15 +25,28 @@ struct Line {
     when: String,
     text: String,
     kind: Kind,
+    /// The most rows.
+    most: usize,
+    /// What the text is, if the agent left it for the person to decide.
+    question: Option<Question>,
+    /// Where the session has committed.
+    made: Option<Made>,
+}
+
+impl Line {
+    fn new(when: &str, text: &str, kind: Kind, most: usize) -> Line { Line { when: when.to_owned(), text: text.to_owned(), kind, most, question: None, made: None } }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind { Said, Answer, Now, Asks }
+enum Kind { Said, Leaves, Answer, Now, Asks, Made }
 
 #[derive(Drop)]
 struct Panel {
     view: usize,
     terminal: usize,
+    /// It shows what was committed, and how wide it is.
+    button: usize,
+    button_wide: f64,
     /// The session that is on screen, and which time this is: an answer to an earlier one is thrown away.
     session: String,
     turn: u64,
@@ -51,10 +67,12 @@ struct Panel {
 
 /// In seconds. Four rows take some seven to read.
 pub const STAYS: f64 = motion::RETURN;
+/// How long the lines wait for git. In 99 rounds that were tried it took 10 ms as a rule, and 0.3 s at most.
+const PATIENCE: Duration = Duration::from_secs(1);
 /// Between two pictures of the ring, whose end moves by half a point then.
 const TICK: f64 = motion::RING;
 
-static PANEL: Mutex<Panel> = Mutex::new(Panel { view: 0, terminal: 0, session: String::new(), turn: 0, read: None, lines: Vec::new(), from: 0.0, to: 0.0, began: None, link: 0, left: 0.0, seen: None, is_over: false, ticks: false });
+static PANEL: Mutex<Panel> = Mutex::new(Panel { view: 0, terminal: 0, button: 0, button_wide: 0.0, session: String::new(), turn: 0, read: None, lines: Vec::new(), from: 0.0, to: 0.0, began: None, link: 0, left: 0.0, seen: None, is_over: false, ticks: false });
 /// Something is shown or on its way. Asked at every key.
 static IS_OPEN: AtomicBool = AtomicBool::new(false);
 
@@ -70,6 +88,7 @@ pub fn create(terminal: Id) -> Id {
         ok &= add_flag_one(it, sel("acceptsFirstMouse:\0"), yes_one, types::FLAG_ONE.as_ptr());
         ok &= add_action(it, "mouseDown:\0", clicked);
         ok &= add_action(it, "battleRead:\0", was_read);
+        ok &= add_action(it, "battleChanges:\0", show_changes);
         ok &= add_action(it, "battleFrame:\0", next_frame);
         ok &= add_action(it, "battleSettle:\0", next_frame);
         ok &= add_action(it, "battleTick:\0", tick);
@@ -88,7 +107,14 @@ pub fn create(terminal: Id) -> Id {
         send_id(view, sel("addTrackingArea:\0"), area);
         send_flag(view, sel("setAccessibilityElement:\0"), true);
         send_id(view, sel("setAccessibilityRole:\0"), string("AXStaticText"));
-        with(|it| (it.view, it.terminal) = (view as usize, terminal as usize));
+        let button = new_button(class("NSButton\0"), sel("buttonWithTitle:target:action:\0"), string(""), view, sel("battleChanges:\0"));
+        theme::as_spoken(button);
+        // A click leaves the keyboard with the terminal. It stays at the right edge.
+        send_flag(button, sel("setRefusesFirstResponder:\0"), true);
+        send_int(button, sel("setAutoresizingMask:\0"), 1);
+        send_flag(button, sel("setHidden:\0"), true);
+        send_id(view, sel("addSubview:\0"), button);
+        with(|it| (it.view, it.terminal, it.button) = (view as usize, terminal as usize, button as usize));
         view
     }
 }
@@ -114,8 +140,9 @@ pub fn open(session: &str, left: Option<u64>) {
 }
 
 fn read(id: &str) -> Option<Back> {
+    let until = Instant::now() + PATIENCE;
     let session = crate::daemon::own(id)?;
-    back::read(&session)
+    back::read_by(&session, until)
 }
 
 fn was_read(_: Id, _: Id) {
@@ -128,6 +155,7 @@ fn was_read(_: Id, _: Id) {
 /// Puts these lines there. On the main thread.
 pub fn show(found: &Back) {
     let lines = lines(found, tidy::now());
+    name_button(lines.iter().find_map(|it| it.made.as_ref()).and_then(|it| it.places.first()));
     IS_OPEN.store(!lines.is_empty(), Ordering::Release);
     let view = with(|it| {
         it.lines = lines;
@@ -145,10 +173,12 @@ fn exited(_: Id, _: Id) { with(|it| it.is_over = false); }
 fn tick(view: Id, _: Id) {
     if !IS_OPEN.load(Ordering::Acquire) || with(|it| it.lines.is_empty()) { with(|it| it.ticks = false); return; }
     let now = motion::now();
+    // Whoever looks at what was committed comes back to the rest.
+    let is_looking = instant::is_open();
     let is_over = with(|it| {
         // What a Mac that slept or was busy didn't show doesn't count.
         let since = it.seen.replace(now).map_or(0.0, |seen| now.saturating_duration_since(seen).as_secs_f64()).min(TICK * 2.0);
-        if !it.is_over { it.left -= since; }
+        if !it.is_over && !is_looking { it.left -= since; }
         it.left <= 0.0
     });
     if is_over { with(|it| it.ticks = false); return fold(); }
@@ -183,7 +213,7 @@ fn go(moves: bool) {
     // SAFETY: our terminal, or nil before there is one, which has no size.
     let wide = unsafe { get_rect(with(|it| it.terminal) as Id, sel("frame\0")).size.w };
     let view = with(|it| {
-        let to = if is_open && !it.lines.is_empty() { height(&it.lines, wide) } else { 0.0 };
+        let to = if is_open && !it.lines.is_empty() { height(&it.lines, wide, it.button_wide) } else { 0.0 };
         it.from = if moves { it.high(now) } else { to };
         it.to = to;
         it.began = if moves && it.from != to { Some(now) } else { None };
@@ -191,8 +221,13 @@ fn go(moves: bool) {
     });
     if view.is_null() { return; }
     let words: Vec<String> = with(|it| it.lines.iter().map(|it| format!("{}, {}", it.when, it.text)).listed());
-    // SAFETY: our view, on the main thread.
-    unsafe { send_id(view, sel("setAccessibilityLabel:\0"), string(&words.join("\n"))); }
+    let (button, at) = with(|it| (it.button as Id, if is_open { place_of_button(&it.lines, wide, it.button_wide) } else { None }));
+    // SAFETY: our view and the button in it, on the main thread.
+    unsafe {
+        send_id(view, sel("setAccessibilityLabel:\0"), string(&words.join("\n")));
+        if is_open { send_flag(button, sel("setHidden:\0"), at.is_none()); }
+        if let Some(at) = at { send_rect(button, sel("setFrame:\0"), at); }
+    }
     place();
     if with(|it| it.began.is_some() && it.link == 0) {
         let link = sidebar::follow_screen(view, "battleFrame:\0", sidebar::PICTURES.1);
@@ -255,6 +290,9 @@ pub fn fold() {
 }
 
 unsafe extern "C" {
+    /// `buttonWithTitle:target:action:`.
+    #[link_name = "objc_msgSend"]
+    fn new_button(to: Id, sel: Sel, title: Id, target: Id, action: Sel) -> Id;
     /// `initWithRect:options:owner:userInfo:`.
     #[link_name = "objc_msgSend"]
     fn send_rect_int(to: Id, sel: Sel, area: Rect, options: usize, owner: Id, info: Id) -> Id;
@@ -265,62 +303,162 @@ pub fn count() -> usize { if IS_OPEN.load(Ordering::Acquire) { with(|it| it.line
 
 extern "C" fn yes(_: Id, _: Sel) -> bool { true }
 extern "C" fn yes_one(_: Id, _: Sel, _: Id) -> bool { true }
-fn clicked(_: Id, _: Id) { fold(); }
+/// The button takes its own clicks. One right beside it was meant for it, and doesn't take it away.
+fn clicked(view: Id, event: Id) {
+    // SAFETY: our view and the event that it was given.
+    let at = unsafe { convert_point(view, sel("convertPoint:fromView:\0"), get_point(event, sel("locationInWindow\0")), NIL) };
+    // SAFETY: the button, or nil before there is one, which has no size.
+    let button = unsafe { let it = with(|it| it.button) as Id; if get_flag(it, sel("isHidden\0")) { Rect::default() } else { get_rect(it, sel("frame\0")) } };
+    let is_near = button.size.w > 0.0 && at.x >= button.origin.x - NEAR && at.y >= button.origin.y - HAIR && at.y <= button.origin.y + button.size.h + HAIR;
+    if is_near { show_changes(NIL, NIL) } else { fold() }
+}
+
+/// What the session has committed in the place that is named first, in the terminal for a moment. The lines stay, for what is left to decide.
+fn show_changes(_: Id, _: Id) {
+    let (place, terminal) = with(|it| (it.lines.iter().find_map(|it| it.made.as_ref()).and_then(|it| it.places.first()).cloned(), it.terminal as Id));
+    if let (Some(place), Some(look)) = (place, view::look_of(terminal)) { instant::show(terminal, &place.folder, &place.command(), look); }
+}
+
+fn name_button(place: Option<&Place>) {
+    let button = with(|it| it.button) as Id;
+    let Some(place) = place.filter(|_| !button.is_null()) else { return };
+    theme::quiet_button(button, tr!("View changes"));
+    // SAFETY: the button.
+    let wide = unsafe {
+        // Its name may be cut on the line.
+        send_id(button, sel("setToolTip:\0"), string(&sidebar::tilde(&place.folder, &std::env::var("HOME").unwrap_or_default())));
+        get_rect(button, sel("frame\0")).size.w
+    };
+    with(|it| it.button_wide = wide.ceil());
+}
 
 // ---- What the lines say
 
 fn lines(found: &Back, now: u64) -> Vec<Line> {
     let mut all = Vec::new();
-    if let Some(said) = &found.said {
+    // "Yes, go on" has a row, and what it was about the other.
+    let most = if found.before.is_some() { 1 } else { ROWS };
+    for said in found.before.iter().chain(&found.said) {
         let when = sidebar::ago(said.at, now);
-        all.put(Line { when: say!("You, {when}", when), text: said.text.clone(), kind: Kind::Said });
+        all.put(Line::new(&say!("You, {when}", when), &said.text, Kind::Said, most));
     }
-    if let Some(asks) = &found.asks { all.put(Line { when: tr!("Asks now").to_owned(), text: asks.clone(), kind: Kind::Asks }); }
-    else if let Some(answer) = &found.answer { all.put(Line { when: tr!("It said").to_owned(), text: answer.clone(), kind: Kind::Answer }); }
+    if let Some(asks) = &found.asks { all.put(Line::new(tr!("Asks now"), asks, Kind::Asks, ROWS)); }
+    else if let Some(question) = &found.question { all.put(Line { question: Some(question.clone()), ..Line::new(tr!("It said"), &question.text, Kind::Leaves, ROWS) }); }
+    else if let Some(answer) = &found.answer { all.put(Line::new(tr!("It said"), answer, Kind::Answer, ROWS)); }
     else if let Some(now) = &found.now {
         let text = match now { Now::Does(it) => it.clone(), Now::Edits(file) => say!("Editing {file}", file) };
-        all.put(Line { when: tr!("Now").to_owned(), text, kind: Kind::Now });
+        all.put(Line::new(tr!("Now"), &text, Kind::Now, 1));
+    }
+    if let Some(made) = found.made.as_ref().filter(|it| !it.places.is_empty()) {
+        // Git's name is the same everywhere, and says whose word it is: not the agent's.
+        all.put(Line { made: Some(made.clone()), ..Line::new("Git", &words(made, usize::MAX).join(" · "), Kind::Made, ROWS) });
     }
     all
 }
 
+/// Where it was, the most first, and how often. Names have no more than `most` letters.
+fn words(made: &Made, most: usize) -> Vec<String> {
+    let name = |it: &Place| shortened(it.name(), most);
+    let one = |it: &Place| { let (n, folder) = (it.commits.len(), name(it)); many!("{n} commit in {folder}", "{n} commits in {folder}", n, folder) };
+    match made.places.as_slice() {
+        [] => Vec::new(),
+        [it] if it.commits.is_empty() => { let (n, folder) = (it.loose, name(it)); vec![many!("{n} uncommitted file in {folder}", "{n} uncommitted files in {folder}", n, folder)] }
+        [it] if it.loose > 0 => vec![one(it), many!("{n} file uncommitted", "{n} files uncommitted", n = it.loose)],
+        [_] | [_, _] => made.places.iter().map(one).listed(),
+        [it, others @ ..] => {
+            let n: usize = others.iter().map(|it| it.commits.len()).sum();
+            vec![one(it), many!("{n} commit in {places} other places", "{n} commits in {places} other places", n, places = others.len())]
+        }
+    }
+}
+
+/// Worktrees of one repository differ in how they end, so it is the middle that goes.
+fn shortened(name: &str, most: usize) -> String {
+    let all: Vec<char> = name.chars().listed();
+    if all.len() <= most { return name.to_owned(); }
+    let kept = most.saturating_sub(1);
+    let (start, end) = (&all[..kept - kept / 2], &all[all.len() - kept / 2..]);
+    start.iter().chain(&['…']).chain(end).collect()
+}
+
 // ---- How they look: the person's own words are what they look for, so those are strong, and the rest is quiet.
 
-/// The most rows of what the person said, of what is asked, and of the answer.
-const SAID: usize = 2;
+/// The most rows of what the person said, and of what is asked or was answered.
+const ROWS: usize = 2;
 
 /// Where the words begin, right of the longest time.
 fn start(lines: &[Line]) -> f64 { EDGE + lines.iter().map(|it| theme::width(&it.when, Face::Small)).fold(0.0, f64::max).ceil() + APART }
 
 fn room(lines: &[Line], wide: f64) -> f64 { wide - EDGE - RING - APART - start(lines) }
+/// How much of it a line has: one with a button ends there, unless the button is below it.
+fn room_of(it: &Line, room: f64, button: f64) -> f64 {
+    if it.made.is_none() { return room; }
+    if is_below(it, room, button) { room + RING + APART + EDGE - SIDE } else { beside(room, button) }
+}
+fn beside(room: f64, button: f64) -> f64 { (room + RING + APART + EDGE - SIDE - button - NEAR).max(1.0) }
+/// In a narrow window the words of git have no room beside the button, however short the names in them are.
+fn is_below(it: &Line, room: f64, button: f64) -> bool {
+    it.made.as_ref().is_some_and(|made| of_git(made, face(it.kind), beside(room, button), it.most).is_none())
+}
 fn face(kind: Kind) -> Face { if matches!(kind, Kind::Said | Kind::Asks) { Face::Strong } else { Face::Name } }
-fn rows(it: &Line, room: f64) -> Vec<String> { hover::rows(&it.text, face(it.kind), room, if matches!(it.kind, Kind::Now) { 1 } else { SAID }) }
+/// Letters that a name keeps, so that one still knows it.
+const NAME: usize = 9;
+
+/// As much of the names as there is room for, in one row or else with each of the two in its own. None: not even that has room.
+fn of_git(made: &Made, face: Face, room: f64, most: usize) -> Option<Vec<String>> {
+    let longest = made.places.iter().map(|it| it.name().chars().count()).max().unwrap_or(0).max(NAME);
+    let fit = |row: &dyn Fn(usize) -> String| (NAME..=longest).rev().map(row).find(|it| theme::width(it, face) <= room);
+    if let Some(it) = fit(&|most| words(made, most).join(" · ")) { return Some(vec![it]); }
+    (0..words(made, NAME).len().min(most)).map(|at| fit(&|most| words(made, most).get(at).cloned().unwrap_or_default())).collect()
+}
+
+fn rows(it: &Line, room: f64) -> Vec<String> {
+    let face = face(it.kind);
+    if let Some(made) = &it.made {
+        return of_git(made, face, room, it.most).unwrap_or_else(|| words(made, NAME).iter().flat_map(|it| hover::rows(it, face, room, ROWS)).listed());
+    }
+    let fits = |text: &str| hover::rows(text, face, room, it.most).last().is_none_or(|it| theme::width(it, face) <= room);
+    hover::rows(it.question.as_ref().map_or(it.text.as_str(), |it| it.fitting(fits)), face, room, it.most)
+}
 fn high_of(it: &Line, room: f64) -> f64 { ROW + (rows(it, room).len().max(1) - 1) as f64 * face(it.kind).line() }
-fn height(lines: &[Line], wide: f64) -> f64 {
+fn height(lines: &[Line], wide: f64, button: f64) -> f64 {
     let room = room(lines, wide);
-    lines.iter().map(|it| high_of(it, room)).sum::<f64>() + APART * 2.0
+    lines.iter().map(|it| high_of(it, room_of(it, room, button)) + if is_below(it, room, button) { ROW } else { 0.0 }).sum::<f64>() + APART * 2.0
+}
+/// Of the button, at the right end of the line that it belongs to. That is the last.
+fn place_of_button(lines: &[Line], wide: f64, button: f64) -> Option<Rect> {
+    let last = lines.last().filter(|it| it.made.is_some())?;
+    let room = room(lines, wide);
+    let high = if is_below(last, room, button) { ROW } else { high_of(last, room_of(last, room, button)) };
+    let top = height(lines, wide, button) - APART - high;
+    Some(rect(wide - SIDE - button, top + ((ROW - TOUCH) / 2.0).round(), button, TOUCH))
 }
 
 extern "C" fn draw(view: Id, _: Sel, _: Rect) {
-    let (lines, left) = with(|it| (it.lines.clone(), it.left));
+    let (lines, left, button) = with(|it| (it.lines.clone(), it.left, it.button_wide));
     // SAFETY: our view, while AppKit draws it.
     let area = unsafe { get_rect(view, sel("bounds\0")) };
-    let wide = area.size.w;
     theme::fill(Role::Strip, area, 0.0);
-    let write = |text: &str, face: Face, role: Role, x: f64, base: f64, room: f64| theme::write(&Piece::plain(text), face, role, From::Left, x, base, room);
-    let (start, room) = (start(&lines), room(&lines, wide));
+    write(&lines, area.size.w, left, button);
+}
+
+fn write(lines: &[Line], wide: f64, left: f64, button: f64) {
+    let (start, room) = (start(lines), room(lines, wide));
     if !lines.is_empty() {
         theme::arc(Role::Line, ring(wide), 1.0);
         theme::arc(Role::Quiet, ring(wide), left / STAYS);
     }
     let mut top = APART;
-    for it in &lines {
+    for it in lines {
         let face = face(it.kind);
-        let role = match it.kind { Kind::Said => Role::Name, Kind::Asks => Role::AskWords, Kind::Answer | Kind::Now => Role::Quiet };
+        let role = match it.kind { Kind::Said | Kind::Leaves => Role::Name, Kind::Asks => Role::AskWords, Kind::Answer | Kind::Now | Kind::Made => Role::Quiet };
+        let room = room_of(it, room, button);
         let base = theme::base(top, ROW, face);
         // On the same line as the first of the words.
-        write(&it.when, Face::Small, Role::Quiet, EDGE, base, start - EDGE);
-        for (at, text) in rows(it, room).iter().enumerate() { write(text, face, role, start, base + at as f64 * face.line(), room); }
+        theme::write(&Piece::plain(&it.when), Face::Small, Role::Quiet, From::Left, EDGE, base, start - EDGE);
+        // What isn't of git is somebody else's words.
+        let write = if it.made.is_some() { theme::write } else { theme::write_cut };
+        for (at, text) in rows(it, room).iter().enumerate() { write(&Piece::plain(text), face, role, From::Left, start, base + at as f64 * face.line(), room); }
         top += high_of(it, room);
     }
 }
@@ -343,6 +481,12 @@ mod tests {
         assert_eq!(all(&found), "You, 38 min ago | Fix it");
         let asks = Back { asks: Some("Push?".into()), answer: Some("Fixed.".into()), ..found.clone() };
         let answered = Back { answer: Some("Fixed.".into()), ..found.clone() };
+        let leaves = Back { question: crate::back::plain::question("Fixed.\n\nPush it to main now?", 99), ..answered.clone() };
+        assert_eq!(all(&leaves), "You, 38 min ago | Fix it\nIt said | Push it to main now?");
+        // A short word has what it was about above it, with a row for each.
+        let short = Back { before: Some(Said { text: "Make it fast".into(), at: minute }), ..found.clone() };
+        assert_eq!(all(&short), "You, 39 min ago | Make it fast\nYou, 38 min ago | Fix it");
+        assert!(lines(&short, 40 * minute).iter().all(|it| it.most == 1) && lines(&found, 40 * minute)[0].most == ROWS);
         let does = Back { now: Some(Now::Does("Run the tests".into())), ..found.clone() };
         let edits = Back { now: Some(Now::Edits("a.rt".into())), ..found.clone() };
         let every = || [&asks, &answered, &does, &edits].iter().map(|it| all(it).lines().skip(1).collect::<Vec<_>>().join("+")).collect::<Vec<_>>().join(", ");
@@ -353,4 +497,69 @@ mod tests {
         assert!(korean == ("나, 38분 전 | Fix it".to_owned(), "지금 묻는 말 | Push?, 에이전트 | Fixed., 지금 | Run the tests, 지금 | a.rt 고치는 중".to_owned()), "{korean:?}");
         assert_eq!(all(&Back::default()), "");
     }
+
+    #[test]
+    fn back_view_says_last_where_it_has_committed() {
+        let place = |name: &str, n: usize, loose: usize| Place { folder: format!("/w/{name}"), commits: vec!["a".repeat(40); n], loose };
+        let of = |places: Vec<Place>| Back { answer: Some("Fixed.".into()), made: Some(Made { places }), ..Back::default() };
+        let last = |places: Vec<Place>| lines(&of(places), 0).last().map(|it| format!("{} | {}", it.when, it.text)).unwrap();
+        let every = || [vec![place("web", 2, 0)], vec![place("web", 1, 0), place("api", 1, 0)], vec![place("web", 5, 0), place("api", 2, 0), place("lib", 1, 0)],
+            vec![place("web", 2, 3)], vec![place("web", 0, 1)]].into_iter().map(|it| last(it)).listed().join("\n");
+        assert_eq!(every(), "Git | 2 commits in web\nGit | 1 commit in web · 1 commit in api\nGit | 5 commits in web · 3 commits in 2 other places\n\
+            Git | 2 commits in web · 3 files uncommitted\nGit | 1 uncommitted file in web");
+        crate::words::speak("ko");
+        let korean = every();
+        crate::words::speak("en");
+        assert_eq!(korean, "Git | web에 커밋 2\nGit | web에 커밋 1 · api에 커밋 1\nGit | web에 커밋 5 · 다른 2곳에 커밋 3\nGit | web에 커밋 2 · 커밋 안 한 파일 3\nGit | web에 커밋 안 한 파일 1");
+        // Nothing found is nothing said.
+        assert_eq!(last(Vec::new()), "It said | Fixed.");
+        assert!(lines(&of(vec![place("web", 1, 0)]), 0).len() == 2 && lines(&of(Vec::new()), 0).len() == 1);
+    }
+
+    #[test]
+    fn back_view_cuts_names_and_nothing_else() {
+        assert_eq!([shortened("web", 9), shortened("checkout-of-the-shop", 9), shortened("한글로 된 긴 이름", 5)].join(" "), "web chec…shop 한글…이름");
+        let places = vec![Place { folder: "/w/the-checkout-of-the-shop".into(), commits: vec!["a".repeat(40); 2], loose: 0 }, Place { folder: "/w/api".into(), commits: vec!["b".repeat(40)], loose: 0 }];
+        let found = lines(&Back { made: Some(Made { places }), ..Back::default() }, 0);
+        let at = |room: f64| rows(&found[0], room);
+        assert_eq!(at(2000.0), ["2 commits in the-checkout-of-the-shop · 1 commit in api".to_owned()]);
+        let whole = theme::width(&at(2000.0)[0], Face::Name);
+        let less = at(whole - 60.0);
+        assert!(less.len() == 1 && less[0].starts_with("2 commits in the-") && less[0].ends_with("op · 1 commit in api") && theme::width(&less[0], Face::Name) <= whole - 60.0, "{less:?}");
+        // With no room for that the line goes on below, and all of the words are there.
+        let two = at(200.0);
+        assert!(two.len() == 2 && two[1] == "1 commit in api" && two[0].starts_with("2 commits in the-"), "{two:?}");
+        // The button stands on the last line, and a line without one has none.
+        assert!(place_of_button(&found, 600.0, 90.0).is_some_and(|it| it.origin.x + it.size.w == 600.0 - SIDE && it.origin.y >= APART && it.origin.y + it.size.h <= height(&found, 600.0, 90.0) - APART));
+        assert!(place_of_button(&[Line::new("You", "Fix it", Kind::Said, 2)], 600.0, 90.0).is_none());
+    }
+
+    fn band(eye: &mut crate::fit::Eye) {
+        const MINUTE: u64 = 60_000;
+        let place = |name: &str, n: usize, loose: usize| Place { folder: format!("/w/{name}"), commits: vec!["a".repeat(40); n], loose };
+        let made = [vec![place("shop", 28, 0)], vec![place("shop", 12, 0), place("docs", 1, 0)], vec![place("shop", 12, 0), place("docs", 2, 0), place("lib", 12, 0)], vec![place("shop", 12, 12)], vec![place("shop", 0, 12)], vec![place("payment-flow-of-the-shop", 28, 0)]];
+        let said = Some(Said { text: "make it so, and tell me how it went when all of it is done".into(), at: 0 });
+        let says = [
+            Back { asks: Some("Delete it?".into()), ..Back::default() }, Back { answer: Some("Fixed.".into()), ..Back::default() },
+            Back { now: Some(Now::Does("Run the tests".into())), ..Back::default() }, Back { now: Some(Now::Edits("checkout.rt".into())), ..Back::default() },
+        ];
+        for wide in crate::fit::widths() {
+            for (n, places) in made.iter().enumerate() {
+                for minutes in [59, 23 * 60, 28 * 1440] {
+                    let found = Back { said: said.clone(), made: Some(Made { places: places.clone() }), ..says[n % says.len()].clone() };
+                    let lines = lines(&found, minutes * MINUTE);
+                    eye.at("what was going on", &format!("{} lines", lines.len()), wide);
+                    let button = crate::ask::button_wide(tr!("View changes"));
+                    eye.least("the words", theme::page_least(), room(&lines, wide));
+                    eye.read_drawn(|| {
+                        write(&lines, wide, 1.0, button);
+                        let at = place_of_button(&lines, wide, button).unwrap();
+                        theme::write(&Piece::plain(tr!("View changes")), Face::Small, Role::Quiet, From::Left, at.origin.x, theme::base(at.origin.y, at.size.h, Face::Small), at.size.w);
+                    });
+                }
+            }
+        }
+    }
+    #[test]
+    fn the_band_has_room_for_its_words() { crate::fit::everywhere(band); }
 }

@@ -1,0 +1,218 @@
+//! How a conversation of pi is read. No system in here, so that Windows has it too.
+//!
+//! The lines are a tree. Each names the one before it, and after a return to an earlier place (`/tree`) the next line names that one, though it
+//! stands at the end of the file. pi goes on from the last line, so the conversation is what leads from there back to the beginning:
+//! [`Branch`]. What a conversation was shortened to (`compaction`) is a line on that way like others, and what was said before it is still there.
+
+use super::super::{Backward, Json, field, find, text, time};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+
+/// Back to the beginning of a turn, for how long it took.
+const TURN: u64 = 16 << 20;
+
+// ---- The way from the last line to the first.
+
+/// What a line says of its place in the tree. All of it stands at the front.
+#[derive(Drop)]
+struct Node<'a> { is_head: bool, id: Option<&'a [u8]>, parent: Option<&'a [u8]> }
+
+fn node(line: &[u8]) -> Option<Node> {
+    let mut it = Json { text: line, at: 0 };
+    let mut out = Node { is_head: false, id: None, parent: None };
+    let mut has_parent = false;
+    it.begin(b'{')?;
+    while !(out.is_head || out.id.is_some() && has_parent) && let Some(key) = it.key() {
+        match key {
+            b"type" => out.is_head = it.string()? == b"session",
+            b"id" => out.id = Some(it.string()?),
+            b"parentId" => { has_parent = true; if it.peek() == b'"' { out.parent = Some(it.string()?); } else { it.skip()?; } }
+            _ => it.skip()?,
+        }
+    }
+    Some(out)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+enum Wanted { Any, One(Vec<u8>), /** The way is at its beginning. */ None }
+
+/// Which lines belong to the conversation, for who goes through the file from its end on.
+#[derive(Drop)]
+pub struct Branch(Wanted);
+
+impl Branch {
+    pub fn last() -> Branch { Branch(Wanted::Any) }
+
+    /// From a line of the conversation on, by the place where it begins. `u64::MAX` is the end of the file.
+    pub fn before(path: &str, place: u64) -> Branch {
+        if place == u64::MAX { return Branch::last(); }
+        let mut out = Branch::last();
+        if line_at(path, place).is_none_or(|it| !out.has(&it)) { out.0 = Wanted::None; }
+        out
+    }
+
+    /// Whether the next line towards the beginning is one of it.
+    pub fn has(&mut self, line: &[u8]) -> bool {
+        let Some(it) = node(line) else { return false };
+        if it.is_head { return true; }
+        // The oldest records had no tree. pi writes them anew when it opens one.
+        let Some(id) = it.id else { return self.0 == Wanted::Any };
+        match &self.0 { Wanted::Any => {} Wanted::One(wanted) if wanted.as_slice() == id => {} _ => return false }
+        self.0 = it.parent.map_or(Wanted::None, |it| Wanted::One(it.to_vec()));
+        true
+    }
+}
+
+/// Whether lines that were added go on where the last one ended. If not, somebody has gone back to an earlier place.
+#[derive(Drop)]
+pub struct Onward { last: Option<Vec<u8>> }
+
+impl Onward {
+    pub fn after(path: &str, place: u64) -> Onward {
+        let mut last = None;
+        if let Some(mut lines) = Backward::before(path, place, u64::MAX) {
+            lines.next();
+            last = lines.next().and_then(|it| node(it)).filter(|it| !it.is_head).and_then(|it| it.id.map(|it| it.to_vec()));
+        }
+        Onward { last }
+    }
+    pub fn has(&mut self, line: &[u8]) -> bool {
+        let Some(it) = node(line).filter(|it| !it.is_head) else { return true };
+        let Some(id) = it.id else { return true };
+        let goes_on = it.parent == self.last.as_deref();
+        self.last = Some(id.to_vec());
+        goes_on
+    }
+}
+
+fn line_at(path: &str, place: u64) -> Option<Vec<u8>> {
+    let mut file = File::open(path).ok()?;
+    file.seek(SeekFrom::Start(place)).ok()?;
+    let (mut line, mut some) = (Vec::new(), vec![0u8; 1 << 16]);
+    loop {
+        let count = file.read(&mut some).ok()?;
+        let part = some.get(..count)?;
+        if let Some(end) = find(b'\n', part) { line.extend_from_slice(part.get(..end)?); return Some(line); }
+        line.extend_from_slice(part);
+        if count == 0 { return Some(line); }
+    }
+}
+
+/// When the conversation began, by its first line. What was brought along from another (`/fork`) is older.
+pub fn began(path: &str) -> Option<u64> {
+    let line = line_at(path, 0)?;
+    if !node(&line)?.is_head { return None; }
+    stamp(&line)
+}
+
+// ---- What a line says.
+
+pub fn stamp(line: &[u8]) -> Option<u64> { time(Json { text: field(line, "timestamp")?, at: 0 }.string()?) }
+
+/// The message of a line, and whose it is.
+pub fn message(line: &[u8]) -> Option<(&[u8], &[u8])> {
+    if field(line, "type")? != b"\"message\"" { return None; }
+    let message = field(line, "message")?;
+    Some((Json { text: field(message, "role")?, at: 0 }.string()?, message))
+}
+
+/// Whether the answer is the last one of a turn: it calls no tools, and nothing broke it off.
+pub fn is_end(message: &[u8]) -> bool { matches!(field(message, "stopReason"), Some(b"\"stop\"" | b"\"length\"")) }
+
+/// How long the turn took that ends with this line, in milliseconds.
+pub fn took(path: &str, line: &[u8], place: u64) -> Option<u64> {
+    let (role, own) = message(line)?;
+    if role != b"assistant" || !is_end(own) { return None; }
+    let mut branch = Branch::last();
+    branch.has(line);
+    let mut lines = Backward::before(path, place, TURN)?;
+    let mut began = None;
+    while let Some(it) = lines.next() {
+        if !branch.has(it) { continue; }
+        match message(it) {
+            Some((b"user", _)) => began = began.or(stamp(it)),
+            Some((b"assistant", own)) if is_end(own) => break,
+            // What was typed or came while it worked began nothing.
+            Some((b"assistant" | b"toolResult", _)) => began = None,
+            // A letter that had it go on after its last words.
+            None if began.is_none() && field(it, "type") == Some(b"\"custom_message\"") => began = stamp(it),
+            _ => {}
+        }
+    }
+    stamp(line)?.checked_sub(began?)
+}
+
+/// What the person wrote. pi puts the whole text of a skill in the place of its name.
+pub fn typed(words: &str) -> String {
+    let skill = || {
+        let (name, rest) = words.strip_prefix("<skill name=\"")?.split_once("\" location=\"")?;
+        let (_, rest) = rest.rsplit_once("\n</skill>")?;
+        Some(format!("/skill:{name} {}", rest.trim()).trim().to_owned())
+    };
+    skill().unwrap_or_else(|| words.to_owned())
+}
+
+/// What a command exited with, by the last line that pi gives with it. Without one it was broken off, or took too long.
+pub fn exit_code(result: &[u8]) -> Option<i32> {
+    let said = crate::back::whole(field(result, "content")?)?;
+    said.trim_end().rsplit_once("Command exited with code ")?.1.parse().ok()
+}
+pub fn was_stopped(result: &[u8]) -> bool { field(result, "content").and_then(crate::back::whole).is_some_and(|it| it.trim_end().ends_with("Command aborted")) }
+
+/// The file that a call changes.
+pub fn edited(call: &[u8]) -> Option<String> {
+    if !matches!(field(call, "name")?, b"\"edit\"" | b"\"write\"") { return None; }
+    field(call, "arguments").and_then(|it| field(it, "path")).and_then(text)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// One line. The clock is `at` seconds after noon.
+    pub fn entry(id: &str, parent: &str, at: u32, rest: &str) -> String {
+        let parent = if parent.is_empty() { "null".to_owned() } else { format!("\"{parent}\"") };
+        format!("{{\"type\":\"message\",\"id\":\"{id}\",\"parentId\":{parent},\"timestamp\":\"2026-12-26T12:{:02}:{:02}.000Z\",\"message\":{rest}}}\n", at / 60, at % 60)
+    }
+    pub fn user(text: &str) -> String { format!(r#"{{"role":"user","content":[{{"type":"text","text":"{text}"}}],"timestamp":1}}"#) }
+    pub fn agent(parts: &str, tokens: u32, stop: &str) -> String {
+        format!(r#"{{"role":"assistant","content":[{parts}],"api":"openai-completions","provider":"fake","model":"m","usage":{{"input":9,"output":{tokens},"cost":{{"output":7}}}},"stopReason":"{stop}","timestamp":1}}"#)
+    }
+    pub fn words(text: &str) -> String { format!(r#"{{"type":"text","text":"{text}"}}"#) }
+    pub fn call(id: &str, name: &str, arguments: &str) -> String { format!(r#"{{"type":"toolCall","id":"{id}","name":"{name}","arguments":{arguments}}}"#) }
+    pub fn result(id: &str, name: &str, text: &str, more: &str, is_error: bool) -> String {
+        format!(r#"{{"role":"toolResult","toolCallId":"{id}","toolName":"{name}","content":[{{"type":"text","text":"{text}"}}]{more},"isError":{is_error},"timestamp":1}}"#)
+    }
+    pub const HEAD: &str = "{\"type\":\"session\",\"version\":3,\"id\":\"0199c0de-0000-7000-8000-000000000001\",\"timestamp\":\"2026-12-26T12:00:00.000Z\",\"cwd\":\"/work/shop\"}\n";
+
+    fn all(path: &str, place: u64) -> String {
+        let (mut branch, mut lines, mut out) = (Branch::before(path, place), Backward::before(path, place, u64::MAX).unwrap(), Vec::new());
+        while let Some(line) = lines.next() { if branch.has(line) { out.push(node(line).map_or("?".to_owned(), |it| if it.is_head { "head".to_owned() } else { String::from_utf8(it.id.unwrap().to_vec()).unwrap() })); } }
+        out.join(" ")
+    }
+
+    #[test]
+    fn only_the_way_that_is_gone_now_counts() {
+        let path = std::env::temp_dir().join(format!("battle-pi-{}.jsonl", std::process::id()));
+        let path = path.to_str().unwrap();
+        let lines = [HEAD.to_owned(), entry("a", "", 1, &user("one")), entry("b", "a", 5, &agent(&call("c1", "bash", "{}"), 3, "toolUse")), entry("c", "b", 6, &result("c1", "bash", "x", "", false)),
+            entry("d", "c", 9, &agent(&words("left"), 3, "stop")), entry("e", "a", 20, &user("other")), entry("f", "e", 95, &agent(&words("right"), 3, "stop"))];
+        std::fs::write(path, lines.join("")).unwrap();
+        let at = |n: usize| lines.iter().take(n).map(|it| it.len() as u64).sum::<u64>();
+        assert_eq!(all(path, u64::MAX), "f e a head");
+        assert_eq!((all(path, at(5)), all(path, at(1)), all(path, 1 << 40)), ("a head".to_owned(), "head".to_owned(), "head".to_owned()));
+        let onward = |from: usize| { let mut it = Onward::after(path, at(from)); lines[from..].iter().map(|line| if it.has(line.as_bytes()) { '+' } else { '-' }).collect::<String>() };
+        assert_eq!((onward(0), onward(1), onward(5), onward(6)), ("+++++-+".to_owned(), "++++-+".to_owned(), "-+".to_owned(), "+".to_owned()));
+        // The first turn began with its request, and the other one with the other.
+        let took = |n: usize| took(path, lines[n].trim_end().as_bytes(), at(n));
+        assert_eq!((took(4), took(6), took(2), took(1)), (Some(8_000), Some(75_000), None, None));
+        assert_eq!(began(path), time(b"2026-12-26T12:00:00.000Z"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_skill_is_the_name_that_was_typed() {
+        assert_eq!(typed("<skill name=\"tidy\" location=\"/s/SKILL.md\">\nlong\n</skill>\n\nthis one"), "/skill:tidy this one");
+        assert_eq!((typed("<skill name=\"tidy\" location=\"/s\">\nlong\n</skill>"), typed("<skill> no")), ("/skill:tidy".to_owned(), "<skill> no".to_owned()));
+    }
+}

@@ -1,0 +1,467 @@
+//! Where a session has committed since the person's last word, and how often: what the strip says last (`back_view.rt`), and `battle back`.
+//!
+//! What the agent says of it isn't asked. The record has the commands that it and its helpers ran, and when. A command with the word
+//! `commit` in it is followed through the folders that it goes to, and a commit counts that git itself wrote down there (the reflog)
+//! while that command ran. Of those only the ones count that HEAD still has, so that one that was amended or taken back is none.
+//! `docs/ref/why/facts.md` has what was measured: neither the folder of the session nor the text of a command alone is good enough.
+//!
+//! **What isn't known is not said.** There is no "0 commits", and nothing of what lies uncommitted in a folder that others use as well.
+//! Only of a worktree that battle made, and in which this session is alone, that is surely its own.
+//!
+//! It reads files, and asks git at most twice for each place. Not on the main thread.
+
+use crate::agent::Record;
+use crate::record::{self, field, find_all, items, text, Backward, Json};
+use crate::{env, worktree};
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::time::Instant;
+use tarae::json::Value;
+use tarae_vt::lists::{self, Grow, ToList};
+use tarae_vt::table::Table;
+
+/// The most commits first.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+pub struct Made { pub places: Vec<Place> }
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+pub struct Place {
+    /// The checkout: a repository's own folder, or a worktree.
+    pub folder: String,
+    /// The oldest first, in full.
+    pub commits: Vec<String>,
+    /// Files that aren't committed. 0 also if they may be somebody else's.
+    pub loose: usize,
+}
+
+impl Place {
+    pub fn name(&self) -> &str { crate::agent::base(&self.folder) }
+
+    /// What shows it in a shell, the last commit first. Nothing of the folder's name is in it, and of the rest only what is a hash.
+    pub fn command(&self) -> String {
+        let commits: Vec<&str> = self.commits.iter().rev().map(|it| it.as_str()).filter(|it| is_hash(it)).listed();
+        let mut all = if commits.is_empty() { String::new() } else { "git show --stat -p ".to_owned() + &commits.join(" ") };
+        // `diff` says nothing of files that git doesn't know yet.
+        if self.loose > 0 {
+            if !all.is_empty() { all.push_str("; "); }
+            all.push_str("git status --short --untracked-files=all; git diff --quiet HEAD || git diff --stat -p HEAD");
+        }
+        all
+    }
+}
+
+/// How much is read of one record. A session's helpers have one each.
+const FARTHEST: u64 = super::FARTHEST;
+/// Of a reflog, whose lines have some 200 bytes.
+const LOG: u64 = 1 << 20;
+/// Lines of a record aren't always in the order of their times: in 60 sessions there were up to 114 older ones between two others.
+const LINES: u32 = 400;
+/// In milliseconds: git writes whole seconds, and the record has a command a moment before it runs and a moment after it ended.
+const BEFORE: u64 = 1_000;
+const AFTER: u64 = 1_500;
+
+/// What the session did since `since`, in milliseconds since 1970. `None` if it can't be known, or not before `until`.
+pub fn read(session: &Value, since: u64, until: Instant) -> Option<Made> {
+    let (kind, path) = super::file_of(session)?;
+    // The others' records could be read as well, but nobody has tried how often that would be right.
+    if kind != Record::Claude { return None; }
+    let mut places = committed(&path, since, u64::MAX, until)?;
+    for it in &mut places { stay(it)?; }
+    lists::keep(&mut places, |it| !it.commits.is_empty());
+    lists::sort_by(&mut places, |a, b| b.commits.len().cmp(&a.commits.len()));
+    // What isn't committed is surely its own only where it began.
+    if let Some(folder) = checkout(&super::string(session, "cwd")).map(|it| it.top) {
+        if places.is_empty() { places.put(Place { folder: folder.clone(), ..Place::default() }); }
+        if let [one] = places.as_mut_slice() && one.folder == folder { one.loose = loose(&folder, &super::string(session, "id")); }
+    }
+    lists::keep(&mut places, |it| !it.commits.is_empty() || it.loose > 0);
+    if Instant::now() >= until { return None; }
+    Some(Made { places })
+}
+
+/// Leaves only the commits that HEAD has. `None` if git doesn't say.
+fn stay(it: &mut Place) -> Option<()> {
+    if it.commits.is_empty() { return Some(()); }
+    let mut words = vec!["rev-list"];
+    words.put_all(it.commits.iter().map(|it| it.as_str()));
+    words.put_all(["^HEAD", "--"]);
+    let gone = worktree::git_with(&it.folder, &words, SOON, &[]).ok()?.good().ok()?.text().ok()?;
+    lists::keep(&mut it.commits, |commit| !gone.lines().any(|it| it == commit));
+    Some(())
+}
+
+const SOON: u64 = 2;
+
+/// Files that aren't committed, if they are surely of this session.
+fn loose(folder: &str, id: &str) -> usize {
+    if !worktree::is_ours(folder) || !is_alone(folder, id) { return 0; }
+    let said = worktree::git_with(folder, &["status", "--porcelain", "-z", "--untracked-files=all", "--no-renames"], SOON, &[]).and_then(|it| it.good());
+    said.map_or(0, |it| it.out.split(|it| *it == 0).filter(|it| !it.is_empty()).count())
+}
+
+/// Whether no other session began in this checkout, also none that has ended and still stands in the list.
+fn is_alone(folder: &str, id: &str) -> bool {
+    let Some(all) = tarae::client::Client::connect_existing().ok().and_then(|mut it| it.call("list", Value::object([])).ok()?.ok()) else { return false };
+    all.as_array().is_some_and(|all| all.iter().all(|it| super::string(it, "id") == id || checkout(&super::string(it, "cwd")).is_none_or(|it| it.top != folder)))
+}
+
+// ---- The commands.
+
+/// A command with the word `commit` in it, and between when it ran, in milliseconds.
+#[derive(Drop)]
+struct Ran { from: u64, to: u64, command: String, folder: String }
+
+/// The commits that were made by the commands between two times, also those that were taken back since.
+pub fn committed(transcript: &str, since: u64, before: u64, until: Instant) -> Option<Vec<Place>> { committed_but(transcript, since, before, until, is_passing) }
+
+/// The same without those in repositories of which `is_left_out` is true, given their folder of git's.
+fn committed_but(transcript: &str, since: u64, before: u64, until: Instant, is_left_out: fn(&str) -> bool) -> Option<Vec<Place>> {
+    let mut all = Vec::new();
+    commands(transcript, false, since, before, until, &mut all)?;
+    for it in helpers(transcript, since) { commands(&it, true, since, before, until, &mut all)?; }
+    let (mut places, mut known): (Vec<(Checkout, Vec<Event>, Vec<Event>)>, Table<u64, Option<usize>>) = (Vec::new(), Table::default());
+    let home = env::home().unwrap_or_default();
+    for ran in &all {
+        let mut been: Vec<usize> = Vec::new();
+        for folder in visited(&ran.command, &ran.folder, &home) {
+            let key = record::id(folder.as_bytes());
+            let at = match known.get(&key) {
+                Some(at) => *at,
+                None => {
+                    let at = checkout(&folder).filter(|it| !is_left_out(&it.git)).map(|it| {
+                        places.iter().position(|place| place.0.top == it.top).unwrap_or_else(|| {
+                            let events = log(&it.git, since);
+                            places.put((it, events, Vec::new()));
+                            places.len() - 1
+                        })
+                    });
+                    known.insert(key, at);
+                    at
+                }
+            };
+            if let Some(at) = at && !been.contains(&at) { been.put(at); }
+        }
+        for at in been {
+            let Some((_, events, found)) = places.get_mut(at) else { continue };
+            for it in events.iter() {
+                let is_then = it.at.saturating_add(BEFORE + 999) >= ran.from && it.at <= ran.to.saturating_add(AFTER);
+                if is_then && !found.iter().any(|other| other.commit == it.commit) { found.put(it.clone()); }
+            }
+        }
+        if Instant::now() >= until { return None; }
+    }
+    // As git has written them down: more than one may be of the same second.
+    Some(places.into_iter().filter(|it| !it.2.is_empty()).map(|(it, events, found)| {
+        let commits = events.into_iter().rev().filter(|it| found.contains(it)).map(|it| it.commit).listed();
+        Place { folder: it.top, commits, loose: 0 }
+    }).listed())
+}
+
+/// The records of the agents that this one had work for it, which have changed since.
+fn helpers(transcript: &str, since: u64) -> Vec<String> {
+    let (mut out, mut next) = (Vec::new(), 0);
+    let mut folders: Vec<String> = transcript.strip_suffix(".jsonl").map(|it| format!("{it}/subagents")).into_iter().listed();
+    while let Some(folder) = folders.get(next).cloned() {
+        next += 1;
+        let Ok(all) = fs::read_dir(folder.as_str()) else { continue };
+        for it in all {
+            let Some(name) = it.ok().and_then(|it| it.file_name().into_string().ok()) else { continue };
+            let path = format!("{folder}/{name}");
+            let Ok(about) = fs::symlink_metadata(&path) else { continue };
+            // Some have folders of their own in it, though nobody has thousands.
+            if about.is_dir() { if folders.len() < 100 { folders.put(path); } }
+            else if name.ends_with(".jsonl") && about.mtime().max(0) as u64 * 1000 + 999 >= since { out.put(path); }
+        }
+    }
+    out
+}
+
+/// Those of one record that began between two times.
+fn commands(path: &str, is_helper: bool, since: u64, before: u64, until: Instant, out: &mut Vec<Ran>) -> Option<()> {
+    let mut lines = Backward::open(path, FARTHEST)?;
+    // By the hash of the call's id: when the answer came, and whether the command went on after it; and when one in the background ended.
+    let (mut answers, mut ended): (Table<u64, (u64, bool)>, Table<u64, u64>) = (Table::default(), Table::default());
+    let (mut count, mut older) = (0u32, 0);
+    while let Some(line) = lines.next() {
+        count = count.wrapping_add(1);
+        if count % 256 == 0 && Instant::now() >= until { return None; }
+        let Some(it) = Line::of(line, is_helper) else { continue };
+        older = if it.at < since { older + 1 } else { 0 };
+        if older >= LINES { return Some(()); }
+        if let Some(id) = between(line, b"<tool-use-id>").filter(|_| find_all(b"<status>", line).is_some()) { ended.insert(record::id(id), it.at); }
+        let Some(message) = it.message else { continue };
+        if !it.is_agent {
+            let is_behind = it.result.filter(|it| it.first() == Some(&b'{')).and_then(|it| field(it, "backgroundTaskId")).is_some_and(|it| it != b"null");
+            for part in field(message, "content").map(items).unwrap_or_default() {
+                if let Some(id) = field(part, "tool_use_id").and_then(|it| Json { text: it, at: 0 }.id()) { answers.insert(id, (it.at, is_behind)); }
+            }
+            continue;
+        }
+        if it.at < since || it.at >= before || find_all(b"commit", line).is_none() { continue; }
+        for part in field(message, "content").map(items).unwrap_or_default() {
+            if field(part, "type") != Some(b"\"tool_use\"") || field(part, "name") != Some(b"\"Bash\"") { continue; }
+            let Some(input) = field(part, "input") else { continue };
+            let Some(command) = field(input, "command").and_then(text).filter(|it| has_word(it, "commit")) else { continue };
+            let Some(id) = field(part, "id").and_then(|it| Json { text: it, at: 0 }.id()) else { continue };
+            let answer = answers.get(&id).copied();
+            let is_behind = answer.is_some_and(|it| it.1) || field(input, "run_in_background") == Some(b"true");
+            // How long one went on in the background of whose end nobody told isn't known, and others commit meanwhile.
+            let to = ended.get(&id).copied().filter(|_| is_behind).or(answer.map(|it| it.0)).unwrap_or(it.at);
+            out.put(Ran { from: it.at, to, command, folder: it.folder.and_then(text).unwrap_or_default() });
+        }
+    }
+    Some(())
+}
+
+/// What is needed of a line of Claude Code's record.
+struct Line<'a> { at: u64, is_agent: bool, message: Option<&'a [u8]>, result: Option<&'a [u8]>, folder: Option<&'a [u8]> }
+
+impl<'a> Line<'a> {
+    fn of(line: &'a [u8], is_helper: bool) -> Option<Line<'a>> {
+        let mut json = Json { text: line, at: 0 };
+        let mut it = Line { at: 0, is_agent: false, message: None, result: None, folder: None };
+        json.begin(b'{')?;
+        while let Some(key) = json.key() {
+            match key {
+                b"type" => match json.string()? {
+                    b"assistant" => it.is_agent = true,
+                    b"user" | b"attachment" | b"queue-operation" => {}
+                    _ => return None,
+                },
+                b"timestamp" => it.at = record::time(json.string()?)?,
+                b"message" => it.message = json.value(),
+                b"toolUseResult" => it.result = json.value(),
+                b"cwd" => it.folder = json.value(),
+                // An agent's, in older records.
+                b"isSidechain" => if json.value() == Some(b"true") && !is_helper { return None; },
+                _ => json.skip()?,
+            }
+        }
+        if it.at == 0 { None } else { Some(it) }
+    }
+}
+
+/// What stands after `mark`, up to the next `<`.
+fn between<'a>(line: &'a [u8], mark: &[u8]) -> Option<&'a [u8]> {
+    let rest = line.get(find_all(mark, line)? + mark.len()..)?;
+    rest.get(..record::find(b'<', rest)?)
+}
+
+fn is_letter(it: char) -> bool { it.is_alphanumeric() || it == '_' }
+
+fn has_word(text: &str, word: &str) -> bool {
+    text.match_indices(word).any(|(at, _)| !text[..at].chars().next_back().is_some_and(is_letter) && !text[at + word.len()..].chars().next().is_some_and(is_letter))
+}
+
+// ---- Where a command goes.
+
+/// Every folder that a command goes through: where it begins, each `cd`, and each `git -C`. It is read and not run, so what it finds out
+/// while it runs isn't known. A folder too many does no harm, as git is asked what happened there.
+fn visited(command: &str, folder: &str, home: &str) -> Vec<String> {
+    let text = without_input(command);
+    let bytes = text.as_bytes();
+    let byte = |at: usize| bytes.get(at).copied().unwrap_or(b'\n');
+    let mut all = vec![folder.to_owned()];
+    let (mut here, mut before) = (folder.to_owned(), folder.to_owned());
+    let mut outer: Vec<String> = Vec::new();
+    let mut values: Vec<(String, String)> = vec![("HOME".to_owned(), home.to_owned())];
+    // Whether a command may begin at this place.
+    let (mut at, mut begins) = (0, true);
+    while at < bytes.len() {
+        let c = byte(at);
+        if !(c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80) {
+            match c {
+                b'(' => { outer.put(here.clone()); begins = true; }
+                b')' => { if let Some(it) = outer.pop() { here = it; } begins = false; }
+                b';' | b'&' | b'|' | b'{' | b'\n' => begins = true,
+                b' ' | b'\t' | b'\r' => {}
+                _ => begins = false,
+            }
+            at += 1;
+            continue;
+        }
+        let mut end = at;
+        while end < bytes.len() && (byte(end).is_ascii_alphanumeric() || byte(end) == b'_' || byte(end) >= 0x80) { end += 1; }
+        let word = &text[at..end];
+        let is_apart = at == 0 || matches!(byte(at - 1), b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'(' | b'{');
+        if byte(end) == b'=' && is_apart && !c.is_ascii_digit() {
+            // What another command gives isn't known, but where that goes is.
+            if text[end + 1..].starts_with("$(") { at = end + 2; continue; }
+            let (value, next) = argument(&text, end + 1);
+            let value = filled(&value, &values, home);
+            lists::keep(&mut values, |it| it.0 != word);
+            values.put((word.to_owned(), value));
+            at = next;
+            continue;
+        }
+        at = end;
+        match word {
+            "cd" | "pushd" if begins && matches!(byte(end), b' ' | b'\t') => {
+                let (value, next) = argument(&text, blank(bytes, end));
+                at = next;
+                begins = false;
+                let to = if value == "-" { before.clone() } else { joined(&here, &filled(&value, &values, home)) };
+                before = std::mem::replace(&mut here, to);
+                all.put(here.clone());
+            }
+            // What a shell has before a command stays before it.
+            "then" | "do" | "else" | "elif" | "if" | "while" | "until" | "time" if begins => {}
+            "git" => {
+                begins = false;
+                let mut to: Option<String> = None;
+                loop {
+                    let next = blank(bytes, at);
+                    if next == at || byte(next) != b'-' { break; }
+                    let (option, after) = argument(&text, next);
+                    at = after;
+                    if !matches!(option.as_str(), "-C" | "-c") { continue; }
+                    let (value, after) = argument(&text, blank(bytes, at));
+                    at = after;
+                    if option == "-C" { to = Some(joined(to.as_deref().unwrap_or(&here), &filled(&value, &values, home))); }
+                }
+                all.put_all(to);
+            }
+            _ => begins = false,
+        }
+    }
+    all
+}
+
+fn blank(bytes: &[u8], mut at: usize) -> usize { while matches!(bytes.get(at), Some(b' ' | b'\t')) { at += 1; } at }
+
+/// Stands for a `$` that is one, as in `'$A'`, until the values are put in.
+const DOLLAR: &str = "\u{1}";
+
+/// The word that begins here, and where it ends. A quote is around all of it or, as in `"$A"/b`, a part.
+fn argument(text: &str, from: usize) -> (String, usize) {
+    let mut out = String::new();
+    // The quote that it is in, and how much there was before that. One that doesn't end on its line is none.
+    let mut inside: Option<(u8, usize, usize)> = None;
+    let mut is_itself = false;
+    let mut at = from;
+    while let Some(c) = text[at..].chars().next() {
+        let quote = inside.map(|it| it.0);
+        if std::mem::replace(&mut is_itself, false) && c != '\n' {
+            if c == '$' { out.push_str(DOLLAR); } else { out.put(c); }
+        } else {
+            match (c, quote) {
+                ('\n', _) => break,
+                ('\\', None | Some(b'"')) => is_itself = true,
+                ('\'' | '"', None) => inside = Some((c as u8, out.len(), at)),
+                (_, Some(it)) if c == it as char => inside = None,
+                (' ' | '\t' | '\r' | ';' | '&' | '|' | ')', None) => break,
+                ('$', Some(b'\'')) => out.push_str(DOLLAR),
+                _ => out.put(c),
+            }
+        }
+        at += c.len_utf8();
+    }
+    if let Some((_, size, before)) = inside { out.truncate(size); at = before; }
+    (out, at)
+}
+
+/// With the values that the command itself has given. A name that isn't known stays, and so there is no such folder.
+fn filled(text: &str, values: &[(String, String)], home: &str) -> String {
+    let mut out = String::new();
+    let mut rest = match text.strip_prefix('~') { Some(it) if it.is_empty() || it.starts_with('/') => { out.push_str(home); it } _ => text };
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let (name, next) = match after.strip_prefix('{') {
+            Some(it) => match it.find('}') { Some(end) => (&it[..end], &it[end + 1..]), None => ("", after) },
+            None => { let end = after.find(|c: char| !is_letter(c)).unwrap_or(after.len()); after.split_at(end) }
+        };
+        match values.iter().find(|it| it.0 == name) {
+            Some((_, value)) => out.push_str(value),
+            None => { out.push('\0'); }
+        }
+        rest = next;
+    }
+    out.push_str(rest);
+    out.replace(DOLLAR, "$")
+}
+
+/// A path from a folder on, without its `.` and `..`.
+fn joined(folder: &str, path: &str) -> String {
+    let whole = if path.starts_with('/') { path.to_owned() } else { format!("{folder}/{path}") };
+    let mut parts: Vec<&str> = Vec::new();
+    for it in whole.split('/') {
+        match it { "" | "." => {} ".." => { parts.pop(); } _ => parts.put(it) }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+/// A command without the lines that are written in it for others to read (`<<END`), as those aren't run here.
+fn without_input(command: &str) -> String {
+    let lines = command.split('\n').listed();
+    let (mut out, mut next) = (String::new(), 0);
+    while let Some(line) = lines.get(next) {
+        next += 1;
+        out.push_str(line);
+        out.push('\n');
+        for after in line.split("<<").skip(1) {
+            let after = after.trim_start_matches(['-', ' ', '\t', '"', '\'', '\\']);
+            let word = &after[..after.find(|c: char| !is_letter(c)).unwrap_or(after.len())];
+            // Without its end it isn't one, but a shift or a string.
+            if !word.is_empty() && let Some(end) = lines.get(next..).and_then(|it| it.iter().position(|it| it.trim() == word)) { next += end + 1; }
+        }
+    }
+    out
+}
+
+// ---- What git has written down.
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+struct Checkout { top: String, /** Its own folder of git's, where its HEAD is. */ git: String }
+
+/// The checkout that a folder is in.
+fn checkout(folder: &str) -> Option<Checkout> {
+    if !folder.starts_with('/') || folder.contains('\0') { return None; }
+    for above in Path::new(folder).ancestors() {
+        let dot = above.join(".git");
+        let Ok(about) = fs::metadata(&dot) else { continue };
+        let top = fs::canonicalize(above).ok()?;
+        let git = if about.is_dir() { dot } else { above.join(fs::read_to_string(&dot).ok()?.trim_end().strip_prefix("gitdir: ")?) };
+        return Some(Checkout { top: top.to_str()?.to_owned(), git: fs::canonicalize(git).ok()?.to_str()?.to_owned() });
+    }
+    None
+}
+
+/// Agents try things in repositories that they make for it, and nobody wants to hear of those. A worktree there of a repository that is
+/// somewhere else is none of them.
+fn is_passing(git: &str) -> bool {
+    ["/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/", "/var/tmp/", "/private/var/tmp/"].iter().any(|it| git.starts_with(*it))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+struct Event { at: u64, commit: String }
+
+/// The commits that HEAD of a checkout came to by being made there, the last ones first. One that joins two branches is none that says
+/// what was done.
+fn log(git: &str, since: u64) -> Vec<Event> {
+    let mut out = Vec::new();
+    let Some(mut lines) = Backward::open(&format!("{git}/logs/HEAD"), LOG) else { return out };
+    while let Some(line) = lines.next() {
+        let Some((at, is_made, commit)) = entry(line) else { continue };
+        // Not the end of them: whoever gives a commit another time has them out of order.
+        if is_made && at.saturating_add(BEFORE) >= since { out.put(Event { at, commit }); }
+    }
+    out
+}
+
+/// `OLD NEW Name <mail> 1700000000 +0900\tcommit: what it is`
+fn entry(line: &[u8]) -> Option<(u64, bool, String)> {
+    let tab = record::find(b'\t', line)?;
+    let (who, what) = (line.get(..tab)?, line.get(tab + 1..)?);
+    let commit = std::str::from_utf8(who.split(|it| *it == b' ').nth(1)?).ok()?;
+    let at = std::str::from_utf8(who.rsplit(|it| *it == b' ').nth(1)?).ok()?.parse::<u64>().ok()?;
+    if !is_hash(commit) { return None; }
+    let is_made = [&b"commit"[..], b"cherry-pick", b"revert"].iter().any(|it| what.starts_with(*it)) && !what.starts_with(b"commit (merge)");
+    Some((at.saturating_mul(1000), is_made, commit.to_owned()))
+}
+
+fn is_hash(it: &str) -> bool { matches!(it.len(), 40 | 64) && it.bytes().all(|it| matches!(it, b'0'..=b'9' | b'a'..=b'f')) }
+
+#[cfg(test)]
+mod tests;

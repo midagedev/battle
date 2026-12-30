@@ -83,7 +83,7 @@
 - 안내에 `battle brief`와 맡긴 뒤의 한 줄을 넣었고, 늘 주는 한마디에 "사람이 세션끼리 돕기를 바란다"를
   더했다. 없으면 훅으로 온 편지를 사용자의 말이 아니라며 무시했다. `talk::brief()`는 `meta.rt`만 쓴다.
 - `battle meta`는 사람이 쓰는 명령이라 넣지 않는다.
-- 시험은 명령을 `talk.rt`에서만 찾는다. 다른 파일의 명령을 넣으면 `it_names_only_what_there_is`에 그 파일도 더한다.
+- 시험은 명령을 `talk/commands.rt`에서 찾는다. 다른 파일의 명령을 넣으면 `it_names_only_what_there_is`에 그 파일도 더한다.
 
 ## 제안과 모르는 것
 

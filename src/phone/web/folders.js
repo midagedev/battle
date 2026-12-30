@@ -73,43 +73,42 @@ const battleFolders = (() => {
 
   // ---- What one reads
 
-  /// So much of the way to a folder as tells it from the others with its name, or else the folder that it is in.
-  function above(f, all) {
-    const way = path => path.split(/[/\\]/).slice(0, -1), own = way(f.path), others = all.filter(it => it !== f && it.name === f.name).map(it => way(it.path));
-    let n = 1;
-    while (n < own.length && others.some(it => it.slice(-n).join("/") === own.slice(-n).join("/"))) n++;
-    return own.slice(-n).filter(Boolean).join("/") || "/";
-  }
-
-  function row(f, all, twice, showsWay) {
-    const it = document.createElement("button"), put = (name, text) => { if (!text) return; const one = document.createElement("span"); one.className = name; one.textContent = text; it.append(one); };
+  /// Two lines, of which the second comes later: what ran there last, or what the project says of itself. The row is as high without it.
+  function rowOf(name, of, how, line, act) {
+    const it = document.createElement("button"), first = document.createElement("span"), put = (to, name, text) => { const one = document.createElement("span"); one.className = name; one.textContent = text; to.append(one); };
     it.type = "button";
     it.className = "folder";
-    put("name", f.name);
-    put("of", showsWay || twice.has(f.name) ? above(f, all) : "");
-    const open = on.count(f);
-    put("how", [open && many("{n} open", "{n} open", { n: open }), !f.near && f.at && on.ago(f.at)].filter(Boolean).join(" · "));
-    if (f === on.now()) it.setAttribute("aria-current", "true");
-    it.addEventListener("click", () => on.choose(f));
+    put(first, "name", name);
+    if (of) put(first, "of", of);
+    if (how) put(first, "how", how);
+    it.append(first);
+    put(it, "line", line);
+    it.addEventListener("click", act);
     return it;
   }
+  function row(f) {
+    const open = on.count(f), it = rowOf(f.name, f.short || f.path, open ? many("{n} open", "{n} open", { n: open }) : !f.near && f.at ? on.ago(f.at) : "", f.line || "", () => on.choose(f));
+    if (f === on.now()) it.setAttribute("aria-current", "true");
+    return it;
+  }
+  /// The way to a new one, of what was written.
+  const newRow = name => rowOf(name ? t("New project “{name}”", { name }) : t("New project…"), "", "", t("In {place}", { place: on.place(), as: "the folder that a project will be in" }), () => on.make(name));
   const title = text => { const it = document.createElement("h2"); it.textContent = text; return it; };
 
   let shown = [];
   function draw() {
-    const all = on.all(), text = $("folders-words").value.trim(), box = $("folders-all"), names = new Set(), twice = new Set();
-    for (const f of all) { if (names.has(f.name)) twice.add(f.name); names.add(f.name); }
-    const one = (f, showsWay) => row(f, all, twice, showsWay);
+    const all = on.all(), text = $("folders-words").value.trim(), box = $("folders-all");
     if (text) {
       shown = find(all, text);
-      const words = wordsOf(text), byWay = f => words.some(word => fit(word, lettersOf(f)) === 3);
-      box.replaceChildren(...shown.map(f => one(f, byWay(f))));
-      if (!shown.length) { const none = document.createElement("p"); none.className = "small"; none.textContent = t("No project is called that. One that battle doesn't know yet has to be opened on the Mac once."); box.append(none); }
+      // What nothing here is called can be made.
+      const isNew = on.place() && !all.some(f => small(f.name) === small(text));
+      box.replaceChildren(...shown.map(row), ...isNew ? [newRow(text)] : []);
+      if (!shown.length && !isNew) { const none = document.createElement("p"); none.className = "small"; none.textContent = t("No project is called that. One that battle doesn't know yet has to be opened there once."); box.append(none); }
       return;
     }
     const used = all.filter(f => !f.near), recent = used.slice(0, RECENT), rest = [...used.slice(RECENT), ...all.filter(f => f.near)].sort((a, b) => (b.at || 0) - (a.at || 0));
     shown = [...recent, ...rest];
-    box.replaceChildren(...recent.length ? [title(t("Recent", { as: "projects" })), ...recent.map(f => one(f))] : [], ...rest.length ? [title(t("Other projects")), ...rest.map(f => one(f))] : []);
+    box.replaceChildren(...on.place() ? [newRow("")] : [], ...recent.length ? [title(t("Recent", { as: "projects" })), ...recent.map(row)] : [], ...rest.length ? [title(t("Other projects")), ...rest.map(row)] : []);
   }
 
   function open() {
@@ -124,5 +123,5 @@ const battleFolders = (() => {
     // The best of what was found, with the keyboard alone.
     $("folders-seek").addEventListener("submit", event => { event.preventDefault(); if ($("folders-words").value.trim() && shown.length) on.choose(shown[0]); });
   }
-  return { begin, open, draw, find, above };
+  return { begin, open, draw, find };
 })();

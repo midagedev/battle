@@ -1,0 +1,482 @@
+//! What only the battle of a machine knows of its sessions: whose turn it is and since when, the last words, and at which limit one is. Over
+//! there it is `battle far facts` that says it ([`answer`]), and here [`Told::put_on`] puts it where a session of this Mac has the same, so
+//! that no screen has to ask where a session is.
+//!
+//! Nobody asks by the clock. tarae's daemon says at once when a session is at something else, and only then, and once when a line begins, this
+//! is asked, for the sessions that it is about ([`Book`]). Between that and the answer nothing of the turn before is said: it would call the
+//! person for something that they have seen. `docs/WHY.md` 307.
+//!
+//! What a machine says is only shown. No leave to do anything comes of it. The words are kept in memory, and in no file.
+
+use crate::back::plain as words;
+use crate::hook;
+use crate::list::{CALLS_AFTER, Session};
+use crate::quota::Reached;
+use crate::{account, agent, brief, daemon, last, serves, talk};
+use std::time::Duration;
+use tarae::client::Client;
+use tarae::json::Value;
+use tarae_vt::lists::{self, Grow, ToList};
+
+pub const WORD: &str = "facts";
+/// Letters of what was said that are sent and taken, as many as a card has room for, and sessions of one question.
+const LETTERS: usize = 400;
+const MOST: usize = 500;
+
+/// What a session is at, as far as its hooks have something new to say when that changes. An answer to a question isn't, nor is what runs below
+/// it. `waits` is what the program says that its turn has left running, if it waits only for that.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+struct At { state: String, waits: String }
+
+impl At {
+    fn of(state: &str, waits: &str) -> At { At { state: if state == "blocked" { "working" } else { state }.to_owned(), waits: daemon::one_line(waits) } }
+    fn of_session(it: &Session) -> At {
+        // As `hook::is_waiting_for_commands` has it.
+        let waits = it.message.as_deref().filter(|said| it.state == "working" && it.source == "osc7501" && said.ends_with("still running"));
+        At::of(if it.exited { "exited" } else { it.state.as_str() }, waits.unwrap_or(""))
+    }
+}
+
+// ---- The machine that is asked.
+
+/// The program says how it is, and its hook what has happened, one a moment after the other. So long the later one is waited for.
+const LATE: u32 = 15;
+
+fn is_late(it: &Session) -> bool {
+    match it.state.as_str() {
+        _ if it.exited => false,
+        "done" | "error" => it.ended.is_none() && hook::facts(&it.id).is_some_and(|it| !it.is_over && !it.is_limited),
+        "working" => it.ended.is_some() && !it.is_behind,
+        _ => false,
+    }
+}
+
+pub fn answer(what: &Value) -> Value {
+    let ids = what.get("ids").and_then(Value::as_array).map(|all| all.iter().filter_map(Value::as_str).take(MOST).listed()).unwrap_or_default();
+    let mut out = Value::object([]);
+    // No daemon is started for it.
+    if let Ok(mut client) = Client::connect_existing() {
+        for n in 0..=LATE {
+            let Ok(raw) = daemon::sessions(&mut client) else { break };
+            let all = daemon::listed(&raw);
+            if n < LATE && all.iter().any(|it| ids.contains(&it.id.as_str()) && is_late(it)) { std::thread::sleep(Duration::from_millis(100)); continue; }
+            for (it, raw) in all.iter().zip(raw.as_array().into_iter().flatten()).filter(|it| ids.contains(&it.0.id.as_str())) { out[it.id.as_str()] = said_of(it, raw); }
+            break;
+        }
+    }
+    // Last, so that the time is that of the answer.
+    Value::object([("sessions", out), ("now", talk::now().into())])
+}
+
+fn said_of(it: &Session, raw: &Value) -> Value {
+    let facts = hook::facts(&it.id).unwrap_or_default();
+    let (mut held, mut can_call, mut looks_at) = (it.held, it.can_call, None);
+    // Only here it can be seen whether what runs on is a server, and not before it would call.
+    if let (Some((agent, count)), Some(ended)) = (it.may_serve, it.ended) {
+        let at = ended.saturating_add(CALLS_AFTER);
+        if talk::now() < at { looks_at = Some(at); } else if serves::serves(agent, ended, count) { (held, can_call) = (None, true); }
+    }
+    let status = |key: &str| raw.get("status").and_then(|it| it.get(key)).cloned().unwrap_or(Value::Null);
+    let is_theirs = facts.asked > 0 && facts.asked >= facts.lettered && !facts.task.starts_with('<');
+    let (last, request) = last::both(&it.id).unwrap_or_default();
+    Value::object([
+        ("pid", raw.get("pid").cloned().unwrap_or(Value::Null)), ("state", status("state")), ("waits", if hook::is_waiting_for_commands(raw) { status("message") } else { Value::Null }),
+        ("is_done", (it.state == "done").into()), ("is_behind", it.is_behind.into()), ("asked", it.asked.into()), ("ended", it.ended.into()), ("held", held.into()),
+        ("runs_since", it.runs_since.into()), ("looks_at", looks_at.into()), ("can_call", can_call.into()), ("is_given", it.is_given.into()), ("awaits", it.awaits.into()),
+        ("tasks", (it.tasks as u64).into()), ("limit", it.limit.map(|it| it.until.unwrap_or(0)).into()), ("account", account::of(&it.id).unwrap_or_default().as_str().into()),
+        ("last", last.as_str().into()), ("request", request.as_str().into()),
+        ("said", if is_theirs { brief::one_line(&facts.task, LETTERS) } else { String::new() }.as_str().into()),
+        ("answer", if facts.is_over { words::opening(&facts.said, LETTERS) } else { String::new() }.as_str().into()),
+    ])
+}
+
+// ---- The other clock.
+
+/// How far this clock is ahead of the other one, and how far off that can be: an answer is on its way for a while.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Clock { ahead: i64, wide: u64 }
+
+impl Clock {
+    /// `there` was the time there, somewhen between the two of this Mac. What was measured better before stays, unless it can't be so any more:
+    /// one of the two clocks was set.
+    fn heard(old: Option<Clock>, from: u64, there: u64, to: u64) -> Clock {
+        let less = |at: u64| at as i64 - there.min(i64::MAX as u64) as i64;
+        let new = Clock { ahead: less(to), wide: to.saturating_sub(from) };
+        old.filter(|it| it.wide <= new.wide && (less(from)..=less(to)).contains(&it.ahead)).unwrap_or(new)
+    }
+    fn here(self, at: u64) -> u64 { at.saturating_add_signed(self.ahead) }
+}
+
+// ---- What was heard.
+
+/// When the person spoke, when the turn ended, until when it is held, since when something runs, and when to ask again whether that is a server.
+type Times = [Option<u64>; 5];
+const TIMES: [&str; 5] = ["asked", "ended", "held", "runs_since", "looks_at"];
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Drop)]
+pub struct Told {
+    /// As that machine said it, and by the clock of this one.
+    there: Times,
+    here: Times,
+    is_done: bool,
+    is_behind: bool,
+    can_call: bool,
+    is_given: bool,
+    awaits: bool,
+    tasks: usize,
+    limit: Option<u64>,
+    /// As [`last::both`] has them.
+    pub last: (String, String),
+    /// What the person said last, and what the agent answered.
+    pub said: String,
+    pub answer: String,
+}
+
+impl Told {
+    fn of(it: &Value, clock: Clock, before: Option<&Told>, now: u64) -> Told {
+        let is = |key: &str| it.get(key).and_then(Value::as_bool) == Some(true);
+        let text = |key: &str, most: usize| daemon::one_line(it.get(key).and_then(Value::as_str).unwrap_or("")).trim().chars().take(most).collect::<String>();
+        let there = TIMES.map(|key| it.get(key).and_then(Value::as_u64).filter(|at| *at > 0));
+        let here = std::array::from_fn(|n| match before.filter(|it| it.there[n] == there[n]) {
+            // The same moment stays the same here, whatever the clocks do: a turn that ended at another time would be another turn.
+            Some(before) => before.here[n],
+            // What has happened there has happened, though the clocks don't agree to the moment.
+            None => there[n].map(|at| clock.here(at)).map(|at| if matches!(TIMES[n], "held" | "looks_at") { at } else { at.min(now) }),
+        });
+        Told {
+            there, here, is_done: is("is_done"), is_behind: is("is_behind"), can_call: is("can_call"), is_given: is("is_given"), awaits: is("awaits"),
+            tasks: it.get("tasks").and_then(Value::as_u64).unwrap_or(0).min(1000) as usize, limit: it.get("limit").and_then(Value::as_u64),
+            last: (text("last", LETTERS), text("request", LETTERS)), said: text("said", LETTERS), answer: text("answer", LETTERS),
+        }
+    }
+
+    /// Puts it where a session of this Mac has the same. With `is_old` it has done something since, and nothing is said of its turn.
+    fn put_on(&self, it: &mut Session, is_old: bool, now: u64) {
+        it.asked = self.here[0];
+        if is_old { return; }
+        if it.state == "idle" && self.is_done { it.state = "done".to_owned(); }
+        it.ended = self.here[1];
+        // This is of the provider's clock.
+        it.limit = self.limit.filter(|at| *at == 0 || at.saturating_mul(1000) > now).map(|at| Reached { until: Some(at).filter(|at| *at > 0) });
+        if it.ended.is_none() { return; }
+        (it.held, it.runs_since, it.can_call) = (self.here[2], self.here[3], self.can_call);
+        (it.is_given, it.awaits, it.tasks) = (self.is_given && it.asked.is_none(), self.awaits, it.tasks.max(self.tasks));
+        it.is_behind = self.is_behind && it.state == "working";
+    }
+
+    /// When the person said that.
+    pub fn asked(&self) -> Option<u64> { self.here[0] }
+}
+
+/// One session of a machine, with what was heard of it.
+#[derive(Clone, Drop)]
+struct Known { id: String, mark: String, at: At, is_due: bool, is_old: bool, told: Option<Told>, /** Somebody will ask again then. */ again: Option<u64> }
+
+/// All that is known of the sessions of one machine, and what is to be asked.
+#[derive(Default, Drop)]
+pub struct Book {
+    all: Vec<Known>,
+    clock: Option<Clock>,
+    /// The battle there knows no such question. It isn't asked again on this line.
+    is_deaf: bool,
+    /// Somebody is asking.
+    pub is_asking: bool,
+}
+
+impl Book {
+    /// A line begins, over which nothing was asked yet. What is known stays: what the person has seen doesn't become news by this.
+    pub fn begin(&mut self) {
+        self.is_deaf = false;
+        for it in &mut self.all { (it.is_due, it.again) = (true, None); }
+    }
+
+    /// The sessions as the daemon there has them now.
+    pub fn listed(&mut self, sessions: &[Session]) {
+        // A number that is given again is another session.
+        lists::keep(&mut self.all, |own| sessions.iter().any(|it| it.id == own.id && it.mark.as_ref() == Some(&own.mark)));
+        for it in sessions {
+            let Some(mark) = it.mark.as_ref().filter(|_| agent::of(&it.program).is_some()) else { continue };
+            let at = At::of_session(it);
+            match self.all.iter_mut().find(|own| own.id == it.id) {
+                Some(own) => own.goes_to(at),
+                None => self.all.put(Known { id: it.id.clone(), mark: mark.clone(), at, is_due: true, is_old: true, told: None, again: None }),
+            }
+        }
+    }
+
+    /// An event of the daemon there. Of a turn that was over in a moment a list may show nothing.
+    pub fn happened(&mut self, host: &str, event: &Value) {
+        let text = |key: &str| event.get(key).and_then(Value::as_str).unwrap_or("");
+        if text("event") != "status" { return; }
+        let it = Session { state: text("state").to_owned(), source: text("source").to_owned(), message: Some(text("message").to_owned()), ..Session::default() };
+        let id = super::full(host, text("session"));
+        if let Some(own) = self.all.iter_mut().find(|own| own.id == id && own.at.state != "exited") { own.goes_to(At::of_session(&it)); }
+    }
+
+    pub fn is_due(&self) -> bool { !self.is_deaf && self.all.iter().any(|it| it.is_due) }
+    /// Those to ask about now, by their numbers there.
+    pub fn due(&mut self) -> Vec<String> {
+        if self.is_deaf { return Vec::new(); }
+        self.all.iter_mut().filter(|it| it.is_due).map(|it| { it.is_due = false; super::apart(&it.id).1.to_owned() }).listed()
+    }
+    /// There was no answer about these.
+    pub fn missed(&mut self, numbers: &[String]) { for it in &mut self.all { it.is_due |= numbers.iter().any(|n| n == super::apart(&it.id).1); } }
+    pub fn is_refused(&mut self) { self.is_deaf = true; }
+
+    /// Takes an answer that was asked for at `from` and came at `to`, and gives the account of each session, and when to ask again about which.
+    pub fn hear(&mut self, answer: &Value, from: u64, to: u64) -> (Vec<(String, String)>, Vec<(String, u64)>) {
+        let (mut accounts, mut later) = (Vec::new(), Vec::new());
+        let Some(there) = answer.get("now").and_then(Value::as_u64) else { return (accounts, later) };
+        let clock = Clock::heard(self.clock, from, there, to);
+        self.clock = Some(clock);
+        for own in &mut self.all {
+            let number = super::apart(&own.id).1.to_owned();
+            let Some(it) = answer.get("sessions").and_then(|it| it.get(&number)) else { continue };
+            let pid = it.get("pid").and_then(Value::as_u64).unwrap_or(0);
+            if own.mark != daemon::far_mark(&own.id, pid) { continue; }
+            let told = Told::of(it, clock, own.told.as_ref(), to);
+            let word = |key: &str| it.get(key).and_then(Value::as_str).unwrap_or("");
+            // It may have gone on since, there or in what was heard here.
+            own.is_old = own.at.state != "exited" && own.at != At::of(word("state"), word("waits"));
+            if let Some(at) = told.here[4] && own.again.replace(at) != Some(at) { later.put((own.id.clone(), at)); }
+            if word("account").len() < 100 { accounts.put((number, daemon::one_line(word("account")))); }
+            own.told = Some(told);
+        }
+        (accounts, later)
+    }
+
+    /// It is time to look whether what this one left running is a server. `false` if it has gone on.
+    pub fn look_again(&mut self, id: &str, at: u64) -> bool {
+        let Some(own) = self.all.iter_mut().find(|own| own.id == id && !own.is_old && own.told.as_ref().is_some_and(|it| it.here[4] == Some(at))) else { return false };
+        own.is_due = true;
+        true
+    }
+
+    /// The session with all that is known of it.
+    pub fn with(&self, mut it: Session, now: u64) -> Session {
+        if let Some(own) = self.of(&it.id).filter(|own| it.mark.as_ref() == Some(&own.mark)) && let Some(told) = &own.told { told.put_on(&mut it, own.is_old, now); }
+        it
+    }
+    pub fn told(&self, id: &str) -> Option<&Told> { self.of(id)?.told.as_ref() }
+    fn of(&self, id: &str) -> Option<&Known> { self.all.iter().find(|own| own.id == id) }
+}
+
+impl Known {
+    fn goes_to(&mut self, at: At) { if self.at != at { (self.at, self.is_due, self.is_old) = (at, true, true); } }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::list::{List, Need};
+    use tarae::json;
+
+    const T: u64 = 1_800_000_000_000;
+    const HOUR: u64 = 3_600_000;
+    const MINUTE: u64 = 60_000;
+
+    fn session(state: &str) -> Session { Session { id: "pc/1".to_owned(), mark: Some("pc/1.7".to_owned()), program: "claude".to_owned(), cwd: "pc:/a".to_owned(), state: state.to_owned(), source: "osc7501".to_owned(), ..Session::default() } }
+    /// What a machine says of its session 1 at `now` by its own clock.
+    fn said(now: u64, more: &str) -> Value { json::parse(&format!(r#"{{"now":{now},"sessions":{{"1":{{"pid":7{more}}}}}}}"#)).unwrap() }
+    fn over(now: u64, asked: u64, ended: u64) -> Value { said(now, &format!(r#","state":"done","is_done":true,"can_call":true,"asked":{asked},"ended":{ended},"last":"All of it is there.","request":"make the list wider""#)) }
+    fn now_as(book: &mut Book, list: &mut List, state: &str, now: u64) {
+        let it = session(state);
+        book.listed(&[it.clone()]);
+        look(book, list, it, now);
+    }
+    fn look(book: &Book, list: &mut List, it: Session, now: u64) {
+        list.set_facts(now, Vec::new());
+        list.update(crate::daemon::given(vec![book.with(it, now)]));
+    }
+    /// The one that calls at that time.
+    fn calls(list: &mut List, now: u64) -> bool { list.set_now(now); list.called().is_some() }
+
+    /// A turn of ten seconds there, whose clock is so far ahead, up to where it is over and its facts were heard.
+    fn a_turn(ahead: i64) -> (Book, List) {
+        let there = |at: u64| at.saturating_add_signed(ahead);
+        let (mut book, mut list) = (Book::default(), List::default());
+        now_as(&mut book, &mut list, "idle", T - MINUTE);
+        assert!(book.is_due() && book.due() == ["1"] && !book.is_due());
+        now_as(&mut book, &mut list, "working", T - 10_000);
+        assert!(book.due() == ["1"]);
+        book.hear(&said(there(T - 9_900), &format!(r#","state":"working","asked":{}"#, there(T - 10_000))), T - 9_950, T - 9_900);
+        now_as(&mut book, &mut list, "done", T);
+        assert!(book.due() == ["1"]);
+        book.hear(&over(there(T + 300), there(T - 10_000), there(T - 100)), T + 200, T + 300);
+        look(&book, &mut list, session("done"), T + 300);
+        (book, list)
+    }
+
+    #[test]
+    fn a_turn_that_ends_elsewhere_calls_once_whatever_the_clock_there_says() {
+        for ahead in [0, HOUR as i64, -(HOUR as i64)] {
+            let (book, mut list) = a_turn(ahead);
+            let it = book.with(session("done"), T + 300);
+            assert_eq!((it.asked, it.ended, it.can_call), (Some(T - 10_000), Some(T - 100), true), "{ahead}");
+            assert!(!calls(&mut list, T + CALLS_AFTER - 5_000) && calls(&mut list, T + CALLS_AFTER + 1_000), "{ahead}");
+            // The person looks, and goes on to another one.
+            list.show("pc/1");
+            assert!(!calls(&mut list, T + CALLS_AFTER + 2_000));
+            list.show("");
+            assert!(!calls(&mut list, T + 5 * CALLS_AFTER) && list.is_at_turn("pc/1"));
+        }
+    }
+
+    #[test]
+    fn while_the_line_is_gone_nobody_is_called_and_after_it_only_to_what_is_new() {
+        let (mut book, mut list) = a_turn(0);
+        let away = |book: &Book, list: &mut List, at: u64| look(book, list, Session { away: true, ..session("done") }, at);
+        away(&book, &mut list, T + MINUTE);
+        assert!(!calls(&mut list, T + 2 * CALLS_AFTER) && book.told("pc/1").is_some_and(|it| it.last.0 == "All of it is there."));
+        // There again, and nobody has looked at it yet: the same turn goes on calling.
+        let at = T + 3 * CALLS_AFTER;
+        book.begin();
+        now_as(&mut book, &mut list, "done", at);
+        assert!(calls(&mut list, at));
+        list.show("pc/1");
+        list.show("");
+        away(&book, &mut list, at + MINUTE);
+        // The answer took longer this time, and the clock there was set meanwhile. It is still the turn that was seen.
+        let at = at + 2 * MINUTE;
+        book.begin();
+        now_as(&mut book, &mut list, "done", at);
+        assert!(book.due() == ["1"]);
+        book.hear(&over(at + 90_000, T - 10_000, T - 100), at, at + 4_000);
+        look(&book, &mut list, session("done"), at + 4_000);
+        assert!(!calls(&mut list, at + 5 * CALLS_AFTER));
+        // It has worked and was done while nobody heard it.
+        away(&book, &mut list, at + 5 * CALLS_AFTER);
+        let at = at + 6 * CALLS_AFTER;
+        book.begin();
+        now_as(&mut book, &mut list, "done", at);
+        assert!(!calls(&mut list, at));
+        book.hear(&over(at + 90_100, at - 2 * CALLS_AFTER + 90_000, at - CALLS_AFTER - MINUTE + 90_000), at, at + 100);
+        look(&book, &mut list, session("done"), at + 100);
+        assert!(calls(&mut list, at + 200));
+        list.show("pc/1");
+        list.show("");
+        // It worked when the line went, and its turn had long been over when it came back.
+        let at = at + HOUR;
+        now_as(&mut book, &mut list, "working", at);
+        look(&book, &mut list, Session { away: true, ..session("working") }, at + MINUTE);
+        let at = at + HOUR;
+        book.begin();
+        now_as(&mut book, &mut list, "done", at);
+        assert!(!calls(&mut list, at));
+        book.hear(&over(at + 90_100, at - HOUR + 90_000, at - CALLS_AFTER - MINUTE + 90_000), at, at + 100);
+        look(&book, &mut list, session("done"), at + 100);
+        assert!(calls(&mut list, at + 200));
+    }
+
+    #[test]
+    fn of_a_turn_that_has_just_ended_nothing_old_is_said() {
+        let (mut book, mut list) = a_turn(0);
+        let at = T + HOUR;
+        // It ends before anybody has asked, and what is known is of the turn before.
+        now_as(&mut book, &mut list, "working", at);
+        now_as(&mut book, &mut list, "done", at + 1_000);
+        let it = book.with(session("done"), at + 1_000);
+        assert!(it.ended.is_none() && !it.can_call && it.asked == Some(T - 10_000) && !calls(&mut list, at + 2_000));
+        // An answer from while it worked comes late, and isn't about how it is now.
+        book.hear(&said(at + 1_100, &format!(r#","state":"working","asked":{at}"#)), at + 900, at + 1_100);
+        assert!(book.with(session("done"), at).ended.is_none() && book.is_due());
+        // One that was over between two lists is known by the events.
+        assert!(book.due() == ["1"]);
+        book.hear(&over(at + 1_300, at, at + 1_000), at + 1_200, at + 1_300);
+        assert!(!book.is_due() && book.with(session("done"), at).ended.is_some());
+        for state in ["working", "done"] { book.happened("pc", &json::parse(&format!(r#"{{"event":"status","session":"1","state":"{state}","source":"osc7501","message":null}}"#)).unwrap()); }
+        assert!(book.is_due() && book.with(session("done"), at).ended.is_none());
+        // What it asks in the middle of a turn, and what runs below, says nothing of the turn.
+        book.due();
+        for state in ["working", "blocked", "working"] { book.listed(&[Session { tasks: 3, ..session(state) }]); book.due(); }
+        for state in ["blocked", "working"] { book.listed(&[session(state)]); assert!(!book.is_due()); }
+    }
+
+    #[test]
+    fn a_number_that_was_given_again_is_another_session() {
+        let (mut book, _) = a_turn(0);
+        let new = Session { mark: Some("pc/1.8".to_owned()), ..session("idle") };
+        assert!(book.with(new.clone(), T).asked.is_none());
+        book.listed(&[new.clone()]);
+        assert!(book.told("pc/1").is_none() && book.due() == ["1"]);
+        // An answer that is still of the one before.
+        assert!(book.hear(&over(T, T - 10, T - 5), T, T).0.is_empty() && book.told("pc/1").is_none() && book.with(new, T).asked.is_none());
+        // And one without a program has no mark, so nothing is asked of it.
+        book.listed(&[Session { mark: None, ..session("idle") }, Session { id: "pc/2".to_owned(), mark: Some("pc/2.9".to_owned()), program: "zsh".to_owned(), ..session("idle") }]);
+        assert!(!book.is_due());
+    }
+
+    #[test]
+    fn one_that_knows_no_such_question_is_as_before() {
+        let (mut book, mut list) = (Book::default(), List::default());
+        now_as(&mut book, &mut list, "working", T);
+        assert!(!book.due().is_empty());
+        book.is_refused();
+        for state in ["done", "working", "done"] { now_as(&mut book, &mut list, state, T + 1); assert!(!book.is_due() && book.due().is_empty()); }
+        assert!(list.is_at_turn("pc/1") && !calls(&mut list, T + HOUR) && list.urgent()[0].0 == Need::Look);
+        assert!(book.with(session("done"), T) == session("done"));
+        // It may be a newer one at the next line.
+        book.begin();
+        assert!(book.is_due());
+        // An answer that isn't there is asked for again.
+        let numbers = book.due();
+        book.missed(&numbers);
+        assert!(book.is_due());
+    }
+
+    #[test]
+    fn what_a_machine_says_is_cut_and_is_one_line() {
+        let mut book = Book::default();
+        book.listed(&[session("done")]);
+        let long = "가".repeat(5_000);
+        let it = json::parse(&format!(r#"{{"now":{T},"sessions":{{"1":{{"pid":7,"state":"done","ended":{big},"asked":-5,"held":"x","can_call":"yes","tasks":{big},"limit":[],"account":"{long}","last":"{long}","request":"a\nb\u001b[31m\u202ec","said":7,"answer":null}},"../2":{{"pid":1}}}}}}"#, big = u64::MAX)).unwrap();
+        assert!(book.hear(&it, T, T + 10).0.is_empty());
+        let told = book.told("pc/1").unwrap().clone();
+        assert!(told.last.0.chars().count() == LETTERS && told.last.1 == "a b[31mc" && told.said.is_empty() && told.answer.is_empty());
+        let one = book.with(session("done"), T + 10);
+        // Nothing ends later than now.
+        assert!(one.ended == Some(T + 10) && one.asked.is_none() && !one.can_call && one.held.is_none() && one.limit.is_none() && one.tasks == 1000);
+        for junk in ["{}", "[]", "7", r#"{"now":"x","sessions":{}}"#, r#"{"now":1,"sessions":[1]}"#, r#"{"now":18446744073709551615,"sessions":{"1":{"pid":7,"asked":1,"held":18446744073709551615}}}"#] { book.hear(&json::parse(junk).unwrap(), T, T + 1); }
+    }
+
+    #[test]
+    fn what_holds_a_turn_there_holds_it_here() {
+        let behind = || Session { message: Some("1 command still running".to_owned()), ..session("working") };
+        let mut book = Book::default();
+        book.listed(&[behind()]);
+        let of = |more: &str| said(T + HOUR, &format!(r#","state":"working","waits":"1 command still running","is_behind":true,"asked":{0},"ended":{0},"runs_since":{0},"held":{1}{more}"#, T + HOUR - 5, T + HOUR + 45 * MINUTE));
+        let later = book.hear(&of(&format!(r#","looks_at":{}"#, T + HOUR + CALLS_AFTER)), T, T).1;
+        let it = book.with(behind(), T);
+        assert!(it.is_behind && it.held == Some(T + 45 * MINUTE) && it.runs_since == Some(T - 5) && it.may_serve.is_none());
+        // Whether it is a server only that machine can see, so it is asked once more, when that counts, and only once.
+        assert!(later == [("pc/1".to_owned(), T + CALLS_AFTER)] && book.hear(&of(&format!(r#","looks_at":{}"#, T + HOUR + CALLS_AFTER)), T, T).1.is_empty());
+        book.due();
+        assert!(!book.look_again("pc/1", T) && book.look_again("pc/1", T + CALLS_AFTER) && book.due() == ["1"]);
+        // One of two is over: there is something new to hear.
+        book.hear(&of(""), T, T);
+        book.listed(&[Session { message: Some("2 commands still running".to_owned()), ..behind() }]);
+        assert!(book.due() == ["1"] && !book.with(behind(), T).is_behind);
+        book.listed(&[behind()]);
+        book.hear(&of(""), T, T);
+        assert!(book.with(behind(), T).is_behind);
+        // It works again.
+        book.listed(&[session("working")]);
+        assert!(!book.with(session("working"), T).is_behind && !book.look_again("pc/1", T + CALLS_AFTER));
+        // A limit is by the clock of who set it.
+        let mut book = Book::default();
+        book.listed(&[session("error")]);
+        book.hear(&said(T + HOUR, &format!(r#","state":"error","limit":{}"#, T / 1000 + 60)), T, T);
+        assert!(book.with(session("error"), T).limit == Some(Reached { until: Some(T / 1000 + 60) }) && book.with(session("error"), T + HOUR).limit.is_none());
+    }
+
+    #[test]
+    fn the_better_look_at_the_other_clock_counts_until_it_cant_be_true() {
+        let first = Clock::heard(None, T, T - HOUR + 90, T + 100);
+        assert_eq!(first, Clock { ahead: HOUR as i64 + 10, wide: 100 });
+        assert_eq!(Clock::heard(Some(first), T, T - HOUR + 900, T + 3_000), first);
+        assert_eq!(Clock::heard(Some(first), T, T - HOUR + 20, T + 40).wide, 40);
+        // It was set.
+        assert_eq!(Clock::heard(Some(first), T, T, T + 3_000).ahead, 3_000);
+        assert!(Clock { ahead: i64::MIN, wide: 0 }.here(5) == 0 && Clock::heard(None, 0, u64::MAX, 0).here(u64::MAX) < u64::MAX);
+    }
+}

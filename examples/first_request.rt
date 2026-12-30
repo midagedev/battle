@@ -1,0 +1,171 @@
+//! What becomes of a first request that an agent is given in its command: it has to arrive as it is, and once. Tried with scripts in the place of
+//! the agents, over everything after which battle starts something again.
+//! What battle does with the words around that is in `going`. It waits long enough for each of six agents: SECONDS_MAX=300
+#![dialect(Rust)]
+use battle::drive::{self, Driver};
+use battle::start::Request;
+use battle::{agent, daemon, finish, launch, restore};
+use std::os::darwin::process::{Command, Stdio};
+use std::os::unix::fs::PermissionsExt;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tarae::client::Client;
+use tarae::json::Value;
+
+/// Each start leaves a file with its arguments. `claude` keeps its conversation as the real one does, `codex` says what brings it back, and the others
+/// say nothing. What battle asks agy about its limits by itself is no start of a conversation.
+const AGENT: &str = r#"#!/bin/sh
+name=$(basename "$0")
+[ "$1" = --version ] && { echo 2.0.0; exit 0; }
+[ "$1" = usage ] && { echo "$name $*" >> "$HOME/usage"; exit 1; }
+mkdir -p "$HOME/runs"; printf '%s\0' "$@" > "$HOME/runs/$name.new.$$"; mv "$HOME/runs/$name.new.$$" "$HOME/runs/$name-$(date +%s)-$$"
+before= id=
+for word in "$@"; do [ "$before" = --resume ] && id=$word; before=$word; done
+if [ "$name" = claude ]; then
+  cfg=${CLAUDE_CONFIG_DIR:-$HOME/.claude}; mkdir -p "$cfg/sessions"
+  [ -n "$id" ] || id=$(uuidgen | tr A-Z a-z)
+  printf '{"pid":%s,"sessionId":"%s","cwd":"%s","startedAt":%s}' $$ "$id" "$PWD" "$(date +%s)000" > "$cfg/sessions/$$.json"
+  at=$cfg/projects/$(pwd -P | LC_ALL=C sed 's/[^A-Za-z0-9]/-/g'); mkdir -p "$at"; echo '{}' >> "$at/$id.jsonl"
+fi
+if [ "$name" = codex ]; then
+  coded() { printf %s "$1" | base64 | tr -d '\n'; }
+  front="pid=$$:time=$(date +%s):argv=$(coded "$0"),$(coded resume),$(coded 01a2a10c-d395-7081-812d-398c3283209e):cwd=$(coded "$PWD")"
+  printf '\033]7577;%s:mac=%s\033\\' "$front" "$(printf '%s:%s' "$front" "$OSC7577_TOKEN" | shasum -a 256 | cut -c1-64)"
+fi
+printf '\033]7501;state=idle\007'; echo ready
+while read -r line; do echo "did $line"; done
+"#;
+
+const AGENTS: [&str; 6] = ["claude", "codex", "grok", "pi", "agy", "opencode"];
+/// What would be read as something else if it weren't one argument, and behind `--`.
+const WORDS: [&str; 5] = ["둘째 줄도 있는 부탁\n\"따옴표\" 'x' $HOME `id` \\n --print resume", "resume", "-p", "--dangerously-skip-permissions", "login"];
+
+static BAD: AtomicBool = AtomicBool::new(false);
+fn check(what: &str, is: bool) {
+    println!("{} {what}", if is { "ok    " } else { "FAILED" });
+    if !is { BAD.store(true, Ordering::Relaxed); }
+}
+fn home() -> String { std::env::var("HOME").unwrap() }
+/// The arguments of every start, the last one last.
+fn starts(name: &str) -> Vec<Vec<String>> {
+    let mut all: Vec<(std::time::SystemTime, Vec<String>)> = std::fs::read_dir(&format!("{}/runs", home())).map(|it| it.filter_map(|it| it.ok()).filter(|it| it.file_name().to_string_lossy().starts_with(&format!("{name}-"))).map(|it| {
+        let said = std::fs::read(it.path()).unwrap_or_default();
+        let mut words: Vec<String> = said.split(|it| *it == 0).map(|it| String::from_utf8_lossy(it).into_owned()).collect();
+        words.pop();
+        (it.metadata().unwrap().modified().unwrap(), words)
+    }).collect()).unwrap_or_default();
+    all.sort_by_key(|it| it.0);
+    all.into_iter().map(|it| it.1.clone()).collect()
+}
+fn call(method: &str, params: Value) -> Value { match Client::connect().and_then(|mut it| it.call(method, params)) { Ok(Ok(it)) => it, _ => Value::Null } }
+fn pid_of(id: &str) -> u64 { call("get", Value::object([("session", id.into())])).get("pid").and_then(Value::as_u64).unwrap_or(0) }
+fn kill(pid: u64, how: &str) { if pid > 1 { let _ = Command::new("/bin/kill").args(&[how, &pid.to_string()]).stderr(Stdio::null()).status(); } }
+fn mark_of(id: &str) -> String { daemon::list().unwrap_or_default().into_iter().find(|it| it.id == id).and_then(|it| it.mark.clone()).unwrap_or_default() }
+
+fn main() -> ExitCode { drive::main(body) }
+
+fn body(given: &[String]) -> bool {
+    let test = std::env::var("TARAE_HOME").unwrap();
+    if home() != format!("{test}/home") {
+        let home = format!("{test}/home");
+        std::fs::create_dir_all(&format!("{home}/bin")).unwrap();
+        std::fs::create_dir_all(&format!("{home}/work")).unwrap();
+        for name in AGENTS {
+            std::fs::write(&format!("{home}/bin/{name}"), AGENT).unwrap();
+            std::fs::set_permissions(format!("{home}/bin/{name}").as_str(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for file in [".zprofile", ".bash_profile", ".profile"] { std::fs::write(&format!("{home}/{file}"), "PATH=\"$HOME/bin:/usr/bin:/bin\"; export PATH\n").unwrap(); }
+        let me = std::env::args_os().next().and_then(|it| it.into_string().ok()).unwrap();
+        return Command::new(&me).args(&given.iter().map(|it| it.as_str()).collect::<Vec<_>>()).env("HOME", &home).status().is_ok_and(|it| it.success());
+    }
+    let on = Driver::open();
+    if given.first().map(|it| it.as_str()) == Some("again") {
+        restore::begin(on.window, |_| {});
+        restore::look();
+        on.wait(4.0);
+        return true;
+    }
+    let work = format!("{}/work", home());
+    on.until(10.0, || battle::env::find("opencode").is_some());
+    let start = |name: &str, words: &str, full: bool| launch::session(&Request {
+        argv: agent::asked(vec![name.to_owned()], words).unwrap(), cwd: work.clone(), label: Some(name.to_owned()), account: None, tree: None, provider: None, full_access: Some(full), first: None,
+    });
+    for name in AGENTS {
+        // As it is, whatever it looks like, and nothing of battle's behind it.
+        let mut odd = Vec::new();
+        for words in WORDS { for full in [false, true] {
+            let count = starts(name).len();
+            let id = start(name, words, full);
+            on.until(8.0, || starts(name).len() > count);
+            let ran = starts(name);
+            let last = ran.last().cloned().unwrap_or_default();
+            let is_whole = ran.len() == count + 1 && [vec![name.to_owned()], last.clone()].concat().ends_with(&agent::asked(vec![name.to_owned()], words).unwrap()[1..]);
+            let is_full = agent::has_full_access(&[vec![name.to_owned()], last.clone()].concat());
+            if !is_whole || is_full != (full || agent::never_asks(&[name.to_owned()])) { odd.push(format!("{words:?} full {full} gave {last:?} {is_full} {:?}", id.as_ref().err())); }
+            if let Ok(id) = id { let _ = finish::finish(&id, false); }
+        } }
+        check(&format!("{name} gets it as it is, as its last argument"), odd.is_empty());
+        for it in odd { println!("       {it}"); }
+
+        let words = "MARKER 한 번만";
+        let has = |all: &[Vec<String>]| all.iter().filter(|it| it.iter().any(|it| it.contains("MARKER"))).count();
+        let count = starts(name).len();
+        let id = start(name, words, false).unwrap();
+        on.until(8.0, || starts(name).len() > count);
+        on.wait(1.5);
+        // The daemon goes, and the next one finds the session.
+        kill(call("daemon.info", Value::object([])).get("pid").and_then(Value::as_u64).unwrap_or(0), "-9");
+        let is_there = on.until(10.0, || daemon::list().is_ok_and(|all| all.iter().any(|it| it.id == id && !it.exited)));
+        let is_once = || starts(name).len() == count + 1;
+        check(&format!("{name}: a new daemon starts nothing"), is_there && is_once());
+        // The app is opened anew, and has all the time that it needs.
+        let me = std::env::args_os().next().and_then(|it| it.into_string().ok()).unwrap();
+        let is_done = Command::new(&me).args(&["again"]).stdout(Stdio::null()).status().is_ok_and(|it| it.success());
+        check(&format!("{name}: nor does the app when it is opened again"), is_done && is_once());
+        if !is_once() { println!("       {:?}", &starts(name)[count..]); }
+        // Closed, and opened again.
+        let mark = mark_of(&id);
+        finish::finish(&id, false).unwrap();
+        on.wait(1.5);
+        let again = restore::go_on(&mark);
+        on.wait(2.0);
+        println!("       closed and opened again: {:?} {:?}", again.as_ref().map(|_| ()), starts(name).last());
+        check(&format!("{name}: closed and opened again it isn't sent once more"), has(&starts(name)) == 1);
+        if let Ok(id) = again { let _ = finish::finish(&id, false); }
+        // Everything of it is ended from outside.
+        let id = start(name, words, false).unwrap();
+        on.wait(1.5);
+        let (mark, pid) = (mark_of(&id), pid_of(&id));
+        let keeper = Command::new("/bin/ps").args(&["-o", "ppid=", "-p", &pid.to_string()]).output().ok().and_then(|it| String::from_utf8_lossy(&it.stdout).trim().parse::<u64>().ok()).unwrap_or(0);
+        kill(keeper, "-9");
+        kill(pid, "-9");
+        kill(call("daemon.info", Value::object([])).get("pid").and_then(Value::as_u64).unwrap_or(0), "-9");
+        on.wait(13.0);
+        let again = restore::go_on(&mark);
+        on.wait(2.0);
+        println!("       cut off and opened again: {:?} {:?}", again.as_ref().map(|_| ()), starts(name).last());
+        check(&format!("{name}: nor after it was cut off"), has(&starts(name)) == 2);
+        if let Ok(id) = again { let _ = finish::finish(&id, false); }
+    }
+
+    // Where it can be read.
+    let id = start("claude", "MARKER 누가 보나", false).unwrap();
+    on.wait(1.0);
+    let seen = Command::new("/bin/ps").args(&["-axww", "-o", "args="]).output().map(|it| String::from_utf8_lossy(&it.stdout).contains("MARKER")).unwrap_or(false);
+    let spec = std::fs::read(&format!("{test}/sessions/{id}/spec")).unwrap_or_default();
+    let kept = std::fs::read_to_string(&format!("{test}/restore/sessions.json")).unwrap_or_default();
+    println!("       in `ps` {seen}, in tarae's spec {}, in battle's record {}", spec.windows(6).any(|it| it == b"MARKER"), kept.contains("MARKER"));
+    check("neither tarae nor battle writes it down", !spec.is_empty() && !spec.windows(6).any(|it| it == b"MARKER") && !kept.contains("MARKER"));
+    let _ = finish::finish(&id, false);
+    check("and tarae's own goes with the session", !is_there(&format!("{test}/sessions/{id}/spec")));
+
+    // The longest that is given like that. macOS takes 900,000 bytes and not 1,100,000 (2026-12-30).
+    let (count, words) = (starts("claude").len(), "가나다라마 ".repeat(6250));
+    let id = start("claude", &words, false);
+    on.until(6.0, || starts("claude").len() > count);
+    check("100,000 bytes arrive whole", starts("claude").len() == count + 1 && starts("claude").last().is_some_and(|it| it.last() == Some(&words)));
+    if let Ok(id) = id { let _ = finish::finish(&id, false); }
+    println!("       asked for limits: {:?}", std::fs::read_to_string(&format!("{}/usage", home())).unwrap_or_default().lines().count());
+    !BAD.load(Ordering::Relaxed)
+}
+fn is_there(path: &str) -> bool { std::fs::symlink_metadata(path).is_ok() }

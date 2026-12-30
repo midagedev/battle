@@ -39,6 +39,7 @@ site() {
   [ "$lang" != en ] || of=
   drive scene "$at" 9 "$lang"
   drive scene "$at" 9 crowd back near "$lang"
+  drive scene "$at" 9 crowd back machines "$lang"
   drive scene "$at" 20 crowd "$lang"
   keep "$at/app-20-crowd$of-dark.png" "calls-$lang-dark" 0 170 600 1050
   mkdir -p "$at/phone$of"
@@ -46,6 +47,7 @@ site() {
   for look in light dark; do
     keep "$at/app-9$of-$look.png" "waiting$of-$look.webp"
     keep "$at/near-$lang-list-$look.png" "who_list$of-$look.webp" 0 968 760 1658
+    keep "$at/machines-$lang-$look.png" "machines$of-$look.webp" 0 265 760 1370
     keep "$at/near-$lang-there-$look.png" "who_there$of-$look.webp" 752 300 1728 990
     python3 -c '
 import sys
@@ -71,7 +73,7 @@ site en
 for it in "$here"/examples/scene/*.txt; do site "$(basename "$it" .txt)"; done
 bash "$here/tools/drive.sh" scene "$at" 4 back found
 bash "$here/tools/drive.sh" scene "$at" 9 talk
-bash "$here/tools/drive.sh" scene "$at" new
+mkdir -p "$at/new" && BATTLE_LANGUAGE=en bash "$here/tools/drive.sh" new_page "$at/new" look some
 bash "$here/tools/drive.sh" load_window "$at" pictures
 # The card under the pointer, from the sessions of the film; and the page of the phone, in a Chrome of its own.
 for look in light dark; do
@@ -98,6 +100,10 @@ bash "$here/tools/drive.sh" close
 for look in light dark; do
   python3 -c 'import sys; from PIL import Image; Image.open(sys.argv[1]).convert("RGBA").save(sys.argv[2], optimize=True)' "$here/out/pictures/close${AS:+-$AS}/close-working-card-$look.png" "$here/docs/pictures/attention/close-$look.png"
 done
+# The page for a new session, down to its last row.
+for look in light dark; do
+  python3 -c 'import sys; from PIL import Image; Image.open(sys.argv[1]).convert("RGB").crop((0, 0, 2000, 1120)).save(sys.argv[2], optimize=True)' "$at/new/new-some-1000-written-$look.png" "$here/docs/pictures/new-$look.png"
+done
 # What a link to the page shows, where links have pictures.
 python3 -c '
 import sys
@@ -110,7 +116,6 @@ for look in light dark; do
   done << 'E2'
 app-4-back back
 app-9-talk chat
-app-new new
 busy-disk-en load
 hover hover
 E2

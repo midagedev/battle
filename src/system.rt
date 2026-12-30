@@ -1,0 +1,374 @@
+//! What battle asks of macOS that has no window in it: about processes, files and this machine. In the place of this file Linux has
+//! `src/linux/system.rt`, with the same functions; what calls them is the same for both (`docs/LINUX.md`).
+//!
+//! It tells only of this person's processes, and never of their arguments, as there can be secrets in them.
+
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::fs::File;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::MetadataExt;
+use tarae::sys::c;
+use tarae_vt::lists::{self, Grow, ToList};
+
+/// How the battle of another machine is told what this one is.
+pub const NAME: &str = "macos";
+/// Where battle keeps what is its own, below the person's folder.
+pub const FOLDER: &str = "Library/Application Support/battle";
+/// What it is called in a letter if its own name has no letter that can stand there.
+pub const NAMELESS: &str = "mac";
+/// Where it keeps what can go at any time.
+pub const CACHES: &str = "Library/Caches/battle";
+/// Where Tongs does.
+pub const TONGS: &str = "Library/Application Support/tongs";
+/// For a person without one of their own.
+pub const SHELL: &str = "/bin/zsh";
+/// Where letters are UTF-8, for a person who has said nothing about it.
+pub const LOCALE: &str = "en_US.UTF-8";
+/// How `battle load` begins the line about it.
+pub const HERE: &str = "mac: ";
+
+pub use std::os::darwin::process as command;
+
+unsafe extern "C" {
+    fn notify_register_file_descriptor(name: *const u8, fd: *mut c_int, flags: c_int, token: *mut c_int) -> u32;
+    fn notify_post(name: *const u8) -> u32;
+    fn kqueue() -> c_int;
+    fn kevent(queue: c_int, changes: *const Event, count: c_int, events: *mut Event, room: c_int, timeout: *const c_void) -> c_int;
+    fn getsid(pid: c_int) -> c_int;
+    fn waitid(kind: c_int, id: u32, told: *mut u64, options: c_int) -> c_int;
+    fn posix_spawn_file_actions_addchdir_np(actions: *mut c::posix_spawn_file_actions_t, path: *const c_char) -> c_int;
+    #[link_name = "posix_spawn_file_actions_addopen"]
+    fn open_as(actions: *mut c::posix_spawn_file_actions_t, fd: c_int, path: *const c_char, flags: c_int, mode: u16) -> c_int;
+    fn proc_listchildpids(parent: c_int, out: *mut c_void, size: c_int) -> c_int;
+    fn proc_pidfdinfo(pid: c_int, fd: c_int, what: c_int, out: *mut c_void, size: c_int) -> c_int;
+    fn gethostuuid(id: *mut u8, wait: *const i64) -> c_int;
+    fn sysctlbyname(name: *const u8, old: *mut c_void, size: *mut usize, new: *const c_void, new_size: usize) -> c_int;
+    fn clonefile(from: *const u8, to: *const u8, flags: u32) -> c_int;
+    #[partial]
+    fn CC_SHA256(data: *const u8, length: u32, digest: *mut u8) -> *mut u8;
+}
+
+// ---- Processes.
+
+fn about(pid: i32) -> Option<c::proc_bsdinfo> {
+    // SAFETY: zeroed is a valid value, and the kernel writes at most its size.
+    unsafe {
+        let mut info: c::proc_bsdinfo = std::mem::zeroed();
+        let size = size_of::<c::proc_bsdinfo>() as c_int;
+        (c::proc_pidinfo(pid, c::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) == size).then_some(info)
+    }
+}
+
+/// Who started a process.
+pub fn parent(pid: i32) -> Option<i32> { about(pid).map(|it| it.pbi_ppid as i32) }
+
+/// When it started, in microseconds since 1970: with its number that tells it from any other, as numbers are used again.
+pub fn born(pid: i32) -> Option<u64> { about(pid).map(|it| it.pbi_start_tvsec.wrapping_mul(1_000_000).wrapping_add(it.pbi_start_tvusec)) }
+
+/// Those that it started and that still run, 256 at most.
+pub fn below(pid: i32) -> Vec<i32> {
+    let mut out = [0i32; 256];
+    // SAFETY: the size is the buffer's. What the call gives back is a count in one release and bytes in another, so the numbers that it
+    // wrote are taken by what they are.
+    unsafe { proc_listchildpids(pid, out.as_mut_ptr().cast(), size_of_val(&out) as c_int); }
+    out.iter().copied().filter(|it| *it > 1).listed()
+}
+
+/// The name of its program, 16 letters at most.
+pub fn program(pid: i32) -> String {
+    let name: Vec<u8> = about(pid).into_iter().flat_map(|it| it.pbi_comm).map(|b| b as u8).take_while(|b| *b != 0).listed();
+    String::from_utf8_lossy(&name).into_owned()
+}
+
+/// `PROC_PIDLISTFDS`: a `proc_fdinfo` of each is its number and its kind.
+fn open(pid: i32, kind: u32) -> Vec<i32> {
+    let mut all = vec![(0i32, 0u32); 2048];
+    // SAFETY: the kernel writes at most as many bytes as it is told there are.
+    let size = unsafe { c::proc_pidinfo(pid, 1, 0, all.as_mut_ptr().cast(), (all.len() * 8) as c_int) }.max(0) as usize;
+    all.truncate(size / 8);
+    all.into_iter().filter(|it| it.1 == kind).map(|it| it.0).listed()
+}
+
+/// The paths of the files that it has open.
+pub fn files(pid: i32) -> Vec<String> {
+    // `vnode_fdinfowithpath`: the path is after a `proc_fileinfo` and a `vnode_info`.
+    const AT: usize = 176;
+    open(pid, 1).into_iter().filter_map(|fd| {
+        let mut info = [0u8; AT + 1024];
+        // SAFETY: as above.
+        let size = unsafe { proc_pidfdinfo(pid, fd, 2, info.as_mut_ptr().cast(), info.len() as c_int) };
+        if size as usize != info.len() { return None; }
+        std::str::from_utf8(info[AT..].split(|it| *it == 0).next()?).ok().map(|it| it.to_owned())
+    }).listed()
+}
+
+/// Whether it listens at a TCP port.
+pub fn has_port(pid: i32) -> bool {
+    /// A `socket_fdinfo` as 32-bit words, and where it has its kind and the state of a TCP one, by the system's headers.
+    const WORDS: usize = 198;
+    const KIND: usize = 64;
+    const STATE: usize = 86;
+    const TCP: u32 = 2;
+    const LISTENS: u32 = 1;
+    open(pid, 2).into_iter().any(|fd| {
+        let mut about = [0u64; WORDS / 2];
+        let size = size_of_val(&about) as c_int;
+        // SAFETY: the size is the buffer's, and as long as the kernel's struct.
+        if unsafe { proc_pidfdinfo(pid, fd, 3, about.as_mut_ptr().cast(), size) } != size { return false; }
+        let word = |at: usize| (about[at / 2] >> (32 * (at % 2))) as u32;
+        word(KIND) == TCP && word(STATE) == LISTENS
+    })
+}
+
+// ---- Starting one.
+
+/// Starts a program in a session of its own, so that it has no terminal to take and can be ended with all it started, and
+/// gives its id and the end of a pipe that it prints to. std's `Command` has no way to ask for the session.
+pub fn start(argv: &[&str], env: &[String], cwd: Option<&str>) -> Result<(c_int, c_int), i32> {
+    const INVALID: i32 = 22;
+    let texts = |all: Vec<&str>| -> Result<Vec<CString>, i32> {
+        let mut out = Vec::new();
+        for text in all { out.put(CString::new(text).map_err(|_| INVALID)?); }
+        Ok(out)
+    };
+    let pointers = |all: &[CString]| -> Vec<*const c_char> {
+        all.iter().map(|text| text.as_ptr()).chain(std::iter::once(std::ptr::null())).listed()
+    };
+    let argv = texts(argv.to_vec())?;
+    let env = texts(env.iter().map(|text| text.as_str()).listed())?;
+    let cwd = CString::new(cwd.filter(|home| std::fs::metadata(*home).is_ok_and(|m| m.is_dir())).unwrap_or("/")).map_err(|_| INVALID)?;
+    let null = CString::new("/dev/null").map_err(|_| INVALID)?;
+    let (argv_at, env_at) = (pointers(&argv), pointers(&env));
+    let mut ends = [-1 as c_int; 2];
+    let mut pid: c_int = 0;
+    // SAFETY: every pointer outlives the calls, zeroed is valid storage for what the `init`s fill in, and each of the
+    // two is destroyed once.
+    let failed = unsafe {
+        if c::pipe(ends.as_mut_ptr()) != 0 { return Err(*c::errno()); }
+        for end in ends { c::fcntl_set(end, c::F_SETFD, c::FD_CLOEXEC); }
+        c::fcntl_set(ends[0], c::F_SETFL, c::O_NONBLOCK);
+        let mut actions: c::posix_spawn_file_actions_t = std::mem::zeroed();
+        let mut attributes: c::posix_spawnattr_t = std::mem::zeroed();
+        let none: c::sigset_t = 0;
+        let mut defaults = none;
+        c::sigaddset(&mut defaults, c::SIGPIPE);
+        c::posix_spawn_file_actions_init(&mut actions);
+        c::posix_spawnattr_init(&mut attributes);
+        let mut failed = open_as(&mut actions, 0, null.as_ptr(), 0, 0);
+        if failed == 0 { failed = c::posix_spawn_file_actions_adddup2(&mut actions, ends[1], 1); }
+        if failed == 0 { failed = open_as(&mut actions, 2, null.as_ptr(), 1, 0); }
+        if failed == 0 { failed = posix_spawn_file_actions_addchdir_np(&mut actions, cwd.as_ptr()); }
+        if failed == 0 { failed = c::posix_spawnattr_setsigdefault(&mut attributes, &defaults); }
+        if failed == 0 { failed = c::posix_spawnattr_setsigmask(&mut attributes, &none); }
+        if failed == 0 {
+            failed = c::posix_spawnattr_setflags(&mut attributes, c::POSIX_SPAWN_SETSIGDEF | c::POSIX_SPAWN_SETSIGMASK
+                | c::POSIX_SPAWN_SETSID | c::POSIX_SPAWN_CLOEXEC_DEFAULT);
+        }
+        if failed == 0 {
+            failed = c::posix_spawn(&mut pid, argv[0].as_ptr(), &actions, &attributes, argv_at.as_ptr(), env_at.as_ptr());
+        }
+        c::posix_spawnattr_destroy(&mut attributes);
+        c::posix_spawn_file_actions_destroy(&mut actions);
+        c::close(ends[1]);
+        if failed != 0 { c::close(ends[0]); }
+        failed
+    };
+    if failed == 0 { Ok((pid, ends[0])) } else { Err(failed) }
+}
+
+/// Whether our child has ended, without taking its number from it.
+pub fn has_ended(pid: c_int) -> bool {
+    const BY_ID: c_int = 1;
+    const EXITED_NOW_AND_KEEP: c_int = 4 | 1 | 0x20;
+    // A `siginfo_t`, whose first field is the signal: none if there was nothing to tell.
+    let mut told = [0u64; 13];
+    // SAFETY: 104 bytes, as macOS has it.
+    let failed = unsafe { waitid(BY_ID, pid as u32, told.as_mut_ptr(), EXITED_NOW_AND_KEEP) } != 0;
+    failed || told[0] as u32 != 0
+}
+
+/// The processes in the session of `leader` but itself.
+pub fn others(leader: c_int) -> Vec<c_int> {
+    // SAFETY: a null buffer asks for the count, and the second call gets the buffer's own length.
+    let mut pids = unsafe {
+        let count = c::proc_listallpids(std::ptr::null_mut(), 0).max(0) as usize + 64;
+        let mut pids = vec![0 as c_int; count];
+        let filled = c::proc_listallpids(pids.as_mut_ptr().cast(), (count * 4) as c_int).max(0) as usize;
+        pids.truncate(filled);
+        pids
+    };
+    // SAFETY: only asks.
+    lists::keep(&mut pids, |pid| *pid > 0 && *pid != leader && unsafe { getsid(*pid) } == leader);
+    pids
+}
+
+// ---- Waiting.
+
+/// For `open`: that no program started here has it as well.
+pub const CLOEXEC: c_int = 0x0100_0000;
+/// C's `mode_t`.
+pub type Mode = u16;
+
+#[repr(C)]
+#[derive(Clone, Copy, Drop)]
+struct Event { ident: usize, filter: i16, flags: u16, fflags: u32, data: isize, udata: *mut c_void }
+
+/// Sleeps until something is in a pipe or a process has ended.
+#[derive(Drop)]
+pub struct Ear { queue: File }
+
+impl Ear {
+    /// The pipe has to stay open as long as this.
+    pub fn new(pipe: &File, process: i32) -> Option<Ear> {
+        // SAFETY: a descriptor that is nobody else's, and events of ours.
+        unsafe {
+            let queue = kqueue();
+            if queue < 0 { return None; }
+            let queue = File::from_raw_fd(queue);
+            let nothing = std::ptr::null_mut();
+            // EVFILT_READ, and EVFILT_PROC with NOTE_EXIT; EV_ADD, and EV_CLEAR so that an end that was seen isn't told again.
+            let changes = [
+                Event { ident: pipe.as_raw_fd() as usize, filter: -1, flags: 0x21, fflags: 0, data: 0, udata: nothing },
+                Event { ident: process as usize, filter: -5, flags: 0x1, fflags: 0x8000_0000, data: 0, udata: nothing },
+            ];
+            (kevent(queue.as_raw_fd(), changes.as_ptr(), 2, std::ptr::null_mut(), 0, std::ptr::null()) == 0).then_some(Ear { queue })
+        }
+    }
+    /// False if the process has ended.
+    pub fn wait(&self) -> bool {
+        let mut event = Event { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: std::ptr::null_mut() };
+        // SAFETY: room for one event, and no time limit.
+        unsafe { kevent(self.queue.as_raw_fd(), std::ptr::null(), 0, &mut event, 1, std::ptr::null()) == 1 && event.filter != -5 }
+    }
+}
+
+/// Tells whoever hears it, in any process of the Mac, and nothing but that.
+pub fn shout(name: &CStr) {
+    // SAFETY: a name that ends with 0.
+    unsafe { notify_post(name.as_ptr().cast()); }
+}
+/// Four bytes come each time that somebody has shouted this.
+pub fn hear(name: &CStr) -> Option<File> {
+    let (mut fd, mut token) = (-1, 0);
+    // SAFETY: a name that ends with 0, and room for the two answers. The descriptor is then ours.
+    unsafe {
+        if notify_register_file_descriptor(name.as_ptr().cast(), &mut fd, 0, &mut token) != 0 || fd < 0 { return None; }
+        Some(File::from_raw_fd(fd))
+    }
+}
+
+// ---- This machine.
+
+/// Tells it from any other, by whatever name or address it is called.
+pub fn machine() -> [u8; 16] {
+    let mut id = [0u8; 16];
+    // A second at most, as a `timespec`.
+    let wait = [1i64, 0];
+    // SAFETY: it fills 16 bytes, and reads the two numbers.
+    unsafe { gethostuuid(id.as_mut_ptr(), wait.as_ptr()); }
+    id
+}
+
+fn scutil(what: &str) -> String {
+    let said = crate::env::output(&["/usr/sbin/scutil", "--get", what], &[], crate::env::LIMITS).unwrap_or_default();
+    String::from_utf8_lossy(&said).trim().to_owned()
+}
+/// What the person calls it.
+pub fn called() -> String { scutil("ComputerName") }
+/// What it calls itself in its network.
+pub fn host() -> String { scutil("LocalHostName") }
+
+/// When it last woke up, in milliseconds since 1970; 0 if it never slept.
+pub fn woke() -> u64 {
+    let mut time = [0i64; 2];
+    let mut size = 16;
+    // SAFETY: a name that ends with 0, and room for the `timeval` that it gives.
+    let status = unsafe { sysctlbyname("kern.waketime\0".as_ptr(), time.as_mut_ptr().cast(), &mut size, std::ptr::null(), 0) };
+    if status == 0 { time[0].max(0) as u64 * 1000 } else { 0 }
+}
+
+// ---- Files.
+
+/// Tells a folder from any other, also from a later one of its name: APFS never uses the number of a file again.
+pub fn mark(path: &str) -> Option<String> { std::fs::metadata(path).ok().map(|it| format!("{}.{}", it.dev(), it.ino())) }
+
+/// A copy without room for a second one, where the disk can do that. False if it can't.
+pub fn clone(from: &str, to: &str) -> bool {
+    // SAFETY: both end with a zero. 1 is CLONE_NOFOLLOW.
+    unsafe { clonefile(format!("{from}\0").as_ptr(), format!("{to}\0").as_ptr(), 1) == 0 }
+}
+
+/// The SHA-256 of it.
+pub fn digest(of: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    // SAFETY: of libSystem; it reads the bytes and writes 32.
+    unsafe { CC_SHA256(of.as_ptr(), of.len() as u32, out.as_mut_ptr()); }
+    out
+}
+
+/// Whether the Keychain has an item of that service and name, by its name alone. `None` if that can't be told.
+pub fn has_login(service: &str, item: Option<&str>) -> Option<bool> {
+    use command::{Command, Stdio};
+    let mut words = vec!["find-generic-password", "-s", service];
+    if let Some(item) = item { words.put_all(["-a", item]); }
+    // Without -g and -w it neither prints the secret nor asks the person for leave.
+    let status = Command::new("/usr/bin/security").args(&words).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    match status.ok()?.code()? {
+        0 => Some(true),
+        // errSecItemNotFound
+        44 => Some(false),
+        _ => None,
+    }
+}
+
+/// macOS has a `/usr/bin/git` on every Mac. Without Apple's command line tools it isn't git: each call opens a window that offers to
+/// install them, and battle calls it without being asked to. They are where `xcode-select` points, or else at the two places in which it
+/// looks itself.
+pub fn has_git() -> bool {
+    let chosen = std::fs::read_link("/var/db/xcode_select_link").ok().map(|it| it.to_string_lossy().into_owned());
+    chosen.iter().map(|it| it.as_str()).chain(["/Library/Developer/CommandLineTools", "/Applications/Xcode.app/Contents/Developer"])
+        .any(|it| std::path::Path::new(&format!("{it}/usr/bin/git")).is_file())
+}
+
+/// `passwd`, as far as it is read here.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Account {
+    name: *const c_char,
+    password: *const c_char,
+    uid: u32,
+    gid: u32,
+    change: i64,
+    class: *const c_char,
+    gecos: *const c_char,
+    dir: *const c_char,
+    shell: *const c_char,
+    expire: i64,
+}
+
+unsafe extern "C" {
+    fn getpwuid_r(uid: u32, out: *mut Account, buffer: *mut u8, len: usize, found: *mut *mut Account) -> c_int;
+    fn strlen(text: *const c_char) -> usize;
+}
+
+/// The account's home and shell.
+pub fn account() -> Option<(String, String)> {
+    let mut buffer = vec![0u8; 4096];
+    let mut found: *mut Account = std::ptr::null_mut();
+    // SAFETY: the struct and the buffer outlive the reads of what the call put in them.
+    unsafe {
+        let mut it: Account = std::mem::zeroed();
+        if getpwuid_r(c::getuid(), &mut it, buffer.as_mut_ptr(), buffer.len(), &mut found) != 0 || found.is_null() { return None; }
+        let text = |at: *const c_char| {
+            if at.is_null() { return String::new(); }
+            String::from_utf8_lossy(std::slice::from_raw_parts(at as *const u8, strlen(at))).into_owned()
+        };
+        Some((text(it.dir), text(it.shell)))
+    }
+}
+
+/// Whether this is root, whose sessions Claude Code gives no full access.
+pub fn is_root() -> bool {
+    // SAFETY: it takes nothing and always answers.
+    unsafe { c::getuid() == 0 }
+}

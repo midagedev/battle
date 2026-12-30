@@ -11,8 +11,8 @@ function make(tag, name, text) {
   return it;
 }
 
-function say(it, text, bad) {
-  it.textContent = text || "";
+function say(it, text, bad, isKept) {
+  if (!isKept || it.textContent !== (text || "")) it.textContent = text || "";
   it.hidden = !text;
   it.classList.toggle("bad", !!bad);
 }
@@ -156,8 +156,10 @@ async function ask(method, path, body, wait = 10000) {
 const WHY = {
   no_daemon: () => t("No sessions run on the Mac right now."),
   no_such_device: () => t("This request is over already."),
+  no_such_question: () => t("This was answered already"),
   no_such_session: () => t("That session is gone."),
   session_ended: () => t("The program has ended."),
+  not_taken: () => t("This program can't be started with a request."),
   blocked: () => t("It is waiting for an answer. Answer that first."),
   not_ready: () => t("The program doesn't take text yet."),
   not_seen: () => t("It didn't show up on the screen, so Enter wasn't pressed."),
@@ -172,7 +174,7 @@ function why(error) {
   const known = WHY[error.body.error];
   if (known) return known();
   // This one has the reason in it, as the Mac gives it.
-  if (["not_started", "not_closed", "offline", "not_there"].includes(error.body.error) && error.body.message) return error.body.message;
+  if (["not_started", "not_made", "bad_name", "not_closed", "offline", "not_there", "not_given"].includes(error.body.error) && error.body.message) return error.body.message;
   return t("The Mac answered {status}.", { status: error.status });
 }
 
@@ -188,12 +190,22 @@ const mine = s => stays(s) || news(s) && s.turn;
 /// What each has done lately, for the list: bars, and since how many minutes nothing moves. The Mac says it only to who has the list.
 let work = new Map();
 const works = s => s.need === "working" && !over(s);
+/// Its program has not written anything yet. This page knows it sooner of the one that it has open. One that rests like that for longer is open,
+/// and has nothing to say.
+const opens = s => !s.offline && ["working", "resting"].includes(s.need) && !over(s) && s.state !== "error" && (begun && begun.v.id === s.id
+  || !!s.opens && (works(s) || Date.now() - s.since < 60000) && !(open && open.id === s.id && glass.isWritten()));
 /// Only the lead's row has this.
 const leads = s => typeof s.lead === "string";
+/// The lead of another machine is a session like any other in all but its place and its name, as on the Mac.
+const isLead = s => leads(s) || !!s.far_lead;
+const byMachine = (a, b) => hostOf(a).toLowerCase() < hostOf(b).toLowerCase() ? -1 : 1;
+const farLeads = () => sessions.filter(s => s.far_lead).sort(byMachine);
+/// The one that is always at the thumb: that of the Mac, or while it has none, one of another machine.
+const pinnedLead = () => sessions && (sessions.find(s => leads(s) && !over(s)) || farLeads().find(s => !over(s) && !s.offline));
 /// The other machine that a session is on, by what the Mac calls it, or "". Its files and its record aren't on the Mac.
 const hostOf = s => s && s.machine || "";
 const hostIn = id => id && id.includes("/") ? id.split("/")[0] : "";
-const nameOf = s => leads(s) ? t("Lead") : s.label || s.program || t("No name");
+const nameOf = s => leads(s) ? t("Lead") : s.far_lead ? `${t("Lead")} · ${hostOf(s)}` : s.label || s.program || t("No name");
 const failed = s => news(s) && (s.state === "error" || s.state === "lost");
 
 /// Numbers as the language writes them. What stands between parts of a sentence is for who hears it.
@@ -223,6 +235,8 @@ function ago(at, now = Date.now()) {
 /// What it says at the right of its name. `isBrief`: another session stands beside it, and there is room for one of the two: how it is where
 /// that is said in a word, and since when it works.
 function howOf(s, isBrief) {
+  if (endings.has(s.id)) return t("Closing");
+  if (stayed.has(s.id)) return t("Not closed");
   const kinds = { permission: () => t("Permission"), question: () => t("Question"), auth: () => t("Login") };
   // Put off at the Mac: when it will ask again.
   if (s.need === "later" && s.later) {
@@ -238,6 +252,7 @@ function howOf(s, isBrief) {
   else if (over(s)) word = t("Ended", { as: "at the right of a session's name, on the phone" });
   else if (mine(s)) word = s.state === "error" ? t("Failed") : t("Your turn");
   else if (news(s)) word = s.state === "error" ? t("Failed") : s.state === "quiet" ? t("No output") : t("Done", { as: "at the right of a session's name, on the phone" });
+  else if (opens(s)) return t("Opening");
   else if (works(s) && s.behind) word = t("Background");
   else if (works(s) && work.get(s.id)?.still) { const m = work.get(s.id).still, h = Math.floor(m / 60); return m < 100 ? t("nothing for {n}m", { n: m }) : t("nothing for {n}h", { n: h }); }
   else if (works(s)) {
@@ -268,10 +283,13 @@ function stepOf(s) {
   return at && (at.does || at.edits && t("Editing {file}", { file: at.edits })) || "";
 }
 function underOf(s) {
+  if (stayed.has(s.id)) return stayed.get(s.id).why;
+  if (endings.get(s.id)?.last) return endings.get(s.id).last;
   if ((waits(s) || s.need === "later") && s.message) return one(s.message);
   if (s.state === "error" && s.message && one(s.message)) return one(s.message);
   if (leads(s)) return givenOf(s);
   if (stepOf(s) || s.last) return stepOf(s) || s.last;
+  if (s.far_lead) return [s.account && accountOf(s.account), s.program].filter(Boolean).join(" · ");
   return [s.branch || s.folder, hostOf(s) && both.matches && sleeps(s) && hostOf(s), s.account && accountOf(s.account), s.program !== "claude" && s.program].filter(Boolean).join(" · ");
 }
 
@@ -290,7 +308,7 @@ function visit(s) {
   store.set("been", JSON.stringify(seen));
 }
 /// The Mac has them in the order in which they began to wait. The lead has a place of its own and so comes after.
-const inTurn = () => sessions ? [...sessions.filter(s => !leads(s)), ...sessions.filter(leads)] : [];
+const inTurn = () => sessions ? [...sessions.filter(s => !isLead(s)), ...sessions.filter(isLead)] : [];
 /// The Mac says from when on one calls because nobody has told it what is next, and no longer says it once somebody has been there.
 const isDue = s => news(s) && !!s.calls_at && Date.now() >= s.calls_at;
 /// The one yellow: the oldest question that the person hasn't been to, or if there is none and nothing has failed, the one that has waited
@@ -304,7 +322,7 @@ const turnOf = s => `${s.id} ${s.since}`;
 function following() {
   const others = inTurn().filter(s => !open || s.id !== open.id);
   return others.find(s => waits(s) && !been(s)) || others.find(failed) || others.filter(isDue).sort(longest)[0] || others.find(news)
-    || (through.size ? others.filter(s => stays(s) && !leads(s) && !through.has(turnOf(s))).sort(longest)[0] : undefined) || others.find(waits);
+    || (through.size ? others.filter(s => stays(s) && !isLead(s) && !through.has(turnOf(s))).sort(longest)[0] : undefined) || others.find(waits);
 }
 
 // ---- Being connected
@@ -333,6 +351,7 @@ function wayOff() {
 
 function take(now) {
   heard();
+  now = keepClosings(now);
   if (JSON.stringify(now) === JSON.stringify(sessions)) return;
   const before = current(), lead = now.find(leads);
   if (before && leads(before) && lead && !now.some(s => s.id === before.id)) leadIs(before.id, lead.id, lead.mark);
@@ -340,6 +359,7 @@ function take(now) {
   sessions = now;
   if (open && others.includes(open.id)) { note(open, null); setDraft(open, ""); }
   for (const id of views.keys()) if (!(open && open.id === id) && !now.some(s => s.id === id)) views.delete(id);
+  for (const [id, { state }] of stayed) if (now.find(s => s.id === id)?.state !== state) stayed.delete(id);
   const s = current();
   if (s && !document.hidden) visit(s);
   if (location.hash === "#/next") return route();
@@ -404,6 +424,7 @@ function told(it) {
   else if (it.type === "work") { work = new Map(it.work.map(one => [one.id, one])); drawList(); }
   else if (it.type === "gauges") { gauges = it.gauges; drawGauges(); drawHead(); }
   else if (it.type === "wants") knocks(it.wants);
+  else if (it.type === "machines") adds(it.asked);
   else if (it.type === "down") lost(it.error);
   else if (it.type === "screen" && open && it.session === open.id) {
     heard();
@@ -467,14 +488,15 @@ function arrange() {
 let touched = 0;
 $("list").addEventListener("pointerdown", () => { touched = Date.now(); }, { passive: true });
 const isHeld = () => $("list").matches(":hover") && hasMouse.matches || Date.now() - touched < 5000;
-const isStale = () => places.some(p => p.id && !p.lead && !sessions.some(s => s.id === p.id)) || sessions.some(s => !leads(s) && !places.some(p => p.id === s.id || p.fold && p.fold.includes(s.id)));
+const isStale = () => places.some(p => p.id && !p.lead && !sessions.some(s => s.id === p.id)) || sessions.some(s => !leads(s) && !places.some(p => p.id === s.id || p.fold && p.fold.includes(s.id)))
+  // The Mac has a lead by now, which is above those of other machines.
+  || places.findIndex(p => p.lead) > 0 && sessions.some(leads);
 
 function place() {
   if (!both.matches) return placeOnPhone();
-  const calm = sessions.filter(s => !leads(s)).sort((a, b) => a.place - b.place), lead = sessions.find(leads);
+  const calm = sessions.filter(s => !isLead(s)).sort((a, b) => a.place - b.place), lead = sessions.find(leads);
   const resting = calm.filter(sleeps);
-  const all = [{ lead: true }];
-  if (lead) all[0].id = lead.id;
+  const far = farLeads().map(s => ({ id: s.id })), all = lead ? [{ lead: true, id: lead.id }, ...far] : [...far, { lead: true }];
   const roots = new Map();
   for (const s of calm) if (!sleeps(s)) roots.set(s.root, [...roots.get(s.root) || [], s]);
   const titled = s => [s.repo, hostOf(s)].filter(Boolean).join(" · "), names = [...roots.values()].map(([s]) => titled(s));
@@ -492,11 +514,13 @@ const usedAt = s => Math.max(s.used || 0, s.since || 0);
 /// its parts, and the last one goes by time.
 function placeOnPhone() {
   // The lead has a place of its own below, and comes up here only with a question.
-  const all = [], rest = inTurn().filter(s => !leads(s) || waits(s));
+  // One that is being closed stands where it did.
+  const pin = pinnedLead(), all = [], rest = inTurn().map(s => endings.get(s.id)?.s || s).filter(s => !leads(s) && s.id !== (pin && pin.id) || waits(s));
   const take = f => { const some = rest.filter(f); for (const s of some) rest.splice(rest.indexOf(s), 1); return some; };
-  const first = calling() || rest.find(waits);
+  const first = calling() || rest.find(s => waits(s) && !endings.has(s.id));
   if (first) all.push({ id: first.id, card: true });
   all.push(...take(waits).filter(s => s !== first).map(s => ({ id: s.id })));
+  all.push(...take(s => s.far_lead && !over(s)).sort(byMachine).map(s => ({ id: s.id })));
   const fresh = take(news).filter(s => s !== first), seen_ = take(stays).sort(longest), old = take(sleeps);
   if (fresh.length) all.push({ title: t("New answers") }, ...fresh.map(s => ({ id: s.id })));
   // To have read it is no answer.
@@ -537,16 +561,18 @@ function lookOf(s, call) {
 }
 
 /// Without the projects as parts of the list, each says beside its name whose it is.
-const projectOf = s => both.matches || leads(s) ? "" : [s.repo, hostOf(s)].filter(Boolean).join(" · ");
+const projectOf = s => both.matches || isLead(s) ? "" : [s.repo, hostOf(s)].filter(Boolean).join(" · ");
 
 function drawRow(id, call) {
   const s = sessions.find(s => s.id === id), it = row(id, () => go("#/s/" + encodeURIComponent(id)));
-  it.disabled = !s;
+  it.disabled = !s || endings.has(id);
   if (!s) { it.classList.add("gone"); return it; }
   // Beside the open session the lead's row has it, as on the Mac.
   const runs = both.matches ? runsOf(s) : "";
   fill(it, lookOf(s, call), nameOf(s), howOf(s), underOf(s), runs || projectOf(s));
   it.classList.toggle("is-lead", !!runs);
+  it.classList.toggle("stayed", stayed.has(id));
+  it.classList.toggle("ends", !!endings.get(id)?.last);
   drawBars(it, s);
   return it;
 }
@@ -582,8 +608,9 @@ function drawList() {
   drawLead();
   if (!places || both.matches && isStale() && !isHeld()) places = place();
   const lead = sessions.find(leads), known = new Set(places.flatMap(p => p.fold || (p.id ? [p.id] : []))), call = calling();
-  if (lead && both.matches) places[0].id = lead.id;
-  for (const s of sessions) if (!known.has(s.id) && (!leads(s) || !both.matches && waits(s))) places.push({ id: s.id });
+  const pin = both.matches ? null : pinnedLead(), own = places.find(p => p.lead);
+  if (lead && both.matches && own) own.id = lead.id;
+  for (const s of sessions) if (!known.has(s.id) && (!leads(s) && s !== pin || !both.matches && waits(s))) places.push({ id: s.id });
   const all = [];
   for (const p of places) {
     if (p.title) all.push(headOf(p));
@@ -603,7 +630,7 @@ function drawList() {
 
     else all.push(drawRow(p.id, call));
   }
-  if (sessions.every(leads)) all.push(make("p", "quiet nothing", t("No sessions yet. Start one here, or on the Mac.")));
+  if (sessions.every(isLead)) all.push(make("p", "quiet nothing", t("No sessions yet. Start one here, or on the Mac.")));
   const rows = $("rows"), old = [...rows.children];
   // Rows that stay are the same ones, so that a strip moves out from where it was.
   if (old.length !== all.length || old.some((it, n) => it !== all[n] && !(it.tagName === "H2" && all[n].tagName === "H2" && it.textContent === all[n].textContent && it.dataset.root === all[n].dataset.root))) rows.replaceChildren(...all);
@@ -908,7 +935,7 @@ function drawGauges() {
 }
 
 function drawHead() {
-  const running = sessions ? sessions.filter(s => !leads(s) && !over(s)) : [], n = running.length, waiting = sessions ? sessions.filter(waits).length : 0;
+  const running = sessions ? sessions.filter(s => !isLead(s) && !over(s)) : [], n = running.length, waiting = sessions ? sessions.filter(waits).length : 0;
   if (both.matches || !n) {
     $("count").textContent = sessions ? many("{n} session", "{n} sessions", { n }) : "battle";
     $("waiting").textContent = waiting ? t("{n} waiting", { n: waiting }) : "";
@@ -936,18 +963,19 @@ function goNext() { const to = following(); if (to) go("#/s/" + encodeURICompone
 /// On a phone the lead is the one to talk to, as it hands the work on to the others: so it is always at the thumb, with how what it gave
 /// is, and its last words.
 function drawLead() {
-  const box = $("lead"), s = sessions && sessions.find(it => leads(it) && !over(it));
+  const box = $("lead"), s = pinnedLead();
   $("lead-box").hidden = box.hidden = both.matches || !s;
   if (box.hidden) return;
   drawRuns($("lead-runs"), s);
   const [top, under] = box.children;
+  box.disabled = endings.has(s.id);
   box.className = (waits(s) ? "asks_" : news(s) ? "news" : "") + (box.bars ? " moves" : "");
   const words = [nameOf(s), (s.given || []).length ? givenOf(s) : "", howOf(s), s.message && (waits(s) || s.state === "error") ? one(s.message) : stepOf(s) || s.last || t("Tell it what is to be done, and it hands it on")];
   [...top.children, under].forEach((it, n) => { if (it.textContent !== words[n]) it.textContent = words[n]; });
   box.bars = box.querySelector(".bars") ? box.bars : "";
   drawBars(box, s);
 }
-$("lead").addEventListener("click", () => { const s = sessions && sessions.find(it => leads(it) && !over(it)); if (s) go("#/s/" + encodeURIComponent(s.id)); });
+$("lead").addEventListener("click", () => { const s = pinnedLead(); if (s) go("#/s/" + encodeURIComponent(s.id)); });
 
 /// What it runs on, as quiet words that can be pressed.
 const runsOf = s => leads(s) && s.runs && !over(s) ? s.runs.split(" · ").map(accountOf).join(" · ") : "";
@@ -973,7 +1001,7 @@ for (const it of ["lead-runs", "here-runs"]) $(it).addEventListener("click", () 
 /// The way to the lead while none runs. Pressed twice it is still one: the Mac starts no second.
 function startRow() {
   const it = fill(row("lead", startLead), "resting", starts.busy ? t("Starting the lead") : t("Start the lead"), "",
-    starts.note || t("It hands out work and keeps the threads"));
+    starts.note || t("Runs sessions, or just talks"));
   it.disabled = starts.busy;
   return it;
 }
@@ -983,9 +1011,9 @@ async function startLead() {
   starts = { busy: true, note: "" };
   drawList();
   try {
-    const { id } = (await ask("POST", "/api/lead", { request: newName() }, 40000)).body;
+    const { id, ran } = (await ask("POST", "/api/lead", { request: newName() }, 40000)).body;
     starts = { busy: false, note: "" };
-    if (document.body.dataset.at === "list") go("#/s/" + encodeURIComponent(id));
+    if (document.body.dataset.at === "list") { born = { id, ran: ranOf(ran) }; go("#/s/" + encodeURIComponent(id)); }
   } catch (error) {
     starts = { busy: false, note: unsure(error) ? t("No answer. Pressing again starts no second one.") : why(error) };
   }
@@ -1042,24 +1070,23 @@ function drawAdrift(v, s) {
   return v.adrift;
 }
 function drawAbout() {
-  // While it says goodbye it still has its name.
-  if (open && open === faceOf && $("session").classList.contains("closes") && !current()) return;
   if (!open) return;
   const s = current(), strip = $("strip");
   strip.className = !s ? "" : waits(s) ? "ask" : failed(s) ? "fail" : "";
   $("name").textContent = s ? nameOf(s) : sessions ? t("No such session") : "";
   $("how").textContent = s ? howOf(s) : "";
   $("under").textContent = !link.live && link.seen ? wayOff() : !s ? sessions ? t("It has been removed.") : wayOff()
-    : waits(s) || leads(s) ? underOf(s) : [s.repo, hostOf(s), s.branch, s.account && accountOf(s.account), s.program !== "claude" && s.program].filter(Boolean).join(" · ");
+    : waits(s) || isLead(s) ? underOf(s) : [s.repo, hostOf(s), s.branch, s.account && accountOf(s.account), s.program !== "claude" && s.program].filter(Boolean).join(" · ");
   $("where").textContent = $("under").textContent;
   drawHere();
   drawFoot();
+  drawBegins();
 }
 /// What is behind the name of a session: a terminal in its folder, a new session in its project, and closing it.
 function drawHere() {
   const s = current(), it = $("here-shell");
   $("here-new").disabled = !s || !link.live;
-  it.hidden = !s || leads(s);
+  it.hidden = !s || isLead(s);
   drawRuns($("here-runs"), s);
   it.disabled = !s || !link.live || opening || !!s.offline;
   it.textContent = !s ? "" : opening ? t("Opening") : [t("Terminal"), s.folder, hostOf(s)].filter(Boolean).join(" · ");
@@ -1248,7 +1275,7 @@ const links = (() => {
 let asChat = store.get("chat") !== "0";
 /// Those whose record `chat.rt` can read.
 const TALKS = ["claude", "codex", "agy", "pi", "opencode", "tongs"];
-const canChat = () => { const s = current(); return !!open && !!s && !hostOf(s) && !open.noChat && TALKS.includes(s.program.split("/").pop()); };
+const canChat = () => { const s = current(); return !!open && !!s && !open.noChat && TALKS.includes(s.program.split("/").pop()); };
 const drawsChat = () => asChat && canChat() && !waits(current());
 /// The lower half of a conversation is its terminal, with all its keys: it is the terminal as ever, only that what is further up is the
 /// conversation and not the lines that ran out of it.
@@ -1267,7 +1294,7 @@ function uses() { glass.used(); battleChat.used(); }
 glass.begin({
   newest: it => { newest = it; if (open) drawFoot(); },
   token: () => store.get("token"), ask: fetched, change: () => { if (open) { drawFoot(); if (!drawsTerm() && !open.lines.length) look(); } },
-  glides: () => battleChat.glides(), link: follow, picture, live: () => link.live, asks: () => { const s = current(); return !!s && waits(s); }, write: goType, tint, reading: is => { reading = is; if (open) drawBare(); },
+  painted: drawBegins, glides: () => battleChat.glides(), link: follow, picture, live: () => reaches(), asks: () => { const s = current(); return !!s && waits(s); }, write: goType, tint, reading: is => { reading = is; if (open) drawBare(); },
   failed(id) {
     const v = open;
     if (!v || v.id !== id) return;
@@ -1307,14 +1334,18 @@ async function pictureOf(id, path) {
 battleWords.begin({
   linked, link: linkTo, file: (path, text) => links.isPicture(path) ? pictureLink(path, text) : fileLink(path, text), picture: pictureOf, show: (bytes, name) => picture({ file: bytes, name }), press: openNamed,
   open: (path, name, next, isTurn) => picture({ lines: [{ before: '"', after: path + '"' }], name, next, isTurn }),
-  files: async (id, names) => (await ask("POST", "/api/files", { session: id, names }, 20000)).body.files,
+  // The names there are those of files that can't be opened from here.
+  files: async (id, names) => hostIn(id) ? names.map(() => null) : (await ask("POST", "/api/files", { session: id, names }, 20000)).body.files,
 });
+/// Machines whose battle is too old to say what was said there, of which the person was told.
+const saidOld = new Set();
 battleChat.begin({
   pane: drawsPane,
   works: () => { const s = current(); return !!s && s.need === "working" && !over(s); },
   // Numbers are given again, so it is the same session only with the same name.
   hasSession: (id, who) => !!sessions && sessions.some(s => s.id === id && (!who || nameOf(s) === who || s.label === who)),
   session: id => go("#/s/" + encodeURIComponent(id)),
+  host: hostIn,
   ask: async (id, from) => (await ask("GET", "/api/chat?" + new URLSearchParams({ session: id, ...from }), null, 20000)).body,
   agents: async (id, calls) => (await ask("GET", "/api/chat/agents?" + new URLSearchParams({ session: id, calls: calls.join() }), null, 20000)).body.agents,
   file: (path, text) => links.isPicture(path) ? pictureLink(path, text) : fileLink(path, text),
@@ -1328,9 +1359,9 @@ battleChat.begin({
   among,
   find: async (id, from) => (await ask("GET", "/api/chat/find?" + new URLSearchParams({ session: id, ...from }), null, 30000)).body,
   /// Without what every path here begins with.
-  short: path => { const bare = it => it.replace(/^\/private(?=\/(tmp|var)\/)/, ""), s = current(), its = s ? [s.cwd, s.root].filter(Boolean).map(bare).find(it => bare(path).startsWith(it + "/")) : ""; path = bare(path); return its ? path.slice(its.length + 1) : path.replace(/^\/Users\/[^/]+/, "~"); },
+  short: path => { const bare = it => it.replace(/^\/private(?=\/(tmp|var)\/)/, ""), s = current(), its = s ? [s.cwd, s.root].filter(Boolean).map(placeIn).map(bare).find(it => bare(path).startsWith(it + "/")) : ""; path = bare(path); return its ? path.slice(its.length + 1) : path.replace(/^\/Users\/[^/]+/, "~"); },
   show: picture,
-  none(id) { if (open && open.id === id) { open.noChat = true; open.lines = []; drawFoot(); look(); } },
+  none(id, isOld) { if (open && open.id === id) { if (isOld && !saidOld.has(hostIn(id))) { saidOld.add(hostIn(id)); note(open, { text: t("The battle on {name} is too old for this. Update it there", { name: hostIn(id) }), acts: [[CLOSE, () => note(open, null)]] }); } open.noChat = true; open.lines = []; drawFoot(); look(); } },
 });
 $("swap").addEventListener("click", () => {
   asChat = !asChat;
@@ -1680,7 +1711,7 @@ let eager = null, byKeys = false;
 addEventListener("pointerdown", () => { byKeys = false; }, { capture: true, passive: true });
 function isFree() {
   const at = document.activeElement;
-  return !straight && !writing && !pad.panel && !battlePicture.state && !battleFile.state && !faceOf && (!at || at === document.body || !at.closest("input, textarea, select, [role=dialog]"))
+  return !straight && !writing && !pad.panel && !battlePicture.state && !battleFile.state && (!at || at === document.body || !at.closest("input, textarea, select, [role=dialog]"))
     && getSelection().isCollapsed && !document.querySelector("dialog[open]");
 }
 function goOn() { if (open && eager === open.id && hasMouse.matches && !inField && direct() && link.live && isFree()) goStraight(true); }
@@ -1947,12 +1978,12 @@ function drawPad(asked, off) {
   $("row").classList.toggle("asks", asked && battleVoice.can);
   enterKey.hidden = now === "typing";
   paster.disabled = off || adding || pasting;
-  // A picture lands on the Mac, and one that a session shows is a file of its machine: with another one there is neither.
+  // One that a session shows is a file of its machine.
   const elsewhere = !!open && !!hostIn(open.id);
   glimpse.hidden = pen.hidden || !newest || elsewhere;
   $("row").classList.toggle("glimpse", !glimpse.hidden);
-  photo.hidden = asked || elsewhere || !glimpse.hidden && !mic.hidden;
-  $("photos").hidden = asked || elsewhere || !photo.hidden;
+  photo.hidden = asked || !glimpse.hidden && !mic.hidden;
+  $("photos").hidden = asked || !photo.hidden;
   $("photos").disabled = off || adding;
   if (!glimpse.hidden && glimpse.firstChild.src !== newest.url) {
     glimpse.firstChild.src = newest.url;
@@ -2251,6 +2282,8 @@ function drawNote(it, box = $("note")) {
   say(box, it && it.text, it && it.bad);
   const acts = !it ? [] : it.acts || (it.act ? [[it.act, it.run]] : []);
   if (!it) return;
+  // What ran, whose words are why it came to nothing.
+  if (it.ran && it.ran.all.length) { const all = make("div", "ran"); drawRan(all, it.ran); box.append(all); }
   if (acts.length) {
     const all = make("div", "acts");
     for (const [words, run] of acts) {
@@ -2351,7 +2384,6 @@ function drawFoot() {
   drawPics(v, !gone && (!asked || !!free) && !straight && !pad.panel);
   $("send").lastChild.textContent = v.sending ? t("Sending") : t("Send");
   draft.readOnly = v.sending || adrift(s);
-  $("write-photo").hidden = !!hostIn(open.id);
   $("write-photo").disabled = v.sending || !live || adding;
   $("write-paste").disabled = v.sending || adrift(s) || adding || pasting;
   $("paste").hidden = gone || asked && !free;
@@ -2581,18 +2613,14 @@ function silent(v) {
 function giveFirst(v, said) {
   const { first: text } = drafts.of(v.id);
   if (!text) return;
-  if (said && said.state === "waiting") {
-    if (!v.note) note(v, { text: t("Waiting for the program, to give it your text."), first: true, keep: true });
-    looking = setTimeout(look, 2000);
-    return;
-  }
-  if (v.note && v.note.first) note(v, null);
-  if (said && said.state === "sent" && said.submitted === "observed") return drafts.put(v.id, { first: null });
+  // The program has it, and hasn't said yet that it is at it: it may ask first whether it can trust the folder.
+  if (said && said.state === "given") return;
+  if (said && said.state === "sent") return drafts.put(v.id, { first: null });
   // What is being said is the draft all the while, so that has to be over.
   battleVoice.cut();
   drafts.put(v.id, { first: null, draft: drafts.add(v.id, text) });
   setDraft(v, drafts.of(v.id).draft);
-  note(v, { text: said && said.state === "not_sent" ? sentences(t("Your text didn't go in."), why({ status: 409, body: said }), t("Look at the screen, and send it below."))
+  note(v, { text: said && said.state === "not_sent" ? sentences(t("Your text wasn't sent."), why({ status: 409, body: said }), t("Look at the screen, and send it below."))
     : t("Your text may not have arrived. Look at the screen, and send it below if so.") });
 }
 
@@ -2604,6 +2632,8 @@ function setDraft(v, text) {
 // ---- A picture from this device. It goes to the Mac, and stands above the field. The session gets its path before the words, once they
 // are sent, as when a file is dropped on the terminal there.
 
+/// Pictures that this page has sent to another machine, by their paths there.
+const brought = new Map();
 /// The paths, as they are typed.
 function picsOf(v) { return drafts.of(v.id).pics || []; }
 function setPics(v, all) {
@@ -2629,7 +2659,7 @@ function drawPics(v, isShown) {
     out.append(make("span", "", "✕"));
     img.alt = "";
     look.append(img);
-    const get = pictureOf(v.id, name);
+    const get = brought.has(path) ? Promise.resolve(brought.get(path)) : pictureOf(v.id, name);
     get.then(async bytes => { img.src = URL.createObjectURL(bytes); await img.decode(); URL.revokeObjectURL(img.src); }).catch(() => look.append(t("Picture", { as: "one that the person sends" })));
     look.addEventListener("click", () => picture({ file: get, name: t("Picture", { as: "one that the person sends" }) }));
     out.addEventListener("click", () => { if (!v.sending) setPics(v, picsOf(v).filter(it => it !== path)); });
@@ -2778,24 +2808,26 @@ function typeIn(v, text) {
 async function addPhoto(from, it) {
   const into = from === open && (straight || !!from.takes);
   from.takes = false;
-  if (into && it.size <= MOST_FILE && !hostIn(from.id)) from.brings = true;
+  if (into && it.size <= MOST_FILE) from.brings = true;
   bringing.push([from, it, into]);
   if (adding) return;
   while (bringing.length) await bring(...bringing.shift());
 }
 async function bring(from, it, into) {
-  const host = hostIn(from.id);
-  if (host) return note(from, { text: t("Pictures can't be sent to {host} yet.", { host }), acts: [[CLOSE, () => note(from, null)]] });
   // One may have left the session meanwhile and come back.
   const here = () => open && open.id === from.id ? open : from;
   const large = { text: t("The picture is too large: 32 MB at most."), bad: true };
   if (it.size > MOST_FILE) return note(here(), large);
   adding = from.id;
   drawFoot();
-  const coming = { text: t("The picture is on its way to the Mac.") };
+  // The Mac hands it on to the machine of the session.
+  const host = hostIn(from.id);
+  const coming = { text: host ? t("The picture is on its way to {host}.", { host }) : t("The picture is on its way to the Mac.") };
   const slow = setTimeout(() => note(here(), coming), 600);
   let path = "", failed = null;
-  try { path = (await ask("POST", "/api/upload", it, 200000)).body.path; } catch (error) { failed = error; }
+  try { path = (await ask("POST", host ? "/api/upload?" + new URLSearchParams({ session: from.id }) : "/api/upload", it, 200000)).body.path; } catch (error) { failed = error; }
+  // One that lies there can't be asked for, so what was sent is what is shown.
+  if (path && host) brought.set(path, it);
   clearTimeout(slow);
   if (failed) failures++;
   const isLast = !bringing.some(([of]) => of.id === from.id);
@@ -2886,7 +2918,7 @@ function toNew(it) {
 }
 /// A terminal goes where the person was last: here, or else on the Mac.
 function lastSeen() {
-  const last = store.get("last.session"), all = (sessions || []).filter(s => !leads(s));
+  const last = store.get("last.session"), all = (sessions || []).filter(s => !isLead(s));
   return all.find(s => s.id === last) || all.find(s => s.on_mac);
 }
 
@@ -2894,6 +2926,7 @@ async function openNew() {
   wish.over = false;
   $("new-text").value = store.get("draft.new") || "";
   say($("new-note"), "");
+  $("new-ran").hidden = true;
   $("new-folder").shown = null;
   // What is on top stays there: another one under the finger would be another project.
   $("new-lately").of = null;
@@ -2912,22 +2945,39 @@ async function chooseWhere(name, isAgain) {
   const turn = ++whereTurn;
   if (name !== where) choices = null;
   where = name;
+  $("new-ran").hidden = true;
   if (!isAgain) say($("new-note"), name ? t("Asking {name}…", { name }) : "");
   drawNew();
   let all = null, failed = null;
   try { all = (await ask("GET", "/api/choices" + (name ? "?host=" + encodeURIComponent(name) : ""), null, name ? 40000 : undefined)).body; heard(); } catch (error) { failed = error; }
   if (turn !== whereTurn) return;
   // The same again leaves alone what the person has chosen meanwhile.
+  if (all && !isAgain) learnProjects(name);
   if (all) { machines = all.machines || []; if (isAgain && choices && !wish.pick) wish.pick = (folderNow() || {}).path; if (!isAgain || !choices || choices.list !== all.list) choices = all; }
   // Its numbers come a moment after the first question.
   if (all && !isAgain && machines.some(it => it.name === name && !it.away && !it.load)) setTimeout(() => { if (turn === whereTurn && inNew() && !starting) chooseWhere(name, true); }, 1500);
   // It comes back by itself, and then there is something to start here.
   if (name && (failed || isAway())) setTimeout(() => { if (turn === whereTurn && inNew() && !starting) chooseWhere(name, true); }, 4000);
   say($("new-note"), !failed ? "" : name ? failed.status ? why(failed) : t("{name} didn't answer.", { name })
-    : choices ? "" : t("The Mac didn't say which folders there are. Go back, and open this again."), !!failed);
+    : choices ? "" : t("The Mac didn't say which projects there are. Go back, and open this again."), !!failed);
   drawNew();
 }
-$("new-where").addEventListener("change", () => { delete wish.of; delete wish.pick; store.set("last.where", $("new-where").value); chooseWhere($("new-where").value); });
+/// What each project is, and its last conversations. The Mac or the other machine reads for it, so the page shows first which there are.
+let learned = { list: "", projects: [] };
+async function learnProjects(name) {
+  learn();
+  try { learned = (await ask("GET", "/api/projects" + (name ? "?host=" + encodeURIComponent(name) : ""), null, 40000)).body; }
+  // Of another machine it is said why its conversations are missing. All else there works.
+  catch (error) { if (name && where === name && error.status && !starting) say($("new-note"), why(error)); return; }
+  if (where !== name) return;
+  learn();
+  drawNew();
+}
+function learn() {
+  if (!choices || learned.list !== choices.list) return;
+  for (const it of learned.projects) { const f = choices.folders.find(f => f.n === it.n); if (f) Object.assign(f, it); }
+}
+$("new-where").addEventListener("change", () => { delete wish.of; delete wish.pick; delete wish.make; store.set("last.where", $("new-where").value); chooseWhere($("new-where").value); });
 
 function drawNew() {
   const at = $("new-where"), names = ["", ...machines.map(it => it.name)], known = machines.map(it => it.name + it.away).join("\n");
@@ -2937,13 +2987,15 @@ function drawNew() {
     at.replaceChildren(...names.map((name, n) => { const o = make("option", "", !n ? t("The Mac") : machines[n - 1].away ? t("{name} (offline)", { name }) : name); o.value = name; return o; }));
   }
   at.value = where;
+  learn();
   const { programs = [], full_access } = choices || {}, folders = foldersNow(), box = $("new-folder");
   if (box.shown !== choices) {
     box.shown = choices;
     $("new-program").replaceChildren(...programs.map(it => { const o = make("option", "", it.name === SHELL ? t("Terminal") : it.title || it.name); o.value = it.n; return o; }));
     $("new-program").selectedIndex = programs.length ? Math.max(0, programs.findIndex(p => p.name === (wish.shell ? SHELL : store.get(whereKey("last.program"))))) : -1;
     $("new-program").parentNode.hidden = !programs.length;
-    if (choices && !folders.length && !where) say($("new-note"), t("Open a session on the Mac once, and its folder will be here."));
+    // With nothing to choose there is only a new one.
+    if (choices && !folders.length && !where && !wish.make && placesNow().length) makeOne("");
   }
   drawFolder(folders);
   // A terminal is only opened: nothing is asked of it, and it has no account.
@@ -2972,10 +3024,10 @@ function drawNew() {
   // How the machine does that was chosen, as it says itself. There is no word on which would be better.
   const m = machines.find(it => it.name === where), load = m ? m.load : gauges;
   say($("new-load"), machines.length && load && !(m && m.away) ? loadWords(load) : "");
-  $("new-go").disabled = starting || !folders.length || !!lacks || isAway();
+  $("new-go").disabled = starting || (wish.make ? !wish.make.name.trim() : !folders.length) || !!lacks || isAway();
   // Why it can't be pressed is in sight on a small phone too.
   if (lacks) $("new-mode").scrollIntoView({ block: "nearest" });
-  $("new-go").textContent = starting ? t("Starting") : wish.over ? ONE_MORE() : shell ? t("Open") : t("Start");
+  $("new-go").textContent = starting ? where ? t("Starting on {where}", { where }) : t("Starting") : wish.over ? ONE_MORE() : shell ? t("Open") : t("Start");
 }
 $("new-program").addEventListener("change", drawNew);
 
@@ -2983,24 +3035,87 @@ $("new-program").addEventListener("change", drawNew);
 const LATELY = 4;
 function drawFolder(folders) {
   const it = folderNow(), box = $("new-folder"), row = $("new-lately"), [, name, way] = box.children;
-  box.hidden = !it;
+  drawMade(folders);
+  box.hidden = !it || !!wish.make;
   name.textContent = it ? it.name : "";
-  way.textContent = it ? battleFolders.above(it, folders) : "";
+  way.textContent = it ? it.short || it.path : "";
   // The same ones for as long as this is open, also when another one was chosen.
   if (row.of !== where || !row.childElementCount) {
     row.of = choices ? where : null;
     row.replaceChildren(...folders.filter(f => !f.near).slice(0, LATELY).map(f => { const one = make("button", "", f.name); one.type = "button"; one.path = f.path; one.addEventListener("click", () => { wish.pick = f.path; drawNew(); }); return one; }));
   }
-  row.hidden = row.childElementCount < 2;
+  row.hidden = row.childElementCount < 2 || !!wish.make;
+  // What is checked out there, and beside it.
+  const stands = !it || wish.make ? "" : it.plain ? t("Not a git repository") : [it.branch && t("Branch {branch}", { branch: it.branch }), it.trees && many("{n} worktree: {names}", "{n} worktrees: {names}", { n: it.trees.length, names: it.trees.join(", ") })].filter(Boolean).join(" · ");
+  $("new-stands").hidden = !stands;
+  $("new-stands").textContent = stands;
+  drawTalks(it);
   for (const one of row.children) one.setAttribute("aria-pressed", String(!!it && one.path === it.path));
   if (document.body.dataset.at === "folders") battleFolders.draw();
 }
+/// The conversations that were had there last. A press goes on with one, or to it if it is open.
+function drawTalks(f) {
+  const box = $("new-talks"), all = f && !wish.make && !isShell() && f.talks || [], live = it => (sessions || []).find(s => s.id === it.id), how = it => it.id ? live(it) ? howOf(live(it), true) : t("open", { as: "a session" }) : ago(it.at), known = JSON.stringify(all.map(it => [it, how(it)]));
+  box.hidden = !all.length;
+  if (box.known === known) return;
+  box.known = known;
+  box.replaceChildren(...all.length ? [make("h2", "", t("Or go on with"))] : [], ...all.map(it => {
+    const one = make("button", it.id ? "folder live" : "folder", ""), first = make("span", "", "");
+    one.type = "button";
+    first.append(make("span", "name", it.name), make("span", "how", how(it)));
+    one.append(first, make("span", "line", [it.branch, it.last].filter(Boolean).join(" · ")));
+    one.addEventListener("click", () => goOnWith(it));
+    return one;
+  }));
+}
+async function goOnWith(it) {
+  if (starting) return;
+  if (it.id) return go("#/s/" + encodeURIComponent(it.id));
+  starting = true;
+  drawNew();
+  say($("new-note"), t("Opening the conversation again…"));
+  try {
+    const { id } = (await ask("POST", "/api/again", { request: newName(), mark: it.mark }, 40000)).body;
+    say($("new-note"), "");
+    if (location.hash === "#/new") location.replace("#/s/" + encodeURIComponent(id));
+  } catch (error) { say($("new-note"), unsure(error) ? t("No answer. Look at the list to see whether it started.") : why(error), true); }
+  starting = false;
+  drawNew();
+}
+
+// ---- A new project: its name, and in which of the folders that others are in. The Mac makes it as it starts.
+const placesNow = () => !where && choices && choices.places || [];
+function makeOne(name) {
+  const last = store.get("last.place"), at = placesNow().find(it => it.path === last) || placesNow()[0];
+  if (!at) return;
+  wish.make = { name, place: at.path };
+  $("made-name").value = name;
+  drawNew();
+}
+function drawMade(folders) {
+  const it = wish.make, all = placesNow(), at = $("made-place"), known = all.map(it => it.path).join("\n");
+  $("new-made").hidden = !it;
+  if (!it) return;
+  if (at.known !== known) { at.known = known; at.replaceChildren(...all.map(it => make("option", "", it.short))); }
+  if (!all.some(own => own.path === it.place) && all.length) it.place = all[0].path;
+  at.selectedIndex = all.findIndex(own => own.path === it.place);
+  const name = it.name.trim(), place = (all[at.selectedIndex] || {}).short, path = `${place}/${name}`;
+  const isThere = it.asIs || folders.some(f => f.path === `${it.place}/${name}`);
+  say($("made-note"), !name ? "" : isThere ? t("{path} is there already. It opens as it is.", { path }) : choices.no_git ? t("Makes {path}. git isn't installed, so it is only a folder.", { path }) : t("Makes {path}, with an empty git repository", { path }));
+  $("made-not").hidden = !folders.length;
+}
+$("made-name").addEventListener("input", () => { Object.assign(wish.make, { name: $("made-name").value, asIs: false }); drawNew(); });
+$("made-name").addEventListener("keydown", event => { if (event.key === "Enter") { event.preventDefault(); if (!event.isComposing && event.keyCode !== 229) $("made-name").blur(); } });
+$("made-place").addEventListener("change", () => { Object.assign(wish.make, { place: placesNow()[$("made-place").selectedIndex].path, asIs: false }); store.set("last.place", wish.make.place); drawNew(); });
+$("made-not").addEventListener("click", () => { delete wish.make; drawNew(); go(FOLDERS); });
+
 /// Back to where one was, as the browser goes back by itself.
 function leaveFolders() { if (location.hash !== FOLDERS) return; comes("out"); history.back(); }
 const FOLDERS = "#/new/project";
 battleFolders.begin({
-  t, many, ago, all: foldersNow, now: folderNow, choose: f => { wish.pick = f.path; leaveFolders(); },
-  count: f => (sessions || []).filter(s => !over(s) && !leads(s) && hostOf(s) === where && [s.root, s.cwd].some(it => it && placeIn(it) === f.path)).length,
+  t, many, ago, all: foldersNow, now: folderNow, choose: f => { wish.pick = f.path; delete wish.make; leaveFolders(); drawNew(); },
+  place: () => (placesNow()[0] || {}).short || "", make: name => { leaveFolders(); makeOne(name); if (!name) $("made-name").focus(); },
+  count: f => (sessions || []).filter(s => !over(s) && !isLead(s) && hostOf(s) === where && [s.root, s.cwd].some(it => it && placeIn(it) === f.path)).length,
 });
 $("new-folder").addEventListener("click", () => go(FOLDERS));
 $("folders-back").addEventListener("click", leaveFolders);
@@ -3020,38 +3135,39 @@ $("new-text").addEventListener("keydown", event => {
 });
 $("new-form").addEventListener("submit", event => {
   event.preventDefault();
-  if (starting || !choices || !folderNow()) return;
+  if (starting || !choices || !wish.make && !folderNow()) return;
   starting = true;
   if (document.activeElement) document.activeElement.blur();
   drawNew();
   say($("new-note"), "");
+  $("new-ran").hidden = true;
   setTimeout(start, 60);
 });
 
 async function start() {
-  const shell = isShell(), folder = folderNow(), account = chosen("new-account", accountsNow()), program = chosen("new-program", choices.programs);
-  const text = shell ? "" : $("new-text").value, body = { list: choices.list, ...where && { host: where }, ...placeOf(folder), text };
+  const shell = isShell(), made = wish.make, folder = made ? null : folderNow(), account = chosen("new-account", accountsNow()), program = chosen("new-program", choices.programs);
+  const text = shell ? "" : $("new-text").value, body = { list: choices.list, ...where && { host: where }, ...made ? { new: made.name.trim(), place: (placesNow().find(it => it.path === made.place) || {}).n, as_is: !!made.asIs || foldersNow().some(f => f.path === `${made.place}/${made.name.trim()}`) } : placeOf(folder), text };
   if (account) body.account = account.n;
   if (program) body.program = program.n;
   const provider = providerNow();
   if (provider) { body.provider = provider.n; if (provider.models.length) body.model = $("new-model").selectedIndex; }
   if (wish.over) body.over = true;
-  store.set(whereKey("last.folder"), folder.path);
+  store.set(whereKey("last.folder"), made ? `${made.place}/${made.name.trim()}` : folder.path);
   // The default is not remembered, so that another one can take its place.
   if (account) { const key = whereKey("last.account." + programNow()); if (account.first) store.drop(key); else store.set(key, account.name); }
   // The next one is most likely an agent again. A terminal has its own button.
   if (program && !shell) store.set(whereKey("last.program"), program.name);
   // Should the list on the Mac have changed, the same is chosen again.
-  Object.assign(wish, { pick: folder.path, shell });
+  Object.assign(wish, { pick: made ? null : folder.path, shell });
   // As with sending: the same again after silence is the same task, not a second one.
   const what = JSON.stringify(body);
   const request = unsureRun && unsureRun.what === what ? unsureRun.request : newName();
   unsureRun = null;
   try {
-    const { id, mark } = (await ask("POST", "/api/run", { request, ...body }, 40000)).body;
+    const { id, mark, ran } = (await ask("POST", "/api/run", { request, ...body }, 40000)).body;
     if (text) drafts.put(id, { first: text }, mark);
     if (!shell) store.drop("draft.new");
-    if (!shell) born = id;
+    born = { id, ran: ranOf(ran) };
     if (location.hash === "#/new") location.replace("#/s/" + encodeURIComponent(id));
   } catch (error) {
     const said = error.body.error;
@@ -3059,11 +3175,15 @@ async function start() {
     if (said === "choices_changed" && error.body.choices) choices = error.body.choices;
     // Only what the person has read about, and only for this one.
     wish.over = said === "too_many" || !!body.over && error.status === 0;
-    say($("new-note"), error.status === 0 ? t("No answer. Look at the list to see whether it started. Pressed again as it is, it won't start twice.")
+    if (said === "is_there" && made) made.asIs = true;
+    say($("new-note"), said === "is_there" ? t("There is a folder of this name. Press again to open it as it is.") : error.status === 0 ? t("No answer. Look at the list to see whether it started. Pressed again as it is, it won't start twice.")
       : said === "unknown" ? t("Nobody knows whether it started. Look at the list first.")
-      : said === "choices_changed" ? where ? t("The folders on {where} have changed. Choose again.", { where }) : t("The folders on the Mac have changed. Choose again.")
+      : said === "choices_changed" ? where ? t("The projects on {where} have changed. Choose again.", { where }) : t("The projects on the Mac have changed. Choose again.")
       : said === "too_many" ? why(error)
       : sentences(t("Not started."), why(error)), said !== "too_many");
+    failedRun = said === "not_started" && error.body.ran && error.body.ran.length ? ranOf(error.body.ran) : null;
+    if (failedRun) drawRan($("new-ran"), failedRun);
+    $("new-ran").hidden = !failedRun;
   }
   starting = false;
   drawNew();
@@ -3085,9 +3205,9 @@ async function openShell(over) {
     const request = unsureShell && unsureShell.what === what ? unsureShell.request : newName();
     // Until the Mac has said what became of it, the same again is the same terminal.
     unsureShell = { what, request };
-    const { id } = (await ask("POST", "/api/run", { request, ...body }, 40000)).body;
+    const { id, ran } = (await ask("POST", "/api/run", { request, ...body }, 40000)).body;
     unsureShell = null;
-    if (v === open) go("#/s/" + encodeURIComponent(id));
+    if (v === open) { born = { id, ran: ranOf(ran) }; go("#/s/" + encodeURIComponent(id)); }
   } catch (error) {
     if (error.status) unsureShell = null;
     if (error.body.error === "too_many") note(v, { text: why(error), acts: [[ONE_MORE(), () => openShell(true)]] });
@@ -3097,16 +3217,56 @@ async function openShell(over) {
   drawHere();
 }
 $("here-shell").addEventListener("click", () => openShell());
-$("here-new").addEventListener("click", () => { const s = current(); if (s) toNew(leads(s) ? {} : { of: s, project: true }); });
+$("here-new").addEventListener("click", () => { const s = current(); if (s) toNew(isLead(s) ? {} : { of: s, project: true }); });
 
 // ---- Closing
 
-/// When the question came up, or 0; and what the list says once after a session was closed.
-let closes = 0, left = "";
+/// When the question came up, or 0.
+let closes = 0;
+/// Those that are being closed: how the Mac last had them, their place in its list, and whether they are still there. And of those that
+/// could not be closed, why, until somebody goes there or it goes on.
+const endings = new Map(), stayed = new Map();
+/// The last that its terminal had to say, if this page has it: above the field that an agent keeps at its end, with two lines around it.
+function lastOf(v) {
+  const all = (glass.shows(v.id) ? glass.lines() : v.lines).map(it => it.trimEnd());
+  while (all.length && !all.at(-1)) all.pop();
+  const rules = all.flatMap((it, n) => RULE.test(it) ? [n] : []).slice(-2);
+  const has = it => /[\p{L}\p{N}]/u.test(it) && !RULE.test(it), isField = rules.length === 2 && rules[1] - rules[0] < 12 && all.length - rules[1] < 8;
+  return ((isField && all.slice(0, rules[0]).findLast(has)) || all.findLast(has) || "").trim();
+}
+/// `draw` takes a row away. Those below it come up to their new place, which they have at once.
+function closesUp(draw) {
+  const all = () => [...$("rows").children, $("own"), $("gauges")].map(it => [it.tagName === "H2" ? it.textContent : it, it]);
+  const before = new Map(all().map(([key, it]) => [key, it.getBoundingClientRect().top]));
+  draw();
+  if (!hasList() || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  for (const [key, it] of all()) {
+    const by = before.get(key) - it.getBoundingClientRect().top;
+    if (by > 0) it.animate([{ translate: `0 ${by}px` }, { translate: "0 0" }], { duration: 240, easing: "cubic-bezier(.2, .7, .3, 1)" });
+  }
+}
+/// The Mac has one that is being closed in no list any more. Here it keeps its place until it is known to be over, and calls nobody.
+function keepClosings(now) {
+  if (!endings.size) return now;
+  const all = now.map(s => {
+    const it = endings.get(s.id);
+    return it ? { ...it.s = s, need: "closing" } : s;
+  });
+  for (const [id, it] of endings) if (!(it.isThere = now.some(s => s.id === id))) all.splice(it.at, 0, { ...it.s, need: "closing" });
+  return all;
+}
+/// One leaves the list, and all others stay where they are.
+function unplace(id) {
+  if (!places) return;
+  places = places.map(p => p.lead && p.id === id ? { lead: true } : p).filter(p => p.id !== id);
+  places = places.filter((p, n) => !p.title || places[n + 1] && places[n + 1].id);
+}
 function drawClose(s) {
   const v = open, busy = !!v && !!v.closing, off = !s || !link.live || adrift(s) || busy;
-  if (off || over(s)) closes = 0;
-  say($("close-ask"), closes ? closing(s) : "");
+  // A line that is gone for a moment takes nothing away that one reads: only the answer has to wait for it.
+  if (!s || busy || over(s)) closes = 0;
+  say($("close-ask"), closes ? closing(s) : "", false, true);
+  $("close-yes").disabled = off;
   $("close-no").hidden = $("close-yes").hidden = !closes;
   $("close").hidden = !!closes || !s && !busy;
   $("close").disabled = off;
@@ -3116,7 +3276,7 @@ function drawClose(s) {
 function closing(s) {
   return sentences(s.state === "working" ? t("It is working.") : s.state === "blocked" ? t("It waits for an answer.", { as: "before a session is closed" }) : "",
     t("Closing ends the program in it."),
-    s.program === "claude" && !hostOf(s) ? t("The conversation stays on the Mac, under Past Sessions.") : "");
+    !["working", "blocked"].includes(s.state) ? t("It can't be opened again as it is.") : s.program === "claude" ? hostOf(s) ? t("The conversation stays on {host}, under Past Sessions.", { host: hostOf(s) }) : t("The conversation stays on the Mac, under Past Sessions.") : "");
 }
 /// The same one as long as nothing about it changes, or its button would be another one under the finger.
 function endedNote(v) {
@@ -3137,120 +3297,200 @@ async function openAgain(v) {
   if (v.returns || v.closing || !link.live) return;
   v.returns = true;
   if (v === open) drawFoot();
-  let id = null, mark = null, failed = null;
-  try { ({ id, mark } = (await ask("POST", "/api/again", { request: newName(), session: v.id }, 40000)).body); } catch (error) { failed = error; }
+  let id = null, mark = null, ran = null, failed = null;
+  try { ({ id, mark, ran } = (await ask("POST", "/api/again", { request: newName(), session: v.id }, 40000)).body); } catch (error) { failed = error; }
   v.returns = false;
   if (failed) {
-    note(v, { text: unsure(failed) ? t("No answer. Look at the list to see whether it is open.") : sentences(t("Not opened."), why(failed)), bad: true, keep: true });
+    note(v, { text: unsure(failed) ? t("No answer. Look at the list to see whether it is open.") : sentences(t("Not opened."), why(failed)), bad: true, keep: true, ran: failed.body.ran && ranOf(failed.body.ran) });
     return;
   }
   drafts.move(v.id, id, mark);
-  if (v === open) go("#/s/" + encodeURIComponent(id));
+  if (v === open) { born = { id, isAgain: true, ran: ranOf(ran) }; go("#/s/" + encodeURIComponent(id)); }
 }
 $("close").addEventListener("click", () => {
   const s = current();
   if (!s) return;
-  if (over(s)) return closeIt(open);
+  if (!s.asks) return closeIt(open);
   closes = Date.now();
   drawHere();
   $("close-no").focus({ preventScroll: true });
 });
 $("close-no").addEventListener("click", () => { closes = 0; drawHere(); });
-$("close-yes").addEventListener("click", () => { if (closes && Date.now() - closes > 400) closeIt(open); });
+$("close-yes").addEventListener("click", () => { if (closes && Date.now() - closes > 400) closeIt(open, true); });
 
-/// What one sees of a session while its program begins or ends. It says that something is over only once it is.
-const face = $("face"), calm = matchMedia("(prefers-reduced-motion: reduce)");
-/// A phone that is to move less is obeyed, until somebody says that here it may. Only there is something to choose.
-const moves = () => !calm.matches || store.get("moves") === "1";
-function drawMoves() {
-  document.documentElement.classList.toggle("moves", moves());
-  $("moves").hidden = !calm.matches;
-  $("moves").textContent = moves() ? t("Move less, as this device is set") : t("Show movement here (this device is set to reduce it)");
-}
-$("moves").addEventListener("click", () => { if (moves()) store.drop("moves"); else store.set("moves", "1"); drawMoves(); });
-calm.addEventListener("change", drawMoves);
-drawMoves();
-let faceOf = null, faceSince = 0, skip = null, begins = 0, born = null;
-function showFace(v, name, words) {
-  hideFace();
-  faceOf = v;
-  faceSince = Date.now();
-  face.className = "";
-  say(face.children[1], name);
-  say(face.lastChild, words);
-  face.hidden = false;
-}
-function hideFace() { faceOf = null; face.hidden = true; $("session").classList.remove("closes", "gone"); clearInterval(begins); if (skip) skip(); }
-face.addEventListener("click", () => { if (skip) skip(); });
-function sayBye(v, s) {
-  if (straight) leaveStraight(); else draft.blur();
-  closePad();
-  $("about").setAttribute("aria-expanded", "false");
-  showFace(v, s ? nameOf(s) : "", t("Closing"));
-  // What stood there stays until it has gone, also if the program ends sooner and there is no terminal any more.
-  $("session").classList.toggle("had", !$("term").hidden && !battleChat.isIn);
-  $("session").classList.add("closes");
-}
-async function saidBye(v, s) {
-  if (v !== faceOf || !moves() || document.hidden) return;
-  // Not before they are there.
-  await new Promise(done => setTimeout(done, faceSince + 850 - Date.now()));
-  if (v !== faceOf) return;
-  // From where each of them is just then.
-  for (const it of face.firstChild.children) it.style.setProperty("--y", getComputedStyle(it).translate.split(" ")[1] || "0px");
-  face.className = "done";
-  say(face.children[1], s && NAMES[s.program.split("/").pop()] ? t("Well done") : t("Closed", { as: "a session was closed just now" }));
-  say(face.lastChild, s && s.program === "claude" && !hostOf(s) ? t("The conversation is on the Mac, under Past Sessions.") : "");
-  // Who has seen it often enough presses, and is in the list.
-  await new Promise(done => { skip = done; setTimeout(done, 1350); });
-  if (v !== faceOf) return;
-  $("session").classList.add("gone");
-  await new Promise(done => setTimeout(done, 200));
-}
-/// A new one, until its program has drawn anything, asks something, or something else has to be read. Nobody waits longer for this than
-/// the half second in which it comes.
-function sayHello(v) {
-  showFace(v, t("New session"), t("Starting", { as: "a session, on the phone" }));
-  const done = () => {
-    if (v !== faceOf || face.className) return;
-    clearInterval(begins);
-    face.className = "opens";
-    setTimeout(() => { if (v === faceOf && face.className) hideFace(); }, moves() ? 380 : 0);
-  };
-  skip = done;
-  begins = setInterval(() => {
-    const s = current(), since = Date.now() - faceSince;
-    if (s) say(face.children[1], nameOf(s));
-    if (since > 8000 || !link.live || question() || v.note && !v.note.first || s && over(s) || since > (moves() ? 700 : 0) && (glass.isWritten() || !drawsTerm() && !drawsPane() && v.lines.length)) done();
-  }, 100);
-}
-
-/// The Mac waits up to 15 seconds for the program to end. It is asked once: after silence the list says what became of it.
-async function closeIt(v) {
-  if (!v || v.closing || !link.live) return;
-  const s = current();
+/// Whoever closes one is done with it, and in the list at once. There its row says that it is closing until the Mac has said that it is over,
+/// which can take 15 seconds. It is asked once: after silence the list says what became of it.
+async function closeIt(v, wasAsked) {
+  const s = sessions && v && sessions.find(it => it.id === v.id);
+  if (!s || endings.has(v.id) || !link.live) return;
+  const it = { s, at: sessions.indexOf(s), isThere: true, last: lastOf(v) }, wrote = drafts.of(v.id);
   v.closing = true;
   closes = 0;
-  skip = null;
+  stayed.delete(v.id);
+  endings.set(v.id, it);
+  sessions = keepClosings(sessions);
   if (v.note) note(v, null);
-  if (v === open) { sayBye(v, s); drawHere(); drawFoot(); }
-  let worktree = false, failed = null;
-  try { worktree = (await ask("POST", "/api/close", { request: newName(), session: v.id }, 30000)).body.worktree; }
+  // What was typed last and hasn't gone yet is no answer to anything any more.
+  if (v === open) { if (straight) leaveStraight(); go("#/"); }
+  if (both.matches || v !== open) drawList();
+  let said = {}, failed = null;
+  try { said = (await ask("POST", "/api/close", { request: newName(), session: v.id, rested: !wasAsked && !over(s) }, 30000)).body; }
   // Gone already is what was wanted.
   catch (error) { if (error.body.error !== "no_such_session") failed = error; }
-  if (!failed) await saidBye(v, s);
   v.closing = false;
-  if (faceOf === v) hideFace();
+  endings.delete(v.id);
+  // After silence the list of the Mac knows best.
+  const stays = failed && (it.isThere || !unsure(failed));
+  sessions = stays ? sessions.map(s => s.id === v.id ? it.s : s) : sessions.filter(s => s.id !== v.id);
   if (failed) {
-    note(v, { text: unsure(failed) ? t("No answer. Look at the list to see whether it closed.") : sentences(t("Not closed."), why(failed)), bad: true, keep: true });
-    if (v === open) drawHere();
-    return;
+    const isBusy = failed.body.error === "at_work", text = isBusy ? t("It has begun to work, so it is still open") : unsure(failed) ? t("No answer. Look at the list to see whether it closed.") : sentences(t("Not closed."), why(failed));
+    if (stays) stayed.set(v.id, { state: it.s.state, why: isBusy ? text : unsure(failed) ? t("No answer. It may still close.") : why(failed) });
+    note(v, { text, bad: !isBusy, keep: true });
+  } else {
+    drafts.drop(v.id);
+    const has = said.worktree && it.s.folder;
+    left = { at: Date.now(), id: v.id, mark: it.s.mark, wrote, isAgain: !!said.again && !!it.s.mark, stays: byReader, nods: true,
+      text: [t("“{name}” is closed.", { name: nameOf(it.s) }), has && t("Its worktree {folder} stays.", { folder: it.s.folder })].filter(Boolean).join("\n") };
+    if (v === open) go("#/");
   }
-  drafts.drop(v.id);
-  if (sessions) sessions = sessions.filter(s => s.id !== v.id);
-  const words = worktree ? t("Closed. Its worktree is still there. You can remove it on the Mac.") : "";
-  if (v === open) { left = words; go("#/", "ends"); }
-  else { if (document.body.dataset.at === "list") say($("left"), words); arrange(); }
+  if (!stays) {
+    unplace(v.id);
+    // The way to one, for who has none any more.
+    if (leads(it.s) && places && !places.some(p => p.lead)) places.push({ lead: true });
+  }
+  if (stays) drawList(); else closesUp(drawList);
+  drawAbout();
+  drawLeft();
+}
+
+/// What the list says once after one was closed, at its end and over nothing, and the way back. It goes by itself, but not under a finger, and
+/// not for who has the screen read: whose presses come without a finger or a pointer.
+let left = null, leaves = 0, isHolding = false, byReader = false;
+const LEAVES = 8000, NODS = 1700;
+function drawLeft() {
+  // Who comes to the list much later has no use for it.
+  if (left && !left.isBusy && $("left").hidden && Date.now() - left.at > 60000) left = null;
+  const is = !!left && hasList();
+  $("left").hidden = !is;
+  clearTimeout(leaves);
+  if (!is) return;
+  // They nod once for each, and only on its way in.
+  $("nods").hidden = !left.nods;
+  if (left.nods === true) { left.nods = 1; for (const it of $("nods").getAnimations({ subtree: true })) { it.cancel(); it.play(); } setTimeout(it => { it.nods = 0; if (it === left) $("nods").hidden = true; }, NODS, left); }
+  if ($("left-is").textContent !== left.text) $("left-is").textContent = left.text;
+  $("left-again").hidden = !left.isAgain;
+  $("left-again").disabled = !!left.isBusy || !link.live;
+  $("left-again").textContent = left.isBusy ? t("Opening again") : t("Open again");
+  if (!left.stays && !left.isBusy) leaves = setTimeout(() => { if (isHolding || hasMouse.matches && $("left").matches(":hover")) return drawLeft(); left = null; drawLeft(); }, LEAVES);
+}
+addEventListener("pointerdown", event => { isHolding = $("left").contains(event.target); byReader = !event.width && !event.height; }, { capture: true, passive: true });
+for (const name of ["pointerup", "pointercancel"]) addEventListener(name, () => { if (isHolding) { isHolding = false; drawLeft(); } }, { passive: true });
+addEventListener("click", event => {
+  if (!event.detail) byReader = true;
+  if (left && !left.isBusy && !$("left").hidden && !$("left").contains(event.target)) { left = null; drawLeft(); }
+}, { capture: true });
+$("left-again").addEventListener("click", async () => {
+  const it = left;
+  if (!it || it.isBusy || !link.live) return;
+  it.isBusy = true;
+  drawLeft();
+  try {
+    const { id, mark, ran } = (await ask("POST", "/api/again", { request: newName(), session: it.id, mark: it.mark }, 40000)).body;
+    if (Object.keys(it.wrote).length) drafts.put(id, it.wrote, mark);
+    if (left === it) left = null;
+    if (document.body.dataset.at === "list" || both.matches && !open) { born = { id, isAgain: true, ran: ranOf(ran) }; go("#/s/" + encodeURIComponent(id)); }
+  } catch (error) {
+    Object.assign(it, { isBusy: false, isAgain: !unsure(error), text: unsure(error) ? t("No answer. Look at the list to see whether it is open.") : sentences(t("Not opened."), why(error)) });
+  }
+  drawLeft();
+});
+
+// ---- Opening
+
+/// One that this page has just opened: what is known of it, over its empty terminal, until its program has written anything, asks, or something
+/// else has to be read. Most have by the time one could see it. It takes no press and no key.
+let born = null, begun = null, counts = 0, peeks = 0;
+const BEGINS = 150, LATE = 8000;
+function saysBegins(v, { isAgain, ran }) {
+  begun = { v, isAgain, ran, since: Date.now() };
+  // What is said of the first words of it would come and go within a blink.
+  $("session").classList.add("begins");
+  drawAbout();
+  drawList();
+  setTimeout(drawBegins, BEGINS + 5);
+}
+function drawBegins() {
+  const box = $("begins");
+  // Asked at each picture of a terminal.
+  if (!begun) { if (!box.hidden) box.hidden = true; return $("session").classList.remove("begins"); }
+  const { v, isAgain, ran, since } = begun, s = current(), waited = Date.now() - since;
+  const isWritten = v === open && glass.isWritten() || !drawsTerm() && !drawsPane() && v.lines.some(it => it.trim());
+  clearTimeout(counts);
+  if (v !== open || s && over(s) || isWritten) {
+    begun = null;
+    box.hidden = true;
+    $("session").classList.remove("begins");
+    peek(false, isWritten && v === open);
+    // It is called something else from now on.
+    drawAbout();
+    return drawList();
+  }
+  const saysElse = !s || !link.live || adrift(s) || question() || !!v.note && !v.note.first;
+  $("session").classList.toggle("begins", !saysElse);
+  box.hidden = waited < BEGINS || saysElse;
+  // What runs is counted.
+  counts = setTimeout(drawBegins, waited < 10000 ? 100 : 1000);
+  if (box.hidden) return peek(false);
+  for (const it of [box, $("peek")]) it.classList.toggle("on-term", drawsTerm());
+  const [title, first, place, log, late] = box.children, has = !!ran && ran.all.length > 0;
+  say(title, isAgain ? t("Opening {program} again", { program: s.title }) : t("Starting {program}", { program: s.title }), false, true);
+  title.classList.toggle("heard", has);
+  say(first, drafts.of(v.id).first || "", false, true);
+  say(place, [isLead(s) ? "" : s.repo || s.folder, s.repo && s.folder !== s.repo && !isLead(s) && s.folder, hostOf(s), s.account && accountOf(s.account)].filter(Boolean).join(" · "), false, true);
+  if (has) drawRan(log, ran);
+  log.hidden = !has;
+  say(late, waited < LATE ? "" : t("It is open, and has not shown anything yet"), false, true);
+  // The words come first where there is no room for both.
+  peek($("foot").getBoundingClientRect().top - PEEK > box.getBoundingClientRect().bottom);
+}
+
+/// The three look out from behind the keys as long as there is something to wait for, and slip back there when the program has drawn: by then
+/// the terminal below them is seen and can be used, as they take no press. Elsewhere they are gone at once.
+const PEEK = 76, SLIPS = 340;
+function peek(is, slips) {
+  const it = $("peek");
+  if (is) {
+    clearTimeout(peeks);
+    peeks = 0;
+    if (it.hidden) { it.hidden = false; it.offsetWidth; }
+    it.classList.add("up");
+  } else if (!it.hidden && !peeks) {
+    const wasUp = it.classList.contains("up");
+    it.classList.remove("up");
+    if (slips && wasUp) peeks = setTimeout(() => { peeks = 0; it.hidden = true; }, SLIPS); else it.hidden = true;
+  }
+}
+
+/// What the Mac ran for it, and what that said, as of now.
+const ranOf = all => ({ at: Date.now(), all: all || [] });
+let failedRun = null;
+function drawRan(box, ran) {
+  if (box.ran !== ran) {
+    box.ran = ran;
+    box.replaceChildren(...ran.all.flatMap(({ host, words, said }) => {
+      const it = make("p", "line"), line = make("span", "", words);
+      line.dataset.front = (host ? host + " " : "") + "$ ";
+      it.append(line, make("i"));
+      return [it, ...said.map(text => make("p", "said", text))];
+    }));
+  }
+  const now = Date.now() - ran.at;
+  [...box.querySelectorAll("i")].forEach((it, n) => { const { ms, runs } = ran.all[n], text = tookOf(ms + (runs ? now : 0)); if (it.textContent !== text) it.textContent = text; });
+}
+function tookOf(ms) {
+  if (ms >= 60000) return t("{n} min", { n: Math.floor(ms / 60000), as: "how long something took" });
+  const n = ms < 10000 ? (Math.floor(ms / 100) / 10).toLocaleString(battleLocale, { minimumFractionDigits: 1 }) : Math.floor(ms / 1000);
+  return t("{n} s", { n, as: "seconds that something took" });
 }
 
 // ---- Another device that wants in. Who has this phone in hand may say yes, as at the Mac.
@@ -3292,6 +3532,98 @@ async function answerDoor(yes) {
 $("wants-yes").addEventListener("click", () => answerDoor(true));
 $("wants-no").addEventListener("click", () => answerDoor(false));
 // Escape and the like are no answer: it waits at the Mac, and for two minutes at most.
+
+// ---- Machines that a session asks to add: the card that is at the Mac, too. Whoever answers first has answered.
+
+let machinesAsked = null;
+/// What is in the way of one that can't be added. The Mac has the same words for each.
+const BLOCKED = {
+  no_answer: name => t("No answer from “{name}”", { name }),
+  no_name: (name, it) => t("No machine is called “{to}”", { to: it.shown }),
+  no_ssh: name => t("“{name}” is there, but takes no ssh", { name }),
+  key: name => t("“{name}” doesn't know this Mac's key", { name }),
+  new_host: name => t("This Mac meets “{name}” for the first time", { name }),
+  changed_host: name => t("“{name}” isn't the machine it was", { name }),
+  no_battle: name => t("There is no battle on “{name}”", { name }),
+  old_battle: name => t("The battle on “{name}” is too old", { name }),
+  newer_battle: name => t("The battle on “{name}” is newer than this one", { name }),
+  odd_name: name => t("“{name}” has a name that a shell reads as something else", { name }),
+  already: (name, it) => t("“{name}” is in the list already, as “{own}”", { name, own: it.more }),
+  no_room: name => t("“{name}” has no room left", { name }),
+  no_build: name => t("There is no battle for “{name}”", { name }),
+  needs_file: name => t("“{name}” needs battle for Linux", { name }),
+  old_cpu: name => t("The processor of “{name}” is too old for battle", { name }),
+};
+const LEFT = {
+  root: () => t("You are root there, and Claude Code refuses full access then"),
+  logout: () => t("Sessions there end when the line is cut, until you allow them to go on"),
+  no_agent: () => t("No agent there yet"),
+  no_login: () => t("You still have to sign in to an agent there"),
+};
+function aboutMachine(it) {
+  if (it.trouble) return [it.shown, (BLOCKED[it.trouble] || (name => t("Couldn't connect to “{name}”", { name })))(it.name, it)];
+  // The address alone on its line: what the machine says of itself comes after it.
+  const first = [it.system, it.user && !it.shown.includes("@") && t("as {user}", { user: it.user })].filter(Boolean).join(" · ");
+  return [it.shown, first, ...(it.print ? [t("New to this Mac. Tailscale says it is yours. Its key:"), it.print] : []),
+    it.path && (it.print ? t("If battle isn't there, it goes to {path}", { path: it.path }) : t("battle goes to {path}", { path: it.path })),
+    it.loaded && t("It is downloaded there from GitHub"), it.unchecked && t("It is the file on this Mac, which this battle can't check"), it.step && LEFT[it.step] && LEFT[it.step]()].filter(Boolean);
+}
+const leftIn = () => [...$("adds-all").querySelectorAll("input:checked")].map(it => it.value);
+function countAdds() {
+  const n = leftIn().length;
+  $("adds-yes").textContent = t("Add {n}", { n });
+  $("adds-yes").disabled = !n;
+}
+function adds(asked) {
+  const box = $("adds");
+  if (machinesAsked && (asked && asked.number === machinesAsked.number || machinesAsked.isOver && box.open)) return;
+  machinesAsked = asked;
+  if (!asked) { if (box.open) box.close(); return; }
+  asked.since = Date.now();
+  const good = asked.machines.filter(it => !it.trouble).length;
+  say($("adds-title"), many("Add {n} machine?", "Add {n} machines?", { n: good }));
+  say($("adds-who"), !asked.by ? t("Asked for in a terminal") : asked.by_lead ? t("The lead asks for this")
+    : asked.by_name ? t("“{name}” asks for this", { name: asked.by_name }) : t("Session {id} asks for this", { id: asked.by }));
+  $("adds-all").replaceChildren(...asked.machines.map(it => {
+    const row = document.createElement(it.trouble ? "div" : "label"), words = document.createElement("span");
+    row.className = it.trouble ? "adds not" : "adds";
+    words.append(it.name, ...aboutMachine(it).map(line => Object.assign(document.createElement("small"), { textContent: line })));
+    row.append(words);
+    if (!it.trouble) {
+      const on = Object.assign(document.createElement("input"), { type: "checkbox", value: it.to, checked: true });
+      on.setAttribute("switch", "");
+      row.append(on);
+    }
+    return row;
+  }));
+  $("adds-lead-title").textContent = good === 1 ? t("Agents may give work to it") : t("Agents may give work to them");
+  $("adds-lead").checked = false;
+  say($("adds-note"), "");
+  $("adds-yes").hidden = $("adds-no").disabled = false;
+  $("adds-no").textContent = t("Don't Add");
+  countAdds();
+  if (!box.open) box.showModal();
+}
+async function answerAdds(yes) {
+  const it = machinesAsked, box = $("adds");
+  // As with a device: it came up under a finger that was on its way to something else.
+  if (!it || Date.now() - it.since < 700) return;
+  if (it.isOver) { machinesAsked = null; box.close(); return; }
+  $("adds-yes").disabled = $("adds-no").disabled = true;
+  try { await ask("POST", "/api/machines", { request: newName(), number: it.number, yes: yes ? leftIn() : [], lead: yes && $("adds-lead").checked }); }
+  catch (error) {
+    if (machinesAsked !== it) return;
+    it.isOver = error.body.error === "no_such_question";
+    say($("adds-note"), sentences(it.isOver ? "" : t("That didn’t arrive."), why(error)), true);
+    $("adds-no").disabled = false;
+    if (it.isOver) { $("adds-yes").hidden = true; $("adds-no").textContent = CLOSE; } else countAdds();
+    return;
+  }
+  if (machinesAsked === it) box.close();
+}
+$("adds-all").addEventListener("change", countAdds);
+$("adds-yes").addEventListener("click", () => answerAdds(true));
+$("adds-no").addEventListener("click", () => answerAdds(false));
 
 // ---- Pairing, and leaving
 
@@ -3550,7 +3882,7 @@ function comes(how) {
   if (both.matches) return;
   document.body.dataset.goes = how;
   clearTimeout(goes);
-  goes = setTimeout(() => { delete document.body.dataset.goes; }, 420);
+  goes = setTimeout(() => { delete document.body.dataset.goes; }, 240);
 }
 
 function route() {
@@ -3572,9 +3904,7 @@ function route() {
   writing = false;
   $("about").setAttribute("aria-expanded", "false");
   closes = 0;
-  if (faceOf && faceOf.id !== id) hideFace();
-  say($("left"), which === "list" ? left : "");
-  left = "";
+  begun = null;
   if (open && open.note && !open.note.keep && open.id !== id) open.note = null;
   open = null;
   if (which !== "session") { glass.show(null); battleChat.show(null); }
@@ -3598,13 +3928,14 @@ function route() {
     if (!v.sending && !v.note && drafts.of(id).sent) silent(v);
     clearUp(v);
     if (s) visit(s);
-    if (s && mine(s) && !leads(s)) through.add(turnOf(s));
+    if (s && mine(s) && !isLead(s)) through.add(turnOf(s));
     store.set("last.session", id);
     drawAbout();
     drawFoot();
     fit(draft);
-    if (born === id) sayHello(v);
+    if (born && born.id === id) saysBegins(v, born);
     born = null;
+    stayed.delete(id);
     look();
   } else draft.blur();
   if (which === "list") through.clear();
@@ -3620,6 +3951,8 @@ function route() {
   }
   // Where the list is beside the session it stays as it is. Where it comes back on screen, it is put in order.
   if (both.matches && before !== "pair") drawList(); else arrange();
+  drawBegins();
+  drawLeft();
   drawAdd();
   carry();
 }

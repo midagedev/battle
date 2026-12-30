@@ -18,6 +18,14 @@ env = dict(os.environ, TARAE_HOME=f"{top}\\t\\{home}\\tarae", BATTLE_HOME=f"{top
            PATH=":".join([os.path.abspath("b/stand-in"), SYSTEM[:-1], SYSTEM + "WindowsPowerShell/v1.0", "/mnt/c/Windows"]))
 env.pop("TARAE_SESSION", None)
 failed = []
+# A repository for the plus, whose worktrees go beside it. Not with the settings of whoever works on that machine.
+def forget_repo():
+    for it in [it for it in os.listdir("t") if it == "repo" or it.startswith("repo-")]:
+        shutil.rmtree(f"t/{it}", ignore_errors=True)
+forget_repo()
+os.makedirs("t/repo")
+for it in (["init", "-q", "-b", "main"], ["-c", "user.name=check", "-c", "user.email=user@example.com", "commit", "-q", "--allow-empty", "-m", "first"]):
+    subprocess.run(["/mnt/c/Program Files/Git/cmd/git.exe", "-C", f"{top}\\t\\repo", *it], env=dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="NUL", WSLENV="GIT_CONFIG_NOSYSTEM:GIT_CONFIG_GLOBAL"), check=True)
 
 def check(what, ok, seen=""):
     print(("ok      " if ok else "FAILED  ") + what + ("" if ok else f"\n          saw {seen!r}"), flush=True)
@@ -88,4 +96,5 @@ for pid, it in left.items():
     if it[1] in ("window_check.exe", "battle.exe"):
         windows(SYSTEM + "taskkill.exe", "/F", "/PID", str(pid))
 shutil.rmtree(f"t/{home}", ignore_errors=True)
+forget_repo()
 sys.exit(1 if failed else 0)

@@ -5,7 +5,7 @@
 //! and whoever starts battle next goes on with what was broken off.
 #![dialect(Rust)]
 use crate::worktree::{self, Fate};
-use crate::{daemon, hosts, list, restore, switch, talk};
+use crate::{daemon, fresh, hosts, list, restore, switch, talk};
 use std::cell::Cell;
 use std::fs::{self, File};
 use std::os::unix::fs::DirBuilderExt;
@@ -38,6 +38,8 @@ pub struct Job {
     pub at: u64,
     /// It was at rest, so nobody was asked. If it has begun to work since, it stays.
     rested: bool,
+    /// Nobody has said a word in it, so nothing of it stays: `docs/WHY.md` 284.
+    pub unsaid: bool,
 }
 
 fn folder() -> Result<String, String> {
@@ -52,7 +54,7 @@ impl Job {
         let folder = folder()?;
         fs::DirBuilder::new().recursive(true).mode(0o700).create(&folder).map_err(|e| format!("{folder}: {e}"))?;
         let body = Value::object([("id", self.id.as_str().into()), ("mark", self.mark.as_str().into()), ("cwd", self.cwd.as_str().into()), ("with_folder", self.with_folder.into()),
-            ("at", self.at.into()), ("rested", self.rested.into())]);
+            ("at", self.at.into()), ("rested", self.rested.into()), ("unsaid", self.unsaid.into())]);
         talk::write_private(&self.path()?, &body.to_string())
     }
 
@@ -60,7 +62,7 @@ impl Job {
         let it = json::parse(&fs::read_to_string(path).ok()?).ok()?;
         let text = |key: &str| it.get(key).and_then(Value::as_str).map(|it| it.to_owned());
         Some(Job { id: text("id")?, mark: text("mark")?, cwd: text("cwd")?, with_folder: it.get("with_folder").and_then(Value::as_bool)?,
-            at: it.get("at").and_then(Value::as_u64).unwrap_or(0), rested: it.get("rested").and_then(Value::as_bool).unwrap_or(false) })
+            at: it.get("at").and_then(Value::as_u64).unwrap_or(0), rested: it.get("rested").and_then(Value::as_bool).unwrap_or(false), unsaid: it.get("unsaid").and_then(Value::as_bool).unwrap_or(false) })
     }
 
     /// Only one process does it at a time, and the lock ends with that process. `None` if another one has done it.
@@ -112,13 +114,22 @@ pub fn begin(id: &str, cwd: &str, with_folder: bool, rested: bool) -> Result<Job
         // breaks meanwhile leaves the session in the list.
         hosts::closing(id, &mark);
         // Its worktree is for the battle there.
-        return Ok(Job { id: id.to_owned(), mark, cwd: cwd.to_owned(), with_folder: false, at: restore::now(), rested });
+        return Ok(Job { id: id.to_owned(), mark, cwd: cwd.to_owned(), with_folder: false, at: restore::now(), rested, unsaid: false });
     }
     let mark = talk::mark(id).ok_or_else(no_session)?;
     // Both would end it, and one would open it again.
     if switch::is_on(id, &mark) { return Err(tr!("It is changing accounts. Close it in a moment").to_owned()); }
-    let job = Job { id: id.to_owned(), mark, cwd: cwd.to_owned(), with_folder, at: restore::now(), rested };
+    let job = Job { id: id.to_owned(), mark, cwd: cwd.to_owned(), with_folder, at: restore::now(), rested, unsaid: false };
     job.write()?;
+    Ok(job)
+}
+
+/// The same for one in which nobody has said a word: it leaves nothing behind, neither among the past ones nor on the disk.
+pub fn begin_unsaid(id: &str, cwd: &str, with_folder: bool) -> Result<Job, String> {
+    let mut job = begin(id, cwd, with_folder, true)?;
+    // Its worktree, if it is on another machine, goes by a word to that.
+    (job.unsaid, job.with_folder) = (true, with_folder);
+    if !hosts::is_far(id) { job.write()?; }
     Ok(job)
 }
 
@@ -130,7 +141,9 @@ pub fn run(job: &Job) -> Result<Option<String>, String> {
     if hosts::is_far(&job.id) {
         let done = close(job);
         hosts::closed(&job.id, &job.mark, done.is_ok());
-        return done;
+        // Nobody was asked about its worktree, so it is said that there still is one.
+        let stays = || hosts::folder_apart(&job.cwd).filter(|_| list::place(&job.cwd).linked).map(|(host, folder)| format!("{folder} · {host}"));
+        return done.map(|kept| kept.or_else(|| if job.with_folder { None } else { stays() }));
     }
     // Somebody else is at it already, and it is theirs to say how it went.
     let held = job.take();
@@ -139,31 +152,41 @@ pub fn run(job: &Job) -> Result<Option<String>, String> {
     done
 }
 
-/// The same for whoever waits for it.
+/// [`begin_unsaid`] for whoever waits for it.
+pub fn finish_unsaid(id: &str, cwd: &str, with_folder: bool) -> Result<Option<String>, String> { run(&begin_unsaid(id, cwd, with_folder)?) }
+/// The same for any other.
 pub fn finish(id: &str, with_folder: bool) -> Result<Option<String>, String> {
     let session = daemon::list_beside(id)?.into_iter().find(|it| it.id == id).ok_or_else(no_session)?;
     let is_other = with_folder && list::place(&session.cwd).linked && !worktree::is_ours(&session.cwd);
-    let kept = run(&begin(id, &session.cwd, with_folder && !is_other, false)?)?;
+    let with_folder = with_folder && !is_other;
+    let job = if fresh::is_unsaid(&session) { begin_unsaid(id, &session.cwd, with_folder)? } else { begin(id, &session.cwd, with_folder, false)? };
+    let kept = run(&job)?;
     Ok(if is_other { Some(format!("{}\n{}", tr!("battle didn't make this worktree"), top(&session.cwd))) } else { kept })
 }
 
 fn close(job: &Job) -> Result<Option<String>, String> {
+    if job.unsaid && job.with_folder && hosts::is_far(&job.id) { return hosts::post::close_unsaid(&job.id); }
     let is_it = |it: &list::Session| it.id == job.id && (job.mark.is_empty() || it.mark.as_ref() == Some(&job.mark));
     let there = || daemon::list_beside(&job.id);
     let it = there()?.into_iter().find(|it| is_it(it));
+    let is_far = hosts::is_far(&job.id);
     let runs = || Ok::<bool, String>(there()?.iter().any(|it| is_it(it) && !it.exited));
     if let Some(it) = it.filter(|it| !it.exited) {
-        if job.rested && list::is_at_work(&it) { return Err(tr!("It has begun to work, so it is still open").to_owned()); }
+        // One that nobody has spoken to may draw as it comes up, or ask whether it can trust the folder.
+        if if job.unsaid { list::says_so(&it) } else { job.rested && list::is_at_work(&it) } { return Err(tr!("It has begun to work, so it is still open").to_owned()); }
+        // On another machine it is written down as closed by the battle there, which has to know that before its program ends.
+        if is_far { restore::closes(&job.mark); }
         restore::end(&job.id)?;
         let began = Instant::now();
         while runs()? {
             if began.elapsed() > PATIENCE { return Err(tr!("Not closed: its program doesn't end").to_owned()); }
             std::thread::sleep(Duration::from_millis(50));
         }
-    }
+    } else if is_far { restore::closes(&job.mark); }
     // Among the past ones it has its place already, and keeps it from here on.
-    if let Err(why) = restore::closed_at(&job.mark, job.at) { eprintln!("battle: a closed session: {why}"); }
-    let kept = if job.with_folder { put_away(&job.cwd) } else { None };
+    let noted = if is_far { Ok(()) } else if job.unsaid { restore::leave_out(&job.mark, job.at) } else { restore::closed_at(&job.mark, job.at) };
+    if let Err(why) = noted { eprintln!("battle: a closed session: {why}"); }
+    let kept = if !job.with_folder { None } else if job.unsaid { take_back(&job.cwd) } else { put_away(&job.cwd) };
     let is_there = || there().is_ok_and(|all| all.iter().any(|it| is_it(it)));
     // Somebody else may have been quicker.
     if is_there() && let Err(why) = daemon::forget(&job.id) && is_there() { return Err(why); }
@@ -192,16 +215,34 @@ fn other(own: &str) -> Result<Other, String> {
     Ok(found)
 }
 
+/// The worktree around this folder, if it is battle's. One that is gone already is no trouble, and one of somebody else is none of its business.
+fn own_tree(cwd: &str) -> Option<String> {
+    let own = top(cwd);
+    (list::place(&own).linked && std::path::Path::new(&own).exists() && worktree::fate(&own) != Fate::NotOurs).then_some(own)
+}
+fn stays(why: &str, own: &str) -> String { format!("{why}\n{}", crate::sidebar::tilde(own, &std::env::var("HOME").unwrap_or_default())) }
+
+/// Has a worktree go that nobody has used, with its branch. Whoever has changed anything there keeps all of it, where it is.
+fn take_back(cwd: &str) -> Option<String> {
+    let own = own_tree(cwd)?;
+    match other(&own) {
+        Ok(Other::Nobody) => {}
+        // The other one takes it along.
+        Ok(Other::Closing) => return None,
+        Ok(Other::Stays(why)) | Err(why) => return Some(stays(&why, &own)),
+    }
+    let why = match worktree::check(&own) { Ok(worktree::Verdict::Keep(why)) => Some(why.join("\n")), _ => None };
+    worktree::remove_unused(&own).err().map(|it| stays(&why.unwrap_or(it), &own))
+}
+
 /// Has the worktree go, or says why not.
 fn put_away(cwd: &str) -> Option<String> {
-    let own = top(cwd);
-    // One that is gone already is no trouble, and one that isn't battle's is none of its business.
-    if !list::place(&own).linked || !std::path::Path::new(&own).exists() || worktree::fate(&own) == Fate::NotOurs { return None; }
+    let own = own_tree(cwd)?;
     let is_theirs = Cell::new(false);
     let done = worktree::put_away(&own, || match other(&own) {
         Ok(Other::Nobody) => None,
         Ok(Other::Closing) => { is_theirs.set(true); Some(String::new()) }
         Ok(Other::Stays(why)) | Err(why) => Some(why),
     });
-    done.err().filter(|_| !is_theirs.get()).map(|why| format!("{why}\n{}", crate::sidebar::tilde(&own, &std::env::var("HOME").unwrap_or_default())))
+    done.err().filter(|_| !is_theirs.get()).map(|why| stays(&why, &own))
 }

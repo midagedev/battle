@@ -1,0 +1,289 @@
+//! This battle's daemon takes the place of an older one's while sessions run and the person types.
+//! `tools/drive.sh takeover /…/battle.app`, or the newest that `tools/old-check.py` has kept. SECONDS_MAX=110
+//! `typed`, `silent` or `lone` before that does one part: the person types all the while; the new daemon never answers; and there is nothing
+//! to go back to either; and `held`: the daemon is gone, and somebody else has its lock. SESSIONS=40 has that many more, and LINES_EACH=50000 has each write that much first. Pictures are in out/pictures/takeover.
+#![dialect(Rust)]
+use battle::attach::Link;
+use battle::drive::{self, Driver};
+use battle::takeover::{self, Now};
+use battle::{app, daemon, sidebar};
+use std::os::darwin::process::Command;
+use std::os::unix::fs::PermissionsExt;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::lang::rust::native::sync::Mutex;
+use std::time::{Duration, Instant};
+use tarae::client::Client;
+use tarae::json::Value;
+
+mod mac;
+
+static BAD: AtomicBool = AtomicBool::new(false);
+static DONE: Mutex<Option<(Now, Duration)>> = Mutex::new(None);
+
+/// A new daemon that comes up and answers nobody, or not even that: what the drive asks for is in files beside the program.
+fn main() -> ExitCode {
+    let words: Vec<String> = std::env::args_os().skip(1).map(|it| it.to_string_lossy().into_owned()).collect();
+    if words.first().is_some_and(|it| it == "hook") && var("TARAE_HOME").starts_with("/tmp/ba-") { return battle::hook::main(&words[1..]); }
+    let is_rehearsal = var("TARAE_HOME").contains("battle-try");
+    let is_daemon = words == ["daemon"];
+    if is_daemon && is_told("silent") && !is_rehearsal {
+        use std::os::fd::AsRawFd;
+        let lock = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&format!("{}/daemon.lock", var("TARAE_HOME"))).unwrap();
+        let path = format!("{}/daemon.sock", var("TARAE_HOME"));
+        let since = Instant::now();
+        // SAFETY: of a file that this has. As the real one: whoever is second ends.
+        while unsafe { tarae::sys::c::flock(lock.as_raw_fd(), tarae::sys::c::LOCK_EX | tarae::sys::c::LOCK_NB) } != 0 {
+            if std::os::unix::net::UnixStream::connect(path.as_str()).is_ok() || since.elapsed() > Duration::from_secs(2) { return ExitCode::FAILURE; }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let _ = std::fs::remove_file(path.as_str());
+        let _listener = std::os::unix::net::UnixListener::bind(path.as_str()).unwrap();
+        std::thread::sleep(Duration::from_secs(90));
+        return ExitCode::FAILURE;
+    }
+    if is_daemon && is_rehearsal && is_told("deaf") { return ExitCode::FAILURE; }
+    drive::main(body)
+}
+fn told(what: &str) -> String { format!("{}.{what}", std::env::current_exe().unwrap().to_str().unwrap()) }
+fn is_told(what: &str) -> bool { std::path::Path::new(&told(what)).exists() }
+fn tell(what: &str, on: bool) { if on { std::fs::write(told(what).as_str(), "").unwrap(); } else { let _ = std::fs::remove_file(told(what).as_str()); } }
+fn var(name: &str) -> String { std::env::var(name).unwrap_or_default() }
+fn check(what: &str, good: bool) {
+    println!("{} {what}", if good { "ok    " } else { "WRONG " });
+    if !good { BAD.store(true, Ordering::Relaxed); }
+}
+fn call(method: &str, params: Value) -> Value {
+    match Client::connect_existing().and_then(|mut it| it.call(method, params)) { Ok(Ok(it)) => it, _ => Value::Null }
+}
+fn text(it: &Value, key: &str) -> String { it.get(key).and_then(Value::as_str).unwrap_or("").to_owned() }
+fn of(id: &str, key: &str) -> Value { call("get", Value::object([("session", id.into())])).get("status").and_then(|it| it.get(key)).cloned().unwrap_or(Value::Null) }
+fn version() -> String { text(&call("daemon.info", Value::object([])), "version") }
+
+fn newest() -> Option<String> {
+    let all = var("BATTLE_OLD");
+    let numbers = |it: &str| it.split('.').map(|it| it.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
+    let mut names: Vec<String> = std::fs::read_dir(all.as_str()).ok()?.filter_map(|it| it.ok()?.file_name().into_string().ok()).collect();
+    names.sort_by_key(|it| numbers(it));
+    Some(format!("{all}/{}/app/battle.app", names.last()?))
+}
+
+/// One try from a thread of its own, as in the app.
+fn begin() {
+    *DONE.lock() = None;
+    std::thread::spawn(|| { let since = Instant::now(); let now = takeover::once(); *DONE.lock() = Some((now, since.elapsed())); });
+}
+fn done() -> Option<Now> { DONE.lock().as_ref().map(|it| it.0.clone()) }
+fn once(on: &Driver) -> Now { begin(); on.until(40.0, || done().is_some()); done().unwrap_or(Now::Waits("nothing".to_owned())) }
+fn why(now: &Now) -> String { if let Now::Waits(why) = now { why.clone() } else { format!("{now:?}") } }
+
+fn body(words: &[String]) -> bool {
+    let (part, words) = match words.first() { Some(it) if ["typed", "silent", "lone", "held"].contains(&it.as_str()) => (it.clone(), &words[1..]), _ => (String::new(), words) };
+    let old = words.first().cloned().or_else(newest).unwrap_or_default();
+    let bundle = old.trim_end_matches("/Contents/MacOS/battle").to_owned();
+    let old = if old.ends_with(".app") { format!("{old}/Contents/MacOS/battle") } else { old };
+    if !std::path::Path::new(&old).exists() { mac::not_tried("no battle from before is kept here: python3 -I tools/old-check.py 0.5.1"); }
+    let me = std::env::args_os().next().and_then(|it| it.into_string().ok()).unwrap();
+    let out = format!("{}/pictures/takeover", me.rsplit_once('/').unwrap().0);
+    std::fs::create_dir_all(&out).unwrap();
+    for it in ["silent", "deaf"] { tell(it, false); }
+    let home = var("TARAE_HOME");
+    let run = |words: &[&str]| String::from_utf8_lossy(&Command::new(&old).args(words).output().unwrap().stdout).trim().to_owned();
+    // Everything that arrives goes to a file, one after the other and once.
+    let log = |name: &str| format!("{home}/{name}.log");
+    let lines: usize = var("LINES_EACH").parse().unwrap_or(0);
+    let start = |name: &str| run(&["run", "--label", name, "--", "/bin/sh", "-c", &format!("[ {} = 0 ] || yes 'a line of an agent that has said a lot in this session' | head -n {}; stty raw -echo; printf '\\033[?2004hready\\r\\n'; exec perl -e '$|=1; open(L, \">\", $ARGV[0]); select((select(L), $|=1)[0]); while (sysread STDIN, $c, 4096) {{ syswrite L, $c; $c =~ s/\\r/\\r\\n/g; $c =~ s/\\e\\[20[01]~//g; print $c }}' {}", lines, lines, log(name))]);
+    let ids: Vec<String> = ["one", "two", "three"].iter().map(|it| start(it)).collect();
+    let more: usize = var("SESSIONS").parse().unwrap_or(0);
+    for n in 0..more { start(&format!("more{n}")); }
+    let (one, two, three) = (ids[0].clone(), ids[1].clone(), ids[2].clone());
+    let written = |name: &str| std::fs::read_to_string(log(name).as_str()).unwrap_or_default();
+    let before = version();
+    println!("       {}, whose daemon is {before}", run(&["--version"]));
+    check("it is another one", !before.is_empty() && before != tarae::daemon::VERSION);
+    let pids = || -> Vec<u64> { [&one, &two, &three].iter().map(|it| call("get", Value::object([("session", it.as_str().into())])).get("pid").and_then(Value::as_u64).unwrap_or(0)).collect() };
+    let programs = pids();
+
+    // Not as soon as the app begins: that would be over before there is a window to look at.
+    let refused = format!("{}/last-refused", var("BATTLE_HOME"));
+    std::fs::create_dir_all(var("BATTLE_HOME").as_str()).unwrap();
+    std::fs::write(refused.as_str(), tarae::daemon::VERSION).unwrap();
+    // An older daemon can't be told to let go of others first, and one that can only minds who types.
+    let knows = call("daemon.info", Value::object([])).get("stops_when_quiet").is_some();
+    let mut other = Command::new("/usr/bin/script").args(&["-q", "/dev/null", &old, "attach", &two]).stdin(std::os::darwin::process::Stdio::piped()).stdout(std::os::darwin::process::Stdio::null()).spawn().unwrap();
+    let is_there = (0..100).any(|_| { std::thread::sleep(Duration::from_millis(50)); call("get", Value::object([("session", two.as_str().into())])).get("attached").and_then(Value::as_u64) == Some(1) });
+    check("somebody is attached elsewhere", is_there);
+    let on = Driver::open();
+    sidebar::ask_with(Some(|_| true));
+    on.until(8.0, || sidebar::looks().len() >= 3);
+    app::show(&two);
+    on.until(5.0, || app::attached(&two).is_some_and(|it| it.link() == Link::Live));
+    app::show(&one);
+    check("one is on the screen", on.until(5.0, || app::attached(&one).is_some_and(|it| it.link() == Link::Live)));
+    check("the older daemon goes on", version() == before);
+    std::fs::remove_file(refused.as_str()).unwrap();
+    if !knows {
+        let said = why(&once(&on));
+        check(&format!("it waits: {said}"), said.contains("else is attached"));
+    }
+    if !knows {
+        drop(other.stdin.take());
+        let _ = other.kill();
+        let _ = other.wait();
+    }
+    on.wait(0.3);
+    on.write("a half");
+    check("what is typed arrives", on.until(5.0, || written("one").ends_with("a half")));
+    let said = why(&once(&on));
+    check(&format!("it waits: {said}"), said.contains("typing"));
+    // A letter that is being put in, and a session that is being closed.
+    let mail = format!("{home}/closing");
+    std::fs::create_dir_all(&mail).unwrap();
+    std::fs::write(&format!("{mail}/99-1.1.json"), r#"{"id":"99","mark":"1.1","cwd":"/","with_folder":false,"at":1,"rested":false}"#).unwrap();
+    on.wait(3.2);
+    let said = why(&once(&on));
+    check(&format!("it waits: {said}"), said.contains("being closed"));
+    std::fs::remove_file(&format!("{mail}/99-1.1.json")).unwrap();
+    check("and nothing has happened", version() == before && pids() == programs);
+
+    if part == "held" { return held(&on, &|| pids() == programs); }
+    if part == "silent" || part == "lone" { return silent(&on, part == "silent", &bundle, &before, &|| pids() == programs, &out); }
+
+    tell("deaf", true);
+    check("a new one that doesn't start isn't tried on the sessions", once(&on) == Now::Stays(before.clone()) && version() == before);
+    tell("deaf", false);
+    let said = why(&once(&on));
+    check(&format!("nor tried again: {said}"), said.contains("failed before"));
+    std::fs::remove_file(refused.as_str()).unwrap();
+
+    static CUTS: AtomicUsize = AtomicUsize::new(0);
+    let screen = || { let it = app::attached(&one).unwrap(); let term = it.term(); (0..term.rows() as isize).filter_map(|n| term.row(n).map(|row| row.cells().map(|c| c.ch).collect::<String>().trim_end().to_owned())).collect::<Vec<_>>().join("\n") };
+    let shown = screen();
+    // From the moment on that the sessions are let go, a key every millisecond, as fast as nobody types. One that can make way and hears a key
+    // first doesn't do it, and then it is tried again with the keys a little later.
+    static TYPED: Mutex<String> = Mutex::new(String::new());
+    static GAP: AtomicUsize = AtomicUsize::new(0);
+    static MEANWHILE: AtomicUsize = AtomicUsize::new(0);
+    let (mut is_same, mut has_picture) = (true, false);
+    for round in 0..8u64 {
+        let it = app::attached(&one).unwrap();
+        begin();
+        let typist = std::thread::spawn(move || {
+            while !daemon::is_held() && done().is_none() { std::hint::spin_loop(); }
+            let began = Instant::now();
+            std::thread::sleep(Duration::from_micros(500 * round));
+            for n in 0..400 {
+                let key = format!("{round}.{n} ");
+                if daemon::is_held() { GAP.store(began.elapsed().as_micros() as usize, Ordering::Relaxed); MEANWHILE.fetch_add(1, Ordering::Relaxed); }
+                it.send(key.as_bytes());
+                TYPED.lock().push_str(&key);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let since = Instant::now();
+        while since.elapsed() < Duration::from_secs(20) && !(typist.is_finished() && done().is_some()) {
+            if daemon::is_held() {
+                is_same &= round > 0 || screen().starts_with(shown.lines().next().unwrap_or(""));
+                if !has_picture { has_picture = on.picture(&format!("{out}/meanwhile.png")); }
+            }
+            if app::attached(&one).is_none_or(|it| it.link() != Link::Live) || battle::ended::closed().is_some() { CUTS.fetch_add(1, Ordering::Relaxed); }
+            on.wait(0.004);
+        }
+        if !matches!(done(), Some(Now::Waits(_))) { break; }
+        println!("       it waits: {}", why(&done().unwrap()));
+        on.wait(3.2);
+        MEANWHILE.store(0, Ordering::Relaxed);
+    }
+    let typed = format!("a half{}", TYPED.lock());
+    check("the new daemon is there", on.until(20.0, || done().is_some()) && done() == Some(Now::Replaced(before.clone())) && version() == tarae::daemon::VERSION);
+    println!("       {:?}", done());
+    println!("       {} sessions, {:.1} ms without a daemon in which {} keys were typed, {} ms with what went before", 3 + more, GAP.load(Ordering::Relaxed) as f64 / 1000.0, MEANWHILE.load(Ordering::Relaxed), DONE.lock().as_ref().map_or(0, |it| it.1.as_millis()));
+    check("each letter arrived, and once", on.until(8.0, || written("one").len() >= typed.len()) && written("one") == typed);
+    check("the window never said that anything was cut", CUTS.load(Ordering::Relaxed) == 0 && is_same && app::attached(&one).unwrap().take_dropped() == 0);
+    check("the programs are the same", pids() == programs);
+    check("what is half-written is known", of(&one, "draft").as_bool() == Some(true) && of(&two, "draft").as_bool() == Some(false) && of(&three, "helpers_known").as_bool() == Some(true));
+    on.wait(1.5);
+    check("it is joined, and what comes is seen", app::attached(&one).unwrap().link() == Link::Live && screen().contains(".399"));
+    check("a picture", on.picture(&format!("{out}/after.png")));
+    check("this battle is kept for the next", std::fs::read_to_string(&format!("{}/last/version", var("BATTLE_HOME"))).is_ok_and(|it| it == tarae::daemon::VERSION));
+    let kept = Command::new(&format!("{}/last/Contents/MacOS/battle", var("BATTLE_HOME"))).args(&["daemon", "info"]).output().unwrap();
+    check("and it runs from there", String::from_utf8_lossy(&kept.stdout).contains(tarae::daemon::VERSION));
+    check("then there is nothing to do", once(&on) == Now::Ours);
+    if knows {
+        use std::io::Write;
+        check("who was attached elsewhere still is", other.try_wait().is_ok_and(|it| it.is_none()));
+        let _ = other.stdin.as_mut().unwrap().write_all(b"from elsewhere");
+        check("and what they type arrives", on.until(5.0, || written("two") == "from elsewhere"));
+        let _ = other.kill();
+        let _ = other.wait();
+    }
+    !BAD.load(Ordering::Relaxed)
+}
+
+/// The new daemon takes the place and says nothing. `has_last`: the battle before this one had left itself there.
+fn silent(on: &Driver, has_last: bool, bundle: &str, before: &str, same: &dyn Fn() -> bool, out: &str) -> bool {
+    let last = format!("{}/last", var("BATTLE_HOME"));
+    let _ = std::fs::remove_dir_all(last.as_str());
+    if has_last {
+        std::fs::create_dir_all(&format!("{last}/Contents/MacOS")).unwrap();
+        for file in ["MacOS/battle", "Info.plist"] { std::fs::copy(&format!("{bundle}/Contents/{file}"), &format!("{last}/Contents/{file}")).unwrap(); }
+        std::fs::write(&format!("{last}/version"), before).unwrap();
+    }
+    tell("silent", true);
+    let since = Instant::now();
+    let now = once(on);
+    println!("       {now:?} after {} ms", since.elapsed().as_millis());
+    if has_last {
+        check("the last battle's daemon goes on", now == Now::Stays(before.to_owned()) && version() == before && same());
+        on.wait(1.5);
+        let id = sidebar::on_screen().unwrap_or_default();
+        check("and the window is joined to it", on.until(5.0, || app::attached(&id).is_some_and(|it| it.link() == Link::Live)));
+        on.write("still here");
+        check("what is typed arrives", on.until(5.0, || std::fs::read_to_string(&format!("{}/one.log", var("TARAE_HOME"))).is_ok_and(|it| it.ends_with("still here"))));
+        check("a picture", on.picture(&format!("{out}/last.png")));
+    } else {
+        check("there is no way back, and that is said", now == Now::Nobody);
+        tell("silent", false);
+        // As when battle is opened again.
+        let now = once(on);
+        println!("       {now:?}");
+        check("the programs ran on all the while", matches!(now, Now::Replaced(_) | Now::Ours) && version() == tarae::daemon::VERSION && same());
+        let id = sidebar::on_screen().unwrap_or_default();
+        check("and the window is joined again", on.until(8.0, || app::attached(&id).is_some_and(|it| it.link() == Link::Live)));
+    }
+    tell("silent", false);
+    !BAD.load(Ordering::Relaxed)
+}
+
+/// Somebody holds the daemon's lock and can't be asked, and the lock file names a program that has nothing to do with it.
+fn held(on: &Driver, same: &dyn Fn() -> bool) -> bool {
+    use std::os::fd::AsRawFd;
+    let path = format!("{}/daemon.lock", var("TARAE_HOME"));
+    let lock = std::fs::OpenOptions::new().write(true).open(path.as_str()).unwrap();
+    // In the app it is an alert, which would wait here for a press.
+    static SAID: Mutex<String> = Mutex::new(String::new());
+    app::complain_to(|_, text| *SAID.lock() = text.to_owned());
+    let mut stranger = Command::new("/bin/sleep").args(&["60"]).spawn().unwrap();
+    // The window's own threads would start the next daemon before the lock is had.
+    battle::attach::hold();
+    let taken = (0..200).any(|_| {
+        call("daemon.stop", Value::object([]));
+        // SAFETY: of a file that this has.
+        let it = unsafe { tarae::sys::c::flock(lock.as_raw_fd(), tarae::sys::c::LOCK_EX | tarae::sys::c::LOCK_NB) } == 0;
+        if !it { std::thread::sleep(Duration::from_millis(5)); }
+        it
+    });
+    battle::attach::go_on();
+    check("the lock is somebody else's now", taken && Client::connect_existing().is_err());
+    std::fs::write(path.as_str(), stranger.id().to_string()).unwrap();
+    check("that is said, and nobody is ended for it", once(on) == Now::Held);
+    on.wait(0.3);
+    check("the program that the file names runs on", stranger.try_wait().is_ok_and(|it| it.is_none()));
+    takeover::begin(app::tell_failure);
+    check("the person hears how to find out who it is", on.until(5.0, || SAID.lock().contains(&format!("lsof {path}"))));
+    drop(lock);
+    check("once it is free the sessions are there", on.until(12.0, || version() == tarae::daemon::VERSION || { let _ = Client::connect(); false }) && same());
+    let _ = stranger.kill();
+    let _ = stranger.wait();
+    !BAD.load(Ordering::Relaxed)
+}

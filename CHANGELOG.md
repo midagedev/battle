@@ -1,5 +1,57 @@
 # Changes
 
+## 0.6.0 · 2026-12-31
+
+Sessions on your other machines work like those here, and a new session begins with what you want done.
+
+### Your other machines
+
+battle there has to be this version, too.
+
+- **A session of another machine tells as much as one of this Mac.** Its last words and what it asks you are in the list, on its card and on your phone, it calls you when its turn has been over for a while, and its limit, its bars and how long it has been still are there, too.
+- **The conversation of a session on another machine opens like one of this Mac**, with <kbd>⇧⌘C</kbd> and on your phone: its pictures, what is further up, <kbd>⌘F</kbd> and the agents it handed work to. That machine reads its own record and sends only the part you look at; none of the record is copied to this Mac. Its files can't be opened from here yet.
+- **A session on another machine can be opened again from here**, as one of this Mac: where it ended or was closed, on your phone, in *Past Sessions* and <kbd>⌘K</kbd>, and on the new session's page. That machine does it, with its own login and settings; nothing of the conversation is copied. *Past Sessions* has those of all your machines in one list, and says which one it can't reach. A Windows PC can't do this yet.
+- **Pictures and files go into sessions of your other machines, too.** Paste or drop them as you do here: battle brings them to that machine, and their path goes into the session that you gave them to, also when you are in another one by then. The title says how far it is, and <kbd>⌘.</kbd> stops it. A file can have 32 MB. Pictures from your phone go the same way.
+- **The lead of another machine stands with the lead**, as "Lead · desk" at the top of the list and on your phone, and no longer as a session of a project called "lead". While this Mac has none, <kbd>⇧⌘L</kbd> goes there.
+- **The sessions of a Linux server stand in the list, too (beta).** Connect to it under *Settings, Machines*: if battle isn't there yet, one press puts it into `~/.local/bin` over your own `ssh`, without root. That machine downloads it from this release, and it is kept only if its hash is the one that your app knows; without internet there, you choose the downloaded file. A newer one goes there the same way, and it can be taken off again. For x86-64 with AVX2, and for ARM64 with glibc 2.34 or newer.
+- **Tell the lead "add my Tailscale machines".** It looks at each one without changing anything, and one card asks you, on the Mac and on your phone, with a switch for each machine. You press once; battle does the rest and the lead tells you what came of it. Where only you can go on, such as signing in, a terminal opens with the command typed, and you press Return. For agents and for you, it is `battle machine`.
+
+### A new session
+
+- **A new session begins with what you want done.** <kbd>⌘N</kbd> opens a page in the place of the terminal instead of a window over it: choose the project, write the request, press Return. The list beside it stays alive, so you can go and answer a session; your words wait on the page, and a dot beside the + says so. What went on in the project stands at the right, one press away. If the session can't be started, your words are there again, with the reason.
+- **The + beside a project opens a session at once.** It takes the agent that you used there last, with the same account, worktree and access that a new session would have offered, and you can type right away. A strip below says what it was opened with, and *Change…* is there until your first word. Close it without a word, and nothing is left of it: no question, no worktree, no branch, no past session. Right-click the +, or hold ⌥, to choose first.
+- **The new session's list says what each project is about.** Below the name and the path stands what you asked for there last. Of a repository in which you never started anything, it is the first words of its README, or its branch and last commit. It is the same on your phone.
+- **Go on with a conversation from the new session, too.** The project that you choose shows its branch, its worktrees and its last conversations. Return on one opens it again, or goes to it if it is open.
+- **A new project needs only a name.** Write one that nothing has yet, and battle says where it will make the folder. Return once more makes it, with an empty git repository, and starts your agent there. From your phone, too. What is there already is opened as it is.
+- **<kbd>⌘K</kbd> ends with *New session*.** What you looked for and didn't find goes to the new session's page as your request. It is never chosen by itself.
+- **The first time, battle opens on a real new session.** The four pages with practice sessions are gone. Write what you want done, choose whether agents ask first or have full access, and start; below are the project's last conversations, the agents on this Mac, your other machines, your phone and the colors. If you choose nothing, agents ask.
+- **What you write on your phone for a new session goes along with its start**, as when you type it behind the agent's name in a terminal. battle no longer pastes it and presses Return, so a question about trusting the folder or signing in stays yours, and your words come after your answer. If the session ends before that, they are in the field on your phone again.
+- **"Other" beside the programs is called "Command" now**, and the shell says that no agent is in it.
+
+### Coming back, closing, and the rest
+
+- **Coming back to a session shows what the agent left for you to decide.** What it asked at the end of its answer stands word for word under the terminal, where the first paragraph was, and in the list, in ⌘K and on your phone. If your last words were only "yes", those before them are there too.
+- **Coming back to a session shows where it has committed, too**, such as "2 commits in web · 1 commit in api": those that it made since your last words and that are still there, also in other folders than the one it began in. *View changes* beside it shows them in the terminal for a moment. Where battle can't be sure, it says nothing. For Claude Code, and in `battle back`.
+- **Closing and opening a session on the phone keeps you waiting for nothing.** Close it and you are in the list at once; its row says that it is closing until it is over, and a line then says what is left of it, with a way to open it again. You are asked first only if it is at work, waits for you, or can't be opened again. A new one shows its program the moment it draws. Until then you read what you asked for, where, and the very commands that battle runs for it, with what they say and how long each takes; never a key, nor anything of the environment. The three bars look out from behind the keys meanwhile, and slip back there without keeping you.
+- **The Mac shows what it runs while a session opens**, and only if that takes a moment: the commands as they are, what git says, how long each takes, and the three bars looking out from below. That is gone the moment the program draws, and if it fails you have the commands above the reason. Where a session was closed you see what you asked for last, and whether its worktree is still there.
+- **Looking back answers the pointer.** What you can press has a hand and lights up, also the darker cards beside the middle. Rest on a card and it says whose words these are, when they were said and what a press does; the one at your hand has buttons to go to the talk, see it larger or open what came with it. A cut mark on the bar shows all of its words, and a link its whole address.
+- **After an update the part of battle that runs without its window becomes the new one, too, while your sessions run on.** Until now it stayed the old one until no session was open, and fixes to letters and to what can be opened again didn't arrive. battle waits for a quiet moment, and what you type meanwhile isn't lost. Of a session with a lot of output the oldest lines above the screen can be; the agent's own record keeps the conversation.
+- **On Windows, <kbd>Ctrl+Shift+K</kbd> finds a session, as <kbd>⌘K</kbd> does on the Mac**: by its name, its repository or its branch, and by what was said in Claude Code and pi. The conversations that you close from now on are found too, and <kbd>Return</kbd> goes on with them. A slip or the other keyboard is no trouble.
+
+### Fixed
+
+- **Pressing *Copy* beside code in the conversation ended battle.** The code was copied and your sessions ran on, but the window was gone.
+- **A link to a file, pressed in a session of another machine, opened the file of that path on this Mac.** battle says now that the file is on the other machine, and the same of an address such as `http://localhost:3000`.
+- **Opening a picture from the conversation made one more copy of it at each press**, once the file that battle had made for it was cleaned away. The new file is found again now.
+- **In the dark look the cards of files and artifacts were read again whenever the window became a little wider.**
+- **That a picture isn't in the record any more was said in English**, whatever language battle speaks.
+- **On your phone the question before a session is closed could go away while you read it,** when the line to the Mac was gone for a moment. It stays now, and can be answered once the line is back.
+- **On your phone a session of another machine could stay without its terminal once that machine was back**, with words in its place and a button to try again. The time that the machine is away isn't counted any more.
+- **After a Korean name, a new session took two presses of Return.** The first one only ended the last syllable. One is enough now, also after a folder, a branch or a command, and Esc and the buttons work the same way. In Japanese and Chinese the Return that takes the word on offer still leaves the window open.
+- **A conversation that you renamed with `/rename` kept its old name in the sidebar until your next message.** The new one is there at once.
+- **In some languages words were cut or lay over each other in narrow places.** Every place is measured in all nine now.
+- **After you had a folder removed in the window *This Mac*, now and then nothing said that it was gone.**
+
 ## 0.5.1 · 2026-12-30
 
 - **The Mac's new session finds the projects beside yours, too.** Write a part of the name, and a repository in which you never started anything is there, as on the phone. Without a word the list is what it was: the folders you used last.

@@ -1,0 +1,176 @@
+//! Sessions of an agent that nobody has said a word to yet. battle says with what such a one was opened, lets the person change that, and when
+//! they close it nothing of it stays: `docs/WHY.md` 283 and 284.
+//!
+//! Whether a word was said is never read off the screen. The agent says it by its state, as every one that battle knows does, or its hooks
+//! have heard the person ask. What the person has typed is only counted, and never kept.
+
+use crate::draft::{Draft, Facts};
+use crate::list::Session;
+use crate::{agent, hosts, launch, list, restore};
+use std::lang::rust::native::sync::Mutex;
+use std::time::{Duration, Instant};
+use tarae_vt::lists::{self, Grow, ToList};
+
+/// How long an agent may take to say that it has begun with what was sent.
+const DOUBT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Default, Drop)]
+struct One {
+    id: String,
+    /// Tells it from a later one of the same number. One of another machine has none until the list has it.
+    mark: Option<String>,
+    /// What it was opened with, if the plus did that. Then the strip is there.
+    draft: Option<Draft>,
+    /// How many letters stand there unsent, as far as they can be counted, and when Return was pressed behind some.
+    written: usize,
+    sent: Option<Instant>,
+    is_said: bool,
+}
+
+static ALL: Mutex<Vec<One>> = Mutex::new(Vec::new());
+/// More than anybody has open. The oldest goes, and is then one like any other.
+const MOST: usize = 200;
+
+fn one<R>(id: &str, f: impl FnOnce(&mut One) -> R + Drop) -> R {
+    let own = hosts::own_mark(id);
+    let mut all = ALL.lock();
+    lists::keep(&mut all, |it| it.id != id || own.is_none() || it.mark.is_none() || it.mark == own);
+    let at = match all.iter().position(|it| it.id == id) {
+        Some(at) => at,
+        None => { if all.len() >= MOST { all.remove(0); } all.put(One { id: id.to_owned(), mark: own, ..One::default() }); all.len() - 1 }
+    };
+    f(&mut all[at])
+}
+
+/// The plus has opened this one.
+pub fn begin(id: &str, draft: Draft) { one(id, |it| it.draft = Some(draft)); }
+/// Something about its folder was found out since. It only says more of what is so already.
+pub fn hear(id: &str, new: Facts) { one(id, |it| if let Some(draft) = &mut it.draft { draft.hear(new); }); }
+/// It is no such session any more, whatever becomes of it.
+pub fn forget(id: &str) { lists::keep(&mut ALL.lock(), |it| it.id != id); }
+
+/// The person types this in the session.
+pub fn typed(id: &str, bytes: &[u8]) {
+    let letters = String::from_utf8_lossy(bytes);
+    // Arrows and the like come as one sequence, and so does what was pasted.
+    let pasted = letters.strip_prefix("\u{1b}[200~").map(|it| it.trim_end_matches("\u{1b}[201~").to_owned());
+    let is_return = matches!(bytes, b"\r" | b"\n" | b"\x1b[13u");
+    if pasted.is_none() && bytes.first() == Some(&0x1b) && !is_return { return; }
+    let text = pasted.unwrap_or(letters.into_owned());
+    one(id, |it| {
+        if is_return { if it.written > 0 { (it.sent, it.written) = (Some(Instant::now()), 0); } return; }
+        for c in text.chars() {
+            match c {
+                '\u{7f}' | '\u{8}' => it.written = it.written.saturating_sub(1),
+                // ^C and ^U empty the line.
+                '\u{3}' | '\u{15}' => it.written = 0,
+                c if c.is_control() => {}
+                _ => it.written += 1,
+            }
+        }
+    });
+}
+
+/// Keeps what is typed for a session that isn't there yet: the bytes, and whether more is taken.
+/// Only words. With Return somebody would answer what they haven't seen, as an agent may ask first whether it can trust the folder.
+pub fn add_early(it: &mut (Vec<u8>, bool), bytes: &[u8]) {
+    if !it.1 || bytes[0] < b' ' && !matches!(bytes[0], b'\r' | b'\n') { return; }
+    let end = bytes.iter().position(|it| matches!(*it, b'\r' | b'\n')).unwrap_or(bytes.len());
+    it.0.extend_from_slice(&bytes[..end]);
+    it.1 = end == bytes.len() && it.0.len() < 4096;
+}
+
+/// Whether Return was pressed behind some words a moment ago, and the agent may not have said yet that it has begun.
+pub fn is_sent(id: &str) -> bool { ALL.lock().iter().any(|it| it.id == id && it.sent.is_some_and(|at| at.elapsed() < DOUBT)) }
+
+/// Whether nobody has said a word to it, for certain: what is closed then is gone. It reads a few files at the most, so it can be asked on the
+/// main thread.
+pub fn is_unsaid(it: &Session) -> bool {
+    if it.tasks > 0 || agent::of(&it.program).is_none() || list::says_so(it) { return false; }
+    let own = known(it);
+    // Letters that stand there are the person's, and so is what was sent a moment ago.
+    if own.as_ref().is_some_and(|it| it.is_said || it.written > 0 || it.sent.is_some_and(|at| at.elapsed() < DOUBT)) { return false; }
+    let was_sent = own.as_ref().is_some_and(|it| it.sent.is_some());
+    let is_ours = own.is_some_and(|it| it.draft.is_some());
+    // One that hasn't said how it is may have had words that battle didn't see, unless it was watched from the beginning.
+    if !is_ours && (!list::is_stated(it) || hosts::is_far(&it.id)) { return false; }
+    // One that was opened again has words from before, whatever was typed since.
+    if hosts::is_far(&it.id) { return restore::holds_words(&it.id) != Some(true); }
+    if launch::was_asked(&it.id) { return false; }
+    // Other agents than Claude have a number before there is a word. Where nothing was ever sent it stands for nothing.
+    if is_ours && !was_sent && agent::of(&it.program).is_some_and(|it| it.record != agent::Record::Claude) { return true; }
+    restore::holds_words(&it.id).map_or(is_ours, |has| !has)
+}
+
+fn known(it: &Session) -> Option<One> { ALL.lock().iter().find(|own| own.id == it.id && !list::is_other(own.mark.as_deref(), it.mark.as_deref())).cloned() }
+
+/// Whether the plus opened it, and it has had no word yet. For whatever shows its name, so it is a look at memory and no more.
+pub fn is_new(it: &Session) -> bool {
+    !list::over(it) && !list::says_so(it) && ALL.lock().iter().any(|own| own.id == it.id && own.draft.is_some() && !own.is_said && !list::is_other(own.mark.as_deref(), it.mark.as_deref()))
+}
+
+/// What the strip below this one has to say, while nobody has said a word to it.
+pub fn draft(it: &Session) -> Option<Draft> {
+    if list::over(it) || known(it)?.draft.is_none() { return None; }
+    let is_said = list::says_so(it);
+    one(&it.id, |own| {
+        if own.mark.is_none() { own.mark = it.mark.clone(); }
+        own.is_said |= is_said;
+        own.draft.clone().filter(|_| !own.is_said)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(id: &str, source: &str, state: &str) -> Session { Session { id: id.to_owned(), program: "claude".to_owned(), source: source.to_owned(), state: state.to_owned(), ..Session::default() } }
+
+    #[test]
+    fn a_word_is_what_the_agent_says_it_heard() {
+        begin("far/1", Draft::at("/w/api"));
+        let of = |source: &str, state: &str| session("far/1", source, state);
+        // It draws as it comes up, or asks whether it can trust the folder.
+        for (source, state) in [("output", "working"), ("osc7501", "idle"), ("osc7501", "blocked"), ("output", "quiet")] {
+            assert!(is_unsaid(&of(source, state)) && draft(&of(source, state)).is_some(), "{source} {state}");
+        }
+        assert!(!is_unsaid(&Session { asked: Some(5), ..of("osc7501", "idle") }) && !is_unsaid(&Session { tasks: 1, ..of("osc7501", "idle") }));
+        assert!(is_new(&of("osc7501", "idle")) && !is_new(&of("osc7501", "working")));
+        assert!(!is_unsaid(&of("osc7501", "working")) && draft(&of("osc7501", "working")).is_none());
+        // It stays said, whatever comes later.
+        assert!(!is_new(&of("osc7501", "idle")));
+        assert!(!is_unsaid(&of("osc7501", "idle")) && draft(&of("osc7501", "idle")).is_none());
+        // A shell is what it is, and of one that nobody watched nothing is known.
+        assert!(!is_unsaid(&Session { program: "zsh".to_owned(), ..session("far/2", "osc133", "idle") }) && !is_unsaid(&session("far/2", "osc7501", "idle")));
+    }
+
+    #[test]
+    fn letters_that_stand_there_are_never_thrown_away() {
+        begin("far/3", Draft::at("/w/api"));
+        let it = || session("far/3", "osc7501", "idle");
+        let after = |all: &[&str]| { for bytes in all { typed("far/3", bytes.as_bytes()); } is_unsaid(&it()) };
+        // The question whether it can trust the folder is answered with an arrow and Return.
+        assert!(after(&["\u{1b}[B", "\r"]));
+        assert!(!after(&["가", "나"]));
+        assert!(after(&["\u{7f}", "\u{7f}"]));
+        assert!(!after(&["\u{1b}[200~one\ntwo\u{1b}[201~"]));
+        assert!(after(&["\u{3}"]));
+        // Sent, and the agent hasn't said yet that it has begun. The strip waits for that word.
+        assert!(!after(&["a", "\r"]) && draft(&it()).is_some());
+    }
+
+    #[test]
+    fn a_later_session_of_the_same_number_is_another_one() {
+        begin("far/4", Draft::at("/w/api"));
+        let of = |mark: &str| Session { mark: Some(mark.to_owned()), ..session("far/4", "osc7501", "idle") };
+        assert!(draft(&of("4.10")).is_some() && draft(&of("4.11")).is_none() && !is_unsaid(&of("4.11")));
+    }
+
+    #[test]
+    fn what_is_typed_early_ends_at_return() {
+        let after = |all: &[&str]| { let mut it = (Vec::new(), true); for bytes in all { add_early(&mut it, bytes.as_bytes()); } String::from_utf8(it.0.clone()).unwrap() };
+        assert_eq!(after(&["가", "\u{1b}[A", "b", "\u{7f}", "\u{3}"]), "가b\u{7f}");
+        assert_eq!(after(&["one", "\r", "two"]), "one");
+        assert_eq!(after(&["one\rtwo", "three"]), "one");
+    }
+}

@@ -1,0 +1,241 @@
+//! Pictures and files on their way to a session of another machine. `hosts/give.rt` brings them there; here is for which session each of them is,
+//! what is said meanwhile, and that its path then goes into that session and no other (`docs/WHY.md` 309).
+//!
+//! What a person puts into one session goes one after the other, in their order. Nothing keeps them from writing meanwhile. Whatever goes wrong,
+//! nothing is put in, it is said once where they put it, and nothing is sent again by itself.
+
+use crate::attach::{Attached, Link};
+use crate::clipboard::{Given, Taken};
+use crate::hosts::give::{self, No, Stop};
+use crate::mac::objc::{Id, later};
+use crate::phone::picture;
+use crate::words::{megabytes, percent as percents};
+use crate::{app, aloud, hosts, pasted, view};
+use std::io::Read;
+use std::lang::rust::native::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+use tarae_vt::lists::{self, Grow, ToList};
+
+/// What one paste or one drop has.
+#[derive(Drop)]
+struct Way {
+    attached: Arc<Attached>,
+    host: String,
+    /// Its name if it is a file, and how many there are.
+    name: Option<String>,
+    count: usize,
+    /// Bytes of all of it, and how many are there. Of a picture it is known once it is as small as it will be.
+    size: AtomicU64,
+    went: AtomicU64,
+    stop: Stop,
+    /// The session asked something when this began, and the person saw it.
+    was_asked: bool,
+    /// They have written since, and the path isn't to stick to that.
+    has_typed: AtomicBool,
+}
+
+#[derive(Drop)]
+struct State {
+    /// Those that aren't in their session yet, the oldest first.
+    ways: Vec<Arc<Way>>,
+    /// What each has that isn't on its way yet.
+    waiting: Vec<(Arc<Way>, Taken)>,
+    /// The sessions for which somebody is at work.
+    busy: Vec<String>,
+    done: Vec<(Arc<Way>, Result<Vec<String>, No>)>,
+    /// What went wrong, by the session, and whether somebody has seen it.
+    wrong: Vec<(String, String, bool)>,
+}
+static STATE: Mutex<State> = Mutex::new(State { ways: Vec::new(), waiting: Vec::new(), busy: Vec::new(), done: Vec::new(), wrong: Vec::new() });
+/// Seconds that it is said what went wrong.
+const SAID: u64 = 10;
+
+fn is_asked(id: &str) -> bool { hosts::sessions().iter().any(|it| it.id == id && it.state == "blocked") }
+
+/// `view` is the terminal of the window, which stays there.
+pub(crate) fn begin(view: Id, attached: Arc<Attached>, host: &str, what: Taken) {
+    let id = attached.session().to_owned();
+    let (name, count, size) = match &what {
+        Taken::Files(all) => (all.first().map(|it| short(&it.name)), all.len(), all.iter().map(|it| it.size).sum()),
+        _ => (None, 1, 0),
+    };
+    let way = Arc::new(Way { host: host.to_owned(), name, count, size: AtomicU64::new(size), went: AtomicU64::new(0), stop: Stop::default(), was_asked: is_asked(&id), has_typed: AtomicBool::new(false), attached });
+    let is_first = {
+        let mut state = STATE.lock();
+        lists::keep(&mut state.wrong, |it| it.0 != id);
+        state.ways.put(Arc::clone(&way));
+        state.waiting.put((way, what));
+        let is_first = !state.busy.contains(&id);
+        if is_first { state.busy.put(id.clone()); }
+        is_first
+    };
+    app::say_again();
+    let view = view as usize;
+    if is_first { crate::thread::aside(move || work(view, &id)); }
+}
+
+/// Brings all that is put into one session, until there is no more.
+fn work(view: usize, id: &str) {
+    loop {
+        let next = {
+            let mut state = STATE.lock();
+            match state.waiting.iter().position(|it| it.0.attached.session() == id) {
+                Some(at) => state.waiting.remove(at),
+                None => { lists::keep(&mut state.busy, |it| it != id); return; }
+            }
+        };
+        let (way, what) = next;
+        let done = bring(view, &way, what);
+        STATE.lock().done.put((way, done));
+        later(view as Id, "battleBrought\0");
+    }
+}
+
+/// The paths there. All of them or none, so that nobody has to look which one is missing.
+fn bring(view: usize, way: &Way, what: Taken) -> Result<Vec<String>, No> {
+    let send = |bytes: &[u8], end: &str, before: u64| give::give(&way.host, bytes, end, &way.stop, &|went| {
+        way.went.store(before + went, Ordering::Relaxed);
+        later(view as Id, "battleBrought\0");
+    });
+    match what {
+        Taken::Text(_) => Ok(Vec::new()),
+        Taken::Picture(bytes) => {
+            // As one that comes from a phone: drawn anew, and no larger than an agent looks at.
+            let it = picture::received(&bytes).ok_or_else(|| No::Why(tr!("The picture can't be read, or is too large").to_owned()))?;
+            drop(bytes);
+            way.size.store(it.bytes.len() as u64, Ordering::Relaxed);
+            later(view as Id, "battleBrought\0");
+            Ok(vec![send(&it.bytes, if it.kind == "image/jpeg" { "jpg" } else { "png" }, 0)?])
+        }
+        Taken::Files(all) => {
+            let (mut out, mut before) = (Vec::new(), 0);
+            for it in all {
+                let bytes = read(&it)?;
+                out.put(send(&bytes, &pasted::end_of(&it.name), before)?);
+                before += bytes.len() as u64;
+            }
+            Ok(out)
+        }
+    }
+}
+
+/// A file as it is, also a picture: it may be wanted as it is.
+fn read(it: &Given) -> Result<Vec<u8>, No> {
+    let mut bytes = Vec::new();
+    // It may have grown since it was looked at.
+    (&it.file).take(give::MOST + 1).read_to_end(&mut bytes).map_err(|why| No::Why(say!("{name} can't be read: {why}", name = it.name, why)))?;
+    Ok(bytes)
+}
+
+/// On the main thread, whenever something has changed.
+pub(crate) fn settle(view: Id) {
+    let done = std::mem::take(&mut STATE.lock().done);
+    for (way, result) in done {
+        let id = way.attached.session().to_owned();
+        let why = match result {
+            Err(No::Stopped) => None,
+            Err(No::Why(why)) => Some(why),
+            // It can be stopped until the very end.
+            Ok(_) if way.stop.is_stopped() => None,
+            Ok(paths) => put(view, &way, &paths).err(),
+        };
+        let mut state = STATE.lock();
+        lists::keep(&mut state.ways, |it| !Arc::ptr_eq(it, &way));
+        if let Some(why) = why {
+            let said = format!("{} {why}", not_added(&way));
+            eprintln!("battle: session {id}: {said}");
+            lists::keep(&mut state.wrong, |it| it.0 != id);
+            state.wrong.put((id, said.clone(), false));
+            drop(state);
+            aloud::announce(view, &said);
+        }
+    }
+    app::say_again();
+}
+
+fn put(view: Id, way: &Way, paths: &[String]) -> Result<(), String> {
+    let id = way.attached.session();
+    match way.attached.link() {
+        Link::Live => {}
+        Link::Ended => return Err(tr!("The program has ended.").to_owned()),
+        _ => return Err(hosts::no_line(&way.host)),
+    }
+    // The person hasn't seen that, and a path or a space can be an answer.
+    if !way.was_asked && is_asked(id) { return Err(tr!("The session asks something now. Answer it, and then paste again.").to_owned()); }
+    if view::put_in(view, &way.attached, &paths.join(" "), way.has_typed.load(Ordering::Relaxed)) { Ok(()) } else { Err(hosts::no_line(&way.host)) }
+}
+
+/// The person has typed into this session.
+pub(crate) fn typed(id: &str) {
+    for it in STATE.lock().ways.iter().filter(|it| it.attached.session() == id) { it.has_typed.store(true, Ordering::Relaxed); }
+}
+
+/// Stops all that is on its way to this session. Says whether there was any.
+pub(crate) fn stop(id: &str) -> bool {
+    let mut state = STATE.lock();
+    let before = state.ways.len();
+    for it in state.ways.iter().filter(|it| it.attached.session() == id) { it.stop.stop(); }
+    lists::keep(&mut state.ways, |it| it.attached.session() != id);
+    lists::keep(&mut state.waiting, |it| it.0.attached.session() != id);
+    state.ways.len() < before
+}
+
+/// What is said over the terminal of this session.
+pub(crate) fn said(id: &str) -> Option<String> {
+    let mut state = STATE.lock();
+    if let Some(it) = state.ways.iter().find(|it| it.attached.session() == id) { return Some(on_its_way(it)); }
+    let it = state.wrong.iter_mut().find(|it| it.0 == id)?;
+    let said = it.1.clone();
+    // Whoever was elsewhere reads it when they come back, and from then on it stands for a moment.
+    if !std::mem::replace(&mut it.2, true) {
+        let (id, own, view) = (id.to_owned(), said.clone(), crate::frame::terminal() as usize);
+        crate::thread::aside(move || {
+            std::thread::sleep(Duration::from_secs(SAID));
+            lists::keep(&mut STATE.lock().wrong, |it| it.0 != id || it.1 != own);
+            later(view as Id, "battleBrought\0");
+        });
+    }
+    Some(said)
+}
+
+fn on_its_way(it: &Way) -> String {
+    let (all, went) = (it.size.load(Ordering::Relaxed), it.went.load(Ordering::Relaxed));
+    let (host, size) = (it.host.as_str(), megabytes(all.div_ceil(1 << 20).max(1)));
+    let percent = percents(went.saturating_mul(100).checked_div(all).unwrap_or(0).min(100));
+    let what = match &it.name {
+        None if all == 0 => say!("The picture is on its way to {host}", host),
+        None => say!("The picture ({size}) is on its way to {host}: {percent}", size, host, percent),
+        Some(name) if it.count == 1 => say!("{name} ({size}) is on its way to {host}: {percent}", name, size, host, percent),
+        Some(_) => many!("{n} file ({size}) is on its way to {host}: {percent}", "{n} files ({size}) are on their way to {host}: {percent}", n = it.count, size, host, percent),
+    };
+    format!("{what} · {}", tr!("⌘. stops it"))
+}
+
+fn not_added(it: &Way) -> String {
+    match &it.name {
+        None => tr!("The picture wasn't added.").to_owned(),
+        Some(name) if it.count == 1 => say!("{name} wasn't added.", name),
+        Some(_) => tr!("The files weren't added.").to_owned(),
+    }
+}
+
+/// The name of a file as there is room for it, with its end.
+fn short(name: &str) -> String {
+    let all: Vec<char> = name.chars().listed();
+    if all.len() <= 32 { return name.to_owned(); }
+    let (front, back): (String, String) = (all[..20].iter().collect(), all[all.len() - 10..].iter().collect());
+    format!("{front}…{back}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_name_keeps_its_end() {
+        assert_eq!(short("shot.png"), "shot.png");
+        let it = short(&format!("{}.png", "한글 이름 ".repeat(20)));
+        assert!(it.chars().count() == 31 && it.ends_with(".png"));
+    }
+}

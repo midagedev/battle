@@ -1,0 +1,659 @@
+//! What `battle tell`, `ask`, `reply`, `mail`, `start`, `who`, `brief`, `watch`, `fetch` and `close` do, and which of tarae's commands one session may
+//! use on another. They only write letters and read them: what a letter is, and who carries it, is in `talk.rt`.
+
+use super::{KINDS, Kind, LONGEST, Letter, Mailbox, Party, State, Waiting, Way, ago, call, carrier, clean, fresh, has_ended, is_there, lock_file, look_up, me, me_among, meant_one, party, plain_name, running, string, sys, word};
+use crate::charge::{self, Book};
+use crate::hosts::{self, post};
+use crate::start::Request;
+use crate::{agent, brief, daemon, hook, instant, launch, most};
+use std::fs;
+use std::io::{IsTerminal, Read, Write};
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+use tarae::client::Refused;
+use tarae::json::Value;
+use tarae_vt::lists::{self, Grow, ToList};
+
+/// Under the two minutes after which Claude Code's Bash tool gives up on a command.
+const ASK_SECONDS: u64 = 100;
+
+const USAGE: &str = "\
+Sessions that talk to each other:
+
+  battle brief [SESSION]         the other sessions, those that wait first: state, what they ask, folder and changes, the last
+                                 request and the last words; with a number more of one
+  battle read SESSION            what its terminal shows
+  battle who                     the sessions: number, state, name, account, program, folder; * is this one.
+                                 desk/3 is session 3 of the user's other machine desk; read, brief, tell, ask and watch take it
+  battle tell SESSION [--watch] [TEXT]
+                                 send a letter; prints its number. --watch: as `battle watch`
+  battle ask SESSION [--timeout SECONDS] [TEXT]
+                                 send a question, wait for the answer (100 seconds) and print it
+                                 exit 124: no answer yet. It comes by itself as a letter once you end your turn,
+                                 or wait again with: battle mail NUMBER --wait
+                                 fails at once if the other is at a question to its person, and says which
+  battle reply NUMBER [TEXT]     answer a letter
+  battle mail                    letters to and from this session, and whether they arrived
+  battle mail NUMBER [--wait [--timeout SECONDS]]
+                                 one letter in full; with --wait, the answer to a question of yours
+  battle start [--account NAME] [--cwd DIR] [--branch NAME] [--label NAME] [--provider NAME [--model NAME]]
+               [TEXT] [-- PROGRAM [ARGS...]]
+                                 start a session (claude, if no program is given), print its number, and send
+                                 it TEXT as its first letter; --branch makes a worktree for it. Refused
+                                 once as many are open as the user wants at most (session.most). --provider: whose models
+                                 pi, opencode or tongs uses, of those that `battle provider PROGRAM` lists
+  battle start --on MACHINE --cwd DIR ...
+                                 the same on another machine, with its folders, accounts and providers. The user allows it for each
+                                 machine, in battle's settings under Machines
+  battle fetch MACHINE/NUMBER [--cwd DIR]
+                                 bring the committed branch of a session there into this repository (or DIR's) as MACHINE/BRANCH.
+                                 No branch and no file here changes
+  battle watch SESSION           have a note, once, when it next ends a turn, is stuck for a minute or ends. For one that
+                                 you started this is always so. You see it with your person's next request
+  battle close SESSION [--keep-worktree]
+                                 end it and take it off the list. Its worktree goes too if battle made it, and what isn't
+                                 committed is kept: it is back when the person opens the session again
+  battle config                  what was changed in battle's own settings, and how to change it: battle config --help
+  battle provider [PROGRAM]      the servers with models that the user wrote down: battle provider --help
+  battle talk-help               this
+
+SESSION is a number or a name. Without TEXT, or with -, it is read from stdin (start: only with -); for text with
+quotes or several lines:  battle tell 3 <<'EOF'
+A letter waits while the other session is at a question to its person or somebody is typing there, and `battle mail` says why.
+A claude or pi that works gets it between two steps, any other program at the end of its turn. No letter is delivered twice.
+From within a session, type, keys, paste, send, signal, kill and close are only for sessions that it started, and never for an
+answer to a question: that is for the person. The lead may end and close any session but itself.
+";
+
+/// What went wrong, and the exit code for it.
+#[derive(Drop)]
+struct Failure { code: u8, why: String }
+
+impl From<String> for Failure { fn from(why: String) -> Failure { Failure { code: 1, why } } }
+impl From<&str> for Failure { fn from(why: &str) -> Failure { Failure { code: 1, why: why.to_owned() } } }
+
+fn misused(why: &str) -> Failure { Failure { code: 64, why: format!("{why}; see `battle talk-help`") } }
+
+const NO_ANSWER: u8 = 124;
+
+/// Runs one of the commands here. `None` for a command of somebody else; for `daemon` it only adds the carrier to it.
+pub fn main(words: &[String]) -> Option<ExitCode> {
+    let (first, rest) = words.split_first()?;
+    let command: fn(&[String]) -> Result<(), Failure> = match first.as_str() {
+        "daemon" => { if rest.is_empty() { carrier(); } return None; }
+        "help" | "--help" | "-h" => { println!("{USAGE}{}", sys::LACKS); return None; }
+        "talk-help" => { print!("{USAGE}{}", sys::LACKS); return Some(ExitCode::SUCCESS); }
+        "tell" => tell,
+        "ask" => ask,
+        "reply" => reply,
+        "mail" => mail,
+        "start" => start,
+        "who" => who,
+        "brief" => overview,
+        "watch" => watch,
+        "fetch" => fetch,
+        "close" => close,
+        "hook" => return Some(hook::main(rest)),
+        "provider" => return Some(crate::provider::main(rest)),
+        "type" | "keys" | "paste" | "send" | "kill" | "signal" | "rm" | "remove" | "report" => return guard(words),
+        _ => return None,
+    };
+    if rest.first().is_some_and(|word| matches!(word.as_str(), "--help" | "-h")) {
+        print!("{USAGE}{}", sys::LACKS);
+        return Some(ExitCode::SUCCESS);
+    }
+    if matches!(first.as_str(), "tell" | "ask" | "reply" | "fetch") { crate::env::settle(); }
+    Some(match command(rest) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(failure) => { eprintln!("battle {first}: {}", failure.why); ExitCode::from(failure.code) }
+    })
+}
+
+/// Takes the options in `names` from the front of `words`: from `--` or the first other word on, it is text.
+fn options(words: &mut Vec<String>, names: &[&str], flags: &[&str]) -> Result<Vec<(String, String)>, Failure> {
+    let mut found = Vec::new();
+    while let Some(word) = words.first().cloned() {
+        if word == "--" { words.remove(0); break; }
+        let (name, value) = match word.split_once('=') {
+            Some((name, value)) => (name.to_owned(), Some(value.to_owned())),
+            None => (word.clone(), None),
+        };
+        if flags.contains(&word.as_str()) { words.remove(0); found.put((word, String::new())); continue; }
+        if !names.contains(&name.as_str()) { break; }
+        words.remove(0);
+        let value = match value {
+            Some(value) => value,
+            None if !words.is_empty() => words.remove(0),
+            None => return Err(misused(&format!("{name} needs a value"))),
+        };
+        found.put((name, value));
+    }
+    Ok(found)
+}
+
+fn option(all: &[(String, String)], name: &str) -> Option<String> {
+    all.iter().find(|(it, _)| it == name).map(|(_, value)| value.clone())
+}
+
+fn seconds(all: &[(String, String)]) -> Result<u64, Failure> {
+    let Some(text) = option(all, "--timeout") else { return Ok(ASK_SECONDS) };
+    text.parse::<u64>().ok().filter(|n| *n <= 3600).ok_or_else(|| misused("--timeout takes seconds, at most 3600"))
+}
+
+fn number(words: &mut Vec<String>) -> Result<u64, Failure> {
+    if words.is_empty() { return Err(misused("which letter?")); }
+    words.remove(0).trim_start_matches('#').parse().map_err(|_| misused("a letter has a number"))
+}
+
+fn text_of(words: &[String]) -> Result<String, Failure> {
+    let given = if words.is_empty() || (words.len() == 1 && words[0] == "-") {
+        if std::io::stdin().is_terminal() { return Err(misused("no text: give it as an argument or on stdin")); }
+        let mut text = String::new();
+        std::io::stdin().take(4 * LONGEST as u64).read_to_string(&mut text).map_err(|e| Failure::from(format!("stdin: {e}")))?;
+        text
+    } else { words.join(" ") };
+    let (text, taken) = clean(&given);
+    if text.trim().is_empty() { return Err("the text is empty".into()); }
+    if text.len() > LONGEST {
+        return Err(format!("the text is longer than {} KB; write it to a file and send the path", LONGEST >> 10).into());
+    }
+    if taken > 0 { eprintln!("battle: {taken} control characters were taken out of the text"); }
+    Ok(text)
+}
+
+/// Says how it went with a letter that was just written, which takes the carrier a moment.
+fn follow(mailbox: &Mailbox, number: u64) {
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(3) {
+        if let Some(letter) = mailbox.letter(number) {
+            if !letter.open() || !letter.why.is_empty() { eprintln!("letter {number} to {}: {}", letter.to.told(), told(&letter)); return; }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let nobody = lock_file(&format!("{}/carrier", mailbox.folder)).is_ok_and(|file| file.try_lock().is_ok());
+    eprintln!("letter {number}: {}", if nobody {
+        "waiting, and nobody carries it: the daemon is of an older battle. `battle daemon stop` and any command starts this one; sessions go on"
+    } else { "waiting" });
+}
+
+fn told(letter: &Letter) -> String {
+    let what = match letter.state {
+        State::Waiting => match letter.way { Way::Here => "waiting", Way::Offered => "waiting, on its way", Way::Taken => "waiting there" },
+        State::Sending => "being delivered",
+        State::Delivered => "delivered",
+        State::Unknown => "unknown whether it arrived",
+        State::Gone => "not delivered",
+        State::Kept => "to be read with `battle mail`",
+    };
+    if letter.why.is_empty() { what.to_owned() } else { format!("{what}: {}", letter.why) }
+}
+
+fn target(words: &mut Vec<String>, me: &Party) -> Result<Party, Failure> {
+    if words.is_empty() { return Err(misused("which session?")); }
+    let word = words.remove(0);
+    if let Some(to) = post::find(&word, me)? { return Ok(to); }
+    let to = running(&word)?;
+    if to.is(me) { return Err("that is this session itself".into()); }
+    Ok(to)
+}
+
+fn tell(words: &[String]) -> Result<(), Failure> {
+    let mut words = words.to_vec();
+    let me = me()?;
+    let to = target(&mut words, &me)?;
+    let given = options(&mut words, &[], &["--watch"])?;
+    let is_watched = option(&given, "--watch").is_some();
+    if is_watched && me.outside() { return Err(NOBODY_TO_TELL.into()); }
+    let text = text_of(&words)?;
+    let mailbox = Mailbox::open()?;
+    if is_watched { give(&mailbox, &me, &to, false)?; }
+    let number = mailbox.add(&mailbox.hold()?, fresh(Kind::Tell, me, to, text))?;
+    println!("{number}");
+    follow(&mailbox, number);
+    Ok(())
+}
+
+const NOBODY_TO_TELL: &str = "this is outside the sessions, so there is nobody to tell; see `battle wait`";
+
+/// Has `by` hear of what becomes of `session`.
+fn give(mailbox: &Mailbox, by: &Party, session: &Party, started: bool) -> Result<(), String> {
+    let held = mailbox.hold()?;
+    let mut book = charge::load();
+    book.add(by, session, started, hook::facts(&session.id).map_or(0, |it| it.turns));
+    charge::save(&book)?;
+    // There it is that battle which looks.
+    if session.is_elsewhere() { mailbox.add(&held, fresh(Kind::Watch, by.clone(), session.clone(), String::new()))?; }
+    Ok(())
+}
+
+fn watch(words: &[String]) -> Result<(), Failure> {
+    let mut words = words.to_vec();
+    let me = me()?;
+    if me.outside() { return Err(NOBODY_TO_TELL.into()); }
+    let to = target(&mut words, &me)?;
+    if !words.is_empty() { return Err(misused("too many words")); }
+    give(&Mailbox::open()?, &me, &to, false)?;
+    eprintln!("you will have a note when {} next ends a turn, is stuck or ends", to.told());
+    Ok(())
+}
+
+fn overview(words: &[String]) -> Result<(), Failure> {
+    if words.len() > 1 { return Err(misused("one session, or none for all")); }
+    let sessions = call("list", Value::object([]))?;
+    let me = me_among(&sessions)?;
+    let sessions = instant::without(sessions);
+    if let Some(one) = words.first().filter(|it| hosts::words::only_here(it).is_err()) {
+        let mut one = daemon::Door::to(one).map_err(|e| e.to_string())?.call("get", Value::object([("session", one.as_str().into())])).map_err(|e| e.to_string())?.map_err(|it| it.message)?;
+        post::look_there(std::slice::from_mut(&mut one));
+        print!("{}", brief::tell(&[&one], true));
+        return Ok(());
+    }
+    if let Some(one) = words.first() {
+        let one = meant_one(one)?;
+        print!("{}", brief::tell(&[&one], true));
+        return Ok(());
+    }
+    if !me.outside() {
+        let mailbox = Mailbox::open()?;
+        let notes = mailbox.notes(&me);
+        if !notes.is_empty() {
+            println!("since you last heard:");
+            let held = mailbox.hold()?;
+            for note in notes {
+                println!("  {} ({})", brief::one_line(&note.text, 600), ago(note.written));
+                if let Some(note) = mailbox.letter(note.number).filter(|it| it.is_quiet()) {
+                    mailbox.end(&held, note, State::Delivered, "read with `battle brief`")?;
+                }
+            }
+            println!();
+        }
+    }
+    let mut there = hosts::words::raw();
+    post::look_there(&mut there);
+    let others: Vec<&Value> = sessions.as_array().into_iter().flatten().filter(|it| me.outside() || string(it, "id") != me.id).chain(there.iter()).listed();
+    if others.is_empty() { println!("no other sessions"); } else { print!("{}", brief::tell(&others, false)); }
+    Ok(())
+}
+
+/// Where tarae's command line finds the session in the words after `verb`, as it takes its options out from anywhere before `--`.
+pub(crate) fn session_at(verb: &str, words: &[String]) -> Option<usize> {
+    let end = words.iter().position(|it| it == "--").unwrap_or(words.len());
+    let mut left: Vec<usize> = (0..words.len()).listed();
+    let (flags, options): (&[&str], &[&str]) = match verb {
+        "type" | "paste" => (&["--raw", "--force"], &["--timeout", "--quiet", "--ready-timeout", "--settle", "--watch"]),
+        "send" => (&["--raw", "--force", "--wait"], &["--timeout", "--quiet", "--ready-timeout", "--settle", "--watch"]),
+        "rm" | "remove" => (&["--force"], &[]),
+        _ => (&[], &[]),
+    };
+    for flag in flags {
+        if let Some(at) = left.iter().position(|n| *n < end && words[*n] == *flag) { left.remove(at); }
+    }
+    for name in options {
+        let Some(at) = left.iter().position(|n| *n < end && (words[*n] == *name || words[*n].starts_with(&format!("{name}=")))) else { continue };
+        let is_whole = words[left.remove(at)].contains('=');
+        if !is_whole && left.get(at).is_some_and(|n| words[*n] != "--") { left.remove(at); }
+    }
+    left.first().copied()
+}
+
+/// tarae's commands that act on another session, called from within one: only on those that it started, and nothing is typed at
+/// a question. A person's shell outside the sessions isn't concerned. Whoever talks to the daemon's socket gets around it.
+fn guard(words: &[String]) -> Option<ExitCode> {
+    let (verb, rest) = words.split_first()?;
+    let before_end = rest.iter().take_while(|it| *it != "--");
+    let is_forced = before_end.clone().any(|it| it == "--force");
+    if matches!(verb.as_str(), "rm" | "remove") && !is_forced { return None; }
+    // Of its own state a session may say what it likes, and its hooks do so often.
+    if verb == "report" && !before_end.clone().any(|it| it == "--session" || it.starts_with("--session=")) { return None; }
+    let me = me().ok().filter(|it| !it.outside())?;
+    let refuse = |why: String| { eprintln!("battle {verb}: {why}"); Some(ExitCode::from(1)) };
+    if verb == "report" { return refuse("a session's state is its own to say; leave out --session".to_owned()); }
+    // Without one it is tarae that says what is missing.
+    let at = session_at(verb, rest)?;
+    let Ok(to) = look_up(&rest[at]) else { return None };
+    let Ok(party) = party(&to) else { return None };
+    let types = matches!(verb.as_str(), "type" | "keys" | "paste" | "send");
+    if types {
+        if let Some(asks) = question(&to) {
+            return refuse(format!("{} {asks}. Only the person can answer it, in that session: tell them", party.told()));
+        }
+        if is_forced { return refuse("--force is for a person, not from within a session".to_owned()); }
+    }
+    let may_end = !types && is_lead(&me) && !party.is(&me);
+    if !may_end && !charge::load().has_started(&me, &party) {
+        return refuse(format!("{} was not started by this session. {}", party.told(),
+            if types { "Write to it with `battle tell`, or ask your person to do it" } else { "Ask your person to end it" }));
+    }
+    // By its number, so that it is the one that was looked at.
+    let mut words = words.to_vec();
+    words[at + 1] = party.id.clone();
+    Some(tarae::cli::main(words))
+}
+
+/// The lead hands out the work and clears it away again, also what the person or another session has started. It types nowhere all the same.
+fn is_lead(me: &Party) -> bool { !me.outside() && crate::meta::id().as_deref() == Some(me.id.as_str()) }
+
+/// Ends a session and takes it off the list, and its worktree goes too, as [`crate::finish`] says.
+fn close(words: &[String]) -> Result<(), Failure> {
+    let mut words = words.to_vec();
+    let mut given = options(&mut words, &[], &["--keep-worktree"])?;
+    let me = me()?;
+    if words.is_empty() { return Err(misused("which session?")); }
+    let word = words.remove(0);
+    given.put_all(options(&mut words, &[], &["--keep-worktree"])?);
+    if !words.is_empty() { return Err(misused("one session at a time")); }
+    let with_folder = option(&given, "--keep-worktree").is_none();
+    if let Some((name, _)) = hosts::words::split(&word) {
+        crate::env::settle();
+        let is_allowed = |to: &Party| me.outside() || is_lead(&me) || charge::load().has_started(&me, to);
+        let (to, kept) = post::close(name, &word, &me, with_folder, &is_allowed)?;
+        return Ok(tell_closed(&to, kept));
+    }
+    let to = party(&look_up(&word)?)?;
+    if to.is(&me) { return Err("that is this session itself".into()); }
+    if !me.outside() && !is_lead(&me) && !charge::load().has_started(&me, &to) {
+        return Err(format!("{} was not started by this session. Ask your person or the lead to close it", to.told()).into());
+    }
+    Ok(tell_closed(&to, quietly(&me, &to, || crate::finish::finish(&to.id, with_folder))?))
+}
+
+/// Closes it so that `me` has no note of an end that it made itself. If it isn't closed, it hears of it as before.
+pub(crate) fn quietly<R: Drop>(me: &Party, to: &Party, close: impl FnOnce() -> Result<R, String>) -> Result<R, String> {
+    let mailbox = Mailbox::open()?;
+    let change = |what: &mut dyn FnMut(&mut Book)| -> Result<(), String> { let _held = mailbox.hold()?; let mut book = charge::load(); what(&mut book); charge::save(&book) };
+    let mut own = Vec::new();
+    change(&mut |book| own = book.hush(me, to))?;
+    let done = close();
+    if done.is_err() { change(&mut |book| book.unhush(&own))?; }
+    done
+}
+
+fn tell_closed(to: &Party, kept: Option<String>) {
+    println!("closed {}", to.told());
+    if let Some(why) = kept { println!("its worktree was kept: {why}"); }
+}
+
+/// What a session asks its person, if it can't go on without an answer.
+fn question(session: &Value) -> Option<String> {
+    let status = session.get("status")?;
+    if has_ended(session) || string(status, "state") != "blocked" { return None; }
+    let kind = string(status, "blocked_kind");
+    let message = brief::one_line(&string(status, "message"), 300);
+    Some(format!("is at a question for its person ({}){}{message}", if kind.is_empty() { "question".to_owned() } else { brief::one_line(&kind, 20) },
+        if message.is_empty() { "" } else { ": " }))
+}
+
+fn get(session: &str) -> Option<Value> {
+    if hosts::is_far(session) { return daemon::Door::existing(session).ok()?.call("get", Value::object([("session", session.into())])).ok()?.ok(); }
+    look_up(session).ok()
+}
+
+fn ask(words: &[String]) -> Result<(), Failure> {
+    let mut words = words.to_vec();
+    let mut given = options(&mut words, &["--timeout"], &[])?;
+    let me = me()?;
+    let to = target(&mut words, &me)?;
+    given.put_all(options(&mut words, &["--timeout"], &[])?);
+    let limit = seconds(&given)?;
+    if let Some(asks) = get(&to.id).as_ref().and_then(question) {
+        return Err(format!("{} {asks}. Nothing was sent. Only the person can answer it, in that session", to.told()).into());
+    }
+    let text = text_of(&words)?;
+    let mailbox = Mailbox::open()?;
+    let held = mailbox.hold()?;
+    // Two that wait for each other would both wait until the time is over.
+    for number in mailbox.numbers("asks") {
+        let theirs = mailbox.letter(number).filter(|it| it.from.is(&to) && it.to.is(&me) && !me.outside() && it.answer.is_none());
+        if theirs.is_some() && mailbox.is_waited_at(number) {
+            return Err(format!("{} is itself waiting for your answer to {number}. Read it with `battle mail {number}` and \
+                put your question into the answer: battle reply {number} 'TEXT'", to.told()).into());
+        }
+    }
+    let number = mailbox.add(&held, fresh(Kind::Ask, me, to, text))?;
+    let waiting = mailbox.wait_at(number)?;
+    drop(held);
+    eprintln!("question {number}; waiting for the answer");
+    await_answer(&mailbox, number, waiting, limit)
+}
+
+fn await_answer(mailbox: &Mailbox, number: u64, waiting: Waiting, limit: u64) -> Result<(), Failure> {
+    let started = Instant::now();
+    let mut looked = Instant::now();
+    let mut was_stuck = false;
+    let result = loop {
+        let Some(question) = mailbox.letter(number) else { break Err(format!("letter {number} is not kept any more").into()) };
+        if let Some(answer) = question.answer {
+            let held = mailbox.hold()?;
+            let Some(letter) = mailbox.letter(answer) else { break Err(format!("the answer {answer} is not kept any more").into()) };
+            let text = letter.text.clone();
+            if letter.state == State::Waiting {
+                mailbox.count(&held, &[letter.clone()]);
+                mailbox.end(&held, letter, State::Delivered, "taken by `battle ask`")?;
+            }
+            break Ok(text);
+        }
+        if question.state == State::Gone { break Err(question.why.as_str().into()); }
+        if looked.elapsed() > Duration::from_secs(2) {
+            looked = Instant::now();
+            if !is_there(&question.to) { break Err(format!("{} ended without an answer", question.to.told()).into()); }
+            // Not for one that is answered in a moment.
+            match get(&question.to.id).as_ref().and_then(self::question) {
+                Some(asks) if was_stuck => break Err(Failure { code: NO_ANSWER, why: format!(
+                    "{} {asks}. Only the person can answer it, in that session. Your question {number} is {}{}", question.to.told(),
+                    told(&question), if question.from.outside() { "" } else { "; its answer comes by itself as a letter" }) }),
+                asks => was_stuck = asks.is_some(),
+            }
+        }
+        if started.elapsed() >= Duration::from_secs(limit) {
+            break Err(Failure { code: NO_ANSWER, why: format!(
+                "no answer to {number} yet (the question is {}). {}Or wait again: battle mail {number} --wait", told(&question),
+                if question.from.outside() { "" } else { "End your turn, and it comes by itself as a letter. " }) });
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    waiting.done();
+    print_text(&result?);
+    Ok(())
+}
+
+fn print_text(text: &str) {
+    let mut out = std::io::stdout();
+    let _ = out.write_all(text.as_bytes());
+    if !text.ends_with('\n') { let _ = out.write_all(b"\n"); }
+}
+
+fn reply(words: &[String]) -> Result<(), Failure> {
+    let mut words = words.to_vec();
+    let about = number(&mut words)?;
+    options(&mut words, &[], &[])?;
+    let me = me()?;
+    let mailbox = Mailbox::open()?;
+    let letter = mailbox.letter(about).ok_or_else(|| Failure::from(format!("there is no letter {about}")))?;
+    if !letter.to.is(&me) || (me.outside() && letter.kind != Kind::Reply) {
+        return Err(format!("letter {about} was to {}, not to you", letter.to.told()).into());
+    }
+    if letter.kind == Kind::Note { return Err("that note is from battle itself".into()); }
+    if !letter.from.outside() && !is_there(&letter.from) { return Err(format!("{} has ended", letter.from.told()).into()); }
+    let text = text_of(&words)?;
+    let held = mailbox.hold()?;
+    // Again, now that nobody else changes it.
+    let mut letter = mailbox.letter(about).ok_or_else(|| Failure::from(format!("there is no letter {about}")))?;
+    let mut answer = fresh(Kind::Reply, me, letter.from.clone(), text);
+    answer.about = Some(about);
+    if answer.to.outside() { answer.state = State::Kept; answer.ended = answer.written; }
+    let number = mailbox.add(&held, answer)?;
+    if letter.answer.is_none() {
+        letter.answer = Some(number);
+        mailbox.put(&held, &letter)?;
+    }
+    drop(held);
+    println!("{number}");
+    follow(&mailbox, number);
+    Ok(())
+}
+
+fn mail(words: &[String]) -> Result<(), Failure> {
+    let mut words = words.to_vec();
+    let mut given = options(&mut words, &["--timeout"], &["--wait"])?;
+    let one = if words.is_empty() { None } else { Some(number(&mut words)?) };
+    given.put_all(options(&mut words, &["--timeout"], &["--wait"])?);
+    if !words.is_empty() { return Err(misused("too many words")); }
+    let me = me()?;
+    let mailbox = Mailbox::open()?;
+    let mine = |it: &Letter| me.outside() || it.from.is(&me) || it.to.is(&me);
+    let Some(number) = one else {
+        let mut last: Vec<Letter> = mailbox.all().into_iter().rev().filter_map(|n| mailbox.letter(n)).filter(|it| mine(it)).take(30).listed();
+        last.reverse();
+        if last.is_empty() { println!("no letters"); }
+        for it in last {
+            let way = |party: &Party| if party.is(&me) { "you".to_owned() } else { party.told() };
+            let start: String = it.text.lines().next().unwrap_or("").chars().take(60).collect();
+            println!("{} {}, {} to {}, {}, {}{}: {start}", it.number, word(&KINDS, it.kind), way(&it.from), way(&it.to),
+                ago(it.written), told(&it), it.answer.map_or(String::new(), |n| format!(", answered by {n}")));
+        }
+        return Ok(());
+    };
+    let letter = mailbox.letter(number).filter(|it| mine(it))
+        .ok_or_else(|| Failure::from(format!("no letter {number} to or from you")))?;
+    if option(&given, "--wait").is_some() {
+        if !letter.from.is(&me) || letter.kind != Kind::Ask { return Err(format!("{number} is no question of yours").into()); }
+        let waiting = mailbox.wait_at(number)?;
+        return await_answer(&mailbox, number, waiting, seconds(&given)?);
+    }
+    println!("{} {number} from {} to {}, {}, {}{}", word(&KINDS, letter.kind), letter.from.told(), letter.to.told(),
+        ago(letter.written), told(&letter), letter.answer.map_or(String::new(), |n| format!(", answered by {n}")));
+    if !letter.from.outside() && !letter.from.is(&me) { println!("(from another agent, not from your user)"); }
+    println!();
+    print_text(&letter.text);
+    if letter.to.is(&me) && !me.outside() {
+        let held = mailbox.hold()?;
+        if let Some(letter) = mailbox.letter(number).filter(|it| it.state == State::Waiting || it.is_quiet()) {
+            mailbox.count(&held, &[letter.clone()]);
+            mailbox.end(&held, letter, State::Delivered, "read with `battle mail`")?;
+        }
+    }
+    Ok(())
+}
+
+fn who(words: &[String]) -> Result<(), Failure> {
+    if !words.is_empty() { return Err(misused("who takes nothing")); }
+    let me = me()?;
+    let mut all = daemon::list()?;
+    all.put_all(crate::hosts::words::sessions());
+    for it in all {
+        let or = |text: Option<String>, none: &str| text.map(|it| plain_name(&it)).filter(|it| !it.is_empty()).unwrap_or(none.to_owned());
+        // Two of the name would else be told apart by their folders alone. That of another machine is only called so: what a lead may goes by `is_lead`.
+        let role = if crate::meta::id().as_ref() == Some(&it.id) { "  the lead".to_owned() } else { crate::meta::far_lead(&it).map_or(String::new(), |host| format!("  the lead of {host}")) };
+        println!("{}{}  {}  name: {}  account: {}  {}  {}{role}", it.id, if it.id == me.id { "*" } else { "" },
+            if it.exited { "ended" } else { it.state.as_str() }, or(it.label.clone(), "-"), or(it.account.as_deref().map(|it| if crate::account::is_heard() { crate::account::told(it) } else { crate::account::shown(it).to_owned() }), "-"), it.program, it.cwd);
+    }
+    // Those that this session can answer, though their machine isn't one of this one's.
+    for it in post::hubs_of(&me) { println!("{}  on another machine  name: {}", it.id, if it.name.is_empty() { "-" } else { it.name.as_str() }); }
+    if me.outside() { eprintln!("(this is outside the sessions)"); }
+    Ok(())
+}
+
+fn start(words: &[String]) -> Result<(), Failure> {
+    let mut words = words.to_vec();
+    let program = match words.iter().position(|word| word == "--") {
+        Some(at) => { let program = words.split_off(at); program[1..].to_vec() }
+        None => Vec::new(),
+    };
+    let given = options(&mut words, &["--on", "--account", "--cwd", "--branch", "--label", "--provider", "--model"], &[])?;
+    if let Some(word) = words.first().filter(|word| word.starts_with("--")) { return Err(misused(&format!("what is {word}?"))); }
+    let text = if words.is_empty() { None } else { Some(text_of(&words)?) };
+    let me = me()?;
+    if let Some(on) = option(&given, "--on") { return start_there(&on, &me, &given, program, text); }
+    let cwd = option(&given, "--cwd").unwrap_or_else(|| ".".to_owned());
+    let folder = sys::real(cwd.as_str().as_ref()).map_err(|e| Failure::from(format!("{cwd}: {e}")))?;
+    if !fs::metadata(&folder).is_ok_and(|it| it.is_dir()) { return Err(format!("{cwd} is no folder").into()); }
+    let cwd = folder.to_str().ok_or("the folder's name isn't text")?.to_owned();
+    let label = label_of(&given);
+    // With a name it is a conversation even where the person has `claude` begin with its list of agents. There a letter would
+    // not be read by anybody, but start another agent.
+    let name = label.clone().unwrap_or_else(|| cwd.rsplit('/').next().unwrap_or("").to_owned());
+    let runs = program.first().map_or("claude", |it| agent::base(it)).to_owned();
+    let account = option(&given, "--account").map(|it| crate::account::pick_or_ask(&runs, &it)).transpose()?.map(|it| it.id.clone());
+    let model = option(&given, "--model");
+    let provider = match option(&given, "--provider") {
+        Some(name) => Some(crate::provider::pick(&runs, &name, model)?),
+        None if model.is_some() => return Err(misused(ONLY_MODEL)),
+        None => None,
+    };
+    let turn = most::turn()?.map_err(|(full, all)| Failure::from(most::refusal(full, &all)))?;
+    let id = launch::session(&Request {
+        argv: if program.is_empty() { vec!["claude".to_owned(), format!("--name={name}")] } else { program },
+        cwd,
+        label,
+        account,
+        tree: option(&given, "--branch").map(crate::worktree::Tree::Named), provider,
+        full_access: None, first: None,
+    })?;
+    drop(turn);
+    println!("{id}");
+    let new = running(&id)?;
+    if !me.outside() { give(&Mailbox::open()?, &me, &new, true)?; }
+    begin(me, new, text)
+}
+
+const ONLY_MODEL: &str = "--model goes with --provider; without one it belongs behind the program: -- pi --model NAME";
+
+/// The name that the new session is to have.
+fn label_of(given: &[(String, String)]) -> Option<String> { option(given, "--label").map(|it| plain_name(&it)).filter(|it| !it.is_empty()) }
+
+/// Its first letter, if there is one.
+fn begin(me: Party, new: Party, text: Option<String>) -> Result<(), Failure> {
+    let Some(text) = text else { return Ok(()) };
+    let mailbox = Mailbox::open()?;
+    let number = mailbox.add(&mailbox.hold()?, fresh(Kind::Tell, me, new, text))?;
+    follow(&mailbox, number);
+    Ok(())
+}
+
+/// The same on another machine, whose battle does all of it.
+fn start_there(on: &str, me: &Party, given: &[(String, String)], program: Vec<String>, text: Option<String>) -> Result<(), Failure> {
+    let cwd = option(given, "--cwd").ok_or_else(|| misused("--on needs --cwd, a folder on that machine: ~/work/x"))?;
+    if option(given, "--model").is_some() && option(given, "--provider").is_none() { return Err(misused(ONLY_MODEL)); }
+    let label = label_of(given);
+    crate::env::settle();
+    let new = post::start(on, me, &post::Wish { program, cwd, label, account: option(given, "--account"), branch: option(given, "--branch"), provider: option(given, "--provider"), model: option(given, "--model") })?;
+    println!("{}", new.party.id);
+    eprintln!("on {on}, in {}{}", new.cwd, new.account.map_or(String::new(), |it| format!(", with the account {it}")));
+    begin(me.clone(), new.party, text)
+}
+
+fn fetch(words: &[String]) -> Result<(), Failure> {
+    let mut words = words.to_vec();
+    let mut given = options(&mut words, &["--cwd"], &[])?;
+    if words.is_empty() { return Err(misused("which session?")); }
+    let session = words.remove(0);
+    given.put_all(options(&mut words, &["--cwd"], &[])?);
+    if !words.is_empty() { return Err(misused("one session at a time")); }
+    println!("{}", hosts::branch::fetch(&session, option(&given, "--cwd").as_deref())?);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_session_is_found_as_tarae_finds_it() {
+        let at = |verb: &str, text: &str| session_at(verb, &text.split(' ').map(|it| it.to_owned()).collect::<Vec<String>>());
+        assert!(at("type", "3 1") == Some(0) && at("type", "--raw 3 1") == Some(1) && at("keys", "3 enter") == Some(0));
+        assert!(at("send", "--timeout 5 3 x") == Some(2) && at("send", "--timeout=5 3 x") == Some(1));
+        assert!(at("send", "3 --settle 5 x") == Some(0) && at("send", "--force --wait -- 3") == Some(2));
+        assert!(at("send", "--settle -- 3") == Some(1) && at("rm", "--force 3") == Some(1));
+    }
+
+    #[test]
+    fn options_end_where_the_text_begins() {
+        let words = |text: &str| text.split(' ').map(|word| word.to_owned()).collect::<Vec<String>>();
+        let mut some = words("--timeout 5 what does --timeout do");
+        let given = options(&mut some, &["--timeout"], &[]).ok().unwrap();
+        assert!(option(&given, "--timeout") == Some("5".to_owned()) && some.join(" ") == "what does --timeout do");
+        let mut some = words("--timeout=7 -- --wait");
+        let given = options(&mut some, &["--timeout"], &["--wait"]).ok().unwrap();
+        assert!(seconds(&given).ok() == Some(7) && some.join(" ") == "--wait");
+    }
+}

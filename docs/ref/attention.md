@@ -110,7 +110,7 @@
 
 다 쓴 세션인데도 닫기 망설여질 때가 있습니다. 나중에 필요할 것 같고, 저장하지 않은 것이 있을 것 같습니다. 그런 세션은 하나씩 남아 목록을 채웁니다.
 
-없어질지 모르는 선택지는 별로 끌리지 않는 것이라도 붙들게 됩니다. 문을 여는 게임으로 한 실험 넷에서, 사람들은 곧 사라질 문을 열어 두려고 노력과 돈을 더 썼습니다. 저자들은 그 까닭을 여지를 남기고 싶어서라기보다 **잃기 싫어서**라고 봤습니다 ([Shin·Ariely, 2004](https://doi.org/10.1287/mnsc.1030.0148)). 브라우저 탭을 본 연구에서도 열어 두려는 마음과 닫으려는 마음이 맞섰습니다. 주의가 모자라 닫고 싶은데, 닫는 데에는 감정의 값도 들었습니다 ([Chang 외, 2021](https://doi.org/10.1145/3411764.3445585)).
+브라우저 탭을 본 연구에서, 열어 두려는 마음과 닫으려는 마음이 맞섰습니다. 주의가 모자라 닫고 싶은데, 닫는 데에는 감정의 값도 들었습니다 ([Chang 외, 2021](https://doi.org/10.1145/3411764.3445585)).
 
 그래서 “정말 닫을까요?”라고 다그치는 대신, 닫아도 잃는 것이 적게 만들었습니다.
 
@@ -242,7 +242,6 @@
 - **68** Hamari 외, 2014. [Does Gamification Work? A Literature Review of Empirical Studies on Gamification](https://doi.org/10.1109/hicss.2014.377) *초록*
 - **69** Coviello 외, 2010. [Don't Spread Yourself Too Thin: The Impact of Task Juggling on Workers' Speed of Job Completion](https://doi.org/10.3386/w16502) *초록*
 - **70** Sjøberg, 2018. [An empirical study of WIP in kanban teams](https://doi.org/10.1145/3239235.3239238) *초록*
-- **71** Shin·Ariely, 2004. [Keeping Doors Open: The Effect of Unavailability on Incentives to Keep Options Viable](https://doi.org/10.1287/mnsc.1030.0148) *초록*
 - **72** Chang 외, 2021. [When the Tab Comes Due: Challenges in the Cost Structure of Browser Tab Usage](https://doi.org/10.1145/3411764.3445585) *초록*
 - **73** Vance 외, 2019. [The Fog of Warnings: How Non-essential Notifications Blur with Security Warnings](https://www.usenix.org/conference/soups2019/presentation/vance) *초록*
 - **74** Gilbert·Ebert, 2002. [Decisions and revisions: The affective forecasting of changeable outcomes](https://doi.org/10.1037/0022-3514.82.4.503) *초록*

@@ -1,0 +1,451 @@
+//! Putting battle on a Linux machine, over the person's own `ssh`, when they have pressed for it: the file goes to `~/.local/bin/battle` there,
+//! by a name of its own first. Nothing else there is changed, nobody becomes root, and battle on this Mac fetches nothing itself. If a file of this
+//! version is kept here, that is sent. If not, the machine there loads the one of the release with its own `curl`, and it is put in its place
+//! only if it has the hash that was built into this battle. If that can't be, the person gets it with their browser and chooses it, and battle
+//! keeps a copy, so that the next machine is one press. `docs/WHY.md` L4.
+
+use super::look::{self, Look};
+pub use super::ssh::Stop;
+use super::{Host, There, Trouble, ssh};
+use crate::settings;
+use std::lang::rust::native::sync::Mutex;
+use std::path::PathBuf;
+use tarae_vt::lists::ToList;
+
+/// What would be done, for the person to read before they press.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Plan { /** Where it goes: [`PLACE`]. */ pub place: &'static str, /** That machine downloads it from GitHub. Otherwise it goes there from this Mac. */ pub is_loaded: bool,
+    /** battle has no hash to check that file by. */ pub is_unchecked: bool }
+
+#[derive(Clone, Copy)]
+pub struct Ways {
+    /// What is done as a rule, for a machine that can't be looked at yet. `None` if battle has nothing to put there.
+    pub usual: fn() -> Option<Plan>,
+    /// Or why it can't be. Nothing is written there.
+    pub plan: fn(&Host, &Look) -> Result<Plan, Trouble>,
+    /// Puts it there as the plan says, and has it answer. Again it is the same.
+    pub put: fn(&Host, &Look, Plan) -> Result<There, Trouble>,
+}
+
+/// `None` stands for the real ones.
+static WAYS: Mutex<Option<Ways>> = Mutex::new(None);
+/// For tests; there is no other way to change them.
+pub fn pretend(ways: Ways) { *WAYS.lock() = Some(ways); }
+pub fn ways() -> Ways { (*WAYS.lock()).unwrap_or(Ways { usual, plan, put }) }
+
+/// Where the files of all releases are.
+const RELEASES: &str = "https://github.com/midagedev/battle/releases/";
+/// The files of this version's release that this battle knows, each as `NAME=SHA-256`, with commas between. They are built before it
+/// (`tools/release.sh`), and a build for tests knows none.
+const MADE: &str = env!("BATTLE_LINUX");
+/// A place and files of a test's own, in the place of those two.
+static RELEASE: Mutex<Option<(String, String)>> = Mutex::new(None);
+pub fn pretend_release(from: &str, made: &str) { *RELEASE.lock() = Some((from.to_owned(), made.to_owned())); }
+
+/// Where that file of this version is, and its hash.
+fn made(file: &str) -> Option<(String, String)> {
+    let (from, all) = RELEASE.lock().clone().unwrap_or_else(|| ([RELEASES, "download/v", crate::env::VERSION, "/"].concat(), MADE.to_owned()));
+    let hash = all.split(',').find_map(|it| it.trim().strip_prefix(file)?.strip_prefix('='))?.to_owned();
+    // It gets into a command.
+    (hash.len() == 64 && hash.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))).then(|| ([from.as_str(), file].concat(), hash))
+}
+/// Where the person's browser gets that file. The newest, if this battle doesn't know that there is one of its own version.
+pub fn address(file: &str) -> String { made(file).map_or_else(|| [RELEASES, "latest/download/", file].concat(), |it| it.0) }
+/// Where it is there, as [`ssh::found`] says it.
+pub const PLACE: &str = "~/.local/bin/battle";
+/// Each file, the processor as [`Look::cpu`] has it, and as the file itself has it.
+const FILES: [(&str, &str, u8); 2] = [("battle-linux-x64", "x64", 62), ("battle-linux-arm64", "arm64", 183)];
+/// What stands in those files, with the version behind it (`src/linux/check.rt`). In two parts, as this one is in them, too.
+fn mark() -> Vec<u8> { ["battle-for", "linux "].join("-").into_bytes() }
+/// They have some megabytes.
+const LARGEST: u64 = 64 << 20;
+/// What is wanted there, in MB.
+const ROOM: u64 = 100;
+/// What the compiler takes for granted on x86-64. Without one of these the program ends at its first line, and not with a word.
+pub const NEEDS: [&str; 6] = ["avx2", "bmi1", "bmi2", "fma", "movbe", "abm"];
+
+/// What the person has pressed for in the settings.
+#[derive(Clone, Default, Drop)]
+pub struct Order {
+    /// The file that they chose now.
+    pub file: Option<String>,
+    /// What they have read before: that the machine downloads it, or that it goes there from here. Nothing if they have read neither.
+    pub is_loaded: Option<bool>,
+    pub stop: Stop,
+}
+
+// ---- Whether it can go there.
+
+/// The file for that machine, or why there is none. `None` if it isn't Linux: battle puts itself nowhere else.
+fn judged(look: &Look) -> Option<Result<&'static str, Trouble>> {
+    if look.system != "linux" { return None; }
+    let Some(file) = FILES.iter().find(|it| it.1 == look.cpu) else { return Some(Err(Trouble::NoBuild(look.system_words()))) };
+    if look.has_no_glibc { return Some(Err(Trouble::NoBuild(say!("{system} without glibc 2.34 or later", system = look.system_words())))); }
+    Some(if look.lacks.is_empty() { Ok(file.0) } else { Err(Trouble::OldCpu(look.lacks.join(", "))) })
+}
+
+/// The better reason, if the machine itself is one: there is none for it, or one that was put there by hand ends at once.
+pub fn explained(look: &Look, why: Trouble) -> Trouble {
+    let ends = matches!(&why, Trouble::Other(it) if it.starts_with("exited with ") || it.contains("cannot execute") || it.contains("Exec format"));
+    if !ends && !matches!(why, Trouble::NoBattle | Trouble::Old) { return why; }
+    match judged(look) { Some(Err(better)) => better, _ => why }
+}
+
+/// The same for one that wasn't looked at yet, and whether battle can go there.
+pub fn better(host: &Host, why: Trouble) -> Trouble {
+    if !matches!(why, Trouble::NoBattle | Trouble::Old | Trouble::Other(_)) { return why; }
+    let Some(look) = look::glance(host, &Stop::default()) else { return why };
+    let why = explained(&look, why);
+    if look.system != "linux" || !matches!(why, Trouble::NoBattle | Trouble::Old) { return why; }
+    match plan(host, &look) { Ok(it) if it.is_loaded => Trouble::CanLoad, Ok(_) => Trouble::CanPut, Err(why) => why }
+}
+
+/// Whether this battle knows the files of its release. A build for tests doesn't.
+pub fn knows() -> bool { FILES.iter().any(|it| made(it.0).is_some()) }
+
+/// Whether there is a file for any machine without the person having to choose one.
+pub fn has_any() -> bool { knows() || FILES.iter().any(|it| kept(it.0).is_some()) }
+
+fn usual() -> Option<Plan> {
+    has_any().then(|| Plan { place: PLACE, is_loaded: FILES.iter().any(|it| made(it.0).is_some() && kept(it.0).is_none()), is_unchecked: !knows() })
+}
+
+fn plan(_: &Host, look: &Look) -> Result<Plan, Trouble> {
+    let file = match judged(look) { None => return Err(look.trouble.clone().unwrap_or(Trouble::NoBattle)), Some(it) => it? };
+    if look.room.is_some_and(|it| it < ROOM) { return Err(Trouble::NoRoom); }
+    if kept(file).is_some() { return Ok(Plan { place: PLACE, is_loaded: false, is_unchecked: !knows() }); }
+    // Its release has files for Linux, and none for this one.
+    if made(file).is_none() && knows() { return Err(Trouble::NoBuild(look.system_words())); }
+    if look.can_load && made(file).is_some() { Ok(Plan { place: PLACE, is_loaded: true, is_unchecked: false }) } else { Err(Trouble::NeedsFile(file.to_owned())) }
+}
+
+// ---- The file.
+
+/// Which of [`FILES`] this is, and of which version.
+fn told(bytes: &[u8]) -> Option<(&'static str, String)> {
+    // Of 64 bits.
+    if !bytes.starts_with(b"\x7fELF\x02") { return None; }
+    let file = FILES.iter().find(|it| bytes.get(18..20) == Some(&[it.2, 0]))?;
+    let mark = mark();
+    let version = &bytes[crate::record::find_all(&mark, bytes)? + mark.len()..];
+    let version = version.iter().take(40).take_while(|it| **it != b' ').map(|it| char::from(*it)).collect::<String>();
+    Some((file.0, version))
+}
+
+fn place(file: &str) -> Option<PathBuf> { Some(settings::folder()?.join("machines").join(file)) }
+
+/// Whether it is the very file of the release. What stands in it only says what somebody wants it to be. A build for tests has nothing else to go by.
+fn is_known(file: &str, bytes: &[u8]) -> bool {
+    match made(file) {
+        Some((_, hash)) => crate::system::digest(bytes).iter().map(|it| format!("{it:02x}")).collect::<String>() == hash,
+        None => !knows(),
+    }
+}
+
+/// The copy of it, if it is that of this battle's own release. Another isn't used, and the machine loads its own.
+fn kept(file: &str) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(place(file)?).ok()?;
+    (told(&bytes)? == (told_name(file)?, crate::env::VERSION.to_owned()) && is_known(file, &bytes)).then_some(bytes)
+}
+fn told_name(file: &str) -> Option<&'static str> { FILES.iter().find(|it| it.0 == file).map(|it| it.0) }
+
+/// Reads the file that was chosen, and gives nothing that isn't battle for `wanted`.
+fn read(path: &str, wanted: &str) -> Result<Vec<u8>, String> {
+    let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+    let bytes = if size > LARGEST { Vec::new() } else { std::fs::read(path).map_err(|e| e.to_string())? };
+    match told(&bytes) {
+        Some((file, _)) if file == wanted && is_known(file, &bytes) => Ok(bytes),
+        Some((file, _)) if file == wanted => Err(say!("This isn't the file that battle {version} was released with. Get that one", version = crate::env::VERSION)),
+        Some((file, _)) => Err(say!("This is {file}, for another processor. That machine needs {wanted}", file, wanted)),
+        None => Err(say!("This file isn't battle for Linux. It is called {wanted}", wanted)),
+    }
+}
+
+/// For the next machine. If that can't be, this one has it all the same.
+fn keep(file: &str, bytes: &[u8]) -> Result<(), String> {
+    let at = place(file).ok_or("no home folder")?;
+    let folder = at.parent().ok_or("no folder")?;
+    std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    let new = folder.join(format!(".{file}.new"));
+    std::fs::write(&new, bytes).and_then(|()| std::fs::rename(&new, &at)).map_err(|e| e.to_string())
+}
+
+// ---- Putting it there.
+
+fn put(host: &Host, look: &Look, plan: Plan) -> Result<There, Trouble> {
+    bring(host, judged(look).ok_or(Trouble::NoBattle)??, plan, &Stop::default())?;
+    // That one, and not an older one that its shell finds first.
+    super::answers(&Host { program: Some(PLACE.to_owned()), ..host.clone() })
+}
+
+fn bring(host: &Host, file: &str, plan: Plan, stop: &Stop) -> Result<(), Trouble> {
+    if !plan.is_loaded { return send(host, kept(file).ok_or_else(|| Trouble::NeedsFile(file.to_owned()))?, stop); }
+    let (from, hash) = made(file).ok_or_else(|| Trouble::NeedsFile(file.to_owned()))?;
+    done(host, file, &script(&loads(&from, &hash)), Vec::new(), stop)
+}
+
+/// For the settings: from the file that the person chose now, or else as [`plan`] has it. Not on the main thread. Its [`Stop`] counts from the press
+/// until the file is in its place, whatever goes on meanwhile.
+pub fn onto(host: &Host, order: &Order) -> Result<(), Trouble> {
+    if !super::is_plain_name(&host.to) { return Err(Trouble::OddName); }
+    let look = look::glance(host, &order.stop).ok_or(Trouble::NoAnswer)?;
+    let wanted = judged(&look).ok_or(Trouble::NoBattle)??;
+    if look.room.is_some_and(|it| it < ROOM) { return Err(Trouble::NoRoom); }
+    let bytes = match order.file.as_deref() {
+        Some(it) => {
+            if made(wanted).is_none() && knows() { return Err(Trouble::NoBuild(look.system_words())); }
+            let bytes = read(it, wanted).map_err(|it| Trouble::NotPut(it))?;
+            if let Err(why) = keep(wanted, &bytes) { eprintln!("battle: {wanted} isn't kept: {why}"); }
+            bytes
+        }
+        None => {
+            let plan = plan(host, &look)?;
+            // It isn't what they have read, so they read it anew.
+            if order.is_loaded.is_some_and(|it| it != plan.is_loaded) { return Err(if plan.is_loaded { Trouble::CanLoad } else { Trouble::CanPut }); }
+            return bring(host, wanted, plan, &order.stop);
+        }
+    };
+    send(host, bytes, &order.stop)
+}
+
+/// How the file comes to `$new`: over the line, so many bytes.
+fn comes(size: usize) -> String { format!("cat > $new; [ $(wc -c < $new) -eq {size} ] || no cut") }
+
+/// Or from where the release is, by that machine itself. Nothing that isn't exactly the file of the release goes on from here, and nothing is run
+/// of it before. What `curl` says is on stderr, for the person.
+fn loads(from: &str, hash: &str) -> String {
+    let only = if from.starts_with("https:") { "=https" } else { "=http" };
+    format!("curl -fsSL --proto {only} --proto-redir {only} --connect-timeout 20 --max-time 800 -o $new {from} || no net; \
+        sum=$(sha256sum $new | cut -d\" \" -f1); [ \"$sum\" = {hash} ] || no sum")
+}
+
+/// In the place of one that is there already it comes only if that is battle, too, and once it has said its version. Its sessions go on, and
+/// the next call finds the new one. If nobody listens any more, as the person gave up, nothing is changed. A link leads to a file that somebody has put elsewhere, and stays.
+fn script(comes: &str) -> String {
+    format!("sh -c 'no() {{ echo BATTLE-PUT $1; exit 1; }}; new=.battle.new.$$; cd && mkdir -p .local/bin && cd .local/bin || no place; had=; \
+        [ ! -L battle ] || no link; if [ -e battle ]; then ./battle --version 2>/dev/null | grep -q \"^battle .*tarae\" || no other; had=1; fi; \
+        trap \"exit 1\" HUP PIPE TERM; trap \"rm -f $new\" EXIT; : > $new || no place; {comes}; \
+        chmod 755 $new && ./$new --version > /dev/null || no run; echo BATTLE-PUT here || exit 1; mv -f $new battle || no place; \
+        [ -z \"$had\" ] || ./battle daemon stop > /dev/null 2>&1; echo BATTLE-PUT done'")
+}
+
+fn send(host: &Host, bytes: Vec<u8>, stop: &Stop) -> Result<(), Trouble> { done(host, "", &script(&comes(bytes.len())), bytes, stop) }
+
+fn done(host: &Host, file: &str, script: &str, bytes: Vec<u8>, stop: &Stop) -> Result<(), Trouble> {
+    let place = PLACE;
+    let done = ssh::feed(host, script, bytes, 900, stop)?;
+    Err(Trouble::NotPut(match done.out.lines().rev().find_map(|it| it.strip_prefix("BATTLE-PUT ")).unwrap_or("") {
+        "done" => { ssh::note(&host.to, PLACE); return Ok(()); }
+        "other" => say!("Something else is at {place} there. Take it away or give it another name first", place),
+        "link" => linked(),
+        "run" => tr!("The file is there, but that machine doesn't run it").to_owned(),
+        "place" => say!("Nothing can be written to {place} there", place),
+        "cut" => tr!("Not all of the file has come there. Is its disk full?").to_owned(),
+        "sum" => tr!("What was downloaded there isn't the file that this battle knows, so it was thrown away").to_owned(),
+        "net" => return Err(Trouble::NoLoad([file, " ", &crate::notify::plain(&ssh::last_of(&done.err))].concat())),
+        _ => return Err(ssh::trouble(&ssh::last_of(&done.err))),
+    }))
+}
+
+/// Whether the battle there is where [`put`] has it.
+pub fn is_here(host: &Host) -> bool { host.program.clone().or_else(|| ssh::found(&host.to)).as_deref() == Some(PLACE) }
+
+fn linked() -> String { say!("{place} there is a link to something else, so battle leaves it alone", place = PLACE) }
+
+/// Only what is battle goes, and only while nothing is open there: the list here can be behind. Of a session that is lost nobody has the end.
+const AWAY: &str = "sh -c 'no() { echo BATTLE-PUT $1; exit 1; }; cd ~/.local/bin 2> /dev/null || no gone; [ ! -L battle ] || no link; [ -e battle ] || no gone; \
+    ./battle --version 2> /dev/null | grep -q \"^battle .*tarae\" || no other; all=$(./battle ls 2> /dev/null) || no list; \
+    open=$(echo \"$all\" | grep -o \"\\\"exit\\\":null\" | wc -l); lost=$(echo \"$all\" | grep -o \"\\\"state\\\":\\\"lost\\\"\" | wc -l); [ $open -le $lost ] || no open; \
+    ./battle daemon stop > /dev/null 2>&1; rm -f battle && no gone'";
+
+/// Takes away what [`put`] brought. What battle has written down there stays.
+pub fn away(host: &Host) -> Result<(), String> {
+    let place = PLACE;
+    let done = ssh::feed(host, AWAY, Vec::new(), 20, &Stop::default());
+    let said = done.map(|it| it.out.lines().rev().find_map(|it| it.strip_prefix("BATTLE-PUT ").map(|it| it.to_owned())).unwrap_or_default()).unwrap_or_default();
+    match said.as_str() {
+        "gone" => Ok(()),
+        "other" => Err(say!("Something else is at {place} there. Take it away or give it another name first", place)),
+        "link" => Err(linked()),
+        "open" => Err(tr!("Sessions are open there now, so battle stays, and the machine stays in the list").to_owned()),
+        _ => Err(tr!("battle couldn't be taken away there").to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tarae_vt::lists::Grow;
+
+    fn linux(cpu: &str) -> Look { Look { system: "linux".to_owned(), cpu: cpu.to_owned(), room: Some(2000), ..Look::default() } }
+    fn file(machine: u8, version: &str) -> Vec<u8> {
+        let mut file = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, machine, 0];
+        file.put_all(mark());
+        file.put_all(version.bytes());
+        file.put(b' ');
+        file
+    }
+
+    #[test]
+    fn battle_is_put_only_where_it_runs() {
+        settings::afresh();
+        let of = |look: &Look| explained(look, Trouble::NoBattle);
+        assert_eq!(of(&linux("x64")), Trouble::NoBattle);
+        assert_eq!(of(&Look { lacks: vec!["avx2".to_owned(), "fma".to_owned()], ..linux("x64") }), Trouble::OldCpu("avx2, fma".to_owned()));
+        assert!(matches!(of(&linux("riscv64")), Trouble::NoBuild(it) if it.contains("riscv64")));
+        assert!(matches!(of(&Look { has_no_glibc: true, ..linux("arm64") }), Trouble::NoBuild(_)));
+        assert_eq!(of(&Look { system: "macos".to_owned(), ..linux("x64") }), Trouble::NoBattle);
+        // One that ends at once is told by its processor, and what `ssh` says stays.
+        let old = Look { lacks: vec!["avx2".to_owned()], ..linux("x64") };
+        assert_eq!(explained(&old, Trouble::Other("exited with 255".to_owned())), Trouble::OldCpu("avx2".to_owned()));
+        assert_eq!(explained(&old, Trouble::Other("kex failed".to_owned())), Trouble::Other("kex failed".to_owned()));
+    }
+
+    #[test]
+    fn a_file_is_chosen_once_for_each_kind_of_machine() {
+        settings::afresh();
+        let host = Host { name: "ws".to_owned(), to: "me@ws".to_owned(), program: None, is_on: true, lead: false };
+        assert_eq!(plan(&host, &linux("arm64")), Err(Trouble::NeedsFile("battle-linux-arm64".to_owned())));
+        assert_eq!((ways().usual)(), None);
+        keep("battle-linux-arm64", &file(183, crate::env::VERSION)).unwrap();
+        let sent = Plan { place: PLACE, is_loaded: false, is_unchecked: true };
+        assert_eq!((plan(&host, &linux("arm64")), (ways().usual)()), (Ok(sent), Some(sent)));
+        assert_eq!(plan(&host, &linux("x64")), Err(Trouble::NeedsFile("battle-linux-x64".to_owned())));
+        assert_eq!(plan(&host, &Look { room: Some(20), ..linux("arm64") }), Err(Trouble::NoRoom));
+        // battle here was updated meanwhile.
+        keep("battle-linux-arm64", &file(183, "0.0.1")).unwrap();
+        assert_eq!(plan(&host, &linux("arm64")), Err(Trouble::NeedsFile("battle-linux-arm64".to_owned())));
+        // With one in the release that machine loads it, if it can.
+        pretend_release("https://example.com/", &format!("battle-linux-x64={},battle-linux-arm64=;rm", "a1".repeat(32)));
+        let able = Look { can_load: true, ..linux("x64") };
+        let loaded = Plan { place: PLACE, is_loaded: true, is_unchecked: false };
+        assert_eq!((plan(&host, &able), (ways().usual)()), (Ok(loaded), Some(loaded)));
+        assert_eq!(address("battle-linux-x64"), "https://example.com/battle-linux-x64");
+        assert!(address("battle-linux-arm64").contains("/latest/") && plan(&host, &linux("x64")).is_err());
+        // A release that has files for Linux, but none for that processor.
+        assert!(matches!(plan(&host, &Look { can_load: true, ..linux("arm64") }), Err(Trouble::NoBuild(it)) if it.contains("arm64")));
+        // A file on this Mac that only says that it is this version isn't sent: that machine loads the real one.
+        let own = file(62, crate::env::VERSION);
+        keep("battle-linux-x64", &own).unwrap();
+        assert_eq!((plan(&host, &able), kept("battle-linux-x64")), (Ok(loaded), None));
+        let hash = crate::system::digest(&own).iter().map(|it| format!("{it:02x}")).collect::<String>();
+        pretend_release("https://example.com/", &format!("battle-linux-x64={hash}"));
+        assert_eq!(plan(&host, &able), Ok(Plan { is_unchecked: false, ..sent }));
+    }
+
+    #[test]
+    fn only_battles_own_file_is_sent() {
+        let path = tarae::home::dir().unwrap().join("chosen");
+        let path = path.to_str().unwrap();
+        std::fs::write(path, b"\x7fELF\x02 something else entirely").unwrap();
+        assert!(read(path, "battle-linux-x64").is_err() && read("/no/such", "battle-linux-x64").is_err());
+        std::fs::write(path, &file(62, "1")).unwrap();
+        assert!(read(path, "battle-linux-x64").is_ok() && read(path, "battle-linux-arm64").is_err());
+        // Nor one that isn't the release's, if that is known.
+        crate::words::speak("en");
+        pretend_release("https://example.com/", &format!("battle-linux-x64={}", "a1".repeat(32)));
+        assert!(read(path, "battle-linux-x64").unwrap_err().contains("was released with"));
+    }
+
+    /// An `ssh` of the test's to a Linux machine, which takes a moment to say what it is, and writes down what else it is asked.
+    fn pretend_machine(name: &str) -> (Host, String) {
+        let home = tarae::home::dir().unwrap().join(name);
+        std::fs::create_dir_all(&home).unwrap();
+        let (home, ssh) = (home.to_str().unwrap().to_owned(), home.join("ssh"));
+        std::fs::write(&ssh, &format!("#!/bin/sh\nfor it in \"$@\"; do last=$it; done\nif [ \"$last\" = 'sh -s' ]; then cat > /dev/null; touch {home}/looks; sleep 0.6; printf 'BATTLE-LOOK 1\\nsystem Linux\\ncpu x86_64\\nuser me\\nuid 1000\\nroom 52428800\\nloads\\nend\\n'; exit 0; fi\n\
+            cat > /dev/null; echo \"$last\" >> {home}/calls; echo BATTLE-PUT done\n")).unwrap();
+        std::fs::set_permissions(&ssh, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        ssh::instead(ssh.to_str().unwrap());
+        (Host { name: "ws".to_owned(), to: "me@ws".to_owned(), program: None, is_on: true, lead: false }, home)
+    }
+
+    #[test]
+    fn one_that_is_given_up_while_it_is_looked_at_never_goes_there() {
+        settings::afresh();
+        let (host, home) = pretend_machine("given-up");
+        keep("battle-linux-x64", &file(62, crate::env::VERSION)).unwrap();
+        let (stop, other) = (Stop::default(), Stop::default());
+        let it = std::thread::spawn({ let (host, stop) = (host.clone(), stop.clone()); move || onto(&host, &Order { stop, ..Order::default() }) });
+        while !std::path::Path::new(&format!("{home}/looks")).exists() { std::thread::sleep(std::time::Duration::from_millis(5)); }
+        stop.stop();
+        let came = it.join().unwrap();
+        assert!(came.is_err() && !std::path::Path::new(&format!("{home}/calls")).exists(), "{came:?}");
+        // One is stopped before its file is on the way, and not begun. Another that goes on at the same time isn't stopped by that.
+        assert!(send(&host, vec![1; 9], &stop).is_err() && !std::path::Path::new(&format!("{home}/calls")).exists());
+        assert_eq!(onto(&host, &Order { stop: other, ..Order::default() }), Ok(()));
+        assert_eq!(std::fs::read_to_string(format!("{home}/calls")).unwrap().lines().count(), 1);
+    }
+
+    #[test]
+    fn what_was_read_before_is_what_is_done() {
+        settings::afresh();
+        let (host, home) = pretend_machine("read-before");
+        let order = |is_loaded: bool| Order { is_loaded: Some(is_loaded), ..Order::default() };
+        pretend_release("https://example.com/", &format!("battle-linux-x64={}", "a1".repeat(32)));
+        assert_eq!(onto(&host, &order(false)), Err(Trouble::CanLoad));
+        assert!(!std::path::Path::new(&format!("{home}/calls")).exists());
+        // One of ~/.ssh/config that would be read as more than a name is refused before anything goes there.
+        assert_eq!(onto(&Host { to: "ws;reboot".to_owned(), ..host.clone() }, &order(true)), Err(Trouble::OddName));
+        assert!(!std::path::Path::new(&format!("{home}/calls")).exists());
+        assert_eq!(onto(&host, &order(true)), Ok(()));
+        // Of a release that has none for this processor a chosen one isn't taken either.
+        pretend_release("https://example.com/", &format!("battle-linux-arm64={}", "a1".repeat(32)));
+        assert!(matches!(onto(&host, &Order { file: Some("/bin/ls".to_owned()), ..Order::default() }), Err(Trouble::NoBuild(_))));
+    }
+
+    /// What it does there, in a home of its own on this Mac.
+    #[test]
+    fn a_file_comes_whole_or_not_at_all() {
+        let home = tarae::home::dir().unwrap().join("there");
+        let home = home.to_str().unwrap();
+        std::fs::create_dir_all(home).unwrap();
+        let at = format!("{home}/.local/bin/battle");
+        let bin = format!("{home}/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let tool = |name: &str, words: &str| { let at = format!("{bin}/{name}"); std::fs::write(&at, words).unwrap(); std::fs::set_permissions(&at, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap(); };
+        let said = |script: &str| {
+            let out = crate::system::command::Command::new("/bin/sh").args(&["-c", &format!("{script} < {home}/in")]).env("HOME", home).env("PATH", &format!("{bin}:/usr/bin:/bin")).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().replace("BATTLE-PUT here\n", "")
+        };
+        let run = |file: &str, size: usize| { std::fs::write(format!("{home}/in"), file).unwrap(); said(&script(&comes(size))) };
+        let good = |version: &str| format!("#!/bin/sh\necho \"battle {version}, tarae 1\"\n");
+        let first = good("1");
+        assert_eq!(run(&first, first.len()), "BATTLE-PUT done");
+        assert_eq!(run(&good("2"), 5), "BATTLE-PUT cut");
+        assert_eq!(run("#!/bin/sh\nexit 1\n", 17), "BATTLE-PUT run");
+        assert_eq!(std::fs::read_to_string(&at).unwrap(), first);
+        assert_eq!(run(&good("2"), first.len()), "BATTLE-PUT done");
+        std::fs::write(&at, "#!/bin/sh\necho a game\n").unwrap();
+        assert_eq!(run(&first, first.len()), "BATTLE-PUT other");
+        // Taking it away leaves what isn't battle, a link, and one with a session that is open.
+        assert_eq!(said(AWAY), "BATTLE-PUT other");
+        let lists = |all: &str| std::fs::write(&at, &format!("#!/bin/sh\ncase $1 in --version) echo 'battle 1, tarae 1';; ls) {all};; esac\n")).unwrap();
+        for (all, came) in [("echo '[{\"id\":\"1\",\"exit\":null,\"status\":{\"state\":\"idle\"}}]'", "open"), ("exit 1", "list")] {
+            lists(all);
+            assert_eq!(said(AWAY), format!("BATTLE-PUT {came}"));
+            assert!(std::path::Path::new(&at).exists());
+        }
+        std::fs::rename(&at, &format!("{home}/elsewhere")).unwrap();
+        std::os::unix::fs::symlink(&format!("{home}/elsewhere"), &at).unwrap();
+        assert_eq!((said(AWAY), run(&first, first.len())), ("BATTLE-PUT link".to_owned(), "BATTLE-PUT link".to_owned()));
+        std::fs::remove_file(&at).unwrap();
+        lists("echo '[{\"id\":\"1\",\"exit\":0},{\"id\":\"2\",\"exit\":null,\"status\":{\"state\":\"lost\"}}]'");
+        std::fs::set_permissions(&at, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        assert_eq!(said(AWAY), "BATTLE-PUT gone");
+        assert!(!std::path::Path::new(&at).exists());
+        std::fs::write(&at, "").unwrap();
+        // The same if it is loaded there: from this file, by a `curl` of the test's, and with the hash that `shasum` has for it.
+        std::fs::remove_file(&at).unwrap();
+        tool("sha256sum", "#!/bin/sh\nexec /usr/bin/shasum -a 256 \"$@\"\n");
+        tool("curl", "#!/bin/sh\nwhile [ \"$1\" != -o ]; do shift; done\n[ $3 = https://example.com/battle ] || exit 22\ncat > $2\n");
+        std::fs::write(format!("{home}/in"), &first).unwrap();
+        let hash = crate::system::command::Command::new("/usr/bin/shasum").args(&["-a", "256", &format!("{home}/in")]).output().unwrap();
+        let hash = String::from_utf8_lossy(&hash.stdout)[..64].to_owned();
+        assert_eq!(said(&script(&loads("https://example.com/battle", &"0".repeat(64)))), "BATTLE-PUT sum");
+        assert_eq!(said(&script(&loads("https://example.com/other", &hash))), "BATTLE-PUT net");
+        assert!(!std::path::Path::new(&at).exists());
+        assert_eq!(said(&script(&loads("https://example.com/battle", &hash))), "BATTLE-PUT done");
+        assert_eq!(std::fs::read_to_string(&at).unwrap(), first);
+        assert_eq!(std::fs::read_dir(format!("{home}/.local/bin")).unwrap().count(), 1);
+    }
+}

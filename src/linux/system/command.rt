@@ -1,0 +1,249 @@
+//! Starting other programs and waiting for them, with the names that Rust's `std::process` has, as far as battle uses them. Rattle's library
+//! has this for macOS alone.
+
+use std::ffi::{CString, c_char, c_int, c_short};
+use std::fs::File;
+use std::io::{self, Read};
+use std::os::fd::{AsRawFd, FromRawFd};
+use tarae::sys::c;
+use tarae_vt::lists::{self, Grow, ToList};
+
+pub type ChildStdin = File;
+
+unsafe extern "C" {
+    fn posix_spawn_file_actions_addchdir_np(actions: *mut c::posix_spawn_file_actions_t, path: *const c_char) -> c_int;
+    #[link_name = "posix_spawn_file_actions_addopen"]
+    fn open_as(actions: *mut c::posix_spawn_file_actions_t, fd: c_int, path: *const c_char, flags: c_int, mode: u32) -> c_int;
+}
+
+/// Texts for C, and where each is.
+#[derive(Drop)]
+pub struct Texts { all: Vec<CString> }
+
+impl Texts {
+    pub fn new<'a>(all: impl Iterator<Item = &'a str> + Drop) -> Option<Texts> {
+        let mut out = Vec::new();
+        for it in all { out.put(CString::new(it).ok()?); }
+        Some(Texts { all: out })
+    }
+    pub fn pointers(&self) -> Vec<*const c_char> { self.all.iter().map(|it| it.as_ptr()).chain(std::iter::once(std::ptr::null())).listed() }
+}
+
+/// What std does for a child, too: SIGPIPE ends it again, and no signal is held back. `more` are flags beside those.
+///
+/// # Safety
+/// The two lists end with a null and have texts that end with a zero, and `actions` was made.
+pub unsafe fn spawn(pid: &mut c_int, program: *const c_char, actions: &c::posix_spawn_file_actions_t, more: c_short, argv: &[*const c_char], env: &[*const c_char]) -> c_int {
+    // SAFETY: zeroed is valid storage for what the `init` fills in, and it is destroyed once.
+    unsafe {
+        let mut attributes: c::posix_spawnattr_t = std::mem::zeroed();
+        let mut none: c::sigset_t = std::mem::zeroed();
+        c::sigemptyset(&mut none);
+        let mut defaults = none;
+        c::sigaddset(&mut defaults, c::SIGPIPE);
+        let mut failed = c::posix_spawnattr_init(&mut attributes);
+        if failed != 0 { return failed; }
+        failed = c::posix_spawnattr_setsigdefault(&mut attributes, &defaults);
+        if failed == 0 { failed = c::posix_spawnattr_setsigmask(&mut attributes, &none); }
+        if failed == 0 { failed = c::posix_spawnattr_setflags(&mut attributes, c::POSIX_SPAWN_SETSIGDEF | c::POSIX_SPAWN_SETSIGMASK | more); }
+        if failed == 0 { failed = c::posix_spawn(pid, program, actions, &attributes, argv.as_ptr(), env.as_ptr()); }
+        c::posix_spawnattr_destroy(&mut attributes);
+        failed
+    }
+}
+
+/// The file of a program, by this process' own `PATH`.
+pub fn found(program: &str) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    if program.contains('/') { return Some(program.to_owned()); }
+    let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".to_owned());
+    path.split(':').map(|it| format!("{it}/{program}")).find(|it| std::fs::metadata(it).is_ok_and(|it| it.is_file() && it.permissions().mode() & 0o111 != 0))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stdio { Inherit, Null, Piped }
+impl Stdio {
+    pub fn inherit() -> Stdio { Stdio::Inherit }
+    pub fn null() -> Stdio { Stdio::Null }
+    pub fn piped() -> Stdio { Stdio::Piped }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExitStatus(c_int);
+impl ExitStatus {
+    /// `None` if a signal ended it.
+    pub fn code(&self) -> Option<i32> { if self.0 & 0x7f == 0 { Some((self.0 >> 8) & 0xff) } else { None } }
+    pub fn success(&self) -> bool { self.0 == 0 }
+}
+
+#[derive(Drop)]
+pub struct Output { pub status: ExitStatus, pub stdout: Vec<u8>, pub stderr: Vec<u8> }
+
+#[derive(Drop)]
+pub struct Command {
+    program: String,
+    args: Vec<String>,
+    /// A name and its new value, or that it is to be gone.
+    changes: Vec<(String, Option<String>)>,
+    is_clear: bool,
+    folder: Option<String>,
+    streams: [Option<Stdio>; 3],
+}
+
+impl Command {
+    pub fn new(program: &str) -> Command { Command { program: program.to_owned(), args: Vec::new(), changes: Vec::new(), is_clear: false, folder: None, streams: [None; 3] } }
+    pub fn arg(&mut self, it: &str) -> &mut Command { self.args.put(it.to_owned()); self }
+    pub fn args(&mut self, all: &[&str]) -> &mut Command { for it in all { self.args.put((*it).to_owned()); } self }
+    pub fn env(&mut self, name: &str, value: &str) -> &mut Command { self.change(name, Some(value.to_owned())) }
+    pub fn env_remove(&mut self, name: &str) -> &mut Command { self.change(name, None) }
+    pub fn env_clear(&mut self) -> &mut Command { self.changes.clear(); self.is_clear = true; self }
+    pub fn current_dir(&mut self, folder: &str) -> &mut Command { self.folder = Some(folder.to_owned()); self }
+    pub fn stdin(&mut self, how: Stdio) -> &mut Command { self.streams[0] = Some(how); self }
+    pub fn stdout(&mut self, how: Stdio) -> &mut Command { self.streams[1] = Some(how); self }
+    pub fn stderr(&mut self, how: Stdio) -> &mut Command { self.streams[2] = Some(how); self }
+
+    fn change(&mut self, name: &str, value: Option<String>) -> &mut Command {
+        lists::keep(&mut self.changes, |it| it.0 != name);
+        self.changes.put((name.to_owned(), value));
+        self
+    }
+
+    fn surroundings(&self) -> Vec<String> {
+        let mut all = Vec::new();
+        if !self.is_clear {
+            for (name, value) in std::env::vars_os() {
+                let (Some(name), Some(value)) = (name.to_str(), value.to_str()) else { continue };
+                if !self.changes.iter().any(|it| it.0 == name) { all.put(format!("{name}={value}")); }
+            }
+        }
+        for (name, value) in &self.changes { if let Some(value) = value { all.put(format!("{name}={value}")); } }
+        all
+    }
+
+    /// The file that a name stands for, by this process's own `PATH`.
+    pub fn spawn(&mut self) -> io::Result<Child> { self.begin(Stdio::Inherit) }
+    pub fn status(&mut self) -> io::Result<ExitStatus> { self.begin(Stdio::Inherit)?.wait() }
+    pub fn output(&mut self) -> io::Result<Output> {
+        if self.streams[0].is_none() { self.streams[0] = Some(Stdio::Null); }
+        self.begin(Stdio::Piped)?.wait_with_output()
+    }
+
+    fn begin(&mut self, usual: Stdio) -> io::Result<Child> {
+        let bad = || io::Error::from_raw_os_error(22);
+        let file = CString::new(found(&self.program).ok_or_else(|| io::Error::from_raw_os_error(2))?.as_str()).map_err(|_| bad())?;
+        let argv = Texts::new(std::iter::once(self.program.as_str()).chain(self.args.iter().map(|it| it.as_str()))).ok_or_else(|| bad())?;
+        let surroundings = self.surroundings();
+        let env = Texts::new(surroundings.iter().map(|it| it.as_str())).ok_or_else(|| bad())?;
+        let (argv_at, env_at) = (argv.pointers(), env.pointers());
+        let folder = match &self.folder { Some(it) => Some(CString::new(it.as_str()).map_err(|_| bad())?), None => None };
+        let null = CString::new("/dev/null").map_err(|_| bad())?;
+        // The child's ends, which close here once it has them, and ours.
+        let mut theirs: [Option<File>; 3] = [None, None, None];
+        let mut ours: [Option<File>; 3] = [None, None, None];
+        for n in 0..3 {
+            if self.streams[n].unwrap_or(usual) != Stdio::Piped { continue; }
+            let (from, to) = pipe()?;
+            (theirs[n], ours[n]) = if n == 0 { (Some(from), Some(to)) } else { (Some(to), Some(from)) };
+        }
+        let mut pid = 0;
+        // SAFETY: every pointer outlives the calls, and what is made is destroyed once.
+        let failed = unsafe {
+            let mut actions: c::posix_spawn_file_actions_t = std::mem::zeroed();
+            c::posix_spawn_file_actions_init(&mut actions);
+            let mut failed = 0;
+            for n in 0..3 {
+                if failed != 0 { break; }
+                failed = match (self.streams[n].unwrap_or(usual), &theirs[n]) {
+                    (Stdio::Null, _) => open_as(&mut actions, n as c_int, null.as_ptr(), c_int::from(n > 0), 0),
+                    (_, Some(it)) => c::posix_spawn_file_actions_adddup2(&mut actions, it.as_raw_fd(), n as c_int),
+                    _ => 0,
+                };
+            }
+            if failed == 0 && let Some(folder) = &folder { failed = posix_spawn_file_actions_addchdir_np(&mut actions, folder.as_ptr()); }
+            if failed == 0 { failed = spawn(&mut pid, file.as_ptr(), &actions, 0, &argv_at, &env_at); }
+            c::posix_spawn_file_actions_destroy(&mut actions);
+            failed
+        };
+        if failed != 0 { return Err(io::Error::from_raw_os_error(failed)); }
+        let [stdin, stdout, stderr] = ours;
+        Ok(Child { pid, status: None, stdin, stdout, stderr })
+    }
+}
+
+/// The end that is read, and the one that is written. No program gets them unless it is said.
+fn pipe() -> io::Result<(File, File)> {
+    let mut ends = [-1 as c_int; 2];
+    // SAFETY: room for both, which are nobody else's then.
+    unsafe {
+        if c::pipe2(ends.as_mut_ptr(), c::SOCK_CLOEXEC) != 0 { return Err(io::Error::from_raw_os_error(*c::errno())); }
+        Ok((File::from_raw_fd(ends[0]), File::from_raw_fd(ends[1])))
+    }
+}
+
+#[derive(Drop)]
+pub struct Child { pid: c_int, status: Option<ExitStatus>, pub stdin: Option<File>, pub stdout: Option<File>, pub stderr: Option<File> }
+
+impl Child {
+    pub fn id(&self) -> u32 { self.pid as u32 }
+
+    fn ask(&mut self, how: c_int) -> io::Result<Option<ExitStatus>> {
+        if self.status.is_some() { return Ok(self.status); }
+        let mut status = 0;
+        loop {
+            // SAFETY: our own child, which nobody has waited for yet.
+            let (got, why) = unsafe { let got = c::waitpid(self.pid, &mut status, how); (got, if got < 0 { *c::errno() } else { 0 }) };
+            if got == self.pid { self.status = Some(ExitStatus(status)); return Ok(self.status); }
+            if got == 0 { return Ok(None); }
+            // Interrupted.
+            if why != 4 { return Err(io::Error::from_raw_os_error(why)); }
+        }
+    }
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> { self.ask(c::WNOHANG) }
+    pub fn wait(&mut self) -> io::Result<ExitStatus> {
+        drop(self.stdin.take());
+        self.ask(0)?.ok_or_else(|| io::Error::from_raw_os_error(10))
+    }
+    pub fn kill(&mut self) -> io::Result<()> {
+        // Its number may be another's by now.
+        if self.status.is_some() { return Ok(()); }
+        // SAFETY: a child that wasn't waited for, so the number is its own.
+        if unsafe { c::kill(self.pid, c::SIGKILL) } == 0 { Ok(()) } else { Err(io::Error::from_raw_os_error(unsafe { *c::errno() })) }
+    }
+    pub fn wait_with_output(mut self) -> io::Result<Output> {
+        drop(self.stdin.take());
+        let errors = self.stderr.take().map(|mut it| std::thread::spawn(move || { let mut out = Vec::new(); let _ = it.read_to_end(&mut out); out }));
+        let mut stdout = Vec::new();
+        if let Some(mut it) = self.stdout.take() { it.read_to_end(&mut stdout)?; }
+        let stderr = errors.and_then(|it| it.join().ok()).unwrap_or_default();
+        Ok(Output { status: self.wait()?, stdout, stderr })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn it_starts_and_hears_programs() {
+        let sh = |words: &str| Command::new("/bin/sh").args(&["-c", words]).output().unwrap();
+        let it = sh("printf 가; printf no >&2; exit 3");
+        assert!(it.status.code() == Some(3) && !it.status.success() && it.stdout == "가".as_bytes() && it.stderr == b"no");
+        assert!(sh("kill -9 $$").status.code().is_none() && sh("true").status.success());
+        // More than a pipe holds, on both.
+        let it = sh("head -c 300000 /dev/zero >&2; head -c 300000 /dev/zero");
+        assert!(it.stdout.len() == 300_000 && it.stderr.len() == 300_000);
+        assert!(Command::new("/no/such").spawn().is_err() && Command::new("no-such-program").spawn().is_err());
+    }
+
+    #[test]
+    fn a_child_has_what_it_was_given() {
+        let mut it = Command::new("sh");
+        it.args(&["-c", "read line; echo \"$line $A ${HOME-none} $PWD\""]).env_clear().env("A", "1").env("A", "2").current_dir("/").stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut it = it.spawn().unwrap();
+        it.stdin.take().unwrap().write_all(b"hello\n").unwrap();
+        assert_eq!(String::from_utf8_lossy(&it.wait_with_output().unwrap().stdout), "hello 2 none /\n");
+        let mut it = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        assert!(it.try_wait().unwrap().is_none() && it.kill().is_ok() && it.wait().unwrap().code().is_none() && it.kill().is_ok());
+    }
+}

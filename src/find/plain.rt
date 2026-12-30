@@ -1,0 +1,548 @@
+//! What ⌘K finds, in which order, what each row says and where it leads. No system in here, so that Windows, which draws it anew, has the same rules
+//! and the same words (`docs/WHY.md` W196).
+//!
+//! [`Search`] is what an open panel knows. It says nothing by itself: who has it asks it after each change what there is to draw.
+
+use super::past::{self, Found, News, Reader};
+use super::things::{self, Things};
+use super::folder;
+use crate::list::{self, Need, Session};
+use crate::seek::{Text, Wanted, place_in, shortens};
+use crate::sidebar::{asked, name, status};
+use crate::theme::{EDGE, Piece, State, TALL, TIGHT};
+use crate::{account, last, restore};
+use std::lang::rust::native::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tarae_vt::lists::{self, Grow, ToList};
+
+/// What is looked through, in the order of `Row::texts`.
+const NAME: usize = 0;
+const ASKED: usize = 1;
+const REPO: usize = 2;
+const BRANCH: usize = 3;
+const ACCOUNT: usize = 4;
+/// Shown only if a word is nowhere else.
+const FOLDER: usize = 5;
+
+#[derive(Clone, Debug, Drop)]
+pub struct Row { need: Need, session: Session, texts: Vec<Text>, /** What was said last, as the list beside the terminal has it. The conversations are what is looked through. */ last: Option<String>, /** When it ended, if it is one that would go on. Its session then has the mark for its id. */ ended: Option<u64> }
+
+impl Row {
+    fn new(need: Need, session: Session, home: &str) -> Row {
+        let place = list::place(&session.cwd);
+        let texts = vec![
+            Text::new(&name(&session)), Text::new(&asked(&session).unwrap_or_default()), Text::new(list::base(&place.root)),
+            Text::new(place.branch.as_deref().unwrap_or("")), Text::new(session.account.as_deref().map_or("", account::shown)),
+            Text::new(&folder(&session.cwd, home)),
+        ];
+        let last = last::of(&session.id);
+        Row { need, session, texts, last, ended: None }
+    }
+
+    fn past(it: &restore::Kept, home: &str) -> Row {
+        let mut row = Row::new(Need::Resting, Session {
+            id: it.mark.clone(), label: it.label.clone(), program: it.program.clone(), cwd: it.cwd.clone(), account: it.account.clone(), exited: true, ..Session::default()
+        }, home);
+        // Its worktree went with it, and only the record knows the branch.
+        if let Some(branch) = &it.branch { row.texts[BRANCH] = Text::new(branch); }
+        row.ended = Some(it.ended);
+        row
+    }
+}
+
+type Marks = Vec<(usize, usize)>;
+
+/// How a name has what was written, the best first: as it is, shortened, or something that is nearly it, which only counts if nothing else does. With
+/// that goes how it was understood, if that was with the other keyboard.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+enum How { Written, Short, Near(Option<String>) }
+
+/// A row that was found, by its place in all rows, and the letters that did it in each of its texts.
+#[derive(Clone, Debug, Drop)]
+pub struct Hit { row: usize, marks: Vec<Marks>, folder: bool, /** It is here for what was said in it. */ said: Option<Found>, how: How }
+
+impl Hit {
+    fn new(row: usize, of: &Row) -> Hit { Hit { row, marks: of.texts.iter().map(|_| Vec::new()).listed(), folder: false, said: None, how: How::Written } }
+}
+
+/// The rows that have every word: first those that wait, then by where the words are, then as they were. Those that ended come after all that
+/// are there, and not before something is written. Names that are only shortened come below all of these, and if there are none of these, what is
+/// nearly it below those, once it `may_be_near`.
+fn search(rows: &[Row], wanted: &Wanted, may_be_near: bool) -> Vec<Hit> {
+    let mut found: Vec<((usize, bool, bool, usize), Hit)> = Vec::new();
+    for (at, row) in rows.iter().enumerate() {
+        if wanted.is_empty() && row.ended.is_some() || row.texts.iter().any(|it| wanted.is_out(&it.small)) { continue; }
+        if let Some((sum, hit)) = hit(at, row, wanted) { found.put(((if hit.how == How::Written { 0 } else { 1 }, row.ended.is_some(), row.need > Need::Look, sum), hit)); }
+    }
+    if may_be_near && !found.iter().any(|it| it.1.how == How::Written) {
+        for (at, row) in rows.iter().enumerate() {
+            if found.iter().any(|it| it.1.row == at) { continue; }
+            // Of one text, as each of them is short. An address isn't written with slips, but a folder is only where it is.
+            let best = [NAME, ASKED, REPO, BRANCH].into_iter().filter_map(|n| Some((wanted.near(&row.texts[n].small)?, n))).min_by_key(|it| it.0.cost);
+            let Some((near, n)) = best else { continue };
+            let mut hit = Hit { how: How::Near(near.read.clone()), ..Hit::new(at, row) };
+            hit.marks[n] = near.places;
+            found.put(((2, row.ended.is_some(), row.need > Need::Look, near.cost), hit));
+        }
+    }
+    if !wanted.is_empty() { lists::sort_by_key(&mut found, |(order, _)| *order); }
+    found.into_iter().map(|(_, hit)| hit).listed()
+}
+
+/// A row that has each word as it was written or shortened, and how far from the best.
+fn hit(at: usize, row: &Row, wanted: &Wanted) -> Option<(usize, Hit)> {
+    let mut hit = Hit::new(at, row);
+    let mut sum = 0;
+    for word in &wanted.words {
+        let mut best: Option<usize> = None;
+        for (n, text) in row.texts.iter().enumerate() {
+            let Some((quality, from, to)) = place_in(&text.small, word) else { continue };
+            // Only a name's start is better than the start of any word.
+            let quality = if n == NAME { quality } else { quality.max(1) };
+            if n == FOLDER && best.is_none() { hit.folder = true; }
+            best = Some(best.map_or(quality, |before| before.min(quality)));
+            hit.marks[n].put((from, to));
+        }
+        if best.is_none() {
+            let (cost, n, mut places) = [NAME, REPO, BRANCH].into_iter().filter_map(|n| shortens(&row.texts[n], word).map(|it| (it.0, n, it.1))).min_by_key(|it| it.0)?;
+            hit.marks[n].append(&mut places);
+            hit.how = How::Short;
+            best = Some(cost + 2);
+        }
+        sum += best?;
+    }
+    Some((sum, hit))
+}
+
+/// The sessions that were on screen, the last one first.
+static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Has to hear of every session that comes on screen, for ⌘K and Enter to go back to the one before.
+pub fn seen(id: &str) { note(&mut SEEN.lock(), id); }
+
+fn note(seen: &mut Vec<String>, id: &str) {
+    lists::keep(seen, |it| it != id);
+    seen.insert(0, id.to_owned());
+    seen.truncate(32);
+}
+
+/// Where to begin while nothing is written: at the session that was on screen before this one.
+fn first(rows: &[Row], seen: &[String], current: Option<&str>) -> Option<usize> {
+    let other = |id: &str| Some(id) != current;
+    seen.iter().filter(|id| other(id.as_str())).find_map(|id| rows.iter().position(|row| row.session.id == *id))
+        .or_else(|| rows.iter().position(|row| other(&row.session.id)))
+        .or(if rows.is_empty() { None } else { Some(0) })
+}
+
+// ---- The panel
+
+pub const WIDTH: f64 = 560.0;
+/// From the window's top edge.
+pub const DOWN: f64 = 64.0;
+/// The part with the field, down to the line below it.
+pub const TOP: f64 = TALL;
+/// So many rows are shown at once.
+pub const MOST: usize = 8;
+
+/// How high the panel may be in a window that is so high.
+pub fn room(window: f64) -> f64 { window - DOWN - EDGE }
+
+/// How many have room above what is `below` them, and how many of so many are shown at once: one is always there, if only to say that there is none.
+fn rows(room: f64, below: f64) -> usize { ((room - TOP - TIGHT * 2.0 - below) / TALL).floor().max(0.0) as usize }
+pub fn at_once(count: usize, below: f64, room: f64) -> usize { count.clamp(1, MOST.min(rows(room, below).max(2))) }
+
+/// Where Enter goes: to a session, or to one that ended, by its mark. With the line of the record that was found, and what of it. Or something is
+/// opened.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub enum To { Here(String, Option<(u64, Aim)>), Past(String, Option<(u64, Aim)>), Thing(crate::thing::Thing), /** To a new session, for this. */ New(String) }
+/// What is pointed at in a line: nothing of it, words, or something that was handed over.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub enum Aim { Line, Words(String), Given(crate::thing::Thing) }
+
+/// What a thread has brought.
+#[derive(Drop)]
+pub enum Came { Kept(u64, Vec<restore::Kept>, Vec<Row>), Said(u64, News), Recent(u64, Vec<things::One>), /** Past ones of another machine, for their names. */ There(u64, Vec<Row>) }
+
+/// Openings of the panel, and searches. Both only grow, so that nothing old is taken for something new.
+static COUNT: AtomicU64 = AtomicU64::new(0);
+fn next() -> u64 { COUNT.fetch_add(1, Ordering::AcqRel) + 1 }
+
+/// The row for a new session is chosen by this name, which no session has.
+const NEW_NAME: &str = "\0new";
+
+/// What an open panel knows.
+#[derive(Drop)]
+pub struct Search {
+    /// Which opening of the panel this is, for what a thread brings.
+    pub opening: u64,
+    /// Pictures, links and files, below all rows.
+    pub things: Things,
+    pub written: String,
+    /// The last row of all begins a new session with what is written. It is never chosen by itself, as Return would then begin something wherever
+    /// nothing is found.
+    pub offers_new: bool,
+    pub hits: Vec<Hit>,
+    /// By its place in `hits`, and after them in `things`.
+    pub picked: Option<usize>,
+    /// Not everything was looked through yet.
+    pub is_looking: bool,
+    /// Those that are there, and after them those that ended.
+    rows: Vec<Row>,
+    /// The conversations, once they are known, and who reads them, once something is looked for.
+    kept: Option<Vec<restore::Kept>>,
+    reader: Option<Reader>,
+    /// Is called in a thread, with what is meant for [`Came::Said`].
+    tell: fn(u64, News),
+    /// What was said, by the id of the row, for the words of `turn`; and for the words before them, what still fits, until all is answered.
+    said: Vec<(String, Found)>,
+    old: Vec<(String, Found)>,
+    turn: u64,
+    /// Nobody said it, and no name has it: what is there is only near. It stays so for the next letter until that is answered.
+    is_near: bool,
+    /// The search for which that is known.
+    near_turn: u64,
+    /// How it was understood where only pictures or links are near.
+    read: Option<String>,
+    current: Option<String>,
+    home: String,
+}
+
+/// Reads the conversations for this opening, in a thread: some files for each of them, and the ends of their records if there are `things`.
+pub fn gather(opening: u64, home: &str, things: bool, goes_on: &dyn Fn() -> bool, tell: fn(Came)) {
+    let kept = restore::conversations();
+    let rows = kept.iter().filter(|it| it.id.is_none()).map(|it| Row::past(it, home)).listed();
+    tell(Came::Kept(opening, kept.clone(), rows));
+    if !things { return; }
+    let sources = kept.iter().map(|it| it.source.clone()).listed();
+    let all = past::recent(&sources, goes_on);
+    tell(Came::Recent(opening, all.into_iter().filter_map(|(n, it)| things::One::of(kept.get(n)?, it)).listed()));
+}
+
+/// Those that ended by when they did, whichever machine they are of, below those that run.
+fn in_order(rows: &mut Vec<Row>) { lists::sort_by_key(rows, |it| it.ended.map_or((false, 0), |at| (true, u64::MAX - at))); }
+
+/// What a machine has said of its past ones. Only their names are looked through, as what was said in them is there.
+pub fn from_there(opening: u64, home: &str, kept: &[restore::Kept]) -> Came { Came::There(opening, kept.iter().map(|it| Row::past(it, home)).listed()) }
+
+impl Search {
+    pub fn new(home: String, things: Things, tell: fn(u64, News)) -> Search {
+        Search {
+            opening: next(), things, written: String::new(), offers_new: false, hits: Vec::new(), picked: None, is_looking: false, rows: Vec::new(), kept: None, reader: None, tell,
+            said: Vec::new(), old: Vec::new(), turn: 0, is_near: false, near_turn: 0, read: None, current: None, home,
+        }
+    }
+
+    /// The sessions as they are now, in the order of [`list::List::ordered`], and the one that is on screen.
+    pub fn have(&mut self, sessions: Vec<(Need, Session)>, current: Option<String>) {
+        let ended = std::mem::take(&mut self.rows).into_iter().filter(|it| it.ended.is_some()).listed();
+        self.rows = sessions.into_iter().map(|(need, session)| Row::new(need, session, &self.home)).listed();
+        self.rows.put_all(ended);
+        self.current = current;
+    }
+
+    /// What Enter would go to, by a name that stays the same while rows come and go.
+    pub fn chosen(&self) -> Option<String> {
+        let at = self.picked?;
+        if self.is_new() { return Some(NEW_NAME.to_owned()); }
+        match self.hits.get(at) { Some(hit) => Some(self.rows[hit.row].session.id.clone()), None => self.things.name(at - self.hits.len()) }
+    }
+
+    /// Looks for what is written, and chooses `keep` if it is found, or else the first.
+    pub fn look(&mut self, keep: Option<String>) {
+        let wanted = Wanted::new(&self.written);
+        let seen = SEEN.lock().clone();
+        self.hits = search(&self.rows, &wanted, self.is_near);
+        let (mut more, is_near) = (Vec::new(), self.is_near);
+        for (id, said) in self.said.iter().chain(self.old.iter()) {
+            let Some(at) = self.rows.iter().position(|row| row.session.id == *id) else { continue };
+            if let Some(hit) = self.hits.iter_mut().chain(more.iter_mut()).find(|hit: &&mut Hit| hit.row == at) {
+                // A shortened name is less than words that are there, so the row leads to them, where it stands.
+                if !is_near && hit.how == How::Short && hit.said.is_none() { hit.said = Some(said.clone()); }
+            } else {
+                more.put(Hit { said: Some(said.clone()), ..Hit::new(at, &self.rows[at]) });
+            }
+        }
+        self.hits.append(&mut more);
+        let kept = keep.and_then(|id| if id == NEW_NAME { self.has_new().then(|| self.new_at()) } else { self.hits.iter().position(|hit| self.rows[hit.row].session.id == id).or_else(|| Some(self.hits.len() + self.things.place(&id)?)) });
+        self.picked = kept.or(if wanted.is_empty() { first(&self.rows, &seen, self.current.as_deref()) }
+            else if self.hits.is_empty() { None } else { Some(0) });
+    }
+
+    /// Whether other words are written now. The end of a syllable often changes nothing, and what was chosen stays.
+    pub fn write(&mut self, now: &str) -> bool {
+        if self.written == now { return false; }
+        self.written = now.to_owned();
+        self.ask();
+        self.look(None);
+        true
+    }
+
+    /// What is there stays as long as it fits, and the rest is asked for.
+    fn ask(&mut self) {
+        let wanted = Wanted::new(&self.written);
+        // What a name has as it was written ends all search for something near.
+        let is_named = !wanted.is_empty() && search(&self.rows, &wanted, false).iter().any(|it| it.how == How::Written);
+        let is_enough = past::is_enough(&wanted) && !(is_named && wanted.is_initials());
+        self.turn = next();
+        let mut before = std::mem::take(&mut self.said);
+        before.append(&mut self.old);
+        self.is_near &= is_enough && !is_named && wanted.can_be_near();
+        if is_enough { self.old = before.iter().filter_map(|(id, said)| Some((id.clone(), past::still(said, &wanted, self.is_near)?))).listed(); }
+        self.is_looking = is_enough;
+        if is_enough { self.things.wait(); } else { self.things.rest(self.written.trim().is_empty()); self.read = None; }
+        let Some(kept) = self.kept.as_ref().filter(|_| is_enough) else { return };
+        if self.reader.is_none() { self.reader = Some(Reader::new(kept.iter().map(|it| it.source.clone()).listed(), self.tell)); }
+        if kept.is_empty() { self.is_looking = false; self.is_near = !is_named; }
+        if let Some(reader) = &self.reader { reader.ask(self.turn, wanted, is_named); }
+    }
+
+    /// Whether any of what the threads brought is of use now. Then [`Search::look`] is next.
+    pub fn came(&mut self, all: Vec<Came>) -> bool {
+        let (mut is_new, mut is_kept) = (false, false);
+        for one in all {
+            match one {
+                Came::Kept(opening, kept, mut rows) if opening == self.opening => {
+                    self.rows.append(&mut rows);
+                    in_order(&mut self.rows);
+                    self.kept = Some(kept);
+                    (is_new, is_kept) = (true, true);
+                }
+                Came::There(opening, mut rows) if opening == self.opening => {
+                    self.rows.append(&mut rows);
+                    in_order(&mut self.rows);
+                    is_new = true;
+                }
+                Came::Said(turn, news) if turn == self.turn => {
+                    is_new = true;
+                    match news {
+                        News::Found(n, found) => {
+                            let Some(one) = self.kept.as_ref().and_then(|all| all.get(n)) else { continue };
+                            let id = one.id.clone().unwrap_or_else(|| one.mark.clone());
+                            // The letters before had only something near, and these are there.
+                            self.is_near &= self.near_turn == turn;
+                            self.said.put((id, found));
+                        }
+                        News::Near => (self.is_near, self.near_turn) = (true, turn),
+                        News::End(all, read) => {
+                            self.is_looking = false;
+                            self.is_near &= self.near_turn == turn;
+                            self.read = read;
+                            self.old.clear();
+                            let kept = self.kept.as_deref().unwrap_or(&[]);
+                            self.things.put(all.into_iter().filter_map(|(n, one)| things::One::of(kept.get(n)?, one)).listed());
+                        }
+                    }
+                }
+                Came::Recent(opening, all) if opening == self.opening => { self.things.recent(all, self.written.trim().is_empty()); is_new = true; }
+                _ => {}
+            }
+        }
+        if is_kept { self.ask(); }
+        is_new
+    }
+
+    // ---- Choosing
+
+    pub fn has_new(&self) -> bool { self.offers_new && !self.written.trim().is_empty() }
+    /// Its place, below all others.
+    pub fn new_at(&self) -> usize { self.hits.len() + self.things.count() }
+    pub fn is_new(&self) -> bool { self.has_new() && self.picked == Some(self.new_at()) }
+    pub fn new_words(&self) -> String { say!("New session: {words}", words = self.written.trim()) }
+
+    pub fn step(&mut self, by: isize) {
+        let (count, new) = (self.hits.len(), self.new_at());
+        if self.has_new() {
+            let is_last = match self.picked { Some(at) => at == new || self.things.next(at, by, count) == at, None => new == 0 };
+            // Down from the last of the others, and up again.
+            if is_last && (by > 0 || self.picked.is_none()) { self.picked = Some(new); return; }
+            if self.is_new() { self.picked = Some(new.saturating_sub(1)); return; }
+        }
+        self.picked = match self.picked { Some(at) => Some(self.things.next(at, by, count)), None if count + self.things.count() > 0 => Some(0), None => None };
+    }
+
+    /// From one picture to the next. Without one the arrows are for the letters that are written.
+    pub fn across(&mut self, by: isize) -> bool {
+        let to = self.picked.filter(|_| !self.is_new()).and_then(|at| at.checked_sub(self.hits.len())).and_then(|at| self.things.across(at, by));
+        if let Some(to) = to { self.picked = Some(self.hits.len() + to); }
+        to.is_some()
+    }
+
+    /// Where that leads. `open`: to open a picture, link or file, and not to go to where it was said.
+    pub fn to(&self, open: bool) -> Option<To> {
+        let at = self.picked?;
+        if self.is_new() { return Some(To::New(self.written.trim().to_owned())); }
+        let Some(hit) = self.hits.get(at) else { return self.things.to(at - self.hits.len(), open) };
+        let row = &self.rows[hit.row];
+        let (id, said) = (row.session.id.clone(), hit.said.as_ref().map(|it| (it.line, Aim::Words(it.word.clone()))));
+        Some(if row.ended.is_some() { To::Past(id, said) } else { To::Here(id, said) })
+    }
+
+    // ---- What it says
+
+    /// How many rows are shown at once if the panel may be so high, and how high what is below them is. In a window that is too low that gives way.
+    pub fn share(&mut self, room: f64) -> (usize, f64) {
+        let count = self.hits.len();
+        self.things.fits = true;
+        if rows(room, self.things.high()) < count.clamp(1, 3) { self.things.fits = false; }
+        let below = self.things.high();
+        (at_once(count, below, room), below)
+    }
+
+    /// What is said beside the field: that nothing has it as it was written, and what else it was taken for.
+    pub fn beside(&self) -> Option<String> {
+        if !self.is_near || self.hits.is_empty() && self.things.count() == 0 || self.hits.iter().any(|it| it.how == How::Written && it.said.is_none()) { return None; }
+        let read = self.hits.iter().find_map(|it| match (&it.how, &it.said) { (How::Near(read), _) => read.clone(), (_, Some(said)) => said.read.clone(), _ => None }).or_else(|| self.read.clone());
+        Some(taken_for(read.as_deref()))
+    }
+
+    /// What stands there instead of rows.
+    pub fn nothing(&self) -> &'static str {
+        if self.rows.is_empty() && self.written.trim().is_empty() { tr!("No sessions yet") }
+        else if self.is_looking { tr!("Looking through the conversations…") }
+        else { tr!("Nothing comes close, not even in past conversations") }
+    }
+
+    /// What a row says to who can't see it, or what is below the rows.
+    pub fn spoken(&self, at: usize) -> Option<String> {
+        if self.has_new() && at == self.new_at() { return Some(self.new_words()); }
+        match self.hits.get(at) { Some(hit) => Some(spoken(&self.rows[hit.row], hit)), None => self.things.spoken(at - self.hits.len()) }
+    }
+
+    pub fn told(&self, at: usize) -> Option<Told> { let hit = self.hits.get(at)?; Some(Told::of(&self.rows[hit.row], hit)) }
+}
+
+/// That nothing has it as it was written, and what it was read as, if it was. Also for ⌘F.
+pub fn taken_for(read: Option<&str>) -> String { match read { Some(it) => say!("Found as “{it}”", it), None => tr!("Only close matches").to_owned() } }
+
+/// How long ago one ended.
+fn ended(row: &Row) -> Option<String> { row.ended.map(|at| restore::ago(at, restore::now())) }
+
+/// What VoiceOver reads.
+fn spoken(row: &Row, hit: &Hit) -> String {
+    let state = match ended(row) { Some(ago) => say!("ended {ago}", ago), None => status(row.need, &row.session).0 };
+    let mut parts = vec![row.texts[NAME].whole(), state];
+    if let Some(it) = &hit.said { parts.put(it.shown.iter().collect()); }
+    for at in [REPO, BRANCH, ASKED] { parts.put(row.texts[at].whole()); }
+    if let Some(last) = row.last.as_ref().filter(|_| hit.said.is_none() && row.texts[ASKED].shown.is_empty()) { parts.put(last.clone()); }
+    if let Some(account) = &row.session.account { parts.put(say!("account {name}", name = account::shown(account))); }
+    lists::keep(&mut parts, |part| !part.is_empty());
+    crate::words::parts(&parts)
+}
+
+/// What a row says, on its two lines.
+#[derive(Clone, Debug, Drop)]
+pub struct Told {
+    /// The sign before it, and at the right how it is.
+    pub state: State, pub symbol: &'static str, pub word: String,
+    pub name: Piece,
+    /// It is over, and nobody waits for anything of it.
+    pub is_over: bool,
+    /// Below the word at the right.
+    pub account: Piece,
+    /// Below the name, with a dot between them.
+    pub below: Vec<Piece>,
+}
+
+/// Between those.
+pub const DOT: &str = " · ";
+
+impl Told {
+    fn of(row: &Row, hit: &Hit) -> Told {
+        let piece = |at: usize| Piece { words: row.texts[at].shown.clone(), marks: hit.marks[at].clone() };
+        let (word, symbol, state) = match ended(row) { Some(ago) => (ago, "clock.arrow.circlepath\0", State::Resting), None => status(row.need, &row.session) };
+        let mut below = vec![piece(REPO)];
+        // What was said has the room of all that didn't lead here.
+        if hit.said.is_none() { below.put(piece(BRANCH)); }
+        if hit.folder { below.put(piece(FOLDER)); }
+        let asked = match &hit.said { Some(it) => Piece { words: it.shown.clone(), marks: it.marks.clone() }, None => piece(ASKED) };
+        if !asked.words.is_empty() {
+            // What the language has before it, and behind it.
+            let around = crate::words::quoted("\u{1}");
+            let (before, after) = around.split_once('\u{1}').unwrap_or(("", ""));
+            let first = before.chars().count();
+            let words = before.chars().chain(asked.words.iter().copied()).chain(after.chars()).listed();
+            below.put(Piece { words, marks: asked.marks.iter().map(|m| (m.0 + first, m.1 + first)).listed() });
+        } else if let Some(last) = &row.last {
+            below.put(Piece::plain(last));
+        }
+        lists::keep(&mut below, |piece| !piece.words.is_empty());
+        Told { state, symbol, word, name: piece(NAME), is_over: row.session.exited && row.need > Need::Look, account: piece(ACCOUNT), below }
+    }
+}
+
+/// The room for one of those below the name, of the `rest` of a line that is `all` long: a long one leaves something to those after it.
+pub fn share_of(rest: f64, all: f64, is_last: bool) -> f64 { if is_last { rest } else { rest.min(all * 0.4) } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(need: Need, label: &str, folder: &str, branch: &str, asks: &str) -> Row {
+        let session = Session {
+            id: label.to_owned(), label: Some(label.to_owned()), program: "claude".to_owned(), cwd: folder.to_owned(),
+            state: if asks.is_empty() { "idle" } else { "blocked" }.to_owned(), message: Some(asks.to_owned()),
+            account: Some("work".to_owned()), ..Session::default()
+        };
+        let mut row = Row::new(need, session, "/h");
+        row.texts[BRANCH] = Text::new(branch);
+        // Windows has no accounts, and no names for them.
+        row.texts[ACCOUNT] = Text::new("work");
+        row
+    }
+    fn found(rows: &[Row], text: &str) -> String {
+        let all: Vec<&str> = search(rows, &Wanted::new(text), false).iter().map(|hit| rows[hit.row].session.id.as_str()).collect();
+        all.join(",")
+    }
+
+    #[test]
+    fn find_has_the_past_ones_of_all_machines_by_when_they_ended() {
+        let past = |label: &str, ended: Option<u64>| { let mut it = row(Need::Resting, label, "/h/a", "", ""); it.ended = ended; it };
+        let mut rows = vec![past("open", None), past("here", Some(30)), past("here too", Some(10)), past("there", Some(20)), past("open too", None), past("there too", Some(40))];
+        in_order(&mut rows);
+        assert_eq!(rows.iter().map(|it| it.session.id.as_str()).collect::<Vec<&str>>(), ["open", "open too", "there too", "here", "there", "here too"]);
+    }
+
+    #[test]
+    fn find_wants_every_word_somewhere() {
+        let rows = [row(Need::Resting, "글자 그리기", "/h/repo/battle-paint", "paint", ""),
+            row(Need::Answer, "한글 조합", "/h/repo/battle-input", "feature/input", "어느 쪽으로 할까요?")];
+        for (text, wanted) in [("그리 PAINT", "글자 그리기"), ("paint 한글", ""), ("쪽으", "한글 조합"), ("work", "한글 조합,글자 그리기"),
+            ("  조합   battle ", "한글 조합"), ("claude", ""), ("feature", "한글 조합")] { assert_eq!(found(&rows, text), wanted, "{text}"); }
+        // The folder is shown only when nothing else says why.
+        let folder = |text: &str| search(&rows, &Wanted::new(text), false).iter().map(|hit| hit.folder).collect::<Vec<_>>();
+        assert_eq!(folder("repo"), [true, true]);
+        assert_eq!(folder("battle"), [false, false]);
+    }
+
+    #[test]
+    fn find_puts_shortened_names_below_and_near_ones_only_without_others() {
+        let rows = [row(Need::Resting, "글자 그리기", "/h/repo/battle-paint", "paint", ""), row(Need::Answer, "한글 조합", "/h/repo/battle-input", "feature/input", ""), row(Need::Resting, "bp 읽기", "/no/x", "look_back", "")];
+        assert_eq!(found(&rows, "bp"), "bp 읽기,글자 그리기");
+        assert_eq!((found(&rows, "lb").as_str(), found(&rows, "btl").as_str(), found(&rows, "btl 한글").as_str(), found(&rows, "읽기 -bp").as_str()), ("bp 읽기", "한글 조합,글자 그리기", "한글 조합", ""));
+        let near = |text: &str| search(&rows, &Wanted::new(text), true).iter().map(|hit| format!("{} {:?}", rows[hit.row].session.id, hit.how)).collect::<Vec<String>>().join(",");
+        assert_eq!((near("한그르").as_str(), near("gksrmf").as_str(), near("그리기").as_str(), near("feautre").as_str()), ("한글 조합 Near(None)", "한글 조합 Near(Some(\"한글\"))", "글자 그리기 Written", "한글 조합 Near(None)"));
+        assert_eq!((found(&rows, "한그르").as_str(), found(&rows, "lookback").as_str()), ("", "bp 읽기"));
+    }
+
+    #[test]
+    fn find_puts_who_waits_first_and_then_the_better_place() {
+        let rows = [
+            row(Need::Resting, "abmain", "/no/x", "", ""), row(Need::Working, "a main", "/no/x", "", ""), row(Need::Resting, "b", "/no/x", "main", ""),
+            row(Need::Resting, "main c", "/no/x", "", ""), row(Need::Look, "d", "/no/x", "domain", ""), row(Need::Resting, "main e", "/no/x", "", ""),
+        ];
+        assert_eq!(found(&rows, "main"), "d,main c,main e,a main,b,abmain");
+        assert_eq!(found(&rows, "  "), "abmain,a main,b,main c,d,main e");
+    }
+
+    #[test]
+    fn find_begins_at_the_session_before() {
+        let rows = [row(Need::Answer, "a", "/no/x", "", ""), row(Need::Resting, "b", "/no/x", "", ""), row(Need::Resting, "c", "/no/x", "", "")];
+        let mut seen = Vec::new();
+        assert_eq!(first(&rows, &seen, Some("a")), Some(1));
+        for id in ["b", "c", "gone", "a", "a"] { note(&mut seen, id); }
+        assert_eq!(seen.join(","), "a,gone,c,b");
+        assert_eq!(first(&rows, &seen, Some("a")), Some(2));
+        assert_eq!(first(&rows[..1], &seen, Some("a")), Some(0));
+        assert_eq!(first(&[], &seen, None), None);
+    }
+}
