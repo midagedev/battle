@@ -1,0 +1,244 @@
+//! A command that an agent asked the person to run, as the program of a terminal of its own: `docs/WHY.md` 314.
+//!
+//! The person's shell runs nothing else in it, so what tarae says of its end is the end of the command. The command writes to the terminal
+//! itself and to nothing of ours, and nobody has to believe what stands on the screen. A thread sleeps until it has ended, and then tells
+//! the session that asked for it: by a letter as those between sessions are, with the command, its code and the time, and never what it wrote.
+
+use super::call;
+use crate::options::TERMINAL_TELLS;
+use crate::talk::{self, Party, Ran, State};
+use crate::theme::Role;
+use crate::{daemon, hook, list, said, system};
+use std::fs;
+use std::lang::rust::native::sync::Mutex;
+use std::time::Duration;
+use tarae::json::Value;
+use tarae_vt::lists::Grow;
+
+/// The session that asked, and the conversation that it was in then.
+#[derive(Clone, Debug, Drop)]
+pub struct Asker { who: Party, conversation: String }
+
+/// The one with this number, if it would hear of the end: only an agent that battle's hooks bring letters to.
+pub fn asker(session: &str) -> Option<Asker> {
+    if !TERMINAL_TELLS.is_on() || crate::hosts::apart(session).0.is_some() { return None; }
+    let conversation = hook::facts(session)?.conversation;
+    Some(Asker { who: Party { id: session.to_owned(), mark: talk::mark(session)?, name: String::new() }, conversation })
+}
+
+/// What becomes of telling.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub enum Tells { No, /** Once it has ended. */ Will, /** The letter waits. */ Waits, Told, Unsure, Failed(String) }
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct End { /** None if it isn't known. */ pub code: Option<u64>, pub took: Option<u64> }
+
+#[derive(Clone, Debug, Drop)]
+pub struct Run { session: String, pub command: String, pub tells: Tells, pub end: Option<End> }
+
+static RUNS: Mutex<Vec<Run>> = Mutex::new(Vec::new());
+
+pub fn of(session: &str) -> Option<Run> { RUNS.lock().iter().find(|it| it.session == session).cloned() }
+pub fn forget(session: &str) { tarae_vt::lists::keep(&mut RUNS.lock(), |it| it.session != session); }
+/// Its end is told to nobody.
+pub fn hush(session: &str) { change(session, |it| if it.tells == Tells::Will { it.tells = Tells::No; }); }
+fn change(session: &str, f: impl FnOnce(&mut Run) + Drop) { if let Some(it) = RUNS.lock().iter_mut().find(|it| it.session == session) { f(it); } }
+
+// ---- What the shell is given.
+
+fn is_fish(shell: &str) -> bool { list::base(shell) == "fish" }
+
+/// Whether this shell takes [`words`].
+pub fn is_known(shell: &str) -> bool { matches!(list::base(shell), "zsh" | "bash" | "fish" | "sh" | "dash" | "ksh") }
+
+/// As one word of the shell's.
+fn quoted(text: &str, shell: &str) -> String {
+    if is_fish(shell) { format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'")) } else { format!("'{}'", text.replace('\'', "'\\''")) }
+}
+
+/// What a login shell that reads the person's files runs. First it makes the file `mark`: without that something else ended before the command, such as
+/// a program that those files put in the place of the shell. zsh alone ends with 1 when its terminal is closed, as if the command had failed, so it is
+/// told to say that. By `eval`, one that is written wrong ends as it would for the person, and not all of this.
+pub fn words(command: &str, mark: &str, shell: &str) -> [String; 4] {
+    let it = quoted(command, shell);
+    let hangs_up = if list::base(shell) == "zsh" { "; trap 'exit 129' HUP" } else { "" };
+    ["-l".to_owned(), "-i".to_owned(), "-c".to_owned(), format!(": > {}{hangs_up}\nprintf '\\033[2m$ %s\\033[0m\\n' {it}\neval {it}", quoted(mark, shell))]
+}
+
+/// The command that [`words`] got, from the last of them.
+pub fn command_in(words: &str) -> Option<String> {
+    let it = words.lines().nth(1)?.strip_prefix("printf '\\033[2m$ %s\\033[0m\\n' '")?.strip_suffix('\'')?;
+    Some(it.replace("'\\''", "'"))
+}
+
+/// Whether something in it goes on when it has ended, by a `&` of its own. Its end would say nothing of that, and take it along.
+pub fn goes_on(command: &str) -> bool {
+    let (mut quote, mut before, mut letters) = (None, ' ', command.chars().peekable());
+    while let Some(c) = letters.next() {
+        match (quote, c) {
+            (Some('\''), '\\') => {}
+            (_, '\\') => { letters.next(); before = 'x'; continue; }
+            (Some(it), _) if it == c => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '&') => {
+                if letters.peek() == Some(&'&') { letters.next(); } else if !matches!(before, '>' | '<' | '|') && letters.peek() != Some(&'>') { return true; }
+            }
+            _ => {}
+        }
+        before = c;
+    }
+    false
+}
+
+/// A name for a file of ours that only this person can read.
+pub fn place() -> Option<String> {
+    let folder = tarae::home::dir().ok()?.join("ran");
+    let folder = folder.to_str()?;
+    talk::sys::private_folder(folder).ok()?;
+    Some(format!("{folder}/{}{}", talk::seal(), talk::seal()))
+}
+
+/// Those that an app left which is gone.
+pub fn sweep() {
+    let Ok(home) = tarae::home::dir() else { return };
+    for it in fs::read_dir(home.join("ran")).into_iter().flatten().filter_map(|it| it.ok()) {
+        let is_old = it.metadata().ok().and_then(|it| it.modified().ok()?.elapsed().ok()).is_some_and(|it| it.as_secs() > 86_400);
+        if is_old { let _ = fs::remove_file(it.path()); }
+    }
+}
+
+// ---- Its end.
+
+/// Watches this session, whose program is `pid`. `mark` is None for one that an earlier app began, of which only the code is said. `changed` is called on a
+/// thread whenever [`of`] has something else.
+pub fn watch(session: &str, pid: i32, command: &str, mark: Option<String>, asker: Option<Asker>, changed: fn()) {
+    let tells = if asker.is_some() && mark.is_some() { Tells::Will } else { Tells::No };
+    forget(session);
+    RUNS.lock().put(Run { session: session.to_owned(), command: command.to_owned(), tells, end: None });
+    let (session, command) = (session.to_owned(), command.to_owned());
+    crate::thread::aside(move || {
+        if pid > 0 { system::outlast(pid); }
+        let Some((end, is_closed)) = end_of(&session, mark.as_deref()) else { return forget(&session) };
+        if let Some(mark) = &mark { let _ = fs::remove_file(mark.as_str()); }
+        let mut will = false;
+        change(&session, |it| {
+            it.end = Some(end.clone());
+            if it.tells != Tells::Will { return; }
+            // Whoever closed it knows, and of what isn't known nothing is said.
+            if is_closed || end.code.is_none() { it.tells = Tells::No; } else { it.tells = Tells::Waits; will = true; }
+        });
+        if let (true, Some(asker), Some(code)) = (will, asker, end.code) {
+            changed();
+            tell(&session, &asker, &Ran { command, code, took: end.took.unwrap_or(0) }, changed);
+        }
+        changed();
+    });
+}
+
+/// How it ended, and whether that looks as if somebody had closed it. None if it is gone.
+fn end_of(session: &str, mark: Option<&str>) -> Option<(End, bool)> {
+    let took = mark.map(|it| fs::metadata(it).ok().and_then(|it| it.modified().ok()?.elapsed().ok()).map(|it| it.as_millis() as u64));
+    // The system knows it a moment before tarae does.
+    for n in 0.. {
+        let it = call("get", Value::object([("session", session.into())])).ok()?;
+        let Some(exit) = it.get("exit").filter(|it| !it.is_null()) else {
+            std::thread::sleep(Duration::from_millis(if n < 100 { 20 } else { 1000 }));
+            continue;
+        };
+        let number = |key: &str| exit.get(key).and_then(Value::as_u64);
+        let code = number("code").or(number("signal").map(|it| it.saturating_add(128)));
+        // tarae ends one with a hang-up, and then by force.
+        let is_closed = code == Some(129) || daemon::was_cut(&it);
+        return Some(match took {
+            // The command was never begun.
+            Some(None) => (End { code: None, took: None }, is_closed),
+            _ => (End { code, took: took.flatten() }, is_closed),
+        });
+    }
+    None
+}
+
+/// Writes the letter, and looks for a while what becomes of it.
+fn tell(session: &str, asker: &Asker, ran: &Ran, changed: fn()) {
+    let now = |tells: Tells| change(session, |it| it.tells = tells.clone());
+    let is_same = hook::facts(&asker.who.id).is_some_and(|it| it.conversation == asker.conversation);
+    if !asker.who.is_still() { return now(Tells::Failed(tr!("its session has ended").to_owned())); }
+    if !is_same { return now(Tells::Failed(tr!("it is in another conversation").to_owned())); }
+    let number = match talk::tell_ran(&asker.who, ran) {
+        Ok(it) => it,
+        Err(why) => return now(Tells::Failed(why)),
+    };
+    let Ok(mailbox) = talk::Mailbox::open() else { return };
+    // An agent at work takes it between two steps, and one that asks something after that.
+    for n in 0..600 {
+        let tells = match mailbox.letter(number).map(|it| it.state) {
+            Some(State::Waiting | State::Sending) => { std::thread::sleep(Duration::from_millis(if n < 50 { 100 } else { 1000 })); continue; }
+            Some(State::Delivered) => Tells::Told,
+            Some(State::Gone) => Tells::Failed(tr!("its session has ended").to_owned()),
+            _ => Tells::Unsure,
+        };
+        now(tells);
+        return changed();
+    }
+}
+
+// ---- What is said of it.
+
+impl Run {
+    /// For the line above it: all of it, less where there isn't room for that, and in which colour.
+    pub fn says(&self) -> (String, String, Role) {
+        let Some(end) = &self.end else {
+            return if self.tells == Tells::Will { (tr!("The agent hears how it ends").to_owned(), tr!("The agent will hear").to_owned(), Role::Quiet) } else { (String::new(), String::new(), Role::Quiet) };
+        };
+        let how = match (end.code, end.took) {
+            (Some(code), Some(took)) => said::outcome(code, took),
+            (Some(0), None) => tr!("Succeeded").to_owned(),
+            (Some(code), None) => say!("Failed with code {code}", code),
+            (None, _) => tr!("It isn't known how it ended").to_owned(),
+        };
+        let more = match &self.tells {
+            Tells::No | Tells::Will => String::new(),
+            Tells::Waits => tr!("the agent will hear").to_owned(),
+            Tells::Told => tr!("the agent was told").to_owned(),
+            Tells::Unsure => tr!("it isn't known whether the agent heard").to_owned(),
+            Tells::Failed(why) => say!("the agent wasn't told: {why}", why),
+        };
+        let role = if matches!(end.code, Some(0 | 130) | None) { Role::Quiet } else { Role::Fail };
+        (if more.is_empty() { how.clone() } else { format!("{how} · {more}") }, how, role)
+    }
+}
+
+#[cfg(test)]
+pub(super) fn made_up(tells: Tells, end: Option<End>) -> Run { Run { session: String::new(), command: "gh auth login".to_owned(), tells, end } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::darwin::process::Command;
+
+    #[test]
+    fn what_goes_on_by_itself_is_known_by_its_sign() {
+        for it in ["sleep 3 &", "a & b", "(npm run dev &)", "x \"a\" &", "echo \\\\&"] { assert!(goes_on(it), "{it}"); }
+        for it in ["a && b", "a 2>&1", "a &> f", "a |& b", "curl 'x?a=1&b=2'", "echo \"a & b\"", "echo a\\&b", "a >& f", "echo '\\' && b"] { assert!(!goes_on(it), "{it}"); }
+    }
+
+    /// What the shells of this Mac make of it, without the person's files.
+    #[test]
+    fn a_shell_runs_just_the_command_and_ends_as_it_does() {
+        let home = std::env::temp_dir().to_str().unwrap().to_owned();
+        for shell in ["/bin/zsh", "/bin/bash", "/bin/sh"] {
+            for (command, code, wrote) in [("echo 'it'\\''s' \"two  words\" \\\\ $((40+2))", 0, "it's two  words \\ 42"), ("false; exit 7", 7, ""), ("echo \"", -1, ""), ("no-such-command-at-all", 127, ""), ("exec sh -c 'exit 4'", 4, "")] {
+                assert_eq!(command_in(&words(command, "/m", shell)[3]).as_deref(), Some(command));
+                let mark = format!("{home}/it's a mark-{}-{}", std::process::id(), talk::seal());
+                let all = words(command, &mark, shell);
+                let out = Command::new(shell).args(&["-c", all[3].as_str()]).output().unwrap();
+                let (text, status) = (String::from_utf8_lossy(&out.stdout).into_owned(), out.status.code().unwrap_or(-1));
+                assert!(if code < 0 { status != 0 } else { status == code }, "{shell} {command}: {status}");
+                assert_eq!(text, format!("\u{1b}[2m$ {command}\u{1b}[0m\n{}", if wrote.is_empty() { String::new() } else { format!("{wrote}\n") }));
+                fs::remove_file(mark.as_str()).expect("it was begun");
+            }
+        }
+        assert_eq!(quoted("a\\b'c", "/x/fish"), "'a\\\\b\\'c'");
+    }
+}

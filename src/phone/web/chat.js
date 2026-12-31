@@ -235,7 +235,7 @@ const battleChat = (() => {
     const v = at, all = [];
     for (const it of v.said) { if (begins(it) || !all.length) all.push({ me: it.me ? it : null, its: [] }); if (!it.me) all[all.length - 1].its.push(it); }
     const shown = all.findLast(it => it.its.length);
-    for (const turn of all) if (turn.its.length) work(v, turn, turn === shown, turn === all[all.length - 1]);
+    for (const turn of all) if (turn.its.length) work(v, turn, turn === shown, turn === all[all.length - 1], turn === all[0]);
     for (const it of v.said) if (it.letters.length) {
       const before = it.row.previousSibling, first = before && before.className === "work" ? before : it.row, its = posted(it, it.letters);
       if (first.previousSibling !== its) first.before(its);
@@ -250,7 +250,13 @@ const battleChat = (() => {
     if (box.its !== now) { box.its = now; box.replaceChildren(...letters.map(letter)); }
     return box;
   }
+  /// What the person's terminal says of a command that this agent asked for: `Ran` in talk.rt writes it.
+  function outcome(text) {
+    const [, command, code, took] = /^command: (.*)\nexit code: (\d+)[^\n]*\ntook: (\d+) s$/.exec(text) || [], time = long(Math.max(1, took) * 1000);
+    return command === undefined ? null : [command, code === "0" ? t("Succeeded in {time}", { time }) : code === "130" ? t("Stopped after {time}", { time }) : t("Failed with code {code} after {time}", { code, time })];
+  }
   function whose({ mine, kind, id, who }) {
+    if (kind === "result") return t("From your terminal");
     const it = who || (id ? t("session {id}", { id: id }) : t("somebody outside"));
     if (mine) return kind === "question" ? t("Question to {name}", { name: it }) : kind === "answer" ? t("Answer to {name}", { name: it }) : t("Letter to {name}", { name: it });
     return kind === "question" ? t("Question from {name}", { name: it }) : kind === "answer" ? t("Answer from {name}", { name: it }) : t("Letter from {name}", { name: it });
@@ -264,16 +270,16 @@ const battleChat = (() => {
     path.setAttribute("d", "M2.5 5.5a1 1 0 0 1 1-1h13a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-13a1 1 0 0 1-1-1zM3 5.5l7 5.5 7-5.5");
     mark.append(path);
     head.append(mark, element("b", "", whose(it)), when(it.at));
-    const words = element("div", "text"), text = it.text.trim(), isLong = text.length > 280 || text.split("\n").length > 5;
+    const words = element("div", "text"), text = it.text.trim(), ran = it.kind === "result" && outcome(text), isLong = text.length > 280 || text.split("\n").length > 5;
     const show = open => { row.classList.toggle("long", !open); words.replaceChildren(open || !isLong ? battleWords.make(text, { id: at.id, root: box }) : text.replace(/[*`#]/g, "").replace(/\n\s*\n/g, "\n").slice(0, 400)); };
-    if (text) show(!isLong); else words.textContent = t("Its text is not kept any more");
+    if (ran) words.append(element("code", "", ran[0]), element("br"), ran[1]); else if (text) show(!isLong); else words.textContent = t("Its text is not kept any more");
     row.append(head, words);
-    if (isLong) { const more = button("more", t("Show all"), () => { const open = row.classList.contains("long"); show(open); more.textContent = open ? t("Show less") : t("Show all"); }); row.append(more); }
+    if (isLong && !ran) { const more = button("more", t("Show all"), () => { const open = row.classList.contains("long"); show(open); more.textContent = open ? t("Show less") : t("Show all"); }); row.append(more); }
     return row;
   }
-  function work(v, { me, its }, isNow, isLast) {
-    // It belongs to what the person said. The first page can begin after that.
-    const key = me || (v.loose ||= {}), last = its[its.length - 1], goesOn = isLast && !v.agent && hooks.works();
+  function work(v, { me, its }, isNow, isLast, isFirst) {
+    // It belongs to what the person said, or to the first text where a letter began the turn. The first page can begin after either.
+    const key = me || (isFirst ? v.loose ||= {} : its[0]), last = its[its.length - 1], goesOn = isLast && !v.agent && hooks.works();
     if (key.open === undefined) key.open = isNow;
     for (const it of its) { it.key = key; if (me && it.time.by !== me.at) { it.time.by = me.at; it.time.textContent = clock(it.at, undefined, me.at); } it.row.hidden = !key.open && it !== last; it.row.classList.toggle("alone", its.length === 1); }
     const of = [...(me ? [me] : []), ...its], sum = name => of.flatMap(it => it[name] || []), ran = of.reduce((n, it) => n + it.ran, 0), edited = sum("edited"), agents = sum("agents");

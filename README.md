@@ -226,10 +226,11 @@ The first time, battle opens on a new session and lets you choose whether agents
 
 1. Press <kbd>⌘N</kbd>, write what you want done, and press Return. Above it stands where that happens, and below it who does it and with what
    permissions. A press on either changes it.
-2. Do it again for another task. In a git repository it can have a branch and a worktree of its own. The + beside a project opens a session there at once.
+2. Do it again for another task. In a git repository it can have a branch and a worktree of its own. The + beside a project opens the page for a new session with that project chosen, and <kbd>⌥</kbd>-click starts one at once.
 3. Look at something else. When an agent asks, its row turns yellow, and the Dock shows how many wait.
 4. <kbd>⌘J</kbd> goes to the next one that waits. Answer it in its terminal. When none waits, it takes you back to where you were.
-5. <kbd>⌘T</kbd> pulls down a shell in the same folder. The same key puts it away. <kbd>⌃&#96;</kbd> does the same.
+5. <kbd>⌘T</kbd> opens a shell in the same folder, below the session. The same key puts it away. <kbd>⌃&#96;</kbd> does the same.
+   When an agent asks you to run `! some command`, click it: it runs there, and the agent hears whether it succeeded.
 6. <kbd>⌘K</kbd> finds a session by its name, its folder or anything that was said in it, also one that has ended. Hold <kbd>⌘</kbd> to see the other keys.
 7. Quit with <kbd>⌘Q</kbd> and open battle again. All of it is still there.
 
@@ -272,7 +273,7 @@ itself. A program that says nothing isn't given a state that it might not have.
 An agent asks as it does anywhere else. battle never answers a question for you, and unless you say so it adds no flag that
 skips one. But a terminal is no sandbox: what a program in it may do is what you may do.
 
-**Full access** is off until you turn it on, for one session under *Change…*, or for all new ones in the settings (<kbd>⌘,</kbd>).
+**Full access** is off until you turn it on, for one session on the page that <kbd>⌘N</kbd> opens, or for all new ones in the settings (<kbd>⌘,</kbd>).
 An agent that tries `battle config session.full-access on` in a session is refused. battle then starts the agent with that agent's own flag for not asking. It runs
 commands, changes and deletes files, and uses the network **without asking you first**, with all the rights that you have. A
 mistake, or a text that it reads and obeys, takes effect at once.

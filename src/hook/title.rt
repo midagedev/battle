@@ -5,7 +5,8 @@
 
 use super::{place, string};
 use crate::{brief, instant, meta};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use tarae::client::Client;
 use tarae::json::{self, Value};
 
@@ -69,16 +70,65 @@ fn is_default(session: &str, title: &str) -> bool {
 pub fn settle(session: &str, input: &Value) -> Option<String> {
     // After these two it doesn't take a name. The next prompt gives it.
     let can_give = !matches!(string(input, "source").as_str(), "clear" | "compact");
-    settle_as(session, &string(input, "session_id"), &string(input, "session_title"), can_give)
+    settle_as(session, &string(input, "session_id"), &string(input, "session_title"), &string(input, "transcript_path"), can_give)
 }
 
 /// The same from the file that Claude Code keeps of itself, which has a new name at once, where a hook says it with the next prompt. Nothing can
 /// be given that way, and what the first name of a conversation is worth is for the hook to say.
 pub fn called(session: &str, conversation: &str, title: &str) {
-    if read(session).is_some_and(|it| it.conversation == conversation) && !brief::one_line(title, LONGEST).is_empty() { settle_as(session, conversation, title, false); }
+    if !is_of_branch(title) && read(session).is_some_and(|it| it.conversation == conversation) && !brief::one_line(title, LONGEST).is_empty() { settle_as(session, conversation, title, "", false); }
 }
 
-fn settle_as(session: &str, conversation: &str, title: &str, can_give: bool) -> Option<String> {
+// ---- Conversations that were branched
+
+/// Whether Claude Code made that up when a conversation was branched. It calls the new one by the first words that it finds in it, also where
+/// the old one had a name, and then says that a person did.
+fn is_of_branch(title: &str) -> bool {
+    let Some(it) = title.trim_end().strip_suffix(')') else { return false };
+    let it = it.trim_end_matches(|c: char| c.is_ascii_digit());
+    [" (Branch", " (Branch "].iter().any(|end| it.ends_with(end))
+}
+
+/// So much of a record is looked at, at its beginning and at its end. Claude Code writes the name again when it ends.
+const PART: u64 = 256 << 10;
+/// Branches of branches, before nobody looks further.
+const DEEPEST: usize = 5;
+
+/// The name that a person gave the conversation that this one was branched from, or the one before that.
+fn name_before(record: &str) -> Option<String> {
+    let mut path = record.to_owned();
+    for _ in 0..DEEPEST {
+        let from = part(&path, false)?.lines().find_map(|line| {
+            if !line.contains("\"forkedFrom\"") { return None; }
+            Some(string(json::parse(line).ok()?.get("forkedFrom")?, "sessionId"))
+        })?;
+        // It becomes part of a path.
+        if from.is_empty() || !from.chars().all(|c| c.is_ascii_hexdigit() || c == '-') { return None; }
+        path = format!("{}/{from}.jsonl", path.rsplit_once('/')?.0);
+        let name = part(&path, true)?.lines().rev().find_map(|line| {
+            if !line.contains("\"custom-title\"") { return None; }
+            let it = json::parse(line).ok()?;
+            (string(&it, "type") == "custom-title").then(|| string(&it, "customTitle"))
+        })?;
+        if !is_of_branch(&name) { return Some(brief::one_line(&name, LONGEST)).filter(|it| !it.is_empty()); }
+    }
+    None
+}
+
+/// The first or the last of a file. A line that is cut is no JSON, and so is left out by whoever reads it.
+fn part(path: &str, is_end: bool) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    if is_end {
+        let long = file.metadata().ok()?.len();
+        file.seek(SeekFrom::Start(long.saturating_sub(PART))).ok()?;
+    }
+    let mut all = Vec::new();
+    file.take(PART).read_to_end(&mut all).ok()?;
+    Some(String::from_utf8_lossy(&all).into_owned())
+}
+
+/// `record` is the file of the conversation, or empty.
+fn settle_as(session: &str, conversation: &str, title: &str, record: &str, can_give: bool) -> Option<String> {
     if conversation.is_empty() { return None; }
     // The file is what tarae itself goes by, and there is none without a name.
     let label = match fs::read_to_string(place(session, "label")?) {
@@ -91,7 +141,16 @@ fn settle_as(session: &str, conversation: &str, title: &str, can_give: bool) -> 
     if is_instant(&label) { return None; }
     // Claude Code forgets it with a cleared conversation, and would show the folder's.
     if meta::id().as_deref() == Some(session) { return (can_give && title != meta::NAME).then(|| meta::NAME.to_owned()); }
-    let (ours, theirs) = (brief::one_line(&label, LONGEST), brief::one_line(title, LONGEST));
+    let (mut ours, mut theirs) = (brief::one_line(&label, LONGEST), brief::one_line(title, LONGEST));
+    if is_of_branch(title) {
+        // Up to 0.6.0 battle took such a name for a person's.
+        if ours.is_empty() || ours == theirs {
+            let name = name_before(record).filter(|it| !is_default(session, it)).unwrap_or_default();
+            if name != ours { ask("label", Value::object([("session", session.into()), ("label", name.as_str().into())]))?; }
+            ours = name;
+        }
+        theirs.clear();
+    }
     if is_instant(&theirs) { return None; }
     let kept = read(session);
     let is_default = !theirs.is_empty() && kept.as_ref().is_none_or(|it| it.conversation != conversation) && is_default(session, &theirs);
@@ -171,6 +230,12 @@ mod tests {
         assert!(it.hook(true) == Step::Take && it.is("다른 일"));
         (it.talk, it.theirs) = ("d".to_owned(), "battle".to_owned());
         assert!(it.hook(true) == Step::Give && it.is("다른 일"));
+    }
+
+    #[test]
+    fn what_a_branch_is_called_by_claude_code() {
+        for it in ["a (Branch)", "a (Branch 2)", "<x y=\"z (Branch 12) "] { assert!(is_of_branch(it), "{it}"); }
+        for it in ["", "a", "Branch", "(Branch)", "a (Branch) b", "a (Branch x)", "a (branch)", "a(Branch)", "a (Branch"] { assert!(!is_of_branch(it), "{it}"); }
     }
 
     #[test]

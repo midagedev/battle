@@ -54,6 +54,7 @@ C 호출 규칙은 `rattle/compiler/backend/abi/ffi/README.md`가 정본이다.
 - **패닉은 어디서 나든 프로세스 전체를 끝낸다**(status 132). 되감지 않고 `Drop`도 돌지 않으며 잡을 수 없다. 다른 스레드, AppKit이 부른
   함수, 잠금을 쥔 때가 다 같다. 앱이 끝나도 세션은 데몬과 keeper가 쥐고 있다. 그러니 파일·화면·네트워크에서 온 수는 패닉하지 않게 센다:
   시각과 개수는 `saturating_*`, 다시 적어 둘 번호는 `checked_add`와 오류, 자리는 `get`. 망가진 파일 하나가 켤 때마다 앱을 끝내면 안 된다.
+  데몬 프로세스 안의 스레드도 같다: `src/talk.rt`의 나르는 스레드에는 `unwrap`과 인덱싱을 쓰지 않는다.
 - `eprintln!`은 stderr를 읽던 쪽이 사라지면 패닉한다. 오래 사는 프로세스는 `src/phone.rt`의 `note`처럼 실패를 무시하고 쓴다.
 - 함수 포인터를 `usize`로 캐스트할 수 없다. 필드를 함수 포인터 타입으로 선언한다.
 - AppKit이 부르는 함수 안에서 `RefCell`이나 `Mutex`를 쥔 채 AppKit을 부르지 않는다.
@@ -62,16 +63,13 @@ C 호출 규칙은 `rattle/compiler/backend/abi/ffi/README.md`가 정본이다.
 - `Metadata::created()`는 Mac에서 늘 오류다. 파일을 구별할 때는 `dev`와 `ino`를 쓴다.
 - `--env CRATE/NAME=값`이 `env!`의 값이다.
 - `Mutex`는 차례를 지키지 않는다. 풀자마자 다시 잡는 스레드가 있으면 다른 스레드가 0.5초씩 굶는다. 기다리는 동안만 쥐는 `turn` 잠금을 하나 더 둔다(`src/attach.rt`).
-- 한 식에서 잠그는 함수를 두 번 부르면 스스로 멈춘다. 값을 먼저 `let`으로 꺼낸다.
-- 데몬 프로세스 안의 스레드에서 패닉하면 데몬이 죽는다. `src/talk.rt`의 나르는 스레드에는 `unwrap`과 인덱싱을 쓰지 않는다.
+- 한 식에서 잠그는 함수를 두 번 부르면 스스로 멈춘다. `match X.lock().clone() { … }`도 잠금을 `match`가 끝날 때까지 쥔다. 값을 먼저 `let`으로 꺼낸다.
 - 링크하지 않은 프레임워크는 `dlopen`·`dlsym`으로 쓴다(`src/phone/push.rt`의 `security`). 우리가 만든 스레드에는 autorelease pool이 없다.
 - `tarae::json::Value`는 `.rt`에서 `==`가 안 된다. 글로 바꿔 비교한다.
-- `match X.lock().clone() { … }`는 잠금을 `match`가 끝날 때까지 쥔다. 먼저 `let`으로 꺼낸다.
 - `Command::args`는 `&[&str]`만, `Command::new`는 `&str`만 받는다.
 - `Mutex`와 `Condvar`는 `std::lang::rust::native::sync`에서 가져온다(위 "검사"). `lock()`이 가드를 바로 준다. `Condvar`에는 `wait`·`wait_while`만 있고 시간 제한이 없다.
 - 넘겨받은 클로저를 버릴 수 있는 자리(`Option::map(f)` 등)에는 `impl FnOnce() -> R + Drop`이 필요하다.
 - `.rs` 크레이트(여울)의 타입에 `==`가 안 될 때가 있다(`CellWidth`). `matches!`를 쓴다. `map(str::to_owned)`는 모호하다. 클로저를 쓴다.
-
 - 여울의 `LinkId`도 `==`가 안 된다. `.number()`로 비교한다. `assert_eq!(Vec<String>, ["글"])`은 컴파일되지 않는다. `join`해서 비교한다.
 - 실패한 `assert!`는 파일·줄·메시지를 stderr에 적고 `status 132`로 끝난다. `#![dialect(Rust)]`이 없는 프로그램은 아무것도 적지 않는다.
 - std 소켓의 읽기 시간 제한은 `WouldBlock`으로 온다. 직접 부른 C 함수의 `errno`만 번호가 Mac의 것이다. SIGPIPE는 런타임이 무시한다.
@@ -80,8 +78,8 @@ C 호출 규칙은 `rattle/compiler/backend/abi/ffi/README.md`가 정본이다.
   스레드가 `Result`를 돌려주면 `join().is_ok()`는 컴파일되지만 늘 참이다.
 - `Command`에 이름만 주면 자식에게 준 PATH가 아니라 battle 자신의 PATH에서 찾는다. 절대 경로를 준다. `output()`은 stdout을 다 읽고 stderr를 읽어서 멈출 수 있다. 본보기는 `src/worktree.rt`의 `run`이다.
 - `canonicalize`는 대소문자와 한글 자모 분리를 맞춰 주지 않는다. 같은 파일인지는 `dev`와 `ino`로 본다.
-- `Command`에는 `setsid`와 시간 제한이 없고 `kill`은 자식 하나만 죽인다. 손자까지 정리하려면 `src/env.rt`의 `start`처럼 `posix_spawn`을 쓴다.
-- ObjC 블록은 `src/notify.rt`의 `Block`처럼 만든다. `arrayWithObjects:` 같은 가변 인자 메서드는 부르지 않는다.
+- `Command`에는 `setsid`와 시간 제한이 없고 `kill`은 자식 하나만 죽인다. 손자까지 정리하려면 `src/system.rt`의 `start`처럼 `posix_spawn`을 쓴다.
+- ObjC 블록은 `src/mac/objc.rt`의 `Block`과 `block`으로 만든다. `arrayWithObjects:` 같은 가변 인자 메서드는 부르지 않는다.
 - ZWJ(U+200D)는 소스에 그대로 못 넣는다. `\u{200d}`로 쓴다.
 - `#[repr(C)]` 구조체도 지역 변수로 쓰면 `#[derive(Drop)]`이 필요하다.
 
@@ -97,10 +95,9 @@ C 호출 규칙은 `rattle/compiler/backend/abi/ffi/README.md`가 정본이다.
 - `daemon.stop`의 답은 데몬이 끝나기 전에 온다. 새 데몬은 그 연결이 닫힌 뒤에 띄운다.
 - Apple silicon에서 `NSTextAlignment`는 가운데 1, 오른쪽 2다.
 - 단추와 팝업은 시스템의 "키보드 탐색"이 꺼져 있으면 Tab이 건너뛴다. `canBecomeKeyView`와 `acceptsFirstResponder`를 덮어쓴다.
-- 활성이 아닌 창에서는 세그먼트가 방향키를, 창이 Tab을 처리하지 않는다. 시트의 `sendEvent:`에서 직접 처리한다.
-- 시트는 별도 창이다. 시험은 `Driver { app, window: restore::sheet().unwrap() }`로 키를 보내고, PNG는 `contentView`의 `superview`를 뜬다.
+- 활성이 아닌 창에서는 세그먼트가 방향키를, 창이 Tab을 처리하지 않는다. 쪽의 `keyDown:`에서 직접 처리한다.
 - 뷰마다 `setClipsToBounds:`를 켠다. 끄면 `drawRect:`가 뷰보다 큰 영역을 받아 옆 뷰 위에 칠한다.
-- ⌘ 단축키는 창의 `sendEvent:`가 아니라 `performKeyEquivalent:`에서 받는다. 한글 자판에서는 글자가 `ㅈ`이므로 키 코드도 본다. 시트가 떠 있어도 ⌘↑↓는 메뉴로 새므로 시트의 `performKeyEquivalent:`에서 삼킨다.
+- ⌘ 단축키는 창의 `sendEvent:`가 아니라 `performKeyEquivalent:`에서 받는다. 한글 자판에서는 글자가 `ㅈ`이므로 키 코드도 본다.
 - 누르고 있는 Enter가 다음 물음까지 답하지 않게 `isARepeat`을 거른다.
 - `objc_msgSend` 모양은 `src/mac/objc.rt`에 모은다. 없는 모양은 쓰는 파일에 `unsafe extern "C"`로 따로 선언하고 보고서에 적는다.
 - `NSTextField`는 조합 중인 글자를 `controlTextDidChange:`로 알리지 않는다. 편집기 `textStorage`의 `NSTextStorageDidProcessEditingNotification`을 받고, 처리는 다음 차례로 미룬다.

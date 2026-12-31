@@ -74,7 +74,7 @@ for it in "$here"/examples/scene/*.txt; do site "$(basename "$it" .txt)"; done
 bash "$here/tools/drive.sh" scene "$at" 4 back found
 bash "$here/tools/drive.sh" scene "$at" 9 talk
 mkdir -p "$at/new" && BATTLE_LANGUAGE=en bash "$here/tools/drive.sh" new_page "$at/new" look some
-bash "$here/tools/drive.sh" load_window "$at" pictures
+BATTLE_LANGUAGE=en bash "$here/tools/drive.sh" load_window "$at" pictures
 # The card under the pointer, from the sessions of the film; and the page of the phone, in a Chrome of its own.
 for look in light dark; do
   bash "$here/tools/drive.sh" film "$at/hover-$look" 0 1.5 size=790x600 area=0,0,660,462 scale=2 fps=10 list=272 calm open=offline over-export@0.4 "$(sed s/dark/calm/ <<< $look)"
@@ -92,17 +92,14 @@ app-20-crowd-ko calls-wide 0 0 2240 1400
 app-20-crowd-ko calls 0 170 600 1050
 app-20-crowd-ko calls-top 0 0 600 1050
 app-20-crowd-ko rest 0 740 600 1140
-app-20-crowd-focus-ko focus 0 0 600 1050
+app-20-crowd-focus-ko focus 0 0 2240 760
 app-4-back-narrow-ko back 560 1080 1280 1400
 E3
 done
-bash "$here/tools/drive.sh" close
-for look in light dark; do
-  python3 -c 'import sys; from PIL import Image; Image.open(sys.argv[1]).convert("RGBA").save(sys.argv[2], optimize=True)' "$here/out/pictures/close${AS:+-$AS}/close-working-card-$look.png" "$here/docs/pictures/attention/close-$look.png"
-done
+# attention/close-*.png, the card of closing, are of 0.3.3: `close` speaks only English, and the text is Korean. Take them by hand if the card changes.
 # The page for a new session, down to its last row.
 for look in light dark; do
-  python3 -c 'import sys; from PIL import Image; Image.open(sys.argv[1]).convert("RGB").crop((0, 0, 2000, 1120)).save(sys.argv[2], optimize=True)' "$at/new/new-some-1000-written-$look.png" "$here/docs/pictures/new-$look.png"
+  python3 -c 'import sys; from PIL import Image; Image.open(sys.argv[1]).convert("RGB").crop((0, 0, 2000, 1256)).save(sys.argv[2], optimize=True)' "$at/new/new-some-1000-written-$look.png" "$here/docs/pictures/new-$look.png"
 done
 # What a link to the page shows, where links have pictures.
 python3 -c '
@@ -116,7 +113,7 @@ for look in light dark; do
   done << 'E2'
 app-4-back back
 app-9-talk chat
-busy-disk-en load
+busy-disk load
 hover hover
 E2
 done

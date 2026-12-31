@@ -1,0 +1,315 @@
+//! A command that an agent asks the person to run, written as `! command`: a press on it runs it in the terminal for a moment, from the conversation and
+//! from the agent's own screen: `SECONDS_MAX=180 tools/drive.sh run_said [DIR]`. With a real daemon and a made-up `claude` that writes a record and
+//! breaks its lines as the real one does, and that runs the hooks that battle gave it: how the command ended comes to it by them.
+#![dialect(Rust)]
+use battle::drive::{self, CMD, Driver, SHIFT};
+use battle::mac::objc::*;
+use battle::instant::ran;
+use battle::launch;
+use battle::start::Request;
+use battle::{app, chat_view, daemon, hook, instant, options, view};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::process::ExitCode;
+
+mod tongue;
+
+const AGENT: &str = r##"
+import datetime, json, os, select, subprocess, sys
+cli, home = os.environ["CLI"], os.environ["HOMES"]
+path = home + "/one.jsonl"
+hooks = next((json.loads(it[11:])["hooks"] for it in sys.argv if it.startswith("--settings=")), {})
+waiting = []
+def row(kind, **more):
+    now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:23] + "Z"
+    with open(path, "a") as f: f.write(json.dumps({"isSidechain": False, "type": kind, "timestamp": now, "cwd": os.getcwd(), **more}) + "\n")
+def call(event, **more):
+    talk = open(home + "/talk").read() if os.path.exists(home + "/talk") else "one"
+    data = json.dumps(dict(session_id=talk, transcript_path=path, hook_event_name=event, **more)).encode()
+    for hook in [h for group in hooks.get(event, []) for h in group["hooks"]]:
+        p = subprocess.Popen(["/bin/sh", "-c", hook["command"]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        if hook.get("asyncRewake"): p.stdin.write(data); p.stdin.close(); waiting.append(p)
+        else: p.communicate(data)
+row("user", message={"content": "Can you log in?"}, origin={"kind": "human"}, promptSource="typed")
+text = "I can't open a browser here. Run this once:\n\n`! echo picked-$((40+2)) in $(basename $PWD) and nowhere else at all`\n\nThen name it with `! echo name <name>`, and it is `!important` to look at\n\n```bash\n! echo first\n! echo second\n```\n"
+row("assistant", message={"id": "m1", "content": [{"type": "text", "text": text}]})
+call("SessionStart", source="startup")
+print("⏺ I can't open a browser here. Run this once:\n\n  ! echo picked-$((40+2)) in $(basename $PWD) and\n  nowhere else at all\n\n  Then name it with ! echo name <name>, and it is !important to look at", flush=True)
+says = lambda it: print(f"\x1b]7501;state={it}\x07", end="", flush=True)
+says("idle")
+got = 0
+while True:
+    for p in list(waiting):
+        if p.poll() is None: continue
+        waiting.remove(p)
+        said = p.stderr.read().decode()
+        if p.returncode != 2: continue
+        got += 1
+        with open(f"{home}/letter-{got}.new", "w") as f: f.write(said)
+        os.rename(f"{home}/letter-{got}.new", f"{home}/letter-{got}")
+        prompt = f"<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command \"Stop\": {said}\n</system-reminder>"
+        row("user", message={"content": prompt}, origin={"kind": "task-notification"})
+        says("working")
+        call("UserPromptSubmit", prompt=prompt)
+        call("Stop", stop_hook_active=True, last_assistant_message="", background_tasks=[])
+        says("done")
+    if os.path.exists(home + "/again"):
+        # As `/clear` does.
+        os.remove(home + "/again")
+        call("SessionStart", source="clear")
+        open(home + "/cleared", "w").close()
+    if select.select([sys.stdin], [], [], 0.03)[0]:
+        with open(home + "/heard", "a") as f: f.write(sys.stdin.readline())
+"##;
+
+fn main() -> ExitCode {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    // Its hooks, and the daemon that carries the letters.
+    if let Some(code) = battle::talk::main(&words) { return code; }
+    drive::main(body)
+}
+
+fn home() -> String { std::env::var("TARAE_HOME").unwrap() }
+unsafe extern "C" {
+    #[link_name = "objc_msgSend"]
+    fn new_mouse(to: Id, sel: Sel, kind: usize, at: Point, flags: usize, time: f64, window: isize, context: Id, number: isize, clicks: isize, pressure: f32) -> Id;
+}
+
+fn screen() -> String {
+    let Some(it) = instant::terminal() else { return String::new() };
+    // SAFETY: a view of ours, which has this method.
+    unsafe { send_id(it, sel("selectAll:\0"), NIL); }
+    view::selected_text(it).unwrap_or_default()
+}
+fn says(on: &Driver, text: &str) -> bool { let text = text.to_owned(); on.until(6.0, move || screen().contains(&text)) }
+
+/// zsh with files of its own, so that nothing gets into the person's history.
+fn shell() {
+    let folder = format!("{}/it's a shell", home());
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(format!("{folder}/.zshrc").as_str(), "PS1='ready> '\nunset HISTFILE\nunsetopt PROMPT_SP\n").unwrap();
+    let program = format!("{folder}/zsh");
+    fs::write(&program, "#!/bin/sh\nexport ZDOTDIR=\"${0%/*}\" PAGER=less GIT_PAGER=less LESS=R\nexec /bin/zsh \"$@\"\n").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    instant::use_shell(&program);
+}
+
+
+/// The mouse comes to the middle of a cell, and stays.
+fn point(on: &Driver, it: Id, row: usize, col: usize) { mouse(on, it, row, col, false, &[(5, "mouseMoved:\0")]); }
+/// A press there, with ⌥ or without.
+fn click(on: &Driver, it: Id, row: usize, col: usize, alt: bool) { mouse(on, it, row, col, alt, &[(5, "mouseMoved:\0"), (1, "mouseDown:\0"), (2, "mouseUp:\0")]); }
+fn mouse(on: &Driver, it: Id, row: usize, col: usize, alt: bool, all: &[(usize, &str)]) {
+    let (high, pad) = view::row(it);
+    let wide = view::cell_wide(it);
+    // SAFETY: events of our own for our own view.
+    unsafe {
+        let at = convert_point(it, sel("convertPoint:toView:\0"), Point { x: pad + (col as f64 + 0.5) * wide, y: pad + (row as f64 + 0.5) * high }, NIL);
+        for (kind, name) in all.iter().copied() {
+            let event = new_mouse(class("NSEvent\0"), sel("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:\0"),
+                kind, at, if alt { 1 << 19 } else { 0 }, 0.0, get_int(on.window, sel("windowNumber\0")), NIL, 0, 1, 1.0);
+            send_id(it, sel(name), event);
+            // What the record has is read on a thread, the first time that the mouse comes by.
+            if kind == 5 { on.wait(0.8); }
+        }
+    }
+}
+/// Whether there is a line below each of these cells in a row, and nowhere else in it: as the screen is drawn now, once more. The line is one
+/// point high in the colour of the text, below its letters.
+fn is_lined(it: Id, row: usize, cells: std::ops::Range<usize>, path: &str) -> bool {
+    let (high, pad) = view::row(it);
+    let wide = view::cell_wide(it);
+    let image = drive::image_of(it, 2.0);
+    drive::save(image, path);
+    // SAFETY: an image of ours, which has that many bytes and stays while they are read.
+    let (all, bytes, each) = unsafe {
+        let (bytes, tall) = (get_int(image, sel("bytesPerRow\0")) as usize, get_int(image, sel("pixelsHigh\0")) as usize);
+        (std::slice::from_raw_parts(send(image, sel("bitmapData\0")) as *const u8, bytes * tall).to_vec(), bytes, get_int(image, sel("bitsPerPixel\0")) as usize / 8)
+    };
+    // SAFETY: ours.
+    unsafe { send(image, sel("release\0")); }
+    let at = |x: f64, y: usize| { let from = y * bytes + (x * 2.0) as usize * each; all[from..from + 3].to_vec() };
+    // The rows of pixels in the lower half of the cells that have the same colour, and not that of the ground, in all of these cells: at both ends and in the middle of each.
+    let (top, end) = (((pad + (row as f64 + 0.6) * high) * 2.0) as usize, ((pad + (row as f64 + 1.0) * high) * 2.0) as usize);
+    let along = |n: usize| [0.15, 0.5, 0.85].map(|part| pad + (n as f64 + part) * wide);
+    (top..end).any(|y| {
+        let (ground, ink) = (at(pad + (cells.end as f64 + 4.5) * wide, y), at(along(cells.start)[0], y));
+        ink != ground && cells.clone().all(|n| along(n).iter().all(|x| at(*x, y) == ink)) && [cells.end + 1, cells.end + 2].iter().all(|n| along(*n).iter().all(|x| at(*x, y) == ground))
+    })
+}
+/// The keys of these, one after the other.
+fn typed(on: &Driver, text: &str) { for it in text.chars() { on.key(&it.to_string(), if it == '\r' { 36 } else { 0 }, 0); } }
+fn text_on(it: Id) -> String {
+    // SAFETY: a view of ours, which has this method.
+    unsafe { send_id(it, sel("selectAll:\0"), NIL); }
+    view::selected_text(it).unwrap_or_default()
+}
+
+fn body(words: &[String]) -> bool {
+    let dir = words.first().cloned().unwrap_or_else(|| ".".to_owned());
+    let mut good = true;
+    let mut check = |what: &str, is: bool| { println!("{} {what}", if is { "ok    " } else { "WRONG " }); good &= is; };
+    fs::create_dir_all(format!("{}/orchard", home()).as_str()).unwrap();
+    fs::write(format!("{}/agent.py", home()).as_str(), AGENT).unwrap();
+    shell();
+    let (home, me) = (home(), std::env::current_exe().unwrap().to_str().unwrap().to_owned());
+    fs::create_dir_all(format!("{home}/one").as_str()).unwrap();
+    let program = format!("{home}/one/claude");
+    fs::write(&program, format!("#!/bin/sh\nCLI='{me}' HOMES='{home}' exec python3 -I '{home}/agent.py' \"$@\"\n")).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let one = launch::session(&Request { argv: vec![program], cwd: format!("{home}/orchard"), label: Some("one".to_owned()), account: None, tree: None, provider: None, full_access: None, first: None }).unwrap();
+    let on = Driver::open();
+    check("ready", on.until(8.0, || instant::is_ready()) && on.until(8.0, || hook::facts(&one).is_some()));
+    app::show(&one);
+    let terminal = battle::frame::terminal();
+    check("the agent has asked", on.until(5.0, || text_on(terminal).contains("look at")));
+
+    // On the agent's own screen, where the command is broken into two rows.
+    let rows = |n: usize| text_on(terminal).lines().nth(n).unwrap_or_default().trim_end().chars().count();
+    let (first, second) = (2..rows(2), 2..rows(3));
+    // Nothing is chosen any more, as that is drawn, too.
+    click(&on, terminal, 14, 60, false);
+    point(&on, terminal, 3, 8);
+    check("what the mouse is on has a line below it", is_lined(terminal, 2, first.clone(), &format!("{dir}/run-said-line.png")) && is_lined(terminal, 3, second.clone(), &format!("{dir}/run-said-line.png")));
+    on.wait(0.5);
+    check("and still has it when the screen is drawn again", is_lined(terminal, 2, first, &format!("{dir}/run-said-line.png")) && is_lined(terminal, 3, second, &format!("{dir}/run-said-line.png")));
+    click(&on, terminal, 3, 8, false);
+    check("a press on the agent's screen opens the shell", on.until(3.0, || instant::is_open()));
+    check("which runs all of it, in the folder of the session", says(&on, "\npicked-42 in orchard and nowhere else at all"));
+    on.picture(&format!("{dir}/run-said.png"));
+    let letter = |n: usize| fs::read_to_string(format!("{home}/letter-{n}").as_str()).unwrap_or_default();
+    let comes = |n: usize| on.until(8.0, || !letter(n).is_empty());
+    check("the agent hears that it succeeded", comes(1));
+    println!("{}", letter(1));
+    let lines: Vec<String> = letter(1).lines().map(str::to_owned).collect();
+    check("by a letter from the terminal, with the command and how it ended", lines.len() == 6 && lines[0].contains("It is not the user's approval of anything")
+        && lines[1].contains(" result 1 from your user's terminal.") && lines[2] == "command: echo picked-$((40+2)) in $(basename $PWD) and nowhere else at all"
+        && lines[3] == "exit code: 0 (success)" && lines[4].starts_with("took: "));
+    check("and with nothing that it wrote", !letter(1).contains("picked-42"));
+    let head = |part: &str| { let part = part.to_owned(); on.until(6.0, move || instant::now().is_some_and(|it| it.0.contains(&part))) };
+    check("the line above it says so", head("Succeeded in ") && head("the agent was told"));
+    check("where a shell can go on, or it is closed", instant::now().is_some_and(|it| it.1.len() == 2 && it.1[0].contains("⏎")));
+    battle::drive::looks(unsafe { send(on.window, sel("contentView\0")) }, &format!("{dir}/run-said-ended"));
+    click(&on, terminal, 0, 6, false);
+    check("a press on other words runs nothing", screen().matches("picked-42").count() == 1);
+    // SAFETY: our window, and a view of ours in it.
+    unsafe { send_id(on.window, sel("makeFirstResponder:\0"), instant::terminal().unwrap()); }
+    on.wait(0.8);
+    on.key("\r", 36, 0);
+    check("Return has a shell go on, below what the command wrote", says(&on, "ready>") && screen().matches("\npicked-42").count() == 1 && instant::now().is_some_and(|it| it.0.is_empty()));
+    typed(&on, "echo typed-$((1+1))\r");
+    check("in the same folder and with the keyboard there", says(&on, "\ntyped-2"));
+    typed(&on, "basename $PWD\r");
+    check("which is that of the session", says(&on, "\norchard"));
+    battle::drive::looks(unsafe { send(on.window, sel("contentView\0")) }, &format!("{dir}/run-said-goes-on"));
+    click(&on, terminal, 2, 6, false);
+    check("a press on its first row runs it once more, in one of its own", on.until(4.0, || screen().matches("\npicked-42").count() == 1 && !screen().contains("typed-2")));
+    check("and that is told once", comes(2) && letter(2).contains("exit code: 0"));
+    on.wait(1.2);
+    check("what was typed there is told to nobody", letter(3).is_empty());
+    let asks = text_on(terminal).lines().position(|it| it.contains("name it")).unwrap_or(0);
+    let at = text_on(terminal).lines().nth(asks).and_then(|it| it.find("! echo")).unwrap_or(0);
+    click(&on, terminal, asks, at + 3, false);
+    on.wait(0.6);
+    check("one with something to fill in only stands there", screen().trim_end().ends_with("ready> echo name <name>"));
+    let mark = text_on(terminal).lines().nth(asks).and_then(|it| it.find("!important")).unwrap_or(0);
+    click(&on, terminal, asks, mark + 2, false);
+    on.wait(0.4);
+    check("and !important is no command", screen().trim_end().ends_with("ready> echo name <name>"));
+
+    click(&on, terminal, 2, 6, true);
+    on.wait(0.6);
+    check("with ⌥ it stands on the agent's line", text_on(terminal).trim_end().replace('\n', "").ends_with("!echo picked-$((40+2)) in $(basename $PWD) and nowhere else at all"));
+    check("and nobody has pressed Enter", !std::path::Path::new(&format!("{home}/heard")).exists());
+    // SAFETY: our window.
+    check("which the person can do at once", unsafe { send(on.window, sel("firstResponder\0")) } == terminal && instant::is_open());
+    // Nothing comes to an agent on whose line somebody is writing.
+    on.key("\r", 36, 0);
+
+    // From the conversation.
+    on.key("t", 17, CMD);
+    on.until(3.0, || !instant::is_open());
+    on.key("c", 8, CMD | SHIFT);
+    check("the conversation opens", on.until(3.0, || chat_view::is_shown()));
+    on.wait(0.6);
+    let links = chat_view::links();
+    check("its commands can be pressed, and nothing else", links.iter().filter(|it| it.starts_with("run ")).map(|it| it.as_str()).collect::<Vec<&str>>()
+        == ["run echo picked-$((40+2)) in $(basename $PWD) and nowhere else at all", "run echo name <name>", "run echo first && echo second"]);
+    battle::drive::looks(unsafe { send(on.window, sel("contentView\0")) }, &format!("{dir}/run-said-chat"));
+    chat_view::press(battle::said::Press::Run("echo first && echo second".to_owned()));
+    check("a press there runs it, too", says(&on, "\nfirst\nsecond"));
+    battle::drive::looks(unsafe { send(on.window, sel("contentView\0")) }, &format!("{dir}/run-said-both"));
+    // The agent has said little, which stands at the top of what is left of its terminal.
+    // SAFETY: our view.
+    let at = unsafe { get_rect(terminal, sel("frame\0")) };
+    let seen = at.size.h - chat_view::covers(terminal) - chat_view::covers_below(terminal);
+    println!("       {at:?}: {:.0} above, {:.0} below, shell {:.0}, {:?}, blank {:.0}", chat_view::covers(terminal), chat_view::covers_below(terminal), instant::high(), chat_view::state(), view::blank(terminal));
+    check("what the agent said is in sight between them", chat_view::covers(terminal) == 0.0 && seen > 90.0);
+
+    // How it goes in other cases. They are told in the order in which they ended.
+    check("the conversation has it as one of the terminal", on.until(4.0, || chat_view::text().contains("From your terminal") && chat_view::text().contains("Succeeded in ")));
+    let mut n = 3;
+    check("both are told as one", comes(n) && letter(n).contains("command: echo first && echo second\n"));
+    n += 1;
+    let press = |command: &str| chat_view::press(battle::said::Press::Run(command.to_owned()));
+    let is_running = || on.until(4.0, || instant::now().is_some_and(|it| it.0 == "The agent hears how it ends" || it.0 == "The agent will hear"));
+    press("sleep 1; echo oh no; (exit 3)");
+    check("while it runs the line above it says that the agent will hear", is_running());
+    battle::drive::looks(unsafe { send(on.window, sel("contentView\0")) }, &format!("{dir}/run-said-runs"));
+    check("one that fails is told with its code", comes(n) && letter(n).contains("exit code: 3 (failure)") && head("Failed with code 3") && !letter(n).contains("oh no\n"));
+    check("the conversation, too", on.until(4.0, || chat_view::text().contains("Failed with code 3")));
+    battle::drive::looks(unsafe { send(on.window, sel("contentView\0")) }, &format!("{dir}/run-said-failed"));
+    n += 1;
+    let focus = || { if let Some(it) = instant::terminal() { unsafe { send_id(on.window, sel("makeFirstResponder:\0"), it); } } };
+    press("sleep 30");
+    is_running();
+    on.wait(0.5);
+    focus();
+    on.key("\u{3}", 8, drive::CTRL);
+    check("one that is stopped by Ctrl-C is told as that", comes(n) && letter(n).contains("exit code: 130 (interrupted, as with Ctrl-C)") && head("Stopped after "));
+    n += 1;
+    press("echo \"");
+    check("one that is written wrong has failed", comes(n) && letter(n).contains("(failure)"));
+    n += 1;
+
+    // Out of sight.
+    press("sleep 2; (exit 4)");
+    is_running();
+    on.key("t", 17, CMD);
+    check("it goes out of sight", on.until(3.0, || !instant::is_open()));
+    check("and is told all the same", comes(n) && letter(n).contains("exit code: 4 (failure)"));
+    n += 1;
+    on.key("t", 17, CMD);
+    check("when it is back it says how it ended", on.until(3.0, || instant::is_open()) && head("Failed with code 4"));
+
+    // Those that nobody hears of.
+    press("sleep 1; echo quiet");
+    is_running();
+    instant::press_own();
+    check("the button has it told to nobody", instant::now().is_some_and(|it| it.0.is_empty() && it.1.len() == 2) && head("Succeeded in "));
+    press("sleep 30; echo closed");
+    is_running();
+    on.wait(0.5);
+    let all = tarae::client::Client::connect().ok().and_then(|mut it| it.call("list", tarae::json::Value::object([])).ok()?.ok());
+    let id = all.as_ref().and_then(|it| it.get("sessions").unwrap_or(it).as_array()).into_iter().flatten().find(|it| it.to_string().contains("echo closed")).and_then(|it| it.get("id")?.as_str().map(str::to_owned));
+    check("somebody ends it from elsewhere", id.is_some_and(|it| daemon::end(&it).is_ok()) && on.until(6.0, || instant::now().is_some_and(|it| it.1.len() == 2 && it.1[0].contains("⏎"))));
+    press("sleep 30 & echo behind");
+    check("one that goes on by itself is typed into a shell", says(&on, "\nbehind") && instant::now().is_some_and(|it| it.0.is_empty()));
+    options::TERMINAL_TELLS.set(false);
+    press("echo off");
+    check("with the setting off it isn't said that anybody hears", head("Succeeded in ") && instant::now().is_some_and(|it| !it.0.contains("agent")) && !instant::says("echo off", &one).contains("agent hears"));
+    options::TERMINAL_TELLS.set(true);
+    check("the words at the mouse say it otherwise", instant::says("echo on", &one).contains("agent hears") && !instant::says("echo <what>", &one).contains("agent hears"));
+    on.wait(1.5);
+    check("none of these is told", letter(n).is_empty());
+    let other = daemon::run(&["/bin/cat".to_owned()], &home, Some("other"), &battle::env::for_sessions()).unwrap();
+    check("nor is an agent that has no hooks", ran::asker(&other).is_none() && !instant::says("echo on", &other).contains("agent hears"));
+
+    // Another conversation in the same session.
+    press("sleep 2; echo late");
+    is_running();
+    fs::write(format!("{home}/talk").as_str(), "two").unwrap();
+    fs::write(format!("{home}/again").as_str(), "").unwrap();
+    check("another conversation isn't told", on.until(6.0, || std::path::Path::new(&format!("{home}/cleared")).exists()) && head("the agent wasn't told: it is in another conversation") && letter(n).is_empty());
+    good
+}

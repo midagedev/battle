@@ -1,11 +1,17 @@
-//! The terminal for a moment: ⌘T (or ⌃`) pulls a shell up over the session on screen, and pushes it away again. `docs/DESIGN.md`,
+//! The terminal for a moment: ⌘T (or ⌃`) pulls a shell up below the session on screen, and pushes it away again. `docs/DESIGN.md`,
 //! "잠깐 쓰는 터미널".
+//!
+//! Both are in sight, and each has its own keys, wheel and past. The session keeps its size and its rows: it stands as much higher as the
+//! shell needs, which `chat_view::place` sees to, as it does for the conversation. The edge between the two is taken by the mouse.
 //!
 //! There is one at a time, and closed means gone. Only while something runs in it, which the system says and not the screen,
 //! it stays behind, and comes back with the same key until its end has been seen.
 //!
 //! It is a session of tarae like any other but for its name, [`MARK`], which is all that tells it apart: an app that starts
 //! again finds it by that, and [`without`] leaves it out of every list. "Keep as a session" takes the name away.
+//!
+//! A command that an agent asks for is the only thing that runs in its own one ([`ran`]). When that has ended it stays, with how it ended in the line
+//! above it, until it is closed or Return puts a shell in its place, below what the command wrote.
 //!
 //! For the app, on the main thread: [`begin`] once, [`toggle`], [`keep`] and [`close`], [`woken`] whenever its own `wake` was
 //! called, [`look`] when the daemon tells of a change, [`hint`] for what to show of one that runs on, and [`quit`].
@@ -15,19 +21,22 @@
 use crate::chords::{self, Do};
 use crate::attach::{self, Attached, Link};
 use crate::mac::objc::*;
-use crate::motion::Motion;
+use crate::motion::{ENDED_QUIET, Motion};
+use crate::options::SHELL_PART;
 use crate::paint::Look;
 use crate::theme::{self, APART, Face, HAIR, NEAR, Role, SIDE, TALL};
-use crate::{clipboard, env, image, list, view};
+use crate::{chat_view, clipboard, ended, env, frame, fresh_view, image, list, view};
 use std::ffi::{c_int, c_void};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::lang::rust::native::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tarae::client::Client;
 use tarae::json::Value;
 use tarae::sys::c;
 use tarae_vt::lists::{Grow, ToList};
 use yeoul::Event;
+
+pub mod ran;
 
 // ---- What tells it apart.
 
@@ -54,6 +63,9 @@ unsafe extern "C" {
 }
 
 const STOPPED: u32 = 4;
+
+/// How the words of a shell begin that runs a command for an agent, and nothing else.
+const ONLY: [&str; 3] = ["-l", "-i", "-c"];
 
 /// What is at the front of a terminal.
 #[derive(Clone, Debug, PartialEq, Eq, Drop)]
@@ -85,6 +97,8 @@ fn name(info: &c::proc_bsdinfo) -> String {
 
 fn front(it: &Held) -> Front {
     let Some(shell) = read(it.pid).filter(|info| it.born == 0 || started(info) == it.born) else { return Front::Gone };
+    // The shell is there for the command alone, and with it a program or nothing but a word of the shell's own.
+    if it.is_only { return Front::Runs(it.program.clone()); }
     if shell.e_tpgid != shell.pbi_pgid {
         // The first of a pipe may have ended before the others.
         return Front::Runs(read(shell.e_tpgid as i32).map(|info| name(&info)).unwrap_or_default());
@@ -113,6 +127,8 @@ struct Held {
     folder: String,
     /// What was at its front when it went out of sight, and whether that has ended since.
     program: String,
+    /// It runs a command for an agent, whose name is in `program` from the start.
+    is_only: bool,
     is_over: bool,
 }
 
@@ -128,18 +144,38 @@ static SHELL: Mutex<Option<String>> = Mutex::new(None);
 
 pub fn use_shell(path: &str) { *SHELL.lock() = Some(path.to_owned()); }
 
-/// Starts the person's shell in a terminal of this size, which first runs `command` if there is one. The shell that then asks for more
-/// stands in the place of the first: a pager that the command has open is no program that somebody began, so [`front`] sees a shell.
-fn start(folder: &str, command: Option<&str>, (cols, rows): (u16, u16), cell: (u16, u16)) -> Result<Held, String> {
+/// The person's shell, and what the programs in it are given.
+fn shell() -> (String, Vec<String>) {
     let mut env = env::for_sessions();
     // As in `launch.rt`.
     if let Ok(home) = std::env::var("BATTLE_HOME") { env.put(format!("BATTLE_HOME={home}")); }
     let own = env.iter().find_map(|pair| pair.strip_prefix("SHELL=")).filter(|it| it.starts_with('/')).unwrap_or("/bin/zsh").to_owned();
-    let shell = SHELL.lock().clone().unwrap_or(own);
+    (SHELL.lock().clone().unwrap_or(own), env)
+}
+
+/// What a new one is for.
+#[derive(Clone, Copy)]
+enum What<'a> {
+    Shell,
+    /// First this command of battle's. The shell that then asks for more stands in the place of the first: a pager that the command has open is no
+    /// program that somebody began, so [`front`] sees a shell.
+    Then(&'a str),
+    /// This one that an agent asks for, and nothing after it: with the file that says that it was begun.
+    Only(&'a str, &'a str),
+}
+
+/// Starts the person's shell in a terminal of this size.
+fn start(folder: &str, what: What, (cols, rows): (u16, u16), cell: (u16, u16)) -> Result<Held, String> {
+    let (shell, env) = shell();
     let number = |it: u16| Value::from(u64::from(it));
     // A login shell, as every terminal of a Mac has.
-    let mut words: Vec<Value> = vec![shell.as_str().into(), "-l".into()];
-    if let Some(command) = command { words.put_all([Value::from("-c"), format!("{command}; exec '{}' -l", shell.replace('\'', "'\\''")).into()]); }
+    let mut words: Vec<Value> = vec![shell.as_str().into()];
+    match what {
+        What::Shell => words.put("-l".into()),
+        What::Then(command) => words.put_all([Value::from("-l"), Value::from("-c"), format!("{command}; exec '{}' -l", shell.replace('\'', "'\\''")).into()]),
+        What::Only(command, mark) => words.put_all(ran::words(command, mark, &shell).into_iter().map(Value::from)),
+    }
+    let program = if let What::Only(command, _) = what { first_word(command) } else { String::new() };
     let answer = call("run", Value::object([
         ("argv", Value::Array(words)),
         ("cwd", folder.into()), ("label", MARK.into()),
@@ -150,13 +186,17 @@ fn start(folder: &str, command: Option<&str>, (cols, rows): (u16, u16), cell: (u
     ]))?;
     let id = answer.get("id").and_then(Value::as_str).ok_or("the daemon gave no id")?.to_owned();
     let pid = answer.get("pid").and_then(Value::as_u64).unwrap_or(0) as i32;
-    Ok(Held { id, pid, born: read(pid).map_or(0, |it| started(&it)), shell: list::base(&shell).to_owned(), folder: folder.to_owned(), program: String::new(), is_over: false })
+    Ok(Held { id, pid, born: read(pid).map_or(0, |it| started(&it)), shell: list::base(&shell).to_owned(), folder: folder.to_owned(), program, is_only: matches!(what, What::Only(..)), is_over: false })
 }
+
+/// What a command is called where there is room for a word.
+fn first_word(command: &str) -> String { list::base(command.split_whitespace().next().unwrap_or("")).to_owned() }
 
 fn rename(id: &str, label: &str) -> Result<(), String> { call("label", Value::object([("session", id.into()), ("label", label.into())])).map(drop) }
 
 /// Ends what is left in it, and takes it away.
 fn remove(id: &str) {
+    ran::forget(id);
     if let Err(why) = call("remove", Value::object([("session", id.into()), ("force", true.into())])) { eprintln!("battle: a terminal stays: {why}"); }
 }
 
@@ -192,13 +232,17 @@ fn find() -> Result<Vec<Held>, String> {
         // Another window has it open.
         if it.get("attached").and_then(Value::as_u64).unwrap_or(0) > 0 { continue; }
         let text = |key: &str| it.get(key).and_then(Value::as_str).unwrap_or("").to_owned();
-        let shell = it.get("argv").and_then(Value::as_array).and_then(|all| all.first()).and_then(Value::as_str).unwrap_or("").to_owned();
+        let argv: Vec<&str> = it.get("argv").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).listed();
+        let shell = argv.first().copied().unwrap_or("").to_owned();
+        // The command stands on the line that says it.
+        let only = argv.get(1..4).filter(|it| **it == ONLY).and_then(|_| ran::command_in(argv.get(4)?));
         let runs = it.get("exit").is_none_or(|exit| exit.is_null());
         let pid = if runs { it.get("pid").and_then(Value::as_u64).unwrap_or(0) as i32 } else { 0 };
         let mut held = Held {
             id: text("id"), pid, born: read(pid).map_or(0, |it| started(&it)), shell: list::base(&shell).to_owned(), folder: text("cwd"),
-            program: String::new(), is_over: false,
+            program: only.as_deref().map(first_word).unwrap_or_default(), is_only: only.is_some(), is_over: false,
         };
+        if let Some(command) = only { ran::watch(&held.id, pid, &command, None, None, woken_by_thread); }
         match front(&held) {
             Front::Runs(program) => {
                 if text("label") != LEFT { let _ = rename(&held.id, LEFT); }
@@ -231,12 +275,17 @@ struct Open {
     held: Held,
     /// It had ended before it was shown again, so its end is no reason to close.
     had_ended: bool,
+    is_elsewhere: bool,
+    /// Its command has ended, and it was drawn since.
+    is_calm: bool,
+    /// When a key was last pressed in it.
+    keyed: Option<Instant>,
     attached: Arc<Attached>,
     parts: Parts,
 }
 
 #[derive(Clone, Copy)]
-struct Parts { behind: usize, shade: usize, sheet: usize, title: usize, view: usize, /** Close and keep, in the order from the right. */ buttons: [usize; 2] }
+struct Parts { behind: usize, sheet: usize, edge: usize, title: usize, view: usize, name: usize, /** Close, keep, and what is for a command, in the order from the right. */ buttons: [usize; 3] }
 
 #[derive(Drop)]
 struct State {
@@ -248,9 +297,15 @@ struct State {
     left: Vec<Held>,
     /// Being folded away. Nothing of it can be used any more.
     folding: Option<Parts>,
+    /// The session that makes room for one, as a view, and 0 while none does.
+    above: usize,
+    /// How much of the height it has.
+    part: f64,
+    /// The mouse holds the edge, so far below it.
+    held: Option<f64>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { hooks: None, is_ready: false, open: None, left: Vec::new(), folding: None });
+static STATE: Mutex<State> = Mutex::new(State { hooks: None, is_ready: false, open: None, left: Vec::new(), folding: None, above: 0, part: theme::PULLED, held: None });
 /// What the buttons call. It stays.
 static HELPER: AtomicUsize = AtomicUsize::new(0);
 
@@ -258,8 +313,10 @@ static HELPER: AtomicUsize = AtomicUsize::new(0);
 fn with<R>(f: impl FnOnce(&mut State) -> R + Drop) -> R { f(&mut STATE.lock()) }
 
 pub fn begin(hooks: Hooks) {
-    with(|state| state.hooks = Some(hooks));
+    let part = SHELL_PART.get().and_then(|it| it.parse::<f64>().ok()).filter(|it| (0.0..=1.0).contains(it)).unwrap_or(theme::PULLED);
+    with(|state| (state.hooks, state.part) = (Some(hooks), part));
     crate::thread::aside(move || {
+        ran::sweep();
         let found = find();
         // The first call waits for the login shell.
         env::for_sessions();
@@ -321,7 +378,7 @@ pub fn folder_for(shown: Option<(String, String)>, lead: Option<&str>) -> Option
 /// Opens it over `behind`, a view of `view.rt`, in `folder` or else at home; or closes it.
 pub fn toggle(behind: Id, folder: Option<String>, look: Look) {
     if is_open() { return close(); }
-    open(behind, folder, None, look);
+    open_one(behind, folder, What::Shell, false, look);
 }
 
 /// Opens a new one in `folder` that runs this command of battle's. One that is out of sight stays there, and what runs in one that is open
@@ -333,10 +390,80 @@ pub fn show(behind: Id, folder: &str, command: &str, look: Look) {
         return;
     }
     close_now();
-    open(behind, Some(folder.to_owned()), Some(command), look);
+    open_one(behind, Some(folder.to_owned()), What::Then(command), true, look);
 }
 
-fn open(behind: Id, folder: Option<String>, command: Option<&str>, look: Look) {
+/// What a press on a command that the agent of this session wrote does, said where the mouse is.
+pub fn says(command: &str, session: &str) -> String {
+    let does = if crate::said::has_gap(command) { tr!("Click to put it into a terminal below, where you fill in the rest. ⌥-click puts it into the agent's line.") } else { tr!("Click to run it in a terminal below. ⌥-click puts it into the agent's line, where its output goes to the agent.") };
+    let hears = if is_only(command) && ran::asker(session).is_some() { format!("\n\n{}", tr!("When it has ended the agent hears whether it succeeded, and not what it wrote.")) } else { String::new() };
+    format!("{command}\n\n{does}{hears}")
+}
+
+/// Whether it can run as the program of a terminal, so that its end is known.
+fn is_only(command: &str) -> bool { !crate::said::has_gap(command) && !ran::goes_on(command) && ran::is_known(&shell().0) }
+
+/// A command waits until the shell can take it, in the one with this number.
+static DUE: Mutex<Option<(String, String, u32)>> = Mutex::new(None);
+/// After so many looks (`motion::PROMPT`) the shell gets the command anyway.
+const LOOKS: u32 = 60;
+
+/// Runs this command that the agent of `session` asks for, in one of its own, and tells that agent how it ended. What runs in the open one goes on out
+/// of sight.
+///
+/// One with something to fill in is only put there, and one that goes on by itself is as if the person had typed it: in the open one if that is at its
+/// prompt, or else in a new one. Of those nobody hears.
+pub fn run(behind: Id, folder: &str, command: &str, session: &str, look: Look) {
+    if is_only(command) {
+        let Some(mark) = ran::place() else { return };
+        let asker = ran::asker(session);
+        if !is_folder(folder) {
+            if let Some(hooks) = with(|state| state.hooks) { (hooks.failed)(tr!("The terminal didn't open"), &say!("The folder is gone: {folder}", folder)); }
+            return;
+        }
+        close_now();
+        open_one(behind, Some(folder.to_owned()), What::Only(command, &mark), true, look);
+        let Some(held) = with(|state| state.open.as_ref().map(|it| it.held.clone())).filter(|it| it.is_only) else { return };
+        ran::watch(&held.id, held.pid, command, Some(mark), asker, woken_by_thread);
+        return arrange();
+    }
+    let is_free = with(|state| state.open.as_ref().map(|it| it.held.clone())).is_some_and(|it| it.folder == folder && front(&it) == Front::Shell);
+    if !is_free {
+        if !is_folder(folder) {
+            if let Some(hooks) = with(|state| state.hooks) { (hooks.failed)(tr!("The terminal didn't open"), &say!("The folder is gone: {folder}", folder)); }
+            return;
+        }
+        close_now();
+        open_one(behind, Some(folder.to_owned()), What::Shell, true, look);
+    }
+    let Some(id) = with(|state| state.open.as_ref().map(|it| it.held.id.clone())) else { return };
+    *DUE.lock() = Some((id, command.to_owned(), if is_free { LOOKS } else { 0 }));
+    give(NIL, NIL);
+}
+
+/// Gives the shell its command once there is a prompt.
+fn give(_: Id, _: Id) {
+    let Some((id, command, looks)) = DUE.lock().take() else { return };
+    let Some(open) = with(|state| state.open.as_ref().filter(|it| it.held.id == id).cloned()) else { return };
+    let view = open.parts.view as Id;
+    if looks < LOOKS && view::up_to_cursor(view).is_none_or(|it| it.1.trim().is_empty()) {
+        *DUE.lock() = Some((id, command, looks + 1));
+        // SAFETY: the helper stays, and has the method.
+        return unsafe {
+            let modes = send_id(class("NSArray\0"), sel("arrayWithObject:\0"), string("kCFRunLoopCommonModes"));
+            perform_in(helper(), sel("performSelector:withObject:afterDelay:inModes:\0"), sel("battleGive:\0"), NIL, crate::motion::PROMPT, modes);
+        };
+    }
+    // What stood on the line already isn't a part of it.
+    open.attached.send(b"\x15");
+    view::paste_text(view, &command);
+    if !crate::said::has_gap(&command) { open.attached.send(b"\r"); }
+    // SAFETY: our view in its window.
+    unsafe { send_id(send(view, sel("window\0")), sel("makeFirstResponder:\0"), view); }
+}
+
+/// `is_new`: not the one that is out of sight.
+fn open_one(behind: Id, folder: Option<String>, what: What, is_new: bool, look: Look) {
     let Some(hooks) = with(|state| state.hooks.filter(|_| state.is_ready)) else { return };
     // SAFETY: a view of ours; a message to nil gives nil.
     let is_busy = unsafe {
@@ -347,12 +474,13 @@ fn open(behind: Id, folder: Option<String>, command: Option<&str>, look: Look) {
     let home = || env::home().unwrap_or_else(|| "/".to_owned());
     // A worktree can be gone while its session is still in the list.
     let folder = folder.filter(|it| is_folder(it)).unwrap_or_else(home);
-    let is_new = command.is_some();
     let before = with(|state| if is_new || state.left.is_empty() { None } else { Some(state.left.remove(0)) });
     let is_elsewhere = before.as_ref().is_some_and(|it| it.folder != folder);
     view::finish_composing(behind);
     let from = clear();
-    let parts = build(behind, before.as_ref().map_or(&folder, |it| &it.folder), is_elsewhere, look);
+    let was = foot_of(behind);
+    let run = before.as_ref().and_then(|it| ran::of(&it.id));
+    let parts = build(behind, before.as_ref().map_or(&folder, |it| &it.folder), is_elsewhere, run.as_ref(), look);
     let shown = parts.view as Id;
     let (size, cell) = (view::size(shown), view::cell(shown));
     image::expect_cell(cell);
@@ -360,7 +488,7 @@ fn open(behind: Id, folder: Option<String>, command: Option<&str>, look: Look) {
     let was_left = before.is_some();
     let done = match before {
         Some(held) => Ok(held),
-        None => start(&folder, command, size, cell),
+        None => start(&folder, what, size, cell),
     }.and_then(|held| match attach::open(&held.id, size.0, size.1, cell, hooks.wake) {
         Ok(attached) => Ok((held, Arc::new(attached))),
         Err(e) => {
@@ -380,9 +508,10 @@ fn open(behind: Id, folder: Option<String>, command: Option<&str>, look: Look) {
         let id = held.id.clone();
         crate::thread::aside(move || { let _ = rename(&id, MARK); });
     }
-    with(|state| state.open = Some(Open { held, had_ended, attached: Arc::clone(&attached), parts }));
+    with(|state| state.open = Some(Open { held, had_ended, is_elsewhere, is_calm: false, keyed: None, attached: Arc::clone(&attached), parts }));
     view::show(shown, Some(attached));
     slide(parts, from.unwrap_or(1.0), 0.0);
+    follow(behind, was);
     if was_left { (hooks.changed)(); }
 }
 
@@ -433,12 +562,72 @@ pub fn woken() {
     for event in open.attached.take_events() { if let Event::Copy(text) = event { clipboard::copy(&text); } }
     view::changed(open.parts.view as Id);
     match open.attached.link() {
+        // Read first, as the command of an agent ends only once.
+        Link::Ended if open.held.is_only => {
+            // Its cursor goes.
+            if with(|state| state.open.as_mut().is_some_and(|it| !std::mem::replace(&mut it.is_calm, true))) { view::redraw(open.parts.view as Id); }
+            arrange();
+        }
         // `exit` and ⌃D.
         Link::Ended if !open.had_ended => close(),
         Link::Lost(why) => name_it(open.parts, &say!("cut off: {why}", why)),
         _ => {}
     }
 }
+
+/// As the app's own `wake`, which calls [`woken`].
+fn woken_by_thread() { if let Some(hooks) = with(|state| state.hooks) { (hooks.wake)(); } }
+
+/// Whether this is the terminal of a command that has ended. Nothing goes on in it.
+pub fn is_over(view: Id) -> bool { over(view).is_some() }
+fn over(view: Id) -> Option<Open> {
+    let open = with(|state| state.open.as_ref().filter(|it| it.parts.view == view as usize && it.held.is_only).cloned())?;
+    open.attached.is_ended().then_some(open)
+}
+
+/// A key at a terminal. Return has a shell go on where a command has ended, but not one that was meant for the command.
+pub fn key(view: Id, code: u16, is_plain: bool, is_repeated: bool) -> bool {
+    if with(|state| state.open.as_ref().is_none_or(|it| it.parts.view != view as usize || !it.held.is_only)) { return false; }
+    let before = with(|state| state.open.as_mut().and_then(|it| it.keyed.replace(Instant::now())));
+    if !is_over(view) || !matches!(code, 36 | 76) || !is_plain || is_repeated || before.is_some_and(|it| it.elapsed().as_secs_f64() < ENDED_QUIET) { return false; }
+    go_on();
+    true
+}
+
+/// A shell in the place of the command that has ended, in the same folder and below all that it wrote.
+pub fn go_on() {
+    let Some(view) = terminal() else { return };
+    let (Some(open), Some(hooks)) = (over(view), with(|state| state.hooks)) else { return };
+    let (size, cell) = (view::size(view), view::cell(view));
+    let is_mid_line = view::up_to_cursor(view).is_some_and(|it| !it.1.is_empty());
+    let file = attach::picture_of(&open.held.id, size.0, size.1, cell).and_then(|mut it| {
+        it.extend_from_slice(CALM);
+        if is_mid_line { it.extend_from_slice(b"\r\n"); }
+        let file = ran::place()?;
+        crate::talk::write_private(&file, &String::from_utf8_lossy(&it)).ok()?;
+        Some(file)
+    });
+    let what = file.as_ref().map(|it| { let it = it.replace('\'', "'\\''"); format!("/bin/cat '{it}'; /bin/rm -f '{it}'") });
+    let done = start(&open.held.folder, what.as_deref().map_or(What::Shell, What::Then), size, cell).and_then(|held| match attach::open(&held.id, size.0, size.1, cell, hooks.wake) {
+        Ok(attached) => Ok((held, Arc::new(attached))),
+        Err(e) => { let_go(held); Err(e.to_string()) }
+    });
+    let (held, attached) = match done {
+        Ok(it) => it,
+        Err(why) => return (hooks.failed)(tr!("The terminal didn't open"), &why),
+    };
+    let old = with(|state| state.open.as_mut().map(|it| {
+        (it.had_ended, it.is_calm, it.attached) = (false, false, Arc::clone(&attached));
+        std::mem::replace(&mut it.held, held)
+    }));
+    view::show(view, Some(attached));
+    arrange();
+    if let Some(old) = old { let_go(old); }
+    // SAFETY: our view in its window.
+    unsafe { send_id(send(view, sel("window\0")), sel("makeFirstResponder:\0"), view); }
+}
+/// After the picture of a program that has ended: none of what it had asked of the terminal, and the cursor where it was.
+const CALM: &[u8] = b"\x1b[?1049l\x1b[0m\x1b7\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1004l\x1b[?2004l\x1b[?2031l\x1b[<99u\x1b[=0u\x1b[>4;0m\x1b[?1l\x1b>\x1b[?6l\x1b[?7h\x1b[4l\x1b[20l\x1b[r\x1b]8;;\x1b\\\x1b[0 q\x1b[?25h\x1b8";
 
 /// Another font, or other colours.
 pub fn set_look(look: Look) { if let Some(view) = terminal() { view::set_look(view, look); } }
@@ -466,6 +655,13 @@ unsafe extern "C" {
 }
 
 fn press_keep(_: Id, _: Id) { keep(); }
+/// Its end is told to nobody, or where it has ended a shell goes on.
+fn press_run(_: Id, _: Id) {
+    let Some(id) = with(|state| state.open.as_ref().map(|it| it.held.id.clone())) else { return };
+    if ran::of(&id).is_some_and(|it| it.end.is_some()) { return go_on(); }
+    ran::hush(&id);
+    arrange();
+}
 fn press_close(_: Id, _: Id) { close(); }
 
 fn helper() -> Id {
@@ -475,6 +671,8 @@ fn helper() -> Id {
             let it = subclass("NSObject\0", "BattleInstant\0");
             let mut ok = add_action(it, "battleKeep:\0", press_keep);
             ok &= add_action(it, "battleClose:\0", press_close);
+            ok &= add_action(it, "battleRun:\0", press_run);
+            ok &= add_action(it, "battleGive:\0", give);
             ok &= add_none(it, sel("battleFolded\0"), folded, types::NONE.as_ptr());
             objc_registerClassPair(it);
             assert!(ok, "a method was not added");
@@ -488,65 +686,184 @@ fn title(folder: &str) -> String {
     if env::home().as_deref() == Some(folder) { "~".to_owned() } else { list::base(folder).to_owned() }
 }
 
-/// Everything is inside of the view behind, so that it goes where that one goes, and is cut where that one ends.
-fn build(behind: Id, folder: &str, is_elsewhere: bool, look: Look) -> Parts {
+// ---- Where the two stand
+
+/// How high it is in a place that is so high for all: the shell, the session, and the conversation where that stands above both. A row of the
+/// session is `row` high, with `pad` above the first, and as many whole ones are out of sight as the shell needs; `row` is 0 while the edge is held, which goes with the mouse then.
+fn share(all: f64, part: f64, is_third: bool, (row, pad): (f64, f64)) -> f64 {
+    let (own, rest) = if is_third { (theme::PULLED_OF_THREE, theme::chat_least() * 2.0) } else { (1.0, theme::chat_least()) };
+    let least = theme::shell_least().min((all / 2.0).floor());
+    let high = (all * part * own).round().clamp(least, (all - rest).max(least));
+    if row > 0.0 { pad + ((high - pad) / row).round() * row } else { high }
+}
+
+/// How much of the height of its place the session on screen leaves to one, which is at the bottom. 0 while there is none.
+pub fn high() -> f64 {
+    let (above, part, is_held) = with(|state| (state.above as Id, state.part, state.held.is_some()));
+    if above.is_null() { return 0.0; }
+    // SAFETY: our view.
+    let all = unsafe { get_rect(above, sel("frame\0")).size.h };
+    share(all, part, chat_view::is_above(), if is_held { (0.0, 0.0) } else { view::row(above) })
+}
+
+/// Puts it below the session, which has its place already. As wide as what is in sight of that.
+pub fn place() {
+    let Some((parts, is_held)) = with(|state| Some((state.open.as_ref()?.parts, state.held.is_some()))) else { return };
+    let high = high();
+    if high <= 0.0 { return; }
+    let (above, sheet, view) = (parts.behind as Id, parts.sheet as Id, parts.view as Id);
+    // SAFETY: our views, on the main thread. What is in the window and in the sheet counts from the bottom.
+    unsafe {
+        let all = get_rect(above, sel("frame\0"));
+        let area = rect(all.origin.x, 0.0, all.size.w - chat_view::covers_beside(above), high);
+        // While the edge is held it hangs from its line, and its program hears of the new size at the end, once.
+        let own = get_rect(view, sel("frame\0")).size;
+        send_int(view, sel("setAutoresizingMask:\0"), if is_held { 2 | 8 } else { 2 | 16 });
+        let was = get_rect(sheet, sel("frame\0"));
+        if was != area { send_rect(sheet, sel("setFrame:\0"), area); }
+        if was.size.w != area.size.w { arrange(); }
+        let inner = high - TALL;
+        let at = if is_held { rect(0.0, inner - own.h, area.size.w, own.h) } else { rect(0.0, 0.0, area.size.w, inner) };
+        if get_rect(view, sel("frame\0")) != at { send_rect(view, sel("setFrame:\0"), at); }
+    }
+}
+
+/// The session has its place anew, and comes there from where its foot was.
+fn follow(behind: Id, was: f64) {
+    if !may_move() || chat_view::is_above() { return; }
+    let way = was - foot_of(behind);
+    // SAFETY: our view, which has a layer.
+    if way != 0.0 { theme::come_from(unsafe { send(behind, sel("layer\0")) }, DOWN, way, Motion::Cover); }
+}
+fn foot_of(view: Id) -> f64 {
+    // SAFETY: our view.
+    unsafe { get_rect(view, sel("frame\0")).origin.y }
+}
+
+/// The session on screen makes room for one, or has all of its place again.
+fn make_room(above: Id, is: bool) {
+    with(|state| (state.above, state.held) = (if is { above as usize } else { 0 }, None));
+    // What stands at the bottom, too, waits until it is gone.
+    ended::veil(above, is);
+    fresh_view::veil(above, is);
+    frame::lay();
+    chat_view::stand_anew();
+    view::point_again(above);
+}
+
+// ---- The edge between them
+
+fn below_edge(edge: Id, event: Id) -> f64 {
+    // SAFETY: our view, and an event of the mouse in its window.
+    unsafe { get_rect(edge, sel("bounds\0")).size.h - convert_point(edge, sel("convertPoint:fromView:\0"), get_point(event, sel("locationInWindow\0")), NIL).y }
+}
+fn hold(edge: Id, event: Id) {
+    // SAFETY: an event of a button.
+    if unsafe { get_int(event, sel("clickCount\0")) } == 2 { set_part(theme::PULLED); return keep_part(); }
+    with(|state| state.held = Some(below_edge(edge, event)));
+    draw_again(edge);
+}
+fn pull(_: Id, event: Id) {
+    let Some((below, above)) = with(|state| Some((state.held?, state.above as Id))) else { return };
+    // SAFETY: our view, and an event of the mouse in its window.
+    let (all, y) = unsafe { (get_rect(above, sel("frame\0")).size.h, get_point(event, sel("locationInWindow\0")).y) };
+    let own = if chat_view::is_above() { theme::PULLED_OF_THREE } else { 1.0 };
+    if all > 0.0 { set_part(share(all, (y + below) / all / own, own < 1.0, (0.0, 0.0)) / all / own); }
+}
+fn let_go_of_edge(edge: Id, _: Id) {
+    if with(|state| state.held.take()).is_none() { return; }
+    keep_part();
+    chat_view::follow();
+    draw_again(edge);
+}
+fn draw_again(edge: Id) {
+    // SAFETY: our view.
+    unsafe { send_flag(edge, sel("setNeedsDisplay:\0"), true); }
+}
+fn keep_part() { SHELL_PART.set(&format!("{:.3}", with(|state| state.part))); }
+/// It gets this much of the height.
+pub fn set_part(part: f64) {
+    with(|state| state.part = part.clamp(0.0, 1.0));
+    chat_view::follow();
+}
+
+extern "C" fn yes_one(_: Id, _: Sel, _: Id) -> bool { true }
+extern "C" fn pointer(edge: Id, _: Sel) {
+    // SAFETY: our view, as AppKit asks for it.
+    unsafe { send_rect_id(edge, sel("addCursorRect:cursor:\0"), get_rect(edge, sel("bounds\0")), send(class("NSCursor\0"), sel("resizeUpDownCursor\0"))); }
+}
+/// The same as that of the conversation: a line, and what can be taken in its middle.
+extern "C" fn draw_edge(edge: Id, _: Sel, _: Rect) {
+    // SAFETY: our view, while AppKit draws it.
+    let (all, line) = unsafe { (get_rect(edge, sel("bounds\0")).size, theme::pixel(send(edge, sel("window\0")))) };
+    theme::fill(Role::Line, rect(0.0, all.h - line, all.w, line), 0.0);
+    let is_held = with(|state| state.held.is_some());
+    theme::fill(if is_held { Role::Quiet } else { Role::Track }, rect(((all.w - theme::BUTTON) / 2.0).round(), all.h / 2.0 - HAIR / 2.0, theme::BUTTON, HAIR + 1.0), HAIR);
+}
+fn edge_class() -> Id {
+    static MADE: AtomicUsize = AtomicUsize::new(0);
+    let made = MADE.load(Ordering::Acquire) as Id;
+    if !made.is_null() { return made; }
+    // SAFETY: the functions have the shape that AppKit's headers give the methods.
+    unsafe {
+        let it = subclass("NSView\0", "BattleShellEdge\0");
+        let mut ok = add_draw(it, sel("drawRect:\0"), draw_edge, types::DRAW.as_ptr()) & add_none(it, sel("resetCursorRects\0"), pointer, types::NONE.as_ptr())
+            & add_flag_one(it, sel("acceptsFirstMouse:\0"), yes_one, types::FLAG_ONE.as_ptr());
+        for (name, f) in [("mouseDown:\0", hold as fn(Id, Id)), ("mouseDragged:\0", pull), ("mouseUp:\0", let_go_of_edge)] { ok &= add_action(it, name, f); }
+        assert!(ok, "a method was not added");
+        objc_registerClassPair(it);
+        MADE.store(it as usize, Ordering::Release);
+        it
+    }
+}
+
+/// It stands beside the view that it is about, in the same one, at the foot of that.
+fn build(behind: Id, folder: &str, is_elsewhere: bool, run: Option<&ran::Run>, look: Look) -> Parts {
     // SAFETY: calls as AppKit's headers have them, on the main thread. What is made is kept by the view that it is in.
     unsafe {
-        let Size { w, h } = get_rect(behind, sel("bounds\0")).size;
-        let high = (h * theme::PULLED).round();
-        send_flag(behind, sel("setClipsToBounds:\0"), true);
-        let shade = theme::shade(behind, look.back);
-        send_flag(shade, sel("setWantsLayer:\0"), true);
-        // The view behind counts from the top, and these from the bottom.
-        let sheet = send(send_rect(send(class("NSView\0"), sel("alloc\0")), sel("initWithFrame:\0"), rect(0.0, h - high, w, high)), sel("autorelease\0"));
+        let all = get_rect(behind, sel("frame\0"));
+        let w = all.size.w - chat_view::covers_beside(behind);
+        let high = share(all.size.h, with(|state| state.part), chat_view::is_above(), view::row(behind));
+        let sheet = send(send_rect(send(class("NSView\0"), sel("alloc\0")), sel("initWithFrame:\0"), rect(all.origin.x, 0.0, w, high)), sel("autorelease\0"));
         send_flag(sheet, sel("setWantsLayer:\0"), true);
-        send_int(sheet, sel("setAutoresizingMask:\0"), 2 | 8 | 16);
+        send_flag(sheet, sel("setClipsToBounds:\0"), true);
+        // Below the last row, and below the terminal while it gets higher.
+        send_int(theme::area(sheet, Role::Page, rect(0.0, 0.0, w, high), 0.0), sel("setAutoresizingMask:\0"), 2 | 16);
         let head = theme::area(sheet, Role::Raised, rect(0.0, high - TALL, w, TALL), 0.0);
         send_int(head, sel("setAutoresizingMask:\0"), 2 | 8);
 
+        // Under the buttons, which take their own clicks.
+        let edge = send(send_rect(send(edge_class(), sel("alloc\0")), sel("initWithFrame:\0"), rect(0.0, high - theme::CHAT_HANDLE, w, theme::CHAT_HANDLE)), sel("autorelease\0"));
+        send_int(edge, sel("setAutoresizingMask:\0"), 2 | 8);
+        send_id(sheet, sel("addSubview:\0"), edge);
+
         // Beside it and not in it, as a box puts what it has a little further in.
-        let foot = high - TALL;
-        let button = |words: &str, says: &str, action: &str, right: f64| {
-            let it = new_button(class("NSButton\0"), sel("buttonWithTitle:target:action:\0"), string(words), helper(), sel(action));
-            theme::as_spoken(it);
-            let left = put_button(it, words, foot, right);
+        let button = |action: &str, says: &str| {
+            let it = new_button(class("NSButton\0"), sel("buttonWithTitle:target:action:\0"), string(""), helper(), sel(action));
             send_int(it, sel("setAutoresizingMask:\0"), 1 | 8);
             // A click leaves the keyboard with the terminal.
             send_flag(it, sel("setRefusesFirstResponder:\0"), true);
             send_id(it, sel("setToolTip:\0"), string(says));
             send_id(sheet, sel("addSubview:\0"), it);
-            (it as usize, left)
+            it as usize
         };
-        let (close, left) = button(&close_words(), tr!("Ends the shell. What runs goes on out of sight"), "battleClose:\0", w - SIDE);
-        let is_narrow = w < theme::page_beside();
-        let (keep, left) = button(&keep_words(is_narrow), tr!("Puts it in the list"), "battleKeep:\0", left - HAIR);
-
-        let base = theme::base(0.0, TALL, Face::Strong);
-        let words = theme::may_be_cut(theme::label(&title(folder), Face::Strong, Role::Name));
-        let wide = (get_real_size(words) + HAIR).min((left - NEAR * 2.0).max(1.0)).ceil();
-        // Above the first column of the terminal.
-        theme::put(words, NEAR, base, wide, Some(high));
-        send_int(words, sel("setAutoresizingMask:\0"), 8);
-        send_id(sheet, sel("addSubview:\0"), words);
-        let from = NEAR + wide + APART;
-        let long = tr!("not the folder of this session");
-        // As much of it as there is room for. In the narrowest place only the name says it, when it is pointed at.
-        let said = [long, tr!("another folder")].into_iter().find(|it| is_elsewhere && theme::width(it, Face::Small) + theme::INSET * 2.0 <= left - from - NEAR).unwrap_or("");
-        let more = theme::label(said, Face::Small, Role::Quiet);
-        let whole = if is_elsewhere { format!("{folder}\n{long}") } else { folder.to_owned() };
-        for it in [words, more] { send_id(it, sel("setToolTip:\0"), string(&whole)); }
-        theme::put(more, from, base, (left - from - NEAR).max(1.0), Some(high));
+        let buttons = [button("battleClose:\0", tr!("Ends the shell. What runs goes on out of sight")), button("battleKeep:\0", tr!("Puts it in the list")), button("battleRun:\0", "")];
+        let name = theme::may_be_cut(theme::label(&title(folder), Face::Strong, Role::Name));
+        send_int(name, sel("setAutoresizingMask:\0"), 8);
+        send_id(sheet, sel("addSubview:\0"), name);
+        let more = theme::label("", Face::Small, Role::Quiet);
         send_int(more, sel("setAutoresizingMask:\0"), 2 | 8);
         send_id(sheet, sel("addSubview:\0"), more);
 
         let view = view::create(rect(0.0, 0.0, w, high - TALL), look);
         send_int(view, sel("setAutoresizingMask:\0"), 2 | 16);
         send_id(sheet, sel("addSubview:\0"), view);
-        send_id(behind, sel("addSubview:\0"), sheet);
-        // First, or the program behind hears that the focus goes.
-        view::cover(behind);
+        send_id(send(behind, sel("superview\0")), sel("addSubview:\0"), sheet);
+        let parts = Parts { behind: behind as usize, sheet: sheet as usize, edge: edge as usize, title: more as usize, view: view as usize, name: name as usize, buttons };
+        lay(parts, folder, is_elsewhere, run);
+        make_room(behind, true);
         send_id(send(behind, sel("window\0")), sel("makeFirstResponder:\0"), view);
-        Parts { behind: behind as usize, shade: shade as usize, sheet: sheet as usize, title: more as usize, view: view as usize, buttons: [close, keep] }
+        parts
     }
 }
 
@@ -556,9 +873,11 @@ fn keep_words(is_narrow: bool) -> String { if is_narrow { tr!("Keep" as "the ter
 
 /// Gives a button its words, up to `right`, and says where it begins.
 fn put_button(it: Id, words: &str, foot: f64, right: f64) -> f64 {
-    theme::quiet_button(it, words);
     // SAFETY: a button of ours.
     unsafe {
+        send_id(it, sel("setTitle:\0"), string(words));
+        theme::as_spoken(it);
+        theme::quiet_button(it, words);
         let size = get_rect(it, sel("frame\0")).size;
         let left = (right - size.w).round();
         send_rect(it, sel("setFrame:\0"), rect(left, foot + ((TALL - size.h) / 2.0).round(), size.w, size.h));
@@ -566,13 +885,67 @@ fn put_button(it: Id, words: &str, foot: f64, right: f64) -> f64 {
     }
 }
 
+/// The line above the one that is open says and has what is so now.
+fn arrange() {
+    let Some((parts, held, is_elsewhere, is_lost)) = with(|state| state.open.as_ref().map(|it| (it.parts, it.held.clone(), it.is_elsewhere, matches!(it.attached.link(), Link::Lost(_))))) else { return };
+    if !is_lost { lay(parts, &held.folder, is_elsewhere, ran::of(&held.id).as_ref()); }
+}
 /// The shortcuts are others now.
-pub fn renew_keys() {
-    let Some(parts) = with(|state| state.open.as_ref().map(|it| it.parts)) else { return };
+pub fn renew_keys() { arrange(); }
+
+fn lay(parts: Parts, folder: &str, is_elsewhere: bool, run: Option<&ran::Run>) {
+    // SAFETY: views of ours, on the main thread, and a message that gives nothing.
+    unsafe {
+        let Size { w, h } = get_rect(parts.sheet as Id, sel("bounds\0")).size;
+        let [close, keep, own] = parts.buttons.map(|it| it as Id);
+        let (is_narrow, is_over, tells) = (w < theme::page_beside(), run.is_some_and(|it| it.end.is_some()), run.is_some_and(|it| it.tells == ran::Tells::Will));
+        let mut left = put_button(close, &close_words(), h - TALL, w - SIDE);
+        // Where a command has ended there is nothing to keep. Where the agent will hear, "Keep" makes room for the button against that: its key and the menu have it still.
+        let has_keep = !is_over && !(is_narrow && tells);
+        send_flag(keep, sel("setHidden:\0"), !has_keep);
+        if has_keep { left = put_button(keep, &keep_words(is_narrow), h - TALL, left - HAIR); }
+        send_flag(own, sel("setHidden:\0"), !(is_over || tells));
+        if is_over || tells {
+            let (words, says) = if is_over { (format!("{}  ⏎", if is_narrow { tr!("Shell") } else { tr!("Go on in a shell") }), tr!("In the same folder, below what the command wrote")) }
+                else { (tr!("Don't tell").to_owned(), tr!("The agent that asked for the command doesn't hear how it ended")) };
+            left = put_button(own, &words, h - TALL, left - HAIR);
+            send_id(own, sel("setToolTip:\0"), string(says));
+        }
+        let (name, more) = (parts.name as Id, parts.title as Id);
+        let base = theme::base(0.0, TALL, Face::Strong);
+        let wide = (get_real_size(name) + HAIR).min((left - NEAR * 2.0).max(1.0)).ceil();
+        // Above the first column of the terminal.
+        theme::put(name, NEAR, base, wide, Some(h));
+        let from = NEAR + wide + APART;
+        // As much of it as there is room for. In the narrowest place only the name says it, when it is pointed at.
+        let long = tr!("not the folder of this session");
+        let (all, role) = match run.map(|it| it.says()).filter(|it| !it.0.is_empty()) {
+            Some((all, less, role)) => ([all, less], role),
+            None if is_elsewhere => ([long.to_owned(), tr!("another folder").to_owned()], Role::Quiet),
+            None => ([String::new(), String::new()], Role::Quiet),
+        };
+        let said = all.iter().find(|it| theme::width(it, Face::Small) + theme::INSET * 2.0 <= left - from - NEAR).cloned().unwrap_or_default();
+        theme::dress(more, Face::Small, role);
+        send_id(more, sel("setStringValue:\0"), string(&said));
+        theme::put(more, from, base, (left - from - NEAR).max(1.0), Some(h));
+        let whole = [folder, if is_elsewhere { long } else { "" }, run.map_or("", |it| it.command.as_str()), if run.is_some() { all[0].as_str() } else { "" }].into_iter().filter(|it| !it.is_empty()).collect::<Vec<&str>>().join("\n");
+        for it in [name, more] { send_id(it, sel("setToolTip:\0"), string(&whole)); }
+    }
+}
+
+/// What stands in the line above it, and the words of the buttons there, from the left. For tests.
+pub fn now() -> Option<(String, Vec<String>)> {
+    let parts = with(|state| state.open.as_ref().map(|it| it.parts))?;
     // SAFETY: views of ours, while it is open.
-    let Size { w, h } = unsafe { get_rect(parts.sheet as Id, sel("bounds\0")) }.size;
-    let left = put_button(parts.buttons[0] as Id, &close_words(), h - TALL, w - SIDE);
-    put_button(parts.buttons[1] as Id, &keep_words(w < theme::page_beside()), h - TALL, left - HAIR);
+    unsafe {
+        let shown = parts.buttons.iter().rev().filter(|it| !get_flag(**it as Id, sel("isHidden\0"))).map(|it| text_of(send(*it as Id, sel("title\0")))).listed();
+        Some((text_of(send(parts.title as Id, sel("stringValue\0"))), shown))
+    }
+}
+/// The mouse on the one of a command. For tests.
+pub fn press_own() {
+    // SAFETY: a button of ours, while it is open.
+    if let Some(it) = with(|state| state.open.as_ref().map(|it| it.parts.buttons[2])) { unsafe { send_id(it as Id, sel("performClick:\0"), NIL); } }
 }
 
 /// How wide a label's words are.
@@ -586,37 +959,33 @@ fn name_it(parts: Parts, words: &str) {
     unsafe { send_id(parts.title as Id, sel("setStringValue:\0"), string(words)); }
 }
 
-fn may_move() -> bool {
-    // SAFETY: a question to the shared workspace.
-    unsafe { !get_flag(send(class("NSWorkspace\0"), sel("sharedWorkspace\0")), sel("accessibilityDisplayShouldReduceMotion\0")) }
-}
+fn may_move() -> bool { crate::sidebar::has_motion() }
 
 const DOWN: &str = "transform.translation.y";
 
-/// Moves the sheet, and the shade with it. 0 is up and 1 is out of sight. It takes keys from the first moment.
+/// Moves the sheet. 0 is up and 1 is out of sight. It takes keys from the first moment.
 fn slide(parts: Parts, from: f64, to: f64) {
     if !may_move() { return; }
-    // SAFETY: layers of ours.
+    // SAFETY: a layer of ours. The window counts from the bottom.
     unsafe {
-        let (sheet, shade) = (send(parts.sheet as Id, sel("layer\0")), send(parts.shade as Id, sel("layer\0")));
         let high = get_rect(parts.sheet as Id, sel("frame\0")).size.h;
-        theme::move_layer(sheet, DOWN, high * from, high * to, Motion::Cover);
-        // The session behind sinks, and is bright at once when it has the keyboard again.
-        if to > 0.0 { send_flag(parts.shade as Id, sel("setHidden:\0"), true); } else { theme::move_layer(shade, "opacity", 0.0, 1.0, Motion::Sink); }
+        theme::move_layer(send(parts.sheet as Id, sel("layer\0")), DOWN, -high * from, -high * to, Motion::Cover);
     }
 }
 
 /// How far down it is on screen.
 fn seen(parts: Parts) -> f64 {
     // SAFETY: a view of ours that has a layer.
-    unsafe { theme::seen(send(parts.sheet as Id, sel("layer\0")), DOWN) / get_rect(parts.sheet as Id, sel("frame\0")).size.h.max(1.0) }
+    unsafe { -theme::seen(send(parts.sheet as Id, sel("layer\0")), DOWN) / get_rect(parts.sheet as Id, sel("frame\0")).size.h.max(1.0) }
 }
 
-/// The session behind has everything back at once, and the sheet goes down over it.
+/// The session has everything back at once and comes down, and the sheet goes down over it.
 fn fold(parts: Parts) {
     if !may_move() { return take_down(parts); }
     clear();
+    let was = foot_of(parts.behind as Id);
     give_back(parts);
+    follow(parts.behind as Id, was);
     // Neither the mouse nor the keyboard can get to it any more.
     view::cover(parts.view as Id);
     slide(parts, seen(parts), 1.0);
@@ -644,8 +1013,9 @@ fn give_back(parts: Parts) {
     let behind = parts.behind as Id;
     // SAFETY: a view of ours; its window or nil.
     let has_keys = unsafe { send(send(behind, sel("window\0")), sel("firstResponder\0")) == parts.view as Id };
+    make_room(behind, false);
     // Not from a field that the person writes in.
-    view::uncover(behind, has_keys);
+    if has_keys { unsafe { send_id(send(behind, sel("window\0")), sel("makeFirstResponder:\0"), behind); } }
 }
 
 fn take_down(parts: Parts) {
@@ -660,20 +1030,25 @@ fn remove_views(parts: Parts) {
         // One of its buttons may have been pressed for this.
         send(send(parts.sheet as Id, sel("retain\0")), sel("autorelease\0"));
         send(parts.sheet as Id, sel("removeFromSuperview\0"));
-        send(parts.shade as Id, sel("removeFromSuperview\0"));
     }
 }
 
-/// Where the sheet is in the view behind, from the top, as it is on screen now. For tests.
+/// Where its upper edge is in the place of both, from the top, as it is on screen now. For tests.
 pub fn top() -> Option<f64> {
     let parts = with(|state| state.open.as_ref().map(|it| it.parts).or(state.folding))?;
     // SAFETY: the frame of the layer that is shown has the movement in it.
-    unsafe { Some(get_rect(send(send(parts.sheet as Id, sel("layer\0")), sel("presentationLayer\0")), sel("frame\0")).origin.y) }
+    unsafe {
+        let at = get_rect(send(send(parts.sheet as Id, sel("layer\0")), sel("presentationLayer\0")), sel("frame\0"));
+        Some(get_rect(parts.behind as Id, sel("frame\0")).size.h - at.origin.y - at.size.h)
+    }
 }
+/// The edge that the mouse takes. For tests.
+pub fn edge() -> Option<Id> { with(|state| state.open.as_ref().map(|it| it.parts.edge as Id)) }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::ran::{End, Tells};
     use std::os::darwin::process::Command;
 
     fn session(id: &str, label: Option<&str>) -> Value { Value::object([("id", id.into()), ("label", label.map_or(Value::Null, Value::from))]) }
@@ -681,25 +1056,47 @@ mod tests {
     /// The line over the terminal, in the place that its session has.
     fn line(eye: &mut crate::fit::Eye) {
         crate::settings::afresh();
+        let ended = |code: Option<u64>, tells: Tells| Some(ran::made_up(tells, Some(End { code, took: code.map(|_| 754_000) })));
+        let cases = [("here", false, None), ("elsewhere", true, None), ("runs", false, Some(ran::made_up(Tells::Will, None))), ("runs for nobody", false, Some(ran::made_up(Tells::No, None))),
+            ("succeeded", false, ended(Some(0), Tells::Told)), ("failed", false, ended(Some(127), Tells::Waits)), ("stopped", false, ended(Some(130), Tells::Unsure)), ("unknown", false, ended(None, Tells::No))];
         for wide in crate::fit::widths() {
-            for is_elsewhere in [false, true] {
+            for (state, is_elsewhere, run) in &cases {
+                let is_elsewhere = *is_elsewhere;
                 let behind = crate::fit::paper(wide, theme::REST);
-                let parts = build(behind, "/no/storefront", is_elsewhere, Look::main(&crate::look::letters()));
+                let holder = crate::fit::paper(wide, theme::REST);
+                // SAFETY: two new views.
+                unsafe { send_id(holder, sel("addSubview:\0"), behind); }
+                let parts = build(behind, "/no/storefront", is_elsewhere, run.as_ref(), Look::main(&crate::look::letters()));
                 // SAFETY: views of ours that are in no window.
                 unsafe {
                     send(parts.view as Id, sel("removeFromSuperview\0"));
-                    eye.at("the terminal for a moment", if is_elsewhere { "elsewhere" } else { "here" }, wide);
+                    eye.at("the terminal for a moment", state, wide);
                     eye.read(parts.sheet as Id);
                     let below = send(parts.sheet as Id, sel("subviews\0"));
                     let name = (0..get_int(below, sel("count\0"))).map(|at| send_int(below, sel("objectAtIndex:\0"), at)).find(|it| text_of(send(*it, sel("toolTip\0"))).starts_with("/no/storefront")).unwrap();
                     eye.least("the folder’s name", get_real_size(name), get_rect(name, sel("frame\0")).size.w);
                 }
-                view::uncover(behind, false);
+                make_room(behind, false);
             }
         }
     }
     #[test]
     fn the_terminal_for_a_moment_has_room_for_its_words() { crate::fit::everywhere(line); }
+
+    #[test]
+    fn a_shell_leaves_room_for_the_others_and_hides_whole_rows() {
+        for all in [320.0, 500.0, 900.0, 1400.0] {
+            for is_third in [false, true] {
+                for part in [0.0, 0.3, theme::PULLED, 1.0] {
+                    let free = share(all, part, is_third, (0.0, 0.0));
+                    assert!(free >= theme::shell_least().min(all / 2.0) - 1.0 && all - free >= theme::chat_least().min(all / 2.0) - 1.0, "{all} {part} {is_third}: {free}");
+                    let set = share(all, part, is_third, (17.0, 8.0));
+                    assert!(((set - 8.0) / 17.0).fract() == 0.0 && (set - free).abs() <= 8.5, "{set} {free}");
+                }
+            }
+        }
+        assert!(share(900.0, 0.5, true, (0.0, 0.0)) == 300.0 && share(900.0, 0.5, false, (0.0, 0.0)) == 450.0);
+    }
 
     #[test]
     fn instant_opens_at_home_from_the_lead() {
@@ -721,7 +1118,7 @@ mod tests {
         let mut child = Command::new("/bin/sleep").args(&["20"]).spawn().unwrap();
         let pid = child.id() as i32;
         let born = started(&read(pid).unwrap());
-        let held = |born: u64| Held { id: String::new(), pid, born, shell: "zsh".to_owned(), folder: String::new(), program: String::new(), is_over: false };
+        let held = |born: u64| Held { id: String::new(), pid, born, shell: "zsh".to_owned(), folder: String::new(), program: String::new(), is_only: false, is_over: false };
         // Another program under the shell's number is none of ours.
         assert!(front(&held(born + 1)) == Front::Gone);
         assert!(matches!(front(&held(born)), Front::Runs(_)));

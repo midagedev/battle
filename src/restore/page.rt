@@ -1,0 +1,1068 @@
+//! The past sessions, in the place of the terminal: `docs/design/list.md`, "지난 세션의 쪽". First those that something cut off, to be opened again
+//! all at once, and then those that were closed, the last one first. One of them is chosen, and says below its name what opening it would do.
+//! Whoever looks for one by its words has ⌘K; here is what that can't do.
+//!
+//! For the app, on the main thread: [`begin`], [`open`], [`close`], [`renew`], [`follow`]. What there is comes from other threads, and those of other
+//! machines whenever they answer: the chosen one stays chosen.
+//!
+//! AppKit calls back into this file while a call to it is under way, so `STATE` is never locked across one.
+
+use super::again::{Offer, Past, Way, again, began, open_again};
+use super::far;
+use super::follow::{Witness, recorder, sync};
+use super::{Record, State as How, Store, ago, is_claude, is_codex, name, now, shown};
+use crate::chords::{self, Do};
+use crate::knob::{self, Ears, Kind};
+use crate::list::{self, Session};
+use crate::mac::objc::*;
+use crate::new_page::{hide, set_frame};
+use crate::options::{LANGUAGE, SESSION_FULL_ACCESS, Setting};
+use crate::theme::{self, APART, BUTTON, EDGE, Face, HAIR, NEAR, ROUND, Role, TALL, TIGHT};
+use crate::worktree::Away;
+use crate::{account, agent, frame, glow, hosts, instant, start, view, words};
+use std::lang::rust::native::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+use tarae::client::Client;
+use tarae_vt::lists::{self, Grow, ToList};
+
+/// What the app does for it.
+#[derive(Clone, Copy)]
+pub struct Hooks {
+    /// The view to lie over, once whatever else lies there has made way. For what the person didn't ask for nothing makes way, and then there is none.
+    pub place: fn(bool) -> Option<Id>,
+    /// Gets the ids of sessions that were started again.
+    pub came_back: fn(Vec<String>),
+    pub find: fn(),
+    /// It is there or gone.
+    pub changed: fn(),
+}
+
+#[derive(Clone, Copy)]
+struct Parts {
+    behind: usize, page: usize, title: usize, close: usize, scroll: usize, body: usize,
+    all: usize, find: usize, away: usize, none: usize,
+    /// The titles of the two groups.
+    heads: [usize; 2],
+    /// Behind the chosen one and what is said of it.
+    ground: usize, words: usize, command: usize, one: usize, remove: usize,
+}
+
+/// What of the page has the keyboard. The views below the chosen one move with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum At { Page, All, Find, Row, One, Remove, Close }
+
+#[derive(Drop)]
+struct State {
+    parts: Option<Parts>,
+    /// Which time it is that the page is open, for what comes when it no longer is.
+    turn: u64,
+    /// The person asked for it, so all are there and not only those that were cut off.
+    is_asked: bool,
+    since: Option<Instant>,
+    offers: Vec<Offer>,
+    /// How many of them have a row by now, and those rows: the view and the mark.
+    most: usize,
+    rows: Vec<(usize, String)>,
+    /// The mark of the chosen one, since when it is that or its command is to be read, and whether a click made it so.
+    picked: String,
+    picked_at: Option<Instant>,
+    by_click: bool,
+    at: At,
+    /// Those that are being started, and what was wrong with others.
+    busy: Vec<String>,
+    wrong: Vec<(String, String)>,
+    /// The machines that haven't said yet what there is, or why they don't.
+    away: Vec<(String, Option<String>)>,
+}
+
+impl State {
+    const fn new() -> State {
+        State {
+            parts: None, turn: 0, is_asked: false, since: None, offers: Vec::new(), most: 0, rows: Vec::new(), picked: String::new(), picked_at: None, by_click: false, at: At::Page,
+            busy: Vec::new(), wrong: Vec::new(), away: Vec::new(),
+        }
+    }
+}
+
+#[derive(Drop)]
+enum News {
+    /// What there is, and whether the person asked for it.
+    Offers(Vec<Offer>, bool),
+    /// The same once more, as something has changed meanwhile.
+    Now(Vec<Offer>),
+    /// What there is on another machine, or why nobody knows.
+    There(String, Result<Vec<Offer>, String>),
+    /// This one was tried, by the page of that turn.
+    Done(String, Result<String, String>, u64),
+    /// The person has had this one taken away.
+    Removed(String, Result<(), String>),
+    /// All that were asked for were tried, by the page of that turn, and whether those were all that one press opens.
+    End(Vec<String>, u64, bool),
+    /// One was opened from its row in the list.
+    Back(String),
+    /// The one of this number that was to be opened again from its row, and why it wasn't.
+    Not(String, String),
+}
+
+static STATE: Mutex<State> = Mutex::new(State::new());
+static HELPER: AtomicUsize = AtomicUsize::new(0);
+static HOOKS: Mutex<Option<Hooks>> = Mutex::new(None);
+static NEWS: Mutex<Vec<News>> = Mutex::new(Vec::new());
+
+/// So many get a row at first, and so many more whenever the end comes in sight: there may be hundreds, and each row is a view.
+const STEP: usize = 40;
+/// A key that is pressed sooner was meant for what was there before.
+const SETTLES: Duration = Duration::from_millis(300);
+/// The same for a page that came by itself.
+const COMES: Duration = Duration::from_millis(700);
+
+/// `f` must not call AppKit.
+fn with<R>(f: impl FnOnce(&mut State) -> R + Drop) -> R { f(&mut STATE.lock()) }
+fn parts() -> Option<Parts> { with(|it| it.parts) }
+fn hooks() -> Option<Hooks> { *HOOKS.lock() }
+
+/// Whether this process has the app's window, so that whatever it starts was asked for by the person.
+pub fn is_app() -> bool { hooks().is_some() }
+pub fn is_open() -> bool { parts().is_some() }
+
+fn tell(news: News) {
+    NEWS.lock().put(news);
+    later(HELPER.load(Ordering::Acquire) as Id, "battleNews:\0");
+}
+
+/// Once, when the app's window is made, on the main thread.
+pub fn begin(hooks: Hooks) {
+    *HOOKS.lock() = Some(hooks);
+    helper();
+    recorder();
+}
+
+/// Offers what was cut off, if that is news. For when the app has started, on any thread; it starts the daemon.
+pub fn look() { gather(false); }
+
+/// Shows what was cut off and what was closed.
+pub fn open() { crate::thread::aside(|| gather(true)); }
+
+/// By its key: opens it, and closes it if all of that is there already.
+pub fn toggle() { if is_open() && with(|it| it.is_asked) { close() } else { open() } }
+
+/// What there is now, those of this Mac.
+fn here() -> Result<(Vec<Offer>, bool), String> {
+    let store = Store::open()?;
+    let mut client = Client::connect().map_err(|e| e.to_string())?;
+    sync(&store, &mut Witness::default(), &mut client)?;
+    let past = Past::of(&store)?;
+    let is_news = past.ended.iter().any(|r| r.state == How::Lost && !r.told);
+    let away = Away::look();
+    Ok((past.ended.iter().map(|r| Offer { record: r.clone(), way: past.way(r, &away), began: began(r), there: None }).listed(), is_news))
+}
+fn gather(asked: bool) {
+    match here() {
+        Ok((all, is_news)) => if asked || is_news { tell(News::Offers(all, asked)); },
+        Err(why) => eprintln!("battle: earlier sessions: {why}"),
+    }
+}
+
+/// The sessions are others now. One that was closed in the list meanwhile is to be seen here, and one that was opened again isn't.
+pub fn renew(all: &[Session]) {
+    static LAST: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let now = all.iter().filter(|it| !it.exited).map(|it| it.mark.clone().unwrap_or_else(|| it.id.clone())).listed();
+    let is_new = { let mut last = LAST.lock(); let is_new = *last != now; *last = now; is_new };
+    if is_new { look_again(); }
+}
+/// The same for whoever knows that something is written down now, on any thread.
+pub fn look_again() {
+    if is_open() { crate::thread::aside(|| if let Ok((all, _)) = here() { tell(News::Now(all)); }); }
+}
+
+/// Asks each machine on its own, so that a slow one is in nobody's way.
+fn ask_there(machines: &[String]) {
+    for host in machines {
+        let host = host.clone();
+        crate::thread::aside(move || { let found = far::offers(&host); tell(News::There(host, found)); });
+    }
+}
+
+/// Starts these again, one after the other. `command` is what the person has read, if it is a command of another machine. `all`: they were
+/// all that one press opens.
+fn bring(marks: Vec<String>, command: Option<String>, all: bool) {
+    let Some(turn) = with(|s| {
+        if marks.is_empty() || !s.busy.is_empty() { return None; }
+        s.busy = marks.clone();
+        s.wrong.clear();
+        Some(s.turn)
+    }) else { return };
+    refresh();
+    crate::thread::aside(move || {
+        let mut ids = Vec::new();
+        // What another machine opens, it holds for itself.
+        let (there, here): (Vec<String>, Vec<String>) = marks.into_iter().partition(|it| far::is_far(it));
+        for it in there {
+            let done = far::go_on(&it, command.as_deref(), true);
+            if let Ok(id) = &done { ids.put(id.clone()); }
+            tell(News::Done(it, done, turn));
+        }
+        if here.is_empty() { return tell(News::End(ids, turn, all)); }
+        let ready = Store::open().and_then(|store| { let held = store.hold("start")?; Ok((store, held)) });
+        for it in here {
+            let done = match &ready { Ok((store, _)) => again(store, &it, None, false), Err(why) => Err(why.clone()) };
+            if let Ok(id) = &done { ids.put(id.clone()); }
+            tell(News::Done(it, done, turn));
+        }
+        tell(News::End(ids, turn, all));
+    });
+}
+
+/// The same from its row in the list or the line over its terminal.
+pub fn reopen(id: &str) {
+    let id = id.to_owned();
+    crate::thread::aside(move || tell(match open_again(&id) { Ok(new) => News::Back(new), Err(why) => News::Not(id, why) }));
+}
+
+/// Those of all machines as if they were one: first what was cut off, in the order in which it was started, then what was closed, the last first.
+fn in_order(mut all: Vec<Offer>) -> Vec<Offer> {
+    lists::sort_by_key(&mut all, |it| if it.record.state == How::Lost { (false, it.record.started) } else { (true, u64::MAX - it.record.ended) });
+    all
+}
+
+impl State {
+    /// Those that one press opens. Not a command that has to be read first, and not what another machine has: that comes in while the
+    /// person is about to press.
+    fn lost(&self) -> Vec<String> {
+        self.offers.iter().filter(|it| it.record.state == How::Lost && it.there.is_none() && !matches!(it.way, Way::NoFolder | Way::Command)).map(|it| it.record.mark.clone()).listed()
+    }
+
+    fn place_of(&self, mark: &str) -> Option<usize> { self.offers.iter().position(|it| it.record.mark == mark) }
+    fn now(&self) -> Option<&Offer> { self.offers.iter().find(|it| it.record.mark == self.picked) }
+    fn pick(&mut self, at: usize) {
+        let new = self.offers.get(at.min(self.offers.len().saturating_sub(1))).map(|it| it.record.mark.clone()).unwrap_or_default();
+        if new != self.picked { (self.picked, self.picked_at, self.by_click) = (new, Some(Instant::now()), false); }
+        self.most = self.most.max(at + 1);
+    }
+
+    /// Takes one away and chooses the one that is now in its place.
+    fn drop_one(&mut self, mark: &str) {
+        let Some(at) = self.place_of(mark) else { return };
+        self.offers.remove(at);
+        if self.picked == mark { self.pick(at); }
+    }
+
+    /// The person has had this one taken off. One that was cut off is a closed one then, should that have been a mistake: `restore::remove`.
+    fn take_off(&mut self, mark: &str) {
+        let Some(at) = self.place_of(mark) else { return };
+        if self.offers[at].record.state != How::Lost || !self.is_asked { return self.drop_one(mark); }
+        self.offers[at].record.state = How::Closed;
+        let all = std::mem::take(&mut self.offers);
+        self.offers = in_order(all);
+        self.pick(at);
+    }
+
+    /// Others are there now, while the person may have chosen something already.
+    fn put(&mut self, all: Vec<Offer>) {
+        let before = self.place_of(&self.picked);
+        self.offers = in_order(all);
+        match self.place_of(&self.picked) { Some(at) => self.most = self.most.max(at + 1), None => self.pick(before.unwrap_or(0)) }
+    }
+
+    fn hear(&mut self, host: &str, found: Result<Vec<Offer>, String>) {
+        match found {
+            Ok(new) => {
+                lists::keep(&mut self.away, |it| it.0 != host);
+                let mut all = std::mem::take(&mut self.offers);
+                lists::keep(&mut all, |it| it.there.as_ref().is_none_or(|it| it.host != host));
+                all.put_all(new);
+                self.put(all);
+            }
+            Err(why) => for it in self.away.iter_mut().filter(|it| it.0 == host) { it.1 = Some(why.clone()); }
+        }
+    }
+
+    /// Which machines are missing here, and why.
+    fn away_words(&self) -> String {
+        let mut all = self.away.iter().filter_map(|(host, why)| why.as_ref().map(|why| if why.contains(host.as_str()) { why.clone() } else { format!("{host}: {why}") })).listed();
+        let asked = self.away.iter().filter(|it| it.1.is_none()).map(|it| it.0.clone()).listed();
+        if !asked.is_empty() { all.put(say!("Asking {name}…", name = words::list(&asked))); }
+        all.join("\n")
+    }
+}
+
+fn news(_: Id, _: Id) {
+    let all = std::mem::take(&mut *NEWS.lock());
+    for one in all {
+        let is_here = |turn: u64| with(|s| s.parts.is_some() && s.turn == turn);
+        match one {
+            News::Offers(all, asked) => show(all, asked),
+            // While some are being opened the list goes by what comes of each.
+            News::Now(new) => with(|s| if s.parts.is_some() && s.busy.is_empty() {
+                let is_asked = s.is_asked;
+                let mut all = std::mem::take(&mut s.offers);
+                lists::keep(&mut all, |it| it.there.is_some());
+                all.put_all(new.into_iter().filter(|it| is_asked || it.record.state == How::Lost));
+                s.put(all);
+            }),
+            News::There(host, found) => with(|s| if s.parts.is_some() { s.hear(&host, found); }),
+            News::Removed(mark, done) => {
+                with(|s| { s.busy.clear(); match done { Ok(()) => s.take_off(&mark), Err(why) => { s.picked = mark.clone(); s.wrong.put((mark, why)); } } });
+            }
+            // Whoever has gone elsewhere hears of what went wrong there.
+            News::Done(_, done, turn) if !is_here(turn) => if let Err(why) = done { crate::app::hint(&why); },
+            News::Done(mark, Ok(_), _) => with(|s| { lists::keep(&mut s.busy, |it| *it != mark); s.drop_one(&mark); }),
+            News::Done(mark, Err(why), _) => with(|s| { lists::keep(&mut s.busy, |it| *it != mark); s.picked = mark.clone(); s.wrong.put((mark, why)); }),
+            News::Not(id, why) => crate::sidebar::still_open(&id, &why),
+            News::Back(id) => came_back(vec![id]),
+            // They are in the list, and the person is where they went.
+            News::End(_, turn, _) if !is_here(turn) => {}
+            News::End(ids, _, all) => {
+                // After all others a command that has to be read is what is left to do here.
+                let is_done = with(|s| {
+                    if !s.wrong.is_empty() { return false; }
+                    let left = s.offers.iter().position(|it| all && it.record.state == How::Lost && it.there.is_none() && it.way == Way::Command);
+                    if let Some(at) = left { s.pick(at); s.at = At::Row; }
+                    left.is_none()
+                });
+                if is_done { close(); } else { look_again(); }
+                came_back(ids);
+            }
+        }
+    }
+    refresh();
+}
+fn came_back(ids: Vec<String>) { if let (Some(it), false) = (hooks(), ids.is_empty()) { (it.came_back)(ids); } }
+
+// ---- Opening and closing
+
+fn show(all: Vec<Offer>, asked: bool) {
+    let is_there = is_open();
+    if !is_there {
+        let Some(hooks) = hooks() else { return };
+        let Some(behind) = (hooks.place)(asked) else {
+            // They are at something else already, and hear of it where they come back to.
+            let key = chords::key(Do::Past);
+            if !asked { crate::app::hint(&if key.is_empty() { tr!("Some sessions were cut off. Past Sessions shows them").to_owned() } else { say!("Some sessions were cut off. {key} shows them", key) }); }
+            return;
+        };
+        // SAFETY: our view in its window; a message to nil gives nil.
+        unsafe {
+            let app = send(class("NSApplication\0"), sel("sharedApplication\0"));
+            if !send(send(behind, sel("window\0")), sel("attachedSheet\0")).is_null() || !send(app, sel("modalWindow\0")).is_null() { return; }
+        }
+        view::finish_composing(behind);
+        with(|s| *s = State { turn: s.turn + 1, since: Some(Instant::now()), most: STEP, ..State::new() });
+        build(behind);
+        // First, or the program behind hears that the focus goes.
+        view::cover(behind);
+        frame::cover(true);
+    }
+    // Offered by itself only once: later the menu has them.
+    let marks: Vec<String> = all.iter().map(|it| it.record.mark.clone()).listed();
+    let _ = Store::open().and_then(|store| store.change(|all| for r in all.iter_mut() { if marks.contains(&r.mark) { r.told = true; } }));
+    let machines = if asked { far::machines() } else { Vec::new() };
+    with(|s| {
+        s.is_asked |= asked;
+        s.away = machines.iter().map(|it| (it.clone(), None)).listed();
+        // Nobody asked for what they closed themselves.
+        s.put(all.into_iter().filter(|it| asked || it.record.state == How::Lost).listed());
+        // Return is for all of them where there are some to open at once, and else for the one that was closed last.
+        if !is_there { s.at = if s.lost().is_empty() { At::Row } else { At::All }; }
+    });
+    refresh();
+    if !is_there { give_keys(); changed(); }
+    ask_there(&machines);
+}
+
+/// Closes it, and the terminal has the keyboard again.
+pub fn close() {
+    let Some(p) = parts() else { return };
+    // SAFETY: our views, on the main thread.
+    unsafe {
+        let has_keys = has_keys(p);
+        if has_keys { send_id(send(p.page as Id, sel("window\0")), sel("makeFirstResponder:\0"), NIL); }
+        with(|s| *s = State { turn: s.turn, ..State::new() });
+        take_away(p);
+        view::uncover(p.behind as Id, has_keys);
+        frame::cover(false);
+    }
+    changed();
+}
+fn changed() { if let Some(it) = hooks() { (it.changed)(); } }
+
+/// Its views go. One of its buttons may have been pressed for this.
+fn take_away(p: Parts) {
+    glow::clear();
+    // SAFETY: a view of ours, which is the pool's from here on.
+    unsafe {
+        send_ids3(center(), sel("removeObserver:name:object:\0"), helper(), NIL, NIL);
+        drop_view(p.page);
+    }
+}
+unsafe fn drop_view(it: usize) {
+    // SAFETY: a view of ours.
+    unsafe { send(send(it as Id, sel("retain\0")), sel("autorelease\0")); send(it as Id, sel("removeFromSuperview\0")); }
+}
+
+/// The settings are others now, whoever changed them.
+pub fn follow(changed: &[&'static Setting]) {
+    let Some(p) = parts() else { return };
+    if LANGUAGE.is_in(changed) {
+        // All is made anew, in the other language.
+        let had_keys = has_keys(p);
+        with(|s| s.rows.clear());
+        take_away(p);
+        build(p.behind as Id);
+        refresh();
+        if had_keys { give_keys(); }
+    } else { refresh(); }
+}
+
+// ---- What AppKit calls
+
+#[repr(C)]
+#[derive(Drop)]
+struct Super { object: Id, class: Id }
+
+unsafe extern "C" {
+    #[link_name = "objc_msgSendSuper"]
+    fn super_flag_one(to: *const Super, sel: Sel, a: Id) -> bool;
+    #[link_name = "objc_msgSend"]
+    fn get_code(to: Id, sel: Sel) -> u16;
+    #[link_name = "objc_msgSend"]
+    fn observe(to: Id, sel: Sel, who: Id, what: Sel, name: Id, of: Id);
+}
+
+fn center() -> Id {
+    // SAFETY: a class method of NSNotificationCenter.
+    unsafe { send(class("NSNotificationCenter\0"), sel("defaultCenter\0")) }
+}
+
+fn helper() -> Id {
+    let before = HELPER.load(Ordering::Acquire);
+    if before != 0 { return before as Id; }
+    // SAFETY: each function has the shape that AppKit's headers give the method. The object is never released.
+    unsafe {
+        let it = subclass("NSObject\0", "BattlePastHelper\0");
+        let mut ok = true;
+        let actions: [(&str, fn(Id, Id)); 8] = [("battleNews:\0", news), ("battleClose:\0", |_, _| close()), ("battleAll:\0", all_pressed), ("battleFind:\0", find_pressed),
+            ("battleRow:\0", row_pressed), ("battleOne:\0", one_pressed), ("battleRemove:\0", remove_pressed), ("battleScrolled:\0", scrolled)];
+        for (name, f) in actions { ok &= add_action(it, name, f); }
+        objc_registerClassPair(it);
+        let page = subclass("NSView\0", "BattlePast\0");
+        ok &= add_draw(page, sel("drawRect:\0"), draw_page, types::DRAW.as_ptr());
+        ok &= add_size(page, sel("resizeSubviewsWithOldSize:\0"), resized, types::SIZE.as_ptr());
+        for name in ["isFlipped\0", "isOpaque\0", "acceptsFirstResponder\0"] { ok &= add_flag(page, sel(name), yes, types::FLAG.as_ptr()); }
+        ok &= add_action(page, "keyDown:\0", key_down);
+        ok &= add_flag_one(page, sel("performKeyEquivalent:\0"), key_equivalent, types::FLAG_ONE.as_ptr());
+        // None of it is for the program behind.
+        for name in ["paste:\0", "copy:\0", "copyAsItLooks:\0", "selectAll:\0", "keyUp:\0", "mouseUp:\0", "mouseDragged:\0", "rightMouseDown:\0", "otherMouseDown:\0", "scrollWheel:\0"] { ok &= add_action(page, name, nothing); }
+        ok &= add_action(page, "mouseDown:\0", clicked);
+        objc_registerClassPair(page);
+        let body = subclass("NSView\0", "BattlePastBody\0");
+        ok &= add_flag(body, sel("isFlipped\0"), yes, types::FLAG.as_ptr());
+        objc_registerClassPair(body);
+        assert!(ok, "a method was not added");
+        let made = send(send(it, sel("alloc\0")), sel("init\0"));
+        HELPER.store(made as usize, Ordering::Release);
+        made
+    }
+}
+
+extern "C" fn yes(_: Id, _: Sel) -> bool { true }
+fn nothing(_: Id, _: Id) {}
+extern "C" fn resized(_: Id, _: Sel, _: Size) { lay(); }
+extern "C" fn draw_page(page: Id, _: Sel, _: Rect) {
+    // SAFETY: our view, while AppKit draws it.
+    theme::fill(Role::Page, unsafe { get_rect(page, sel("bounds\0")) }, 0.0);
+}
+
+/// How many clicks there were by now, if it is the mouse that presses.
+fn clicks() -> Option<isize> {
+    // SAFETY: what is done now, or nil. 1 and 2 are the button of the mouse going down and up.
+    unsafe {
+        let event = send(send(class("NSApplication\0"), sel("sharedApplication\0")), sel("currentEvent\0"));
+        if !event.is_null() && matches!(get_int(event, sel("type\0")), 1 | 2) { Some(get_int(event, sel("clickCount\0"))) } else { None }
+    }
+}
+/// The second click of a double one is for what the first one chose, though something else may have come under the pointer since.
+fn is_second() -> bool { clicks().is_some_and(|it| it > 1) && with(|s| s.by_click) }
+
+/// A click chooses a row, and a second one right after it opens that. By a key, or as VoiceOver presses it, the chosen one opens.
+fn row_pressed(_: Id, row: Id) {
+    if instant::is_repeated() { return; }
+    if is_second() { return go_on(); }
+    let Some(at) = with(|s| s.rows.iter().position(|it| it.0 == row as usize)) else { return };
+    let is_click = clicks().is_some();
+    if !is_click && with(|s| s.offers.get(at).is_some_and(|it| it.record.mark == s.picked)) { return go_on(); }
+    let before = top_of(row as usize);
+    with(|s| { s.pick(at); s.by_click = is_click; s.at = At::Row; });
+    refresh();
+    // It stays where it is seen, though what was said of another one above it is gone.
+    if let (Some(p), true) = (parts(), is_click) { roll(p, top_of(row as usize) - before); to_sight(); }
+}
+fn find_pressed(_: Id, _: Id) { if is_second() { go_on() } else if let Some(it) = hooks() { (it.find)(); } }
+/// Beside every button, where the second click of a double one can be too, as the rows have moved.
+fn clicked(_: Id, _: Id) { if is_second() { go_on(); } }
+fn all_pressed(_: Id, _: Id) {
+    if is_second() { return go_on(); }
+    let is_early = with(|s| !s.is_asked && s.since.is_some_and(|it| it.elapsed() < COMES));
+    if instant::is_repeated() || clicks().is_none() && is_early { return; }
+    bring(with(|s| s.lost()), None, true);
+}
+/// Opens the chosen one. For a command that has to be read first the keyboard goes to the button that runs it, and no further.
+fn go_on() {
+    let Some((mark, way)) = with(|s| s.now().map(|it| (it.record.mark.clone(), it.way.clone()))) else { return };
+    match way {
+        Way::NoFolder => {}
+        // From here on it is there to be read, whoever has pressed twice.
+        Way::Command => { with(|s| { s.at = At::One; s.picked_at = Some(Instant::now()); }); give_keys(); }
+        _ => bring(vec![mark], None, false),
+    }
+}
+fn one_pressed(_: Id, _: Id) {
+    if instant::is_repeated() { return; }
+    if is_second() { return go_on(); }
+    // What there is to read has to have been there for a moment.
+    if with(|s| s.now().is_some_and(|it| it.way == Way::Command) && s.picked_at.is_some_and(|it| it.elapsed() < SETTLES)) { return; }
+    let Some((mark, command)) = with(|s| s.now().filter(|it| it.way != Way::NoFolder).map(|it| (it.record.mark.clone(), it.there.as_ref().and_then(|there| there.command.clone().filter(|_| it.way == Way::Command))))) else { return };
+    bring(vec![mark], command, false);
+}
+fn remove_pressed(_: Id, _: Id) { if is_second() { go_on() } else { remove() } }
+fn remove() {
+    if instant::is_repeated() { return; }
+    let Some(mark) = with(|s| s.now().filter(|_| s.busy.is_empty()).map(|it| it.record.mark.clone())) else { return };
+    if far::is_far(&mark) {
+        // No row says that it opens, and nothing else can be pressed.
+        with(|s| { s.busy = vec![String::new()]; s.wrong.clear(); });
+        crate::thread::aside(move || { let done = far::remove(&mark); tell(News::Removed(mark, done)); });
+    } else {
+        let done = super::remove(&mark);
+        with(|s| match done { Ok(()) => s.take_off(&mark), Err(why) => { lists::keep(&mut s.wrong, |it| it.0 != mark); s.wrong.put((mark, why)); } });
+    }
+    refresh();
+}
+
+fn held(event: Id) -> isize {
+    // SAFETY: the event of a key.
+    unsafe { get_int(event, sel("modifierFlags\0")) & (1 << 17 | 1 << 18 | 1 << 19 | 1 << 20) }
+}
+/// What none of the buttons takes.
+fn key_down(page: Id, event: Id) {
+    // SAFETY: the event of a key.
+    unsafe {
+        let code = get_code(event, sel("keyCode\0"));
+        if code == 48 { send_id(send(page, sel("window\0")), sel(if held(event) & 1 << 17 == 0 { "selectNextKeyView:\0" } else { "selectPreviousKeyView:\0" }), NIL); return; }
+        if held(event) != 0 { return; }
+        match code {
+            53 => close(),
+            125 | 126 => step(0),
+            // Page up and down, and the two ends.
+            116 => step(-8),
+            121 => step(8),
+            115 => step(-(1 << 20)),
+            119 => step(1 << 20),
+            _ => {}
+        }
+    }
+}
+extern "C" fn key_equivalent(page: Id, me: Sel, event: Id) -> bool {
+    // SAFETY: as AppKit's header has it.
+    unsafe {
+        if get_code(event, sel("keyCode\0")) == 51 && held(event) == 1 << 20 { remove(); return true; }
+        super_flag_one(&Super { object: page, class: class("NSView\0") }, me, event)
+    }
+}
+
+/// Chooses the one that is so many rows further, and has the keyboard there.
+fn step(by: isize) {
+    with(|s| {
+        if let Some(at) = s.place_of(&s.picked) { s.pick(at.saturating_add_signed(by).min(s.offers.len() - 1)); }
+        s.at = At::Row;
+    });
+    refresh();
+    give_keys();
+}
+/// The arrows go through the rows, and from what is above them or belongs to one of them to the next.
+fn arrow(from: Id, by: isize) -> bool {
+    let Some(p) = parts() else { return false };
+    let from = from as usize;
+    let beside = |to: At| { with(|s| s.at = to); give_keys(); true };
+    if with(|s| s.rows.iter().any(|it| it.0 == from)) {
+        // Up from the first one is what is above it.
+        if by < 0 && with(|s| s.place_of(&s.picked)) == Some(0) { return beside(At::Find); }
+        step(by);
+        return true;
+    }
+    match (from, by < 0) {
+        (it, true) if it == p.find && !is_hidden(p.all) => beside(At::All),
+        (it, false) if it == p.all => beside(At::Find),
+        (it, false) if it == p.find => beside(At::Row),
+        (it, true) if it == p.one => beside(At::Row),
+        (it, false) if it == p.one => beside(At::Remove),
+        (it, true) if it == p.remove => beside(if can_open() { At::One } else { At::Row }),
+        (it, false) if it == p.remove => { step(1); true }
+        _ => true,
+    }
+}
+fn reached(it: Id, by_key: bool) {
+    let Some(p) = parts() else { return };
+    let it = it as usize;
+    let at = [(p.all, At::All), (p.find, At::Find), (p.one, At::One), (p.remove, At::Remove), (p.close, At::Close)].into_iter().find(|own| own.0 == it).map(|own| own.1);
+    with(|s| s.at = at.unwrap_or(At::Row));
+    if by_key { to_sight(); }
+}
+/// The next ones have a row before the end is seen.
+fn scrolled(_: Id, _: Id) {
+    let Some(p) = parts() else { return };
+    // SAFETY: our views.
+    let (seen, all) = unsafe { (get_rect(send(p.scroll as Id, sel("contentView\0")), sel("bounds\0")), get_rect(p.body as Id, sel("frame\0")).size.h) };
+    if seen.size.h > 0.0 && seen.origin.y + seen.size.h * 2.0 > all && with(|s| { let is = s.most < s.offers.len(); if is { s.most += STEP; } is }) { later(helper(), "battleNews:\0"); }
+}
+
+// ---- The keyboard, and what is seen
+
+fn has_keys(p: Parts) -> bool {
+    // SAFETY: a view of ours. What has the keyboard can be the window itself, which is no view.
+    unsafe {
+        let first = send(send(p.page as Id, sel("window\0")), sel("firstResponder\0"));
+        !first.is_null() && get_flag_id(first, sel("isKindOfClass:\0"), class("NSView\0")) && get_flag_id(first, sel("isDescendantOf:\0"), p.page as Id)
+    }
+}
+fn is_hidden(it: usize) -> bool {
+    // SAFETY: a view of ours.
+    unsafe { get_flag(it as Id, sel("isHidden\0")) }
+}
+fn can_open() -> bool { with(|s| s.busy.is_empty() && s.now().is_some_and(|it| it.way != Way::NoFolder)) }
+
+/// Gives the keyboard to what is meant to have it, or if that can't be used now, to the chosen row.
+fn give_keys() {
+    let Some(p) = parts() else { return };
+    let row = with(|s| s.rows.iter().find(|it| it.1 == s.picked).map(|it| it.0));
+    let is_free = with(|s| s.busy.is_empty());
+    let to = match with(|s| s.at) {
+        At::All if is_free && !is_hidden(p.all) => p.all,
+        At::Find => p.find,
+        At::Close => p.close,
+        At::One if row.is_some() && can_open() => p.one,
+        At::Remove if row.is_some() && is_free => p.remove,
+        _ => row.unwrap_or(p.page),
+    };
+    // SAFETY: a view of ours in our window.
+    unsafe {
+        let window = send(p.page as Id, sel("window\0"));
+        if send(window, sel("firstResponder\0")) != to as Id { send_id(window, sel("makeFirstResponder:\0"), to as Id); }
+    }
+}
+fn top_of(it: usize) -> f64 {
+    // SAFETY: a view of ours.
+    unsafe { get_rect(it as Id, sel("frame\0")) }.origin.y
+}
+fn roll(p: Parts, by: f64) {
+    // SAFETY: our view, in the one that rolls.
+    unsafe {
+        let at = get_rect(send(p.scroll as Id, sel("contentView\0")), sel("bounds\0"));
+        let most = (get_rect(p.body as Id, sel("frame\0")).size.h - at.size.h).max(0.0);
+        send_point(p.body as Id, sel("scrollPoint:\0"), Point { x: 0.0, y: (at.origin.y + by).clamp(0.0, most) });
+    }
+}
+/// The chosen one with all that is said of it, or the top, where the buttons for all are.
+fn to_sight() {
+    let Some(p) = parts() else { return };
+    // SAFETY: views of ours.
+    unsafe {
+        let at = match with(|s| s.at) {
+            At::All | At::Find => rect(0.0, 0.0, 1.0, BUTTON),
+            At::Row | At::One | At::Remove if !is_hidden(p.ground) => {
+                let at = get_rect(p.ground as Id, sel("frame\0"));
+                // With its title, if that is right above.
+                let above = if at.origin.y <= p.heads.iter().filter(|it| !is_hidden(**it)).map(|it| top_of(*it) + BUTTON).fold(0.0, |a, b| if b <= at.origin.y + BUTTON { b } else { a }) { BUTTON + NEAR } else { NEAR };
+                rect(0.0, at.origin.y - above, 1.0, at.size.h + above + NEAR)
+            }
+            _ => return,
+        };
+        send_rect(p.body as Id, sel("scrollRectToVisible:\0"), at);
+    }
+}
+
+// ---- What it says
+
+fn build(behind: Id) {
+    let help = helper();
+    knob::tell(Ears { arrow, focus: reached, draw: draw_row });
+    // SAFETY: calls as AppKit's headers have them, on the main thread. What is made is kept by the view that it is in.
+    unsafe {
+        let made = |of: &str| send(send_rect(send(class(of), sel("alloc\0")), sel("initWithFrame:\0"), Rect::default()), sel("autorelease\0"));
+        let all = get_rect(behind, sel("bounds\0")).size;
+        let page = made("BattlePast\0");
+        send_rect(page, sel("setFrame:\0"), rect(0.0, 0.0, all.w, all.h));
+        send_flag(page, sel("setWantsLayer:\0"), true);
+        send_flag(page, sel("setClipsToBounds:\0"), true);
+        send_int(page, sel("setAutoresizingMask:\0"), 2 | 16);
+        send_id(page, sel("setAccessibilityRole:\0"), string("AXGroup"));
+        send_id(page, sel("setAccessibilityLabel:\0"), string(tr!("Past sessions")));
+        let on = |it: Id| { send_id(page, sel("addSubview:\0"), it); it as usize };
+        let heading = |words: &str| { let it = theme::thin_label(words, Face::Strong, Role::Name); send_id(it, sel("setAccessibilityRole:\0"), string("AXHeading")); it };
+        let title = on(heading(tr!("Past sessions")));
+        let close = on(knob::button(Kind::Quiet, tr!("Close  esc"), help, "battleClose:\0"));
+        let scroll = made("NSScrollView\0");
+        send_flag(scroll, sel("setDrawsBackground:\0"), false);
+        send_flag(scroll, sel("setHasVerticalScroller:\0"), true);
+        send_flag(scroll, sel("setAutohidesScrollers:\0"), true);
+        let body = made("BattlePastBody\0");
+        send_id(scroll, sel("setDocumentView:\0"), body);
+        on(scroll);
+        let clip = send(scroll, sel("contentView\0"));
+        send_flag(clip, sel("setPostsBoundsChangedNotifications:\0"), true);
+        observe(center(), sel("addObserver:selector:name:object:\0"), help, sel("battleScrolled:\0"), string("NSViewBoundsDidChangeNotification"), clip);
+        let on = |it: Id| { send_id(body, sel("addSubview:\0"), it); it as usize };
+        let small = |face: Face, role: Role| on(theme::thin_paragraph("", face, role));
+        let ground = theme::area(body, Role::Control, Rect::default(), ROUND) as usize;
+        let all = on(knob::button(Kind::First, "", help, "battleAll:\0"));
+        let find = on(knob::button(Kind::Quiet, "", help, "battleFind:\0"));
+        let away = small(Face::Small, Role::Quiet);
+        let none = small(Face::Name, Role::Quiet);
+        let heads = [on(heading(tr!("Cut off" as "the title of several past sessions"))), on(heading(tr!("Closed")))];
+        let (words, command) = (small(Face::Small, Role::Quiet), small(Face::Command, Role::Name));
+        let one = on(knob::button(Kind::Button, "", help, "battleOne:\0"));
+        let remove = on(knob::button(Kind::Quiet, "", help, "battleRemove:\0"));
+        send_id(remove as Id, sel("setToolTip:\0"), string("⌘⌫"));
+        with(|it| it.parts = Some(Parts { behind: behind as usize, page: page as usize, title, close, scroll: scroll as usize, body: body as usize, all, find, away, none, heads, ground, words, command, one, remove }));
+        send_id(behind, sel("addSubview:\0"), page);
+    }
+}
+
+fn command_of(it: &Offer) -> String {
+    let own = || shown(&it.record.program, it.record.command.as_ref().map_or(&[], |all| all.as_slice()));
+    it.there.as_ref().and_then(|it| it.command.clone()).unwrap_or_else(own)
+}
+
+/// What there is to say of the chosen one, whether that is something wrong, and the command that has to be read.
+fn words(s: &State) -> Option<(String, bool, String)> {
+    let it = s.now()?;
+    if let Some((_, why)) = s.wrong.iter().find(|(mark, _)| *mark == s.picked) { return Some((why.clone(), true, String::new())); }
+    let program = list::base(&it.record.program);
+    let is_full = it.there.as_ref().map_or_else(|| SESSION_FULL_ACCESS.is_on() && !it.record.asks && agent::of(program).is_some_and(|it| it.has_full()), |it| it.is_full);
+    let rights = if is_full {
+        tr!("It gets full access, as is set.")
+    } else { tr!("Options that skip permissions don't come back.") };
+    let what = match it.way {
+        Way::NoFolder => return Some((say!("The folder is gone: {folder}", folder = it.record.cwd), true, String::new())),
+        Way::Command => return Some((tr!("The program gave this command. Read it before you run it in that folder.").to_owned(), false, command_of(it))),
+        Way::Talk if !is_claude(&it.record.program) => words::sentences(&[tr!("Goes on with the conversation in the same folder."), rights]),
+        Way::Talk => words::sentences(&[tr!("Goes on with the conversation in the same folder and account."), rights]),
+        Way::Fresh => tr!("Nothing was said in it, so a new conversation begins.").to_owned(),
+        Way::Shell if program.ends_with("sh") => tr!("Opens a shell in that folder.").to_owned(),
+        Way::Shell if is_codex(program) => tr!("Codex didn't tell which conversation it had, so only a shell opens in that folder. `codex resume` there has them all.").to_owned(),
+        Way::Shell => say!("Opens only a shell in that folder. {program} doesn't run again.", program),
+    };
+    Some((what, false, String::new()))
+}
+
+/// The folder, and what tells it from others there. `is_short`: no more of the path than its last part.
+fn place(it: &Offer, is_short: bool) -> String {
+    let r = &it.record;
+    let folder = |whole: String| if is_short { format!("…/{}", start::name_in(&r.cwd)) } else { start::composed(&whole) };
+    if let Some(there) = &it.there {
+        // The machine comes first.
+        let folder = folder(start::shorten(&r.cwd, ""));
+        return [Some(there.host.as_str()), Some(folder.as_str()), r.branch.as_deref(), there.account.as_deref()].into_iter().flatten().collect::<Vec<&str>>().join(" · ");
+    }
+    let folder = folder(crate::sidebar::tilde(&r.cwd, &crate::env::home().unwrap_or_default()));
+    let account = r.account.as_ref().filter(|it| !account::is_usual(it) && account::has_several(&r.program)).map(|it| account::shown(it));
+    [Some(folder.as_str()), r.branch.as_deref(), account].into_iter().flatten().collect::<Vec<&str>>().join(" · ")
+}
+fn title(it: &Offer) -> String { it.began.clone().unwrap_or_else(|| name(&it.record)) }
+
+/// What there is to know before one is chosen, and whether something is wrong with it. That a conversation goes on is as usual, and isn't said.
+fn way_words(s: &State, it: &Offer) -> (&'static str, bool) {
+    if s.busy.contains(&it.record.mark) { return (tr!("Opening…"), false); }
+    if s.wrong.iter().any(|own| own.0 == it.record.mark) { return (tr!("Didn't open"), true); }
+    match it.way { Way::Talk => ("", false), Way::Fresh => (tr!("New talk"), false), Way::Command => (tr!("Its command"), false), Way::Shell => (tr!("Shell"), false), Way::NoFolder => (tr!("No folder"), true) }
+}
+
+fn say(label: usize, words: &str) {
+    // SAFETY: a label of ours.
+    unsafe { if text_of(send(label as Id, sel("stringValue\0"))) != words { send_id(label as Id, sel("setStringValue:\0"), string(words)); } }
+    hide(label, words.is_empty());
+}
+
+/// A view stays with its place, so that nothing blinks.
+fn put_rows(p: Parts) {
+    let views = with(|s| s.rows.iter().map(|it| it.0).listed());
+    let all = with(|s| s.offers.iter().take(s.most).map(|it| {
+        let (way, _) = way_words(s, it);
+        // Of the chosen one all is heard that is said below it.
+        let more = if it.record.mark == s.picked { words(s).map(|it| [it.0.as_str(), it.2.as_str()].join("\n").trim().to_owned()) } else { None }.unwrap_or_default();
+        let place = place(it, false);
+        let heard = [title(it).as_str(), way, ago(it.record.ended, now()).as_str(), place.as_str(), more.as_str()].into_iter().filter(|it| !it.is_empty()).collect::<Vec<_>>().join(", ");
+        (it.record.mark.clone(), heard, place)
+    }).listed());
+    let mut new = Vec::new();
+    for (at, (mark, heard, place)) in all.into_iter().enumerate() {
+        // SAFETY: a view for ours to keep.
+        unsafe {
+            let view = views.get(at).copied().unwrap_or_else(|| {
+                let it = knob::button(Kind::Picture, "", helper(), "battleRow:\0");
+                send_id(it, sel("setAccessibilityRole:\0"), string("AXButton"));
+                send_id(p.body as Id, sel("addSubview:\0"), it);
+                it as usize
+            });
+            send_id(view as Id, sel("setAccessibilityLabel:\0"), string(&heard));
+            send_id(view as Id, sel("setToolTip:\0"), string(&place));
+            send_flag(view as Id, sel("setNeedsDisplay:\0"), true);
+            new.put((view, mark));
+        }
+    }
+    // SAFETY: views of ours. One may have been pressed for this.
+    for it in views.iter().skip(new.len()) { unsafe { drop_view(*it); } }
+    with(|s| s.rows = new);
+}
+
+/// Has everything on the page as it is now, with the keyboard where it was.
+fn refresh() {
+    let Some(p) = parts() else { return };
+    let had_keys = has_keys(p);
+    glow::clear();
+    put_rows(p);
+    let (said, is_lost, lost, is_busy, is_opening, away, is_none) = with(|s| (words(s), s.now().is_some_and(|it| it.record.state == How::Lost), s.lost().len(), !s.busy.is_empty(), s.busy.iter().any(|it| !it.is_empty()), s.away_words(), s.offers.is_empty()));
+    let is_command = said.as_ref().is_some_and(|it| !it.2.is_empty());
+    let (what, is_wrong, command) = said.unwrap_or_default();
+    // SAFETY: buttons of ours.
+    unsafe {
+        let title = |it: usize, words: &str| { send_id(it as Id, sel("setTitle:\0"), string(words)); };
+        title(p.all, &if is_opening { tr!("Opening…").to_owned() } else { say!("Open all again ({lost})", lost) });
+        title(p.one, if is_command { tr!("Run this command") } else { tr!("Open again") });
+        title(p.remove, if is_lost { tr!("Move to closed" as "a past session that was cut off") } else { tr!("Remove from history") });
+        title(p.find, &chords::with_key(tr!("Find what was said"), Do::Find));
+        send_flag(p.all as Id, sel("setEnabled:\0"), !is_busy);
+        send_flag(p.one as Id, sel("setEnabled:\0"), can_open());
+        send_flag(p.remove as Id, sel("setEnabled:\0"), !is_busy);
+        for it in [p.all, p.one, p.remove, p.find] { send_flag(it as Id, sel("setNeedsDisplay:\0"), true); }
+    }
+    hide(p.all, lost == 0);
+    say(p.away, &away);
+    say(p.none, if is_none { tr!("Sessions that were closed or cut off are here, to open them again. There are none now.") } else { "" });
+    say(p.words, &what);
+    theme::dress(p.words as Id, Face::Small, if is_wrong { Role::Fail } else { Role::Quiet });
+    say(p.command, &command);
+    for it in [p.ground, p.one, p.remove] { hide(it, is_none); }
+    lay();
+    chain(p);
+    if had_keys { give_keys(); }
+}
+
+// ---- Where it stands
+
+fn lay() {
+    let Some(p) = parts() else { return };
+    // SAFETY: our view.
+    let all = unsafe { get_rect(p.page as Id, sel("bounds\0")) }.size;
+    let edge = if all.w >= theme::page_beside() { theme::PAGE_EDGE } else { EDGE };
+    let room = (all.w - edge * 2.0).max(1.0);
+    let wide = room.min(theme::page_wide());
+    let close = knob::size(p.close as Id);
+    set_frame(p.close, rect(edge + room - (close.w - NEAR), EDGE, close.w, close.h));
+    theme::put(p.title as Id, edge, theme::base(EDGE, BUTTON, Face::Strong), (room - close.w).max(1.0), None);
+    let top = EDGE + BUTTON + NEAR;
+    set_frame(p.scroll, rect(0.0, top, all.w, (all.h - top).max(0.0)));
+
+    let mut y = 0.0;
+    let find = knob::size(p.find as Id);
+    // Its words begin where the others do.
+    let mut x = edge - NEAR;
+    if !is_hidden(p.all) {
+        let own = knob::size(p.all as Id);
+        set_frame(p.all, rect(edge, y, own.w, own.h));
+        if own.w + NEAR + find.w <= wide { x = edge + own.w + NEAR; } else { y += BUTTON + TIGHT; }
+    }
+    set_frame(p.find, rect(x, y, find.w, find.h));
+    y += BUTTON + NEAR;
+    for it in [p.away, p.none] { if !is_hidden(it) { y += theme::lay(it as Id, edge, y, wide) + NEAR; } }
+
+    let (rows, groups, picked) = with(|s| (s.rows.clone(), s.offers.iter().map(|it| usize::from(it.record.state != How::Lost)).listed(), s.picked.clone()));
+    for (at, it) in p.heads.iter().enumerate() { hide(*it, !groups.contains(&at)); }
+    let mut before = None;
+    for (n, (view, mark)) in rows.iter().enumerate() {
+        if before != groups.get(n).copied() {
+            before = groups.get(n).copied();
+            y += if n == 0 { 0.0 } else { theme::page_group() - NEAR };
+            if let Some(it) = before { theme::put(p.heads[it] as Id, edge, theme::base(y, BUTTON, Face::Strong), wide, None); }
+            y += BUTTON;
+        }
+        let begin = y;
+        set_frame(*view, rect(edge - NEAR, y, wide + NEAR * 2.0, TALL + NEAR));
+        y += TALL + NEAR;
+        if *mark != picked { continue; }
+        y += TIGHT;
+        y += theme::lay(p.words as Id, edge, y, wide) + NEAR;
+        if !is_hidden(p.command) { y += theme::lay(p.command as Id, edge, y, wide) + NEAR; }
+        let (one, remove) = (knob::size(p.one as Id), knob::size(p.remove as Id));
+        set_frame(p.one, rect(edge, y, one.w, one.h));
+        let is_beside = one.w + TIGHT + remove.w <= wide;
+        if !is_beside { y += BUTTON + TIGHT; }
+        set_frame(p.remove, rect(if is_beside { edge + one.w + TIGHT } else { edge - NEAR }, y, remove.w, remove.h));
+        y += BUTTON + NEAR;
+        set_frame(p.ground, rect(edge - NEAR, begin, wide + NEAR * 2.0, y - begin));
+    }
+    // SAFETY: our view.
+    unsafe { send_size(p.body as Id, sel("setFrameSize:\0"), Size { w: all.w, h: y + theme::page_group() }); }
+}
+
+/// All that Tab goes through, from top to bottom and around: of the rows only the chosen one, as the arrows go on from there.
+fn chain(p: Parts) {
+    let row = with(|s| s.rows.iter().find(|it| it.1 == s.picked).map(|it| it.0));
+    let all = [Some(p.all), Some(p.find), row, Some(p.one), Some(p.remove), Some(p.close)].into_iter().flatten().filter(|it| !is_hidden(*it)).listed();
+    for (at, it) in all.iter().enumerate() {
+        // SAFETY: views of ours that are in the page.
+        unsafe { send_id(*it as Id, sel("setNextKeyView:\0"), all[(at + 1) % all.len()] as Id); }
+    }
+}
+
+/// A row: the name, at the right how it is and when that was, and below them where.
+fn draw_row(it: Id, lit: Option<bool>) {
+    let Some((own, (way, is_wrong), is_picked)) = with(|s| {
+        let mark = &s.rows.iter().find(|own| own.0 == it as usize)?.1;
+        let own = s.offers.iter().find(|own| own.record.mark == *mark)?;
+        Some((own.clone(), way_words(s, own), *mark == s.picked))
+    }) else { return };
+    // SAFETY: a view of ours.
+    let at = unsafe { get_rect(it, sel("bounds\0")) };
+    theme::thin_now();
+    let ground = if is_picked { Role::Control } else { Role::Page };
+    if is_picked { theme::fill(ground, at, ROUND); }
+    if let Some(is_pressed) = lit { theme::lift(at, ROUND, ground, is_pressed); }
+    let wide = at.size.w - NEAR * 2.0;
+    let (high, small) = (Face::Name.line(), Face::Small.line());
+    let top = ((at.size.h - high - small - HAIR) / 2.0).round();
+    let (first, second) = (theme::base(top, high, Face::Name), theme::base(top + high + HAIR, small, Face::Small));
+    let plain = theme::Piece::plain;
+    let mut right = theme::write(&plain(&ago(own.record.ended, now())), Face::Small, Role::Quiet, theme::From::Right, NEAR + wide, first, wide / 2.0) + APART;
+    if !way.is_empty() { right += theme::write(&plain(way), Face::Small, if is_wrong { Role::Fail } else { Role::Quiet }, theme::From::Right, NEAR + wide - right, first, wide / 2.0) + APART; }
+    theme::write_cut(&plain(&title(&own)), Face::Name, Role::Name, theme::From::Left, NEAR, first, wide - right);
+    let mut where_to = place(&own, false);
+    // Of a path the end says most.
+    if theme::width(&where_to, Face::Small) > wide { where_to = place(&own, true); }
+    theme::write_cut(&plain(&where_to), Face::Small, Role::Quiet, theme::From::Left, NEAR, second, wide);
+    if knob::is_keyed(it) { theme::outline(Role::Focus, at, ROUND, HAIR); }
+}
+
+// ---- For tests and pictures
+
+/// All of it, while it is open.
+pub fn page() -> Option<Id> { parts().map(|it| it.page as Id) }
+/// A button by what it is, or the row with this name.
+pub fn part(name: &str) -> Option<Id> {
+    let p = parts()?;
+    let at = match name {
+        "all" => p.all, "find" => p.find, "one" => p.one, "remove" => p.remove, "close" => p.close,
+        _ => with(|s| { let mark = &s.offers.iter().find(|it| title(it) == name)?.record.mark; s.rows.iter().find(|it| it.1 == *mark).map(|it| it.0) })?,
+    };
+    Some(at as Id)
+}
+/// What it says, a line each: the buttons that are there, with those that can't be used in brackets, the machines that are missing, the rows, and what is said of the chosen one.
+pub fn says() -> String {
+    let Some(p) = parts() else { return String::new() };
+    let mut all = Vec::new();
+    // SAFETY: buttons and labels of ours.
+    unsafe {
+        for it in [p.all, p.one] { if !is_hidden(it) { let title = text_of(send(it as Id, sel("title\0"))); all.put(if get_flag(it as Id, sel("isEnabled\0")) { title } else { format!("[{title}]") }); } }
+        for it in [p.away, p.none] { if !is_hidden(it) { all.put(text_of(send(it as Id, sel("stringValue\0")))); } }
+    }
+    all.put_all(with(|s| s.offers.iter().map(|it| [title(it).as_str(), way_words(s, it).0, place(it, false).as_str()].join("\t")).listed()));
+    if let Some((what, _, command)) = with(|s| words(s)) { all.put(what); all.put(command); }
+    all.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(mark: &str, program: &str, state: How) -> Record {
+        Record {
+            id: mark.to_owned(), mark: mark.to_owned(), pid: 1, started: 1, program: program.to_owned(), options: Vec::new(), cwd: "/no/a-folder-with-a-long-name/and-one-in-it-that-is-longer/shop".to_owned(), branch: Some("main".to_owned()), label: Some(mark.to_owned()),
+            account: None, asks: true, provider: None, config: String::new(), conversation: None, place: None, command: Some(vec!["run".to_owned(), "--in".to_owned(), "/no/a-folder-with-a-long-name/shop".to_owned()]), spoke: true, talks: true, state, ended: now().saturating_sub(23 * 3_600_000), asked: false, told: false, left_out: false, was: None,
+        }
+    }
+    fn some() -> Vec<Offer> {
+        let mut all = Vec::new();
+        for state in [How::Lost, How::Closed] {
+            for (n, (program, way)) in [("claude", Way::Talk), ("codex", Way::Talk), ("npm", Way::Command), ("claude", Way::Fresh), ("zsh", Way::Shell), ("codex", Way::Shell), ("vim", Way::Shell), ("claude", Way::NoFolder)].into_iter().enumerate() {
+                all.put(Offer { record: record(&format!("{state:?}{n}"), program, state), way, began: None, there: (n % 2 == 1).then(|| far::There { host: "workshop".to_owned(), command: Some("npm run dev".to_owned()), is_full: n == 1, account: None }) });
+            }
+        }
+        all
+    }
+
+    /// The page over nothing, in each of its states.
+    fn show(eye: &mut crate::fit::Eye) {
+        let behind = crate::fit::paper(theme::REST, theme::REST);
+        with(|s| *s = State::new());
+        build(behind);
+        let p = parts().unwrap();
+        let mut look = |state: &str, all: Vec<Offer>, change: fn(&mut State)| {
+            let marks = if all.is_empty() { vec![String::new()] } else { all.iter().map(|it| it.record.mark.clone()).listed() };
+            for mark in marks {
+                with(|s| {
+                    let rows = std::mem::take(&mut s.rows);
+                    *s = State { parts: s.parts, rows, most: STEP, is_asked: true, picked: mark, ..State::new() };
+                    s.put(all.clone());
+                    change(s);
+                });
+                refresh();
+                for wide in crate::fit::some() {
+                    set_frame(p.page, rect(0.0, 0.0, wide, theme::REST));
+                    lay();
+                    eye.at("past sessions", state, wide);
+                    eye.read(p.page as Id);
+                }
+            }
+        };
+        look("all", some(), |_| {});
+        look("closed only", some().into_iter().skip(8).listed(), |_| {});
+        look("opening", some(), |s| s.busy = s.offers.iter().map(|it| it.record.mark.clone()).listed());
+        look("not opened", some(), |s| s.wrong = s.offers.iter().map(|it| (it.record.mark.clone(), "It couldn't be".to_owned())).listed());
+        look("asks", some().into_iter().take(1).listed(), |s| s.away = vec![("workshop".to_owned(), None), ("studio".to_owned(), Some("It can't be reached".to_owned()))]);
+        look("nothing", Vec::new(), |_| {});
+        take_away(p);
+        with(|s| *s = State::new());
+    }
+    #[test]
+    fn the_past_sessions_have_room_for_their_words() { crate::fit::everywhere(show); }
+    #[test]
+    fn the_past_sessions_are_all_looked_at() { crate::fit::meets_all_of("src/restore/page.rt", &[
+        // Said over the terminal, where the page isn't.
+        "Some sessions were cut off. Past Sessions shows them", "Some sessions were cut off. {key} shows them",
+    ], show); }
+
+    #[test]
+    fn what_comes_later_leaves_the_chosen_one_chosen() {
+        let mut s = State { most: STEP, ..State::new() };
+        let all = some();
+        s.put(all.iter().filter(|it| it.there.is_none()).cloned().listed());
+        assert_eq!(s.picked, "Lost0");
+        s.pick(5);
+        let own = s.picked.clone();
+        s.away = vec![("workshop".to_owned(), None)];
+        s.hear("workshop", Ok(all.iter().filter(|it| it.there.is_some()).cloned().listed()));
+        assert!(s.picked == own && s.offers.len() == 16 && s.away.is_empty());
+        // Asked again it doesn't have them twice.
+        s.hear("workshop", Ok(all.iter().filter(|it| it.there.is_some()).cloned().listed()));
+        assert_eq!(s.offers.len(), 16);
+        // The next one takes the place of one that goes, and the one before that of the last.
+        let at = s.place_of(&own).unwrap();
+        let next = s.offers[at + 1].record.mark.clone();
+        s.drop_one(&own);
+        assert_eq!(s.picked, next);
+        s.pick(14);
+        let last = s.picked.clone();
+        s.drop_one(&last);
+        assert_eq!(s.picked, s.offers[13].record.mark);
+        // One that was cut off goes to the closed ones, and the next one is chosen.
+        s.is_asked = true;
+        s.pick(0);
+        s.take_off("Lost0");
+        assert!(s.picked != "Lost0" && s.place_of("Lost0").is_some_and(|at| s.offers[at].record.state == How::Closed));
+        s.take_off("Lost0");
+        assert!(s.place_of("Lost0").is_none());
+        // Neither a command nor what isn't here is opened with the others.
+        assert_eq!(s.lost().join(" "), "Lost4 Lost6");
+    }
+}

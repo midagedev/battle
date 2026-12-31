@@ -212,10 +212,15 @@ class Check:
         for it in labels: self.ask('type', session=self.known[it], text='\r', person=True)
         self.check('an Enter says that nothing is half-written', lambda: all(self.half(self.known[it]) is False for it in labels))
 
+    def leaves_word(self):
+        """From 0.6.0 on a daemon that goes writes down for the next one what it knew."""
+        return tuple(int(it) for it in self.version.split('.')) >= (0, 6, 0)
+
     def waits(self, label):
-        """What was half-written there when the daemon went is nobody's to know, and a letter would be sent in one with it."""
+        """What was half-written there when the daemon went is nobody's to know, unless that one left word of it, and a letter would be sent in one with it."""
         id_, text = self.known[label], f'{self.phase} for {label}'
-        self.check(f'what is half-written in {label} is unknown', self.half(id_) is None)
+        if self.leaves_word(): self.check(f'what is half-written in {label} is still known', self.half(id_) is True)
+        else: self.check(f'what is half-written in {label} is unknown', self.half(id_) is None)
         self.check(f'no text goes into {label}', self.battle('send', id_, text).returncode != 0 and text not in self.screen(id_))
         self.battle('send', self.known['one'], f'!battle tell {id_} "{text}"')
         time.sleep(3)
@@ -285,7 +290,7 @@ class Check:
         self.check('long has its last 1900 lines', all(f'line {n} 줄' in self.screen(long, 2000) for n in (88100, 89000, 89999)))
         self.check('mute is still at rest', lambda: self.state(self.known['mute']) == 'quiet')
         self.check('mute2 is still at rest', lambda: self.state(self.known['mute2']) == 'quiet')
-        self.check('nobody claims to know its helpers', self.ask('get', session=self.known['mute2'])['status']['helpers_known'] is False)
+        self.check('its helpers are known only if the old one left word of them', self.ask('get', session=self.known['mute2'])['status']['helpers_known'] is self.leaves_word())
         self.enters('one', 'two', 'young', 'long', 'tree2')
         self.waits('mute')
         self.goes_on('one')

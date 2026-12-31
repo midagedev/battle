@@ -36,7 +36,7 @@ echo "여기에-해시  battle.new" | sha256sum -c && chmod 755 battle.new && mv
 
 - **x86-64이고 AVX2가 있는 CPU**(Intel은 2013년 Haswell, AMD는 2015년 Excavator부터). 없으면 첫 줄에서 `Illegal instruction`으로 죽으므로, Mac의 battle이 보내기 전에
   `/proc/cpuinfo`에서 `avx2 bmi1 bmi2 fma movbe abm`을 본다. 가상 머신은 CPU의 종류를 `host`로 하지 않으면 이것을 가리는 때가 있다.
-- ARM64는 아래 aarch64에 따로 있다.
+- **ARM64는 glibc 2.34 이상.** 자세한 것은 아래 aarch64.
 - x86-64에서는 glibc의 판은 상관없다. 정적 파일이라 alpine 3.25, debian 12·13, ubuntu 16.04의 파일들 위에서 같은 것이 돌았다. 커널은 모두 6.12였으니 **옛 커널은 모른다.**
 
 ## 되는 것
@@ -55,7 +55,6 @@ echo "여기에-해시  battle.new" | sha256sum -c && chmod 755 battle.new && mv
 - 창, 폰 서버, 되돌아보기, 테마. 폰은 Mac의 battle을 거쳐 본다. 기계가 하는 말은 영어다.
 - OpenCode의 지난 대화 읽기(sqlite를 부를 수 없다). 기계를 껐다 켠 뒤 저절로 다시 열기. 끝난 세션은 Mac의 `restore.rt`로 적어 두므로, 이어진 Mac에서 사람이 하나씩 다시 연다(WHY 308). 이름을 대화의 첫 말에서 가져오는 것은 Claude Code와 pi만이다.
 - 같은 시계 눈금(4ms) 안에 두 번 바뀐 설정 파일은 처음 것만 볼 수 있다.
-- **aarch64(ARM) Linux**. 보내기 전에 그렇다고 말한다. 아래.
 
 ## 짓기
 
@@ -101,4 +100,4 @@ ARM64=1 tools/linux/release.sh 폴더                   # 두 파일과 고지 �
 - 스택: `host_linux`를 도는 동안 스레드는 8MB 가운데 164KB, 주 스레드는 208KB까지 썼다(0.2초마다 본 값. 아래에 막아 둔 쪽이 있는 자리만 셌다). 이 컴파일러의 프레임은 x86-64보다 크다.
 - 해 본 것: Docker의 debian 13과 ubuntu 24.04에서 단위 시험 427개(ubuntu에서는 418개일 때), debian 13에서 `host_add`·`host_put`·`host_linux`(20만 줄, 한글, 편지, 끊겼다 잇기). 메모리 순서가 Apple의 것보다 느슨한
   CPU, 16·64KB 페이지, 며칠 동안 도는 것은 모른다.
-- 릴리스에 이 파일이 없으면 앱은 그런 기계에 "battle이 없습니다"라고 한다. 넣을지는 릴리스마다 정한다.
+- 릴리스에 넣을지는 릴리스마다 정한다(`docs/WHY.md` L7). 0.6.0에는 들어 있다. 없으면 앱은 그런 기계에 "battle이 없습니다"라고 한다.

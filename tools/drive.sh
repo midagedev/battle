@@ -69,6 +69,9 @@ name=$1${AS:+-$AS}
 shift
 # Short, as the path of a socket has to stay under 104 bytes, and different for each checkout and program.
 TARAE_HOME=/tmp/ba-$(printf %s "$here/$name" | shasum | cut -c1-6)
+# The other machine that some drives make up is beside it, and goes only after the drive has ended: the part after it, which isn't built again,
+# would have its folder taken away under it.
+for _ in $(seq 100); do [ -e "$TARAE_HOME-f" ] || break; sleep 0.2; done
 # Run from a session of battle, it would be taken for a command of that one.
 unset TARAE_SESSION
 export TARAE_HOME BATTLE_HOME=$TARAE_HOME/settings BATTLE_DRIVEN=1

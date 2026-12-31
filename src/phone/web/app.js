@@ -267,14 +267,6 @@ function howOf(s, isBrief) {
 /// The Mac says it in English, as it doesn't know the language of the phone.
 const accountOf = name => name === "Usual login" ? t("Usual login") : name;
 const one = text => text.replace(/\s+/g, " ").trim();
-/// What the lead gave to others, counted by how those are now.
-function givenOf(s) {
-  const all = (s.given || []).map(id => sessions.find(it => it.id === id)).filter(Boolean);
-  if (!all.length) return t("No work given");
-  const n = f => all.filter(f).length, done = n(s => s.state === "done"), waiting = n(s => s.state === "blocked"), bad = n(s => s.state === "error");
-  return [t("{n} given", { n: all.length }), done && t("{n} done", { n: done }), waiting && t("{n} waiting", { n: waiting }),
-    bad && t("{n} failed", { n: bad })].filter(Boolean).join(" · ");
-}
 /// The second line, as on the Mac: what it asks, why it failed, or else the last words in it, also once they were seen. Where it works
 /// only as long as nothing was said.
 /// What it is at says that it works; its last words would read as if it had ended.
@@ -287,8 +279,8 @@ function underOf(s) {
   if (endings.get(s.id)?.last) return endings.get(s.id).last;
   if ((waits(s) || s.need === "later") && s.message) return one(s.message);
   if (s.state === "error" && s.message && one(s.message)) return one(s.message);
-  if (leads(s)) return givenOf(s);
   if (stepOf(s) || s.last) return stepOf(s) || s.last;
+  if (leads(s)) return runsOf(s);
   if (s.far_lead) return [s.account && accountOf(s.account), s.program].filter(Boolean).join(" · ");
   return [s.branch || s.folder, hostOf(s) && both.matches && sleeps(s) && hostOf(s), s.account && accountOf(s.account), s.program !== "claude" && s.program].filter(Boolean).join(" · ");
 }
@@ -423,7 +415,7 @@ function told(it) {
   }
   else if (it.type === "work") { work = new Map(it.work.map(one => [one.id, one])); drawList(); }
   else if (it.type === "gauges") { gauges = it.gauges; drawGauges(); drawHead(); }
-  else if (it.type === "wants") knocks(it.wants);
+  else if (it.type === "wants") { $("wants-far").hidden = !it.has_far; knocks(it.wants); }
   else if (it.type === "machines") adds(it.asked);
   else if (it.type === "down") lost(it.error);
   else if (it.type === "screen" && open && it.session === open.id) {
@@ -544,7 +536,7 @@ function row(key, go) {
   top.append(make("span", "name"), make("span", "of"), make("span", "how"));
   it.append(make("i"), top, make("span", "under"));
   it.type = "button";
-  if (go) it.addEventListener("click", event => { if (it.classList.contains("is-lead") && event.target.classList.contains("of")) battleLead.open(); else go(); });
+  if (go) it.addEventListener("click", go);
   if (go) rowOf.set(key, it);
   if (!isId(key)) it.dataset.alone = "";
   return it;
@@ -567,10 +559,7 @@ function drawRow(id, call) {
   const s = sessions.find(s => s.id === id), it = row(id, () => go("#/s/" + encodeURIComponent(id)));
   it.disabled = !s || endings.has(id);
   if (!s) { it.classList.add("gone"); return it; }
-  // Beside the open session the lead's row has it, as on the Mac.
-  const runs = both.matches ? runsOf(s) : "";
-  fill(it, lookOf(s, call), nameOf(s), howOf(s), underOf(s), runs || projectOf(s));
-  it.classList.toggle("is-lead", !!runs);
+  fill(it, lookOf(s, call), nameOf(s), howOf(s), underOf(s), projectOf(s));
   it.classList.toggle("stayed", stayed.has(id));
   it.classList.toggle("ends", !!endings.get(id)?.last);
   drawBars(it, s);
@@ -960,24 +949,22 @@ function drawHead() {
 $("go").addEventListener("click", () => { if (link.live) goNext(); else back(); });
 function goNext() { const to = following(); if (to) go("#/s/" + encodeURIComponent(to.id)); }
 
-/// On a phone the lead is the one to talk to, as it hands the work on to the others: so it is always at the thumb, with how what it gave
-/// is, and its last words.
+/// On a phone the lead is the one to talk to: so it is always at the thumb, with its last words.
 function drawLead() {
   const box = $("lead"), s = pinnedLead();
   $("lead-box").hidden = box.hidden = both.matches || !s;
   if (box.hidden) return;
-  drawRuns($("lead-runs"), s);
   const [top, under] = box.children;
   box.disabled = endings.has(s.id);
   box.className = (waits(s) ? "asks_" : news(s) ? "news" : "") + (box.bars ? " moves" : "");
-  const words = [nameOf(s), (s.given || []).length ? givenOf(s) : "", howOf(s), s.message && (waits(s) || s.state === "error") ? one(s.message) : stepOf(s) || s.last || t("Tell it what is to be done, and it hands it on")];
+  const words = [nameOf(s), howOf(s), underOf(s)];
   [...top.children, under].forEach((it, n) => { if (it.textContent !== words[n]) it.textContent = words[n]; });
   box.bars = box.querySelector(".bars") ? box.bars : "";
   drawBars(box, s);
 }
 $("lead").addEventListener("click", () => { const s = pinnedLead(); if (s) go("#/s/" + encodeURIComponent(s.id)); });
 
-/// What it runs on, as quiet words that can be pressed.
+/// What it runs on. In the lead it can be pressed, and in the list it can't: a press there goes to the lead.
 const runsOf = s => leads(s) && s.runs && !over(s) ? s.runs.split(" · ").map(accountOf).join(" · ") : "";
 function drawRuns(it, s) {
   const words = s ? runsOf(s) : "";
@@ -996,7 +983,7 @@ function leadIs(from, to, mark) {
   if (Object.keys(drafts.of(from)).length) drafts.move(from, to, mark);
   if (open && open.id === from) go("#/s/" + encodeURIComponent(to));
 }
-for (const it of ["lead-runs", "here-runs"]) $(it).addEventListener("click", () => battleLead.open());
+$("here-runs").addEventListener("click", () => battleLead.open());
 
 /// The way to the lead while none runs. Pressed twice it is still one: the Mac starts no second.
 function startRow() {
@@ -1076,7 +1063,8 @@ function drawAbout() {
   $("name").textContent = s ? nameOf(s) : sessions ? t("No such session") : "";
   $("how").textContent = s ? howOf(s) : "";
   $("under").textContent = !link.live && link.seen ? wayOff() : !s ? sessions ? t("It has been removed.") : wayOff()
-    : waits(s) || isLead(s) ? underOf(s) : [s.repo, hostOf(s), s.branch, s.account && accountOf(s.account), s.program !== "claude" && s.program].filter(Boolean).join(" · ");
+    // What the lead runs on is below that already, where it can be pressed.
+    : waits(s) || isLead(s) ? (leads(s) && underOf(s) === runsOf(s) ? "" : underOf(s)) : [s.repo, hostOf(s), s.branch, s.account && accountOf(s.account), s.program !== "claude" && s.program].filter(Boolean).join(" · ");
   $("where").textContent = $("under").textContent;
   drawHere();
   drawFoot();
@@ -3270,7 +3258,7 @@ function drawClose(s) {
   $("close-no").hidden = $("close-yes").hidden = !closes;
   $("close").hidden = !!closes || !s && !busy;
   $("close").disabled = off;
-  $("close").textContent = busy ? t("Closing") : s && over(s) ? t("Remove from the list") : CLOSE;
+  $("close").textContent = busy ? t("Closing") : CLOSE;
 }
 /// What it is in the middle of comes first, as tarae has it.
 function closing(s) {
@@ -3288,7 +3276,7 @@ function endedNote(v) {
       : s && s.is_cut ? t("Something else on the Mac ended this session.")
       : t("This session has ended");
     const acts = s && s.comes_back ? [[t("Open again"), () => openAgain(v)]] : [];
-    v.ended = { how, text, acts: !v.closing && !v.returns && link.live ? [...acts, [t("Remove from the list"), () => closeIt(v)]] : [] };
+    v.ended = { how, text, acts: !v.closing && !v.returns && link.live ? [...acts, [CLOSE, () => closeIt(v)]] : [] };
   }
   return v.ended;
 }

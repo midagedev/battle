@@ -7,7 +7,7 @@ Mac on 2026-12-23. The scripts, the addresses of the downloads, and every single
 along, and they do much that battle doesn't. Emdash works on remote machines over SSH and takes issues from many trackers. Parallel Code shows
 what an agent changed, with comments to send back to it. T3 Code is a conversation with the agent, on the desktop, the web, and the phone, and its
 terminal is at the side of that. Orca has an app for the phone, a browser, issues and pull requests, bots, and work on other machines over SSH. All four also run on Linux, and three of them on Windows. That weighs something, and it is a fair trade if
-you want it. Ghostty and iTerm2 are terminals for everything, not for agents. battle is a native app for the Mac alone: a list of
+you want it. Ghostty and iTerm2 are terminals for everything, not for agents. What was measured of battle is its native app for the Mac: a list of
 sessions, and their terminals.
 
 We make battle. We wrote down what speaks against it too; if something here is unfair to another app, please tell us.
@@ -113,7 +113,7 @@ In MB. "On disk" is what `du` says of the app.
 | Parallel Code 7.0.0 | **823** | 303 (zip) | Apple silicon and Intel |
 
 An app for both kinds of Mac has its programs twice. With the Apple half alone, Ghostty would be about 41 MB, iTerm2 179, and Parallel Code
-597. battle's size is that of the release of 2026-12-25; the memory above was measured with a build of 2026-12-23.
+597. battle's size is that of the release of 2026-12-25; the memory above was measured with a build of 2026-12-23. What it weighs now is in [SIZE.md](SIZE.md).
 
 ## The engine alone
 

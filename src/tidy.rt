@@ -1,24 +1,19 @@
-//! What keeps the list of sessions, the tasks and the worktrees from filling up. Each kind has its own rules beside its data:
-//! `List::shelved`, `Book::sweep` in `task.rt`, and [`can_go`] here. This file finds out what they go by: when a
+//! What keeps the list of sessions and the tasks from filling up. Each kind has its own rules beside its data:
+//! `List::shelved`, and `Book::sweep` in `task.rt`. This file finds out what they go by: when a
 //! session has changed, and otherwise once an hour. Nothing runs or wakes up in between.
 //!
-//! Sessions and tasks only leave a list. A folder is removed only after the person has said yes, and after another look.
+//! Sessions and tasks only leave a list. The folders that could go are in the window with the numbers, `room.rt`.
 
 use crate::list::{self, List, Shelf};
-use crate::sidebar::{self, Question};
+use crate::sidebar;
 use crate::talk::{self, Party};
-use crate::worktree::{self, Verdict};
+use crate::worktree;
 use crate::task::{self, State, Task};
-use crate::options::{RECENT_FOLDERS, REPOSITORIES};
 use crate::{charge, daemon, hosts, later, meta, order};
 use std::fs;
-use std::io::Read;
-use std::os::darwin::process::{Command, Stdio};
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::lang::rust::native::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tarae::sys::c;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tarae_vt::lists::{Grow, ToList};
 
 const HOUR: u64 = 3_600_000;
@@ -53,7 +48,6 @@ struct Known {
     kept: Vec<String>,
     /// The tasks with something for the person, each with an empty id where a session is no more.
     notes: Vec<Task>,
-    folders: usize,
     /// From the list, for the thread: which sessions are past, which others have rested for a week, and how many run.
     past: Vec<String>,
     resting: Vec<String>,
@@ -61,15 +55,11 @@ struct Known {
     /// Whether the list has been given what was written, and what was written last.
     recalled: bool,
     written: String,
-    /// What is to be asked, or what went wrong, for the main thread.
-    offer: Option<Offer>,
-    wrong: Option<String>,
-    is_busy: bool,
 }
 
 static KNOWN: Mutex<Known> = Mutex::new(Known {
-    changed: None, due: 0, looks: false, again: false, stamp: None, tasks: Vec::new(), seen: Vec::new(), kept: Vec::new(), notes: Vec::new(), folders: 0, past: Vec::new(), resting: Vec::new(), running: 0,
-    recalled: false, written: String::new(), offer: None, wrong: None, is_busy: false,
+    changed: None, due: 0, looks: false, again: false, stamp: None, tasks: Vec::new(), seen: Vec::new(), kept: Vec::new(), notes: Vec::new(), past: Vec::new(), resting: Vec::new(), running: 0,
+    recalled: false, written: String::new(),
 });
 
 fn with<R>(f: impl FnOnce(&mut Known) -> R) -> R { f(&mut KNOWN.lock()) }
@@ -144,7 +134,7 @@ fn take_tasks() -> bool {
     })
 }
 
-/// Looks at tasks and folders, and gives how long the next look can wait. Without the daemon's answer nothing is taken as gone.
+/// Looks at the tasks, and gives how long the next look can wait. Without the daemon's answer nothing is taken as gone.
 pub fn sweep() -> u64 {
     let Ok(sessions) = daemon::list() else { return SOON };
     let there = task::parties(&sessions);
@@ -154,8 +144,6 @@ pub fn sweep() -> u64 {
     let merged = all.iter().filter(|it| matches!(it.state, State::Asking | State::Review))
         .filter(|it| worktree::Spot::from_text(&it.spot).is_some_and(|spot| worktree::is_merged(&spot) == Ok(true))).map(|it| (it.number, it.changed)).listed();
     if let Err(why) = task::sweep(&task::Facts { now: now(), there, seat: meta::seat(), resting, merged }) { eprintln!("battle: tasks: {why}"); }
-    let folders = folders().len();
-    with(|it| it.folders = folders);
     if task::all().unwrap_or_default().iter().any(|it| it.gone != 0) { SOON } else { HOUR }
 }
 
@@ -202,16 +190,15 @@ pub fn look(list: &mut List) -> Vec<String> {
     }
     write(list.memory());
     let past = list.shelved(Shelf::Past);
-    let folders = with(|it| {
+    with(|it| {
         let running = list.running();
-        // One has ended, so its tasks and its folder may be free.
+        // One has ended, so its tasks may be free.
         if running < it.running || past.iter().any(|id| !it.past.contains(id)) { it.due = 0; }
         it.running = running;
         it.past = past.clone();
         it.resting = list.at_rest(task::WEEK);
-        it.folders
     });
-    sidebar::shelve(past, list.shelved(Shelf::Resting), asks, folders);
+    sidebar::shelve(past, list.shelved(Shelf::Resting), asks);
     check();
     due
 }
@@ -250,193 +237,11 @@ fn write(memory: Vec<String>) {
     }
 }
 
-// ---- Folders
-
-/// Whether a worktree that battle made may be offered. `lives` says that a session or any other program is in it. One that was
-/// made a moment ago may be waiting for its session.
-pub fn can_go(verdict: &Verdict, lives: bool, age: u64) -> bool { *verdict == Verdict::Safe && !lives && age >= SOON }
-
-fn is_in(path: &str, folder: &str) -> bool { path.strip_prefix(folder).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) }
-
-fn real(path: &str) -> String {
-    fs::canonicalize(path).ok().and_then(|it| it.to_str().map(|it| it.to_owned())).unwrap_or_else(|| path.to_owned())
-}
-
-/// Where the sessions in the list and all programs of this user are. None if that can't be found out.
-fn taken() -> Option<Vec<String>> {
-    let past = with(|it| it.past.clone());
-    let mut all: Vec<String> = daemon::list().ok()?.into_iter().filter(|it| !it.exited || !past.contains(&it.id)).map(|it| real(&it.cwd)).listed();
-    all.put_all(programs()?);
-    Some(all)
-}
-
-/// The folders that programs are in, also those that no session of ours has started.
-fn programs() -> Option<Vec<String>> {
-    // `proc_vnodepathinfo`: the folder's path is 1024 bytes after a `vnode_info`, and then the same for the root.
-    const FOLDER: i32 = 9;
-    const SIZE: usize = 2352;
-    const PATH: usize = 152;
-    let mut ids = vec![0i32; 16384];
-    // SAFETY: the kernel writes at most as many bytes as it is told there are.
-    let count = unsafe { c::proc_listallpids(ids.as_mut_ptr().cast(), (ids.len() * 4) as i32) };
-    if count <= 0 || count as usize >= ids.len() { return None; }
-    let mut all = Vec::new();
-    for id in &ids[..count as usize] {
-        let mut info = [0u8; SIZE];
-        // SAFETY: as above. Another user's program gives nothing.
-        let got = unsafe { c::proc_pidinfo(*id, FOLDER, 0, info.as_mut_ptr().cast(), SIZE as i32) };
-        if got != SIZE as i32 { continue; }
-        let path = &info[PATH..PATH + 1024];
-        let end = path.iter().position(|b| *b == 0).unwrap_or(0);
-        if end > 1 { all.put(String::from_utf8_lossy(&path[..end]).into_owned()); }
-    }
-    // This one is among them, or the shape of the answer is another one.
-    let own = std::env::current_dir().ok()?;
-    all.contains(&real(own.to_str()?)).then_some(all)
-}
-
-fn age(path: &str) -> u64 {
-    let made = fs::metadata(format!("{path}/.git")).and_then(|it| it.modified()).ok().and_then(|it| it.duration_since(UNIX_EPOCH).ok());
-    made.map_or(0, |made| now().saturating_sub(made.as_millis() as u64))
-}
-
-/// The worktrees that battle made and that nobody would miss, in the repositories that it has made any in, and in those of
-/// the sessions and of the folders that were used last.
-pub fn folders() -> Vec<String> {
-    let Some(taken) = taken() else { return Vec::new() };
-    let mut near = REPOSITORIES.list();
-    near.put_all(RECENT_FOLDERS.list());
-    for it in daemon::list().unwrap_or_default() { near.put(it.cwd.clone()); }
-    let (mut roots, mut all): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
-    for folder in near {
-        let root = list::place(&folder).root;
-        // Only a repository, or a bare one.
-        if roots.contains(&root) || !(Path::new(format!("{root}/.git").as_str()).exists() || Path::new(format!("{root}/refs").as_str()).is_dir()) { continue; }
-        for it in worktree::list(&root).unwrap_or_default() {
-            if it.gone || all.contains(&it.path) { continue; }
-            let own = real(&it.path);
-            let (lives, age) = (taken.iter().any(|path| is_in(path, &own)), age(&it.path));
-            // What costs nothing goes first.
-            if can_go(&Verdict::Safe, lives, age) && can_go(&worktree::check(&it.path).unwrap_or(Verdict::NotOurs), lives, age) { all.put(it.path.clone()); }
-        }
-        roots.put(root);
-    }
-    all
-}
-
-/// What the person is asked: which folders, and how large each is in KB, as far as that could be measured.
-#[derive(Clone, Debug, PartialEq, Eq, Drop)]
-pub struct Offer { pub folders: Vec<String>, pub sizes: Vec<Option<u64>> }
-/// So long it is measured, all folders together: the person has pressed and waits, and a disk can stop to answer.
-const PATIENCE: Duration = Duration::from_secs(30);
-
-fn size(kilobytes: u64) -> String {
-    match kilobytes {
-        0..=1023 => say!("{n}KB", n = kilobytes),
-        1024..=1_048_575 => say!("{n}MB", n = kilobytes / 1024),
-        _ => say!("{n}GB", n = crate::words::decimal(kilobytes as f64 / 1_048_576.0, 1)),
-    }
-}
-
-/// The first number that a program says, which says no more than a line. Not `output()`, which waits for ever for one that complains more
-/// than a pipe holds.
-fn number_from(program: &str, words: &[&str], until: Instant) -> Option<u64> {
-    let mut child = Command::new(program).args(words).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
-    while let Ok(None) = child.try_wait() {
-        if Instant::now() >= until {
-            // Even its end can take as long as the disk does.
-            crate::thread::aside(move || worktree::stop(&mut child));
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let mut said = String::new();
-    child.stdout.take()?.read_to_string(&mut said).ok()?;
-    said.split_whitespace().next()?.parse().ok()
-}
-
-/// Looks once more, and measures.
-pub fn offer() -> Offer {
-    let folders = folders();
-    let until = Instant::now() + PATIENCE;
-    let sizes = folders.iter().map(|it| number_from("/usr/bin/du", &["-sk", "--", it], until)).listed();
-    Offer { folders, sizes }
-}
-
-pub fn question(offer: &Offer) -> Question {
-    const MOST: usize = 10;
-    let count = offer.folders.len();
-    let all: u64 = offer.sizes.iter().flatten().sum();
-    let all = format!("{}{}", size(all), if offer.sizes.contains(&None) { "+" } else { "" });
-    let home = std::env::var("HOME").unwrap_or_default();
-    let mut lines: Vec<String> = offer.folders.iter().zip(&offer.sizes).take(MOST).map(|(it, kilobytes)| {
-        let branch = list::place(it).branch.map(|it| format!(" · {it}")).unwrap_or_default();
-        let large = kilobytes.map(|it| format!(" · {}", size(it))).unwrap_or_default();
-        format!("{}{branch}{large}", sidebar::tilde(it, &home))
-    }).listed();
-    if count > MOST { lines.put(say!("and {n} more", n = count - MOST)); }
-    Question {
-        title: many!("Delete {n} folder that nothing needs? ({size})", "Delete {n} folders that nothing needs? ({size})", n = count, size = all),
-        body: say!("battle made these worktrees, no session uses them, and nothing in them is uncommitted or committed only there. The branches stay. Conversations that were had in these folders can't be gone on with.\n\n{lines}", lines = lines.join("\n")),
-        button: tr!("Delete").to_owned(),
-    }
-}
-
-/// Removes those that still can go, each after another look, and says which could not.
-pub fn clear(offer: &Offer) -> Result<(), String> {
-    let mut wrong = Vec::new();
-    for it in &offer.folders {
-        let own = real(it);
-        let lives = taken().is_none_or(|all| all.iter().any(|path| is_in(path, &own)));
-        let done = if lives { Err(tr!("A program has begun to use it.").to_owned()) } else { worktree::remove_folder(it) };
-        if let Err(why) = done { wrong.put(format!("{it}: {why}")); }
-    }
-    if wrong.is_empty() { Ok(()) } else { Err(wrong.join("\n")) }
-}
-
-/// The person pressed the line about folders. What follows takes a while, so the question comes later, through `woken`.
-pub fn press() {
-    if with(|it| std::mem::replace(&mut it.is_busy, true)) { return; }
-    crate::thread::aside(|| {
-        let offer = offer();
-        with(|it| it.offer = Some(offer));
-        sidebar::wake();
-    });
-}
-
-/// On the main thread, after `sidebar::wake`.
-pub fn woken() {
-    let (offer, wrong) = with(|it| (it.offer.take(), it.wrong.take()));
-    if let Some(why) = wrong { crate::app::complain(tr!("Some folders could not be deleted"), &why); }
-    let Some(offer) = offer else { return };
-    let count = offer.folders.len();
-    if count == 0 || !sidebar::agrees(&question(&offer)) {
-        let changed = with(|it| { it.is_busy = false; it.folders = count; it.changed });
-        if let Some(changed) = changed { changed(); }
-        return;
-    }
-    crate::thread::aside(move || {
-        let done = clear(&offer);
-        let left = folders().len();
-        let changed = with(|it| { it.is_busy = false; it.folders = left; it.wrong = done.err(); it.changed });
-        sidebar::wake();
-        if let Some(changed) = changed { changed(); }
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::list::{layout, Need, Session, DAY};
     use crate::task::{Act, Book, Facts, New};
-
-    #[test]
-    fn tidy_takes_only_a_folder_that_nobody_needs() {
-        assert!(can_go(&Verdict::Safe, false, SOON));
-        assert!(!can_go(&Verdict::Safe, true, DAY) && !can_go(&Verdict::Safe, false, SOON - 1));
-        assert!(!can_go(&Verdict::Keep(vec!["x".to_owned()]), false, DAY) && !can_go(&Verdict::NotOurs, false, DAY));
-        assert!(is_in("/a/b", "/a/b") && is_in("/a/b/c", "/a/b") && !is_in("/a/bc", "/a/b"));
-    }
 
     #[test]
     fn tidy_puts_a_question_where_somebody_is() {
@@ -454,32 +259,6 @@ mod tests {
         assert!(at(ask("2", ""), &[], None) == "2" && at(ask("", ""), &[], None).is_empty());
     }
 
-    #[test]
-    fn tidy_sees_where_programs_are() {
-        let own = real(std::env::current_dir().unwrap().to_str().unwrap());
-        assert!(programs().is_some_and(|all| all.contains(&own)));
-    }
-
-    #[test]
-    fn tidy_measures_also_where_much_cannot_be_read() {
-        let sh = |script: &str, seconds: u64| number_from("/bin/sh", &["-c", script], Instant::now() + Duration::from_secs(seconds));
-        // More than fits into a pipe that nobody reads.
-        assert_eq!(sh("i=0; while [ $i -lt 4000 ]; do echo 'du: ./a/folder/that/cannot/be/read: Permission denied' >&2; i=$((i + 1)); done; printf '12\\t.\\n'; exit 1", 3600), Some(12));
-        // One that never answers is given up on.
-        assert_eq!(sh("sleep 3; echo 7", 0), None);
-    }
-
-    #[test]
-    fn tidy_question_says_what_goes() {
-        crate::words::speak("ko");
-        let one = |n: usize| format!("/x/app-{n}");
-        let it = question(&Offer { folders: (0..12).map(|n| one(n)).collect(), sizes: vec![Some(700_000); 12] });
-        assert!(it.title == "정리할 폴더 12개를 지울까요? (8.0GB)", "{}", it.title);
-        assert!(it.body.contains("/x/app-0 · 683MB") && it.body.ends_with("외 2개"));
-        let it = question(&Offer { folders: vec![one(0), one(1)], sizes: vec![Some(2048), None] });
-        assert!(it.title.contains("(2MB+)") && it.body.contains("/x/app-0 · 2MB") && it.body.ends_with("/x/app-1"), "{} {}", it.title, it.body);
-    }
-
     /// The same numbers each time.
     #[derive(Drop)]
     struct Dice(u64);
@@ -492,7 +271,7 @@ mod tests {
 
     fn party(id: &str) -> Party { Party { id: id.to_owned(), mark: format!("m{id}"), name: String::new() } }
 
-    /// Fifteen sessions, ten tasks and five worktrees a day. Most end, or are left lying. The person looks at most of what is
+    /// Fifteen sessions and ten tasks a day. Most end, or are left lying. The person looks at most of what is
     /// new, forgets some for good, and answers some questions.
     #[test]
     fn tidy_month_does_not_fill_the_list() {
@@ -500,7 +279,6 @@ mod tests {
         let start = now();
         let (mut list, mut book) = (List::default(), Book::default());
         let mut sessions: Vec<Session> = Vec::new();
-        let mut trees: Vec<(Verdict, String)> = Vec::new();
         // What the person never got to: these have to be there on every later day.
         let (mut unread, mut unanswered, mut results): (Vec<String>, Vec<u64>, Vec<u64>) = (Vec::new(), Vec::new(), Vec::new());
         let mut rows = Vec::new();
@@ -568,19 +346,10 @@ mod tests {
             list.set_facts(time(23), kept);
             list.update(sessions.clone());
 
-            for n in 0..5 {
-                let verdict = if dice.roll(5) == 0 { Verdict::Keep(vec!["커밋 안 함".to_owned()]) } else { Verdict::Safe };
-                trees.push((verdict, sessions[first + n].id.clone()));
-            }
-            // Once a week the person presses the line.
-            let goes = |it: &(Verdict, String)| can_go(&it.0, !list.is_past(&it.1), DAY);
-            let folders = trees.iter().filter(|it| goes(it)).count();
-            if day % 7 == 6 { trees.retain(|it| !goes(it)); }
-
             let shown = layout(list.lines().all.clone(), &list.shelved(Shelf::Past), &list.shelved(Shelf::Resting));
-            let lines = shown.sections.iter().map(|it| it.rows.len() + 1).sum::<usize>() + usize::from(!shown.resting.is_empty()) + usize::from(folders > 0);
+            let lines = shown.sections.iter().map(|it| it.rows.len() + 1).sum::<usize>() + usize::from(!shown.resting.is_empty());
             let open = book.tasks.iter().filter(|it| it.state != State::Done).count();
-            println!("day {:2}: {lines:2} lines, {:2} rest, {open:2} open tasks, {folders:2} folders, {} sessions in all", day + 1, shown.resting.len(), sessions.len());
+            println!("day {:2}: {lines:2} lines, {:2} rest, {open:2} open tasks, {} sessions in all", day + 1, shown.resting.len(), sessions.len());
             rows.push((lines, open));
             for id in &unread {
                 assert!(shown.sections.iter().any(|it| it.rows.iter().any(|it| it.session.id == *id && it.need == Need::Look)), "day {day}: {id} was not read");

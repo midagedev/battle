@@ -1,5 +1,34 @@
 # Changes
 
+## 0.6.1 · 2026-12-31
+
+- **The lead's row is a row like any other.** A press anywhere on it goes to the lead, and below its name stand its last words instead of a count of the work that it gave. Its agent, model and account are in the row's right-click menu and in the settings, and on the phone behind the lead's name. The arrow before a session that the lead gave work to is gone; the session's card says it in words.
+- **The + beside a project opens the same page as <kbd>⌘N</kbd>**, with that project chosen: say what you want done, or press Return to begin without words. <kbd>⌥</kbd>-click, or *Start at Once* in its right-click menu, starts one without the page, as a click did before.
+- **Focus takes the list away, too.** While <kbd>⇧⌘F</kbd> is on, the terminal has the whole window. One line above it says which session you are in and how many others wait; press that to end focus, and the list is back as it was.
+- **The page for a new session shows more of the project without a press.** It has up to 40 of its conversations instead of 8, each with what you asked last, what came of it, and which agent and account that was. Below the button stand the branch, what isn't committed, the worktrees and the last commits, and the card of a project in the list says the same.
+- **The page for a new session always says whose account it uses**, also while an agent has only one, with how much of its limits is used and when they begin anew. The end of that menu goes to where you add another.
+- **The terminal for a moment stands below the session instead of over it.** <kbd>⌘T</kbd> leaves the last lines of the agent in sight while you type a command. Each has its own keys, wheel and past, and the edge between them can be dragged. With the conversation open there are three. The session keeps its size, so its program draws nothing again.
+- **A command that the agent asks you to run is one press away.** Agents write it as `! command`; click it in the conversation or in the terminal, and it runs in the terminal below, in the folder of the session. With <kbd>⌥</kbd> it stands on the agent's own line instead, and you press Return. One with something to fill in, such as `<name>`, only stands there. Nothing runs by itself.
+- **The agent hears how that command ended.** When it is over, the line above it says so, such as "Succeeded in 12 s", and the session that asked gets a letter with the command, its exit code and the time, so you don't have to go back and say that you did it. What the command wrote is not sent, as a login may show a token. *Don't tell* is beside it while it runs, and `terminal.tells` turns it off for good. <kbd>Return</kbd> goes on in a shell below what it wrote. This is for agents that take battle's letters through their hooks.
+- **The keys that show while <kbd>⌘</kbd> is held look like keys**, with an edge around each. The lead's row has its <kbd>⇧⌘L</kbd> there as well, and a last line says that <kbd>⇧</kbd> brings more.
+- **⌘N is never held up.** With as many sessions open as you allow, battle now asks when you press *Start*, below the button, instead of with an alert before the page opens. What you wrote stays whatever you answer, and the question goes away by itself once there is room.
+- **Past sessions are a page in the place of the terminal**, like the settings and a new session, and no longer a window over the list. <kbd>⇧⌘T</kbd> opens and closes it. What was cut off is at the top and one press opens all of it again; below is what you closed, the last first. The chosen one says what opening it would do. To find one by its words there is <kbd>⌘K</kbd>.
+- **What you come back to says what was committed, also with the conversation open**: one line at the bottom, such as "2 commits in web", with *View changes*.
+- **Less to choose from.** The line below the list about folders to tidy up is gone, and so are the window of what agents gave each other and *End* beside *Close* in a session's menu. Folders that can go are in the window that opens from the numbers of the Mac, which leaves alone a worktree that you kept when you closed its session; what agents gave each other is in `battle task`.
+- **The same words for the same thing.** The *Look* tab of the settings has the terminal, the conversation, the list and the language apart, the phone closes a session that has ended with *Close*, as the Mac does, and it counts the sessions of all your machines before it asks whether you want one more. A device that wants to come in is told of with your other machines, where you have any.
+
+### Fixed
+
+- A session that starts in a new worktree stood in the list twice for a moment.
+- With the page for a new session open, a change of the language left the name of the login in the old one.
+- With `screen.motion` off the terminal of <kbd>⌘T</kbd> still slid.
+- After you gave *Move session* another shortcut, <kbd>⌥⇧⌘↑</kbd> and <kbd>⌥⇧⌘↓</kbd> still moved one.
+- Pressing <kbd>⌘N</kbd> while the page for a new session was open could lose the letters typed right before.
+- A machine for which you had written down where its battle is was said to have none when it was checked.
+- With the phone on its side, the buttons below the list were cut off, and there was no way to close a session or to change what the lead runs on. Both are behind the ⋯ at the top now.
+- On the phone, when letters began several turns of a conversation, only the last of them kept its line with the time and the work done.
+- **A session keeps its name when its conversation is branched.** Claude Code calls a branch by the first words that it finds in it, such as "Another Claude session sent a message: …", and battle took that for a name that you gave. Now it keeps yours and gives it back to Claude Code; a session without a name has that of the conversation it was branched from. Sessions that were called so before get theirs back with your next message.
+
 ## 0.6.0 · 2026-12-31
 
 Sessions on your other machines work like those here, and a new session begins with what you want done.

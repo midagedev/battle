@@ -11,8 +11,8 @@ temporary place (*app translocation*), and that place goes away with the app whi
 With Homebrew it is `brew upgrade --cask battle` with battle closed. Without:
 
 1. Quit battle. The sessions go on.
-2. `/Applications/battle.app/Contents/MacOS/battle daemon stop`. The sessions still go on; only what watches them ends.
-3. Put the new battle.app in place of the old one with the Finder, and open it. It finds the sessions again.
+2. Put the new battle.app in place of the old one with the Finder, and open it. It finds the sessions again, and in a quiet moment
+   it replaces the part of the old battle that watches them.
 
 Don't copy a new executable *into* the old app: macOS then kills what runs from it.
 
@@ -58,7 +58,7 @@ To be sure that it is the file we made, compare `Get-FileHash battle-windows-x64
 
 - **Smart App Control is on.** It blocks unsigned apps, and Windows has no exception for a single one
   ([Microsoft on it](https://support.microsoft.com/en-us/topic/what-is-smart-app-control-285ea03d-fa88-4d56-882e-6698afdb7003)). *Windows Security → App & browser control → Smart App Control settings* shows whether it is on.
-  We don't advise turning it off for battle: wait for the one in the Microsoft Store, which is signed.
+  We don't advise turning it off for battle: take the one from the Microsoft Store, which is signed.
 - **The PC is managed** by a company or a school. Its rules decide, so ask those who look after it.
 
 **A new version:** close all sessions and replace `battle.exe`. **Removing it:** the same, then delete it and the folders
@@ -73,8 +73,7 @@ To be sure that it is the file we made, compare `Get-FileHash battle-windows-x64
 Homebrew로 깔았으면 battle을 끄고 `brew upgrade --cask battle`입니다. 아니면:
 
 1. battle을 끕니다. 세션은 계속 돕니다.
-2. `/Applications/battle.app/Contents/MacOS/battle daemon stop`. 세션은 여전히 돌고, 지켜보던 것만 끝납니다.
-3. Finder에서 새 battle.app으로 바꿔 놓고 엽니다. 세션을 다시 찾습니다.
+2. Finder에서 새 battle.app으로 바꿔 놓고 엽니다. 세션을 다시 찾고, 세션을 지켜보던 옛 battle은 조용한 때에 새것으로 바꿉니다.
 
 옛 앱 *안에* 새 실행 파일만 복사해 넣지 않습니다. macOS가 거기서 돌던 것을 죽입니다.
 
@@ -104,7 +103,7 @@ macOS가 적어 둔 것과 권한. 더한 계정은 먼저 그 계정의 세션�
 
 - **스마트 앱 컨트롤이 켜져 있습니다.** 서명 없는 앱을 막고, 앱 하나만 예외로 둘 수 없습니다([Microsoft의 설명](https://support.microsoft.com/ko-kr/topic/what-is-smart-app-control-285ea03d-fa88-4d56-882e-6698afdb7003)).
   *Windows 보안 → 앱 및 브라우저 컨트롤 → 스마트 앱 컨트롤 설정*에서 켜져 있는지 봅니다. battle 때문에 끄는 것은 권하지 않습니다.
-  서명이 붙는 Microsoft Store 판을 기다려 주세요.
+  서명이 붙는 Microsoft Store 판을 받아 주세요.
 - **회사나 학교가 관리하는 PC입니다.** 그곳의 규칙이 정하니 관리하는 사람에게 묻습니다.
 
 **새 판:** 세션을 모두 닫고 `battle.exe`를 바꿔 넣습니다. **지우기:** 세션을 모두 닫고 그 파일과 `%LOCALAPPDATA%\battle`,
@@ -146,7 +145,7 @@ tools/smoke.sh 묶음.app               # 저장소도 컴파일러도 git도 �
 3. `~/Applications/battle.app/Contents/MacOS/battle daemon stop`. 옛 데몬이 끝난다. 세션은 keeper가 쥐고 있어서 산다.
 4. battle을 연다. 새 데몬이 떠서 세션을 다시 찾는다.
 
-3을 빼도 된다: 판이 다르면 새 앱이 조용한 때에 데몬을 바꾼다(`docs/WHY.md` 292). `VERSION`이 같은 개발 빌드끼리는 타래의 커밋이 같으면 구별하지 못하니 3을 한다. 이미 돌던 세션의 keeper는 그 세션이 끝날 때까지 옛것이다.
+3을 빼도 된다: 판이 다르면 새 앱이 조용한 때에 데몬을 바꾼다(`docs/WHY.md` 292). 다만 `VERSION`과 타래의 커밋이 같은 개발 빌드끼리는 구별하지 못하니 그때는 3을 한다. 이미 돌던 세션의 keeper는 그 세션이 끝날 때까지 옛것이다.
 
 **실행 파일을 제자리에서 덮어쓰지 않는다**(`cp 새것 battle.app/Contents/MacOS/battle`). 서명이 맞지 않게 되어 새로 뜨는 것이 죽고,
 돌던 것도 죽을 수 있다. 그렇게 됐으면 1을 다시 하면 고쳐진다.
@@ -154,25 +153,13 @@ tools/smoke.sh 묶음.app               # 저장소도 컴파일러도 git도 �
 **데몬이 도는 동안 앱을 옮기거나 지우지 않는다.** 돌던 세션은 괜찮지만, 데몬이 keeper를 띄울 파일을 찾지 못해 새 세션이
 `No such file or directory`로 실패한다. 옮긴 뒤에는 `daemon stop`을 하고 새 자리의 앱을 연다.
 
-## 2026-12-23에 해 본 것
+## 해 본 것과 안 해 본 것
 
-macOS 27.2에서, 임시 폴더에 설치한 `BACKGROUND=1` 묶음으로 했다. `examples/bundle.rt`가 들어가 앞으로 나오지 않는 것만 다르다.
+2026-12-23, macOS 27.2에서 임시 폴더에 설치한 `BACKGROUND=1` 묶음으로 했다. 앱을 죽이고 다시 열기, 세션이 도는 중에 새 묶음으로 바꾸기, `daemon stop` 뒤에 옛 keeper와 새 keeper의 세션을 모두
+찾기, 설치판의 세션 안에서 빌드·시험·묶기가 다 위에 적은 대로였다. 데몬과 keeper는 시스템의 앱 목록에 없다. 그 세션에서 `out/drive`를 직접 불렀더니 **설치판에 세션이 생겼다**: 위의 주의가 이것이다.
+제자리에서 덮어쓰면 돌던 것은 몇 초 동안 살아 있었지만 새 keeper는 뜨지 못했다.
 
-| 한 일 | 결과 |
-|---|---|
-| `open -g`로 띄움 | 앞에 있던 앱이 그대로 앞에 있다. 데몬과 keeper는 시스템의 앱 목록에 없다 |
-| 앱을 죽이고 다시 염 | 데몬·keeper·세션이 살고, 다시 붙는다 |
-| 세션이 도는 중에 최적화한 새 묶음으로 바꿈 | 옛 앱·데몬·keeper가 옛 파일로 계속 돌고, 세션에 글자가 들어간다 |
-| 그 뒤 옛 데몬으로 새 세션 | 같은 경로에 있는 새 파일이 keeper로 뜬다. 잘 돈다 |
-| `daemon stop` | 새 데몬이 옛 keeper와 새 keeper의 세션을 모두 찾는다 |
-| 묶음을 치우고 새 세션 | 실패한다. 제자리에 돌려놓으면 된다 |
-| 설치판의 세션 안에서 빌드·시험·`drive.sh`·묶기 | 설치판의 데몬(같은 pid)·세션·설정 파일이 그대로다 |
-| 그 세션에서 `out/drive`를 직접 부름 | **설치판에 세션이 생겼다.** 위의 주의가 이것이다 |
-| 저장소의 묶음을 설치판 옆에서 염 | 자기 데몬을 따로 띄운다 |
-| 제자리에서 덮어씀 | 돌던 것은 몇 초 동안 살아 있었다. 새 keeper는 뜨지 못했다. 다시 설치하니 고쳐졌다 |
-
-해 보지 않은 것: `~/Applications`에 진짜로 설치하기, 문서 폴더 같은 권한 창, macOS 27이 아닌 것(`Info.plist`에는 15.0부터라고
-적혀 있다). ad-hoc 서명은 빌드마다 신원이 바뀌므로 새로 설치하면 권한을 다시 물을 수 있다(추측).
+해 보지 않은 것: 문서 폴더 같은 권한 창. ad-hoc 서명은 빌드마다 신원이 바뀌므로 새로 설치하면 권한을 다시 물을 수 있다(추측).
 
 ## 아이콘
 
